@@ -131,7 +131,11 @@ def clip(bend=0):
 
 
 def automatic(graph, motion):
-    with zipfile.ZipFile(io.BytesIO(), "w") as z, patch.object(fh4, "motion", return_value=motion):
+    with (
+        zipfile.ZipFile(io.BytesIO(), "w") as z,
+        patch.object(fh4, "motion", return_value=motion) as read,
+        patch.object(fh4.clips, "motion", read),
+    ):
         z.writestr("Animations/car.gsf", graph.blob())
         return fh4.dial_inputs(z, None, None)
 

@@ -94,7 +94,7 @@ class NeedleAxes(unittest.TestCase):
         clip, track = self.clips["boneSpeed"]
         clips = {}
         with (
-            patch.object(fh4, "ClipData", return_value=clip) as decode,
+            patch.object(fh4.clips, "ClipData", return_value=clip) as decode,
             patch.object(clip, "ptr", side_effect=lambda field: field),
             patch.object(gr, "_curve", side_effect=[track.orientation, track.position, track.scale]),
             patch.object(fh4.fh4_gsf, "read_archive", return_value={"speed": (160, 1 / 160)}),

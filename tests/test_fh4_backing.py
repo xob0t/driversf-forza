@@ -300,7 +300,10 @@ class BackingTests(unittest.TestCase):
             if section:
                 sections["bumperRa"] = section
                 sections["bumperFa"] = front
-            with patch.object(fh4, "models", return_value=parts), patch.object(ff, "collect", return_value=[]) as get:
+            with (
+                patch.object(fh4.parts, "models", return_value=parts),
+                patch.object(ff, "collect", return_value=[]) as get,
+            ):
                 fh4.read_parts(
                     None, scene, (0, 1), None, Mock(), sections, {}, {}, has_clips=False, hidden=(), inputs={}
                 )

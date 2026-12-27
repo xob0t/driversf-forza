@@ -60,8 +60,8 @@ class StockWheels(unittest.TestCase):
 
     def dims(self, **kwargs):
         with (
-            patch.object(fh4, "tyre_size", return_value=(0.4, 0.235)),
-            patch.object(fh4, "tyre_centre", return_value=(0, 0, 0)),
+            patch.object(fh4.wheels, "tyre_size", return_value=(0.4, 0.235)),
+            patch.object(fh4.wheels, "tyre_centre", return_value=(0, 0, 0)),
         ):
             return fh4.dimensions(self.scene, [], **kwargs)
 
@@ -161,13 +161,13 @@ class StockWheels(unittest.TestCase):
             sections.update(body=Obj(), interior=Obj(), steering_wheel=Obj(), wheel=front, rear_wheel=rear)
 
         with (
-            patch.object(fh4, "reader"),
-            patch.object(fh4, "Library"),
-            patch.object(fh4, "scene_file", return_value=self.scene),
-            patch.object(fh4, "palette", return_value=[]),
-            patch.object(fh4, "read_parts", decoded_parts),
+            patch.object(fh4.export, "reader"),
+            patch.object(fh4.export, "Library"),
+            patch.object(fh4.export, "scene_file", return_value=self.scene),
+            patch.object(fh4.export, "palette", return_value=[]),
+            patch.object(fh4.export, "read_parts", decoded_parts),
             patch.object(fh4.Sheets, "finish"),
-            patch.object(fh4, "dimensions"),
+            patch.object(fh4.export, "dimensions"),
         ):
             car, *_ = fh4.read_car(self.cars, self.cars, spec)
         return car
@@ -366,8 +366,8 @@ class StockWheels(unittest.TestCase):
         # Equal-sized wheel: measured mesh (0.3107, 0.195) vs nominal 205/60R15 (0.3159, 0.205).
         layout = AxleLayout(1.570, 1.500, 2.100, -0.050, None, -0.045, 0.168, 0.168)
         with (
-            patch.object(fh4, "tyre_size", return_value=(0.3107, 0.195)),
-            patch.object(fh4, "tyre_centre", return_value=(0.0, 0.0, 0.0)),
+            patch.object(fh4.wheels, "tyre_size", return_value=(0.3107, 0.195)),
+            patch.object(fh4.wheels, "tyre_centre", return_value=(0.0, 0.0, 0.0)),
         ):
             d = fh4.dimensions(
                 self.scene,
@@ -384,8 +384,8 @@ class StockWheels(unittest.TestCase):
         # Staggered wheel with front_drawn_radius == R_nom_F.
         staggered = AxleLayout(1.600, 1.660, 2.974, 0.0, None, 0.0, 0.140, 0.220)
         with (
-            patch.object(fh4, "tyre_size", return_value=(0.310, 0.200)),
-            patch.object(fh4, "tyre_centre", return_value=(0.0, 0.0, 0.0)),
+            patch.object(fh4.wheels, "tyre_size", return_value=(0.310, 0.200)),
+            patch.object(fh4.wheels, "tyre_centre", return_value=(0.0, 0.0, 0.0)),
         ):
             ds = fh4.dimensions(
                 self.scene,
@@ -605,7 +605,7 @@ class StockWheels(unittest.TestCase):
                 return m
 
         basis = np.diag([1.0, 1.0, -1.0, 1.0])
-        with patch.object(fh4, "motion", return_value=(1.0, _FakeTrack(), basis)):
+        with patch.object(fh4.clips, "motion", return_value=(1.0, _FakeTrack(), basis)):
             tracks = fh4.popups(None, {"headlightL": (0.5, 0.6, -1.2)})
         _, track = tracks["headlightL"]
         # t = 0 key is exact zero.

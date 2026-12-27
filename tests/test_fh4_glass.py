@@ -62,7 +62,10 @@ class DoorPanes(unittest.TestCase):
         scene = SimpleNamespace(part_wheels=SimpleNamespace(models=[]))
         triangle = (None, [None] * 3, np.arange(3), False)
         sections, cabin, names = {}, {}, set()
-        with patch.object(fh4, "models", return_value=parts), patch.object(fh4, "mesh_data", return_value=triangle):
+        with (
+            patch.object(fh4.parts, "models", return_value=parts),
+            patch.object(fh4.parts, "mesh_data", return_value=triangle),
+        ):
             displays = fh4.read_parts(
                 None,
                 scene,
@@ -316,7 +319,10 @@ class FrontInserts(unittest.TestCase):
         models = [(*part, 0, False) for part in parts]
         sections, cabin = {}, {}
         triangle = (None, [None] * 3, np.arange(3), False)
-        with patch.object(fh4, "models", return_value=models), patch.object(fh4, "mesh_data", return_value=triangle):
+        with (
+            patch.object(fh4.parts, "models", return_value=models),
+            patch.object(fh4.parts, "mesh_data", return_value=triangle),
+        ):
             fh4.read_parts(
                 None, scene, (0, 1), None, Mock(), sections, cabin, {}, has_clips=False, hidden=(), inputs={}
             )
@@ -410,7 +416,7 @@ class DriverDraws(unittest.TestCase):
         model.uvs = [[(0.0, 0.0)] + [(0.375, 0.625)] * 3]
         sheets = fh4.Sheets(None)
         with (
-            patch.object(fh4, "decode", return_value=(np.eye(3), np.eye(3), 1, np.arange(3))),
+            patch.object(fh4.mesh, "decode", return_value=(np.eye(3), np.eye(3), 1, np.arange(3))),
             patch.object(sheets, "texture", return_value=image),
         ):
             _, vertices, indices, _ = fh4.mesh_data(model, mesh, mat, "glassfintlivery", 0, sheets)

@@ -1,0 +1,607 @@
+"""Classify FH4 parts, material roles, lamp lenses and window panes."""
+
+from __future__ import annotations
+
+import numpy as np
+from PIL import Image
+
+from dsfforza.convert import fh4_lamps, paint
+from dsfforza.convert import forza_materials as fm
+
+# Geometry groups for this scene. Main and driver-eye meshes come from the same car.
+CABIN = {"CenterConsole", "Dash", "Details", "Floor", "Gauges", "Pillar", "Seats", "CenterStack", "InteriorLOD"}
+PANELS = {
+    "bumperf": "bumperFa",
+    "bumperr": "bumperRa",
+    "hood": "hooda",
+    "hoodliner": "hooda",
+    "headlightl": "headlightL",
+    "headlightr": "headlightR",
+    "glasslhl": "headlightL",
+    "glassrhl": "headlightR",
+    "trunk": "trunk",
+    "trunkliner": "trunk",
+    "wingmirrorl": "mirrorL",
+    "wingmirrorr": "mirrorR",
+    "glassf": "glassF",
+    "glassr": "glassR",
+    "glasslf": "glassLF",
+    "glassrf": "glassRF",
+    "steeringwheel": "steering_wheel",
+    "exhaustr": "exhaust",
+    "exhaustl": "exhaust",
+}
+
+
+PART_TYPES = {
+    k.casefold(): k
+    for k in CABIN
+    | {
+        "PrimaryLights",
+        "SecondaryLights",
+        "TireCompound",
+        "Wheels",
+        "Brakes",
+        "BumperF",
+        "BumperR",
+        "ControlArm",
+        "InteriorWindows",
+        "Windows",
+        "Plate",
+    }
+}
+PART_TYPES.update(
+    {
+        "plates": "Plate",
+        "seat": "Seats",
+        "interior": "InteriorLOD",
+        # Stock CarScene spelling typos on LOT_ExigeS_12 and FER_F40Competizione_89.
+        "secondaylights": "SecondaryLights",
+        "secondaryights": "SecondaryLights",
+    }
+)
+
+
+def part_type(name):
+    return PART_TYPES.get(name.casefold().replace("_", ""), name)
+
+
+def section_name(kind, part):
+    kind = part_type(kind)
+    if kind in ("Wheels", "TireCompound", "Brakes"):
+        return "wheel"
+    if part in PANELS:
+        return PANELS[part]
+    if kind in CABIN or part.startswith("doorcard"):
+        return "interior"
+    if kind == "BumperF":
+        return "bumperFa"
+    if kind == "BumperR" and part != "trunkbay":
+        return "bumperRa"
+    if kind == "SecondaryLights":
+        return "taillight"
+    return "body"
+
+
+# FH4 material names in the RX-7 stock scene to DSF converter semantics.
+ROLES = {
+    "carpaint": "body_fh4",
+    "mirrorleft": "mirrorLeft",
+    "mirrorright": "mirrorRight",
+    "mirror_center": "mirrorMiddle",
+    "chrome": "chrome",
+    "gls_window": "window",
+    "gls_winddow": "window",
+    "gls_windsheild": "window",
+    "red_glass": "detail_glass_red",
+    "amber_glass": "detail_glass_amber",
+    "clear_glass": "detail_glass_clear",
+    "clearglass": "detail_glass_clear",
+    "gls_sealedbeam_014": "glass",
+    "gls_ridgesch1_003": "glass",
+    "gls_patternch1_003": "glass",
+    "gls_sealedbeam_014_custom": "glass",
+    "gls_limotint": "black_glass",
+    "blackglass": "black_glass",
+    "gayge_001": "gauge_emissive",
+}
+
+
+# Functions explicitly named in FH4 lighting shader instances. CHMSL is the
+# centre high-mounted stop lamp. Unlabelled material slots remain unclassified.
+EMITTERS = {
+    "brakelights": "tail_light",
+    "turn_signal": "indicator_left",
+    "reverse_lights": "reverse_light",
+    "turnr": "indicator_right",
+    "reverse": "reverse_light",
+    "brake_and_headlight": "drlbrakered",
+    "turnl": "indicator_left",
+    "turnsignal": "indicator_left",
+    "hl": "oldhead",
+    "drl": "drlwhite",
+    "driving_lights": "tail_light",
+    "plate_light": "white_brake",
+}
+
+
+REAR_FUNCTIONS = {
+    "(daytbra)": "drlbrakered",
+    "(dayt)": "drlred",
+    "(reverse)": "reverse_light",
+    "_headbr": "drlbrakered",
+    "_br": "tail_light",
+    "_re": "reverse_light",
+}
+
+
+def labelled_lamp(kind, part, name, shader):
+    # On the brick models the emissive surface is the outside lens. The
+    # separate gls_backface_totalinternalreflection draw is its inside.
+    if shader == "gls_ch1glossopacityemissive_lego":
+        if kind == "PrimaryLights" and (
+            name in {"projector_headlight", "projector_headlight_outer"}
+            or (part in {"glasslhl", "glassrhl"} and name in {"gls_outer", "gls_outside", "gls_clear"})
+        ):
+            return "oldhead"
+        if kind == "SecondaryLights" and part in {"glassltl", "glassrtl"} and name in {"gls_outer", "gls_ch1_flat"}:
+            return "drlred"
+    if kind == "SecondaryLights" and shader == "lbk_ch1normal_ch1illumination" and name.endswith("_tailbr"):
+        return "drlbrakered"
+    if kind == "PrimaryLights" and shader == "lbk_ch1normal_ch1illumination" and name.endswith("_custom_headhigh"):
+        return "oldhead"
+    if (shader or "").startswith("lighting_"):
+        if kind == "PrimaryLights" and part in {"barlightcf", "barlightcbulbs"}:
+            return "oldhead"
+        if kind == "SecondaryLights" and (
+            part.startswith("bartaillight") or (part.startswith("taillight") and name == "emmisive")
+        ):
+            return "drlred"
+        if "turn" in name and part.endswith(("l", "r")):
+            return "indicator_right" if part.endswith("r") else "indicator_left"
+        if kind == "PrimaryLights" and part.startswith("headlight") and "head" in name:
+            return "oldhead"
+        if kind == "SecondaryLights":
+            if "reverse" in name:
+                return "reverse_light"
+            if "brake" in name or name.endswith(("_tailbr", "_br")):
+                return "drlbrakered" if "tail" in name else "tail_light"
+            if "tail" in name or name.endswith(("_head", "_headlight")) or name == "hl":
+                return "drlred"
+    return None
+
+
+def lamp_role(kind, part, name, shader, *, fields=None, controller=None):
+    if labelled := labelled_lamp(kind, part, name, shader):
+        return labelled
+    if kind == "PrimaryLights":
+        if name == "gls_sealedbeam_014":
+            return "oldhead"
+        if shader.startswith("lighting_") and (
+            name.endswith(("_head", "(headlight)"))
+            or (
+                controller not in ("drlwhite", "fogwhite")
+                and (
+                    (part.startswith("headlight") and "drl" not in name)
+                    or part in {"headlightlbulbs", "headlightrbulbs"}
+                )
+            )
+        ):
+            return "oldhead"
+    if kind != "SecondaryLights":
+        return None
+    if fh4_lamps.plate_light(part, name, shader, fields):
+        # Like disc numplate, retain the surface without a DSF light slot while
+        # preserving technique_source(...) == "numplate" for plates.py's lamp cues.
+        return "dsf_trim_art~numplate"
+    if "bulbs" in part:
+        if name.endswith("_custom_tail"):
+            return "drlred"
+        if name.endswith("_custom_brake"):
+            return "tail_light"
+        if name.endswith("_custom_reverse"):
+            return "reverse_light"
+    if shader.startswith("lighting_"):
+        if part == "taillightchmsl" and controller not in ("reverse_light", "fogred"):
+            return "tail_light"
+        return next((role for suffix, role in REAR_FUNCTIONS.items() if name.endswith(suffix)), None)
+    return None
+
+
+# PC glass shader tint on the light assembly's glass and lens meshes.
+# Keep emissive bulbs and LEGO's combined emitter/glass on their own routes.
+# See research/fh4-lenses.md.
+GLASS_TINT = 421910975
+# gls_ch1normmaskglossch2norm CB0[0][0] and [13].x, see fh4-lenses.md.
+PATTERN_GLASS = "gls_ch1normmaskglossch2norm"
+PATTERN_TINT = 1833211687
+PATTERN_MASK_ENABLED = 1037986871
+# glm_ch1_illuminatingglass_ch1mask CB0[0][1] and [11].w (fh4-lenses.md).
+EMISSION_COLOUR = 2614023278
+EMISSION_RGB_MAP = 4285001346
+# Also used by gls_ch1glossopacityemissive (CBMP/TXMP, fh4-lenses.md).
+LENS_MASK_ENABLED = 3570293091
+LENS_MASK = 3243737750
+LENS_MIN = 4148941383
+LENS_TILING = 4083908582
+ILLUMINATING_GLASS = frozenset(
+    {
+        "glm_ch1_illuminatingglass",
+        "glm_ch1_illuminatingglass_ch1mask",
+        "glm_ch2_illuminatingglass_ch1mask",
+    }
+)
+# Free strip below the rivet and heater masks, above the solid swatches
+# (research/fh4-lenses.md). Each binding keeps its source resolution.
+LENS_STRIP_X = 1280
+LENS_CELL = 256
+LENS_SHADERS = {
+    "gls_ch1glossopacityemissive",
+    "gls_ch2glossopacityemissive",
+    "int_gls_ch1glossopacityemissive",
+    "glm_ch1bumpglass",
+    "rad_gls_ch2bumpglass",
+    "rad_glm_ch1bumpglass",
+}
+SIDEMARKER_COVER_KINDS = frozenset({"bumperf", "bumperr", "fenders", "doors", "platform"})
+
+
+def lamp_cover(kind, part):
+    return kind in ("PrimaryLights", "SecondaryLights") and part.startswith(("glass", "lens"))
+
+
+def sidemarker_cover(kind, part):
+    return kind.casefold() in SIDEMARKER_COVER_KINDS and part.startswith(("glass", "lens")) and "sidemarker" in part
+
+
+def passive_pattern_lens(kind, part, mat):
+    # The mask blends two tints. The independent [15].z switch enables
+    # indexed emission. Require both switches explicitly off.
+    fields = mat.params.parameters
+    return (
+        mat.params.shader_name == PATTERN_GLASS
+        and (lamp_cover(kind, part) or sidemarker_cover(kind, part))
+        and PATTERN_TINT in fields
+        and getattr(fields.get(PATTERN_MASK_ENABLED), "value", None) is False
+        and getattr(fields.get(fh4_lamps.EMISSIVE_ENABLED), "value", None) is False
+    )
+
+
+def constant_transmission(fields, sheets):
+    switch = getattr(fields.get(LENS_MASK_ENABLED), "value", None)
+    if switch is False:
+        return True
+    # max(T9.r, 1) is constant for the stock BC4_UNORM masks. Float
+    # textures can exceed one, so check the actual binding.
+    if switch is not True or getattr(fields.get(LENS_MIN), "value", None) != 1.0:
+        return False
+    path = getattr(fields.get(LENS_MASK), "path", None)
+    return bool(path and sheets is not None and sheets.bc4_size(path) is not None)
+
+
+def zero_emission_cover(kind, part, mat):
+    # In the scalar branch the shader multiplies the mask by this RGB
+    # before the controller and angle terms. See fh4-lenses.md.
+    if mat.params.shader_name not in ILLUMINATING_GLASS or not lamp_cover(kind, part):
+        return False
+    fields = mat.params.parameters
+    colour = getattr(fields.get(EMISSION_COLOUR), "value", None)
+    return (
+        getattr(fields.get(GLASS_TINT), "value", None) is not None
+        and getattr(fields.get(fh4_lamps.EMISSIVE_ENABLED), "value", None) is True
+        and getattr(fields.get(EMISSION_RGB_MAP), "value", None) is False
+        and colour is not None
+        and colour[:3] == (0.0, 0.0, 0.0)
+    )
+
+
+def lens_key(fields):
+    return fields[LENS_MASK].path.casefold(), fields[GLASS_TINT].value, fields[LENS_MIN].value
+
+
+def inset_lens_uv(model, mesh, size, *, wrapped=False):
+    # R16G16_UNORM maps [0, 1] to offset + scale * [0, 1] before
+    # the importer's V flip. Keep the base mip's whole bilinear footprint
+    # inside the tile so atlas_uv needs no clamp or repeat cuts.
+    uv = model.vertex_layouts[mesh.vertex_layout_id].elements.get("TEXCOORD0")
+    if getattr(uv, "format", None) != 35 or not mesh.uv_transforms or mesh.uv_transforms[0] is None:
+        return False
+    # A periodic copy on either side. Leave the bilinear half texel
+    # plus half a texel for binary16 rounding at 2048 (fh4-lenses.md).
+    return all(
+        min(edge, 1 - edge) * length >= (1.0 - length if wrapped else 0.5)
+        for (offset, scale), length in zip(mesh.uv_transforms[0], size, strict=True)
+        for edge in (offset, offset + scale)
+    )
+
+
+def variable_transmission(fields):
+    # Clamp T9.r from below before multiplying by the linear tint.
+    # Only unit tiling is verified here. Zero tiling samples a wrapped corner.
+    minimum = getattr(fields.get(LENS_MIN), "value", None)
+    return (
+        getattr(fields.get(LENS_MASK_ENABLED), "value", None) is True
+        and minimum is not None
+        and 0.0 <= minimum < 1.0
+        and getattr(fields.get(LENS_TILING), "value", None) == (1.0, 1.0)
+        and bool(getattr(fields.get(LENS_MASK), "path", None))
+    )
+
+
+def zero_emission_lens(kind, part, mat, sheets):
+    if not zero_emission_cover(kind, part, mat):
+        return False
+    fields = mat.params.parameters
+    return constant_transmission(fields, sheets) or (
+        sheets is not None and variable_transmission(fields) and lens_key(fields) in sheets.variable_lenses
+    )
+
+
+def masked_lens(mat):
+    if mat.params.shader_name in ILLUMINATING_GLASS:
+        return variable_transmission(mat.params.parameters)
+    switch = mat.params.parameters.get(LENS_MASK_ENABLED)
+    return mat.params.shader_name == "gls_ch1glossopacityemissive" and switch is not None and switch.value
+
+
+def lens_filter(src, tint, minimum):
+    """Bake the PC glass shader's red mask and linear tint before sRGB encoding."""
+    red = src if src.mode == "L" else src.getchannel("R")
+    # Pillow marks DXGI BC7_UNORM_SRGB with gamma metadata. Its bytes
+    # are still encoded. BC4_UNORM and RGBA8_UNORM are linear samples.
+    values = [i / 255 for i in range(256)]
+    if "gamma" in src.info:
+        values = [paint.srgb_to_linear(v) for v in values]
+    channels = [red.point([round(paint.linear_to_srgb(c * max(v, minimum)) * 255) for v in values]) for c in tint[:3]]
+    return Image.merge("RGB", channels).convert("RGBA")
+
+
+def atlas_uv(uv, x, y, w, h):
+    # Keep the bilinear footprint within this image, including both edges.
+    pixels = np.clip(uv * (w, h), 0.5, (w - 0.5, h - 0.5))
+    return [((x + u) / SIZE, (y + h - v) / SIZE) for u, v in pixels]
+
+
+def emitter_role(kind, part, name, params):
+    controller = fh4_lamps.emitter(kind, part, name, params)
+    # Sided turns identify the bulb even inside a headlight or bumper assembly.
+    # The generic headlight and unsided turn defaults below lose that detail.
+    if controller in ("indicator_left", "indicator_right", "slinlorange", "slinrorange"):
+        return controller
+    if lamp := lamp_role(kind, part, name, params.shader_name, fields=params.parameters, controller=controller):
+        # A generic red running/tail fallback yields to an indexed running,
+        # tail/brake, reverse or rear-fog controller. Keep explicit named roles.
+        if lamp == "drlred" and controller in ("taillightst", "taillight2S", "reverse_light", "fogred"):
+            return controller
+        return lamp
+    if name == "turn_signal" and part.endswith("r"):
+        return "indicator_right"
+    if name in EMITTERS:
+        return EMITTERS[name]
+    return controller
+
+
+# Inward and outward copies use distinct windings. These are the pane
+# programs, separate from trim, edge glass and decals (research/fh4-glass.md).
+PANE_SHADERS = {
+    "car_windsheild",
+    "car_windsheild_interior",
+    "car_windsheild_lego",
+    "car_windsheild_interior_lego",
+    "car_window",
+    "car_window_interior",
+    "car_rearglass",
+}
+EDGE_GLASS = {
+    "int_simpleglass",
+    "w_int_simpleglass",
+    "int_simpleglass_lego",
+    "int_gls_ch1glossopacityemissive",
+    "int_gls_ch2glossopacityemissive",
+}
+
+
+def clear_window_view(kind, mat):
+    # A Windows attachment can carry both windings of the same pane.
+    # These slots use the transmissive PC pass, unlike arbitrary meshes
+    # called gls_clear. See fh4-glass.md, "Two-channel window glass".
+    if kind == "Windows" and mat.params.shader_name == "gls_ch2glossopacityemissive":
+        slot = mat.name.lower().split("|")[0]
+        return {"gls_clear": EXTERIOR, "gls_clear_inside": COCKPIT}.get(slot)
+    return None
+
+
+def pane_position(part, shader):
+    pos = part.strip().lower().removesuffix("int")
+    if pos in ("glasslfsmall", "glassrfsmall"):
+        return pos.removesuffix("small")
+    return "glassf" if pos == "glassc" and shader == "car_windsheild" else pos
+
+
+def inner_panes(parts):
+    positions = set()
+    for kind, model, mask, *_ in parts:
+        if kind != "InteriorWindows" or not model.draw_groups & COCKPIT:
+            continue
+        for m in model.meshes:
+            if m.material_id < 0 or not m.render_pass & 16 or not m.levels_of_detail & mask & LOD0:
+                continue
+            shader = model.materials[m.material_id].params.shader_name
+            if shader in PANE_SHADERS:
+                positions.add(pane_position(m.name.split("_")[0].lower(), shader))
+    return positions
+
+
+def window_role(kind, shader, part):
+    if kind == "InteriorWindows" and shader == WINDSCREEN_LIVERY:
+        return "dsf_trim_art"  # Only an opaque strip can pass driver_draw.
+    if shader == "carmirrors":
+        # Both sides can share one material called mirrorleft.
+        return {"wingmirrorl": "mirrorLeft", "wingmirrorr": "mirrorRight", "rearviewmirror": "mirrorMiddle"}.get(part)
+    if kind == "InteriorWindows" and (shader in PANE_SHADERS or shader in EDGE_GLASS):
+        return "frontwindow" if pane_position(part, shader) == "glassf" else "window"
+    if kind == "Windows" and shader in PANE_SHADERS:
+        return "frontwindow" if pane_position(part, shader) == "glassf" else "window"
+    if shader == "car_windsheild" and part == "glassf":
+        return "frontwindow"
+    # Both glass programs bind the same tint and write the same transmission
+    # target. Use the shader before a slot name such as gls_clear (fh4-glass.md).
+    if shader == "car_rearglass" and part in ("glassr", "trunkglass"):
+        return "window"
+    if shader in ("car_window", "car_windsheild") and part.startswith("glass"):
+        return "window"
+    return None
+
+
+def role(kind, part, mat, *, sheets=None):
+    kind = part_type(kind)
+    name = mat.name.lower().split("|")[0]
+    if kind == "TireCompound":
+        return "tire"
+    if kind == "Brakes":
+        return "inner_rim"
+    if kind == "Wheels":
+        return "rim" if name == "wheel_emblem" else name
+    shader = mat.params.shader_name
+    if clear_window_view(kind, mat):
+        return "frontwindow" if pane_position(part, shader) == "glassf" else "window"
+    if pane := window_role(kind, shader, part):
+        return pane
+    if name == "brake_and_tail_light":
+        return "drlbrakered"
+    if gauge_art(mat, sheets):
+        return "gauge_emissive"
+    if name in ART and name != "gayge_001" and ART[name][0] in mat.params.parameters:
+        return "cockpit_badge"
+    if lamp := emitter_role(kind, part, name, mat.params):
+        return lamp
+    if (
+        (lamp_cover(kind, part) or (sidemarker_cover(kind, part) and not masked_lens(mat)))
+        and shader in LENS_SHADERS
+        and GLASS_TINT in mat.params.parameters
+    ):
+        return "detail_glass_fh4"
+    if name in {"gls_clear", "backfacinggeo"}:
+        return None
+    if name == "gls_winddow" and part == "glassf":
+        return "frontwindow"
+    return ROLES.get(name) or fallback_role(kind, part, mat, sheets)
+
+
+# FH4 specificuse/ and interior_donotuse/ cavity-backing library materials
+# (confirmed-static across all 759 stock player scenes, research/fh4-views.md).
+# Every simplediffuse / zeroblack draw on a backfacingGeo slot inherits from
+# these backing materials; other MATI parents are real authored surface
+# materials whose DCC slot happened to be named backfacingGeo.
+BACKING_PARENTS = frozenset({"backfacinggeo", "zeroblack", "frame"})
+BACKING_SHADERS = frozenset({"simplediffuse", "zeroblack"})
+
+
+def cockpit_backfacing_role(kind, part, mesh, mat, *, sheets=None):
+    """Recover cockpit-only opaque draws whose DCC slot is named backfacingGeo
+    but whose MATI parent is a real authored surface material (research/fh4-views.md)."""
+    if mesh.render_pass != 0x11 or mat.name.lower().split("|")[0] != "backfacinggeo":
+        return None
+    parent = getattr(mat, "parent_material", None)
+    if not parent:
+        return None
+    stem = parent.replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".materialbin")
+    shader = (mat.params.shader_name or "").lower()
+    if stem in BACKING_PARENTS or shader in BACKING_SHADERS:
+        return None
+    if stem == "chrome" and fm.is_cockpit_exterior(section_name(kind, part)):
+        return "chrome"
+    # Require a resolved diffuse swatch so bare-metal shaders without a colour
+    # decoder (ext_simplemetal / m_ch2normglossalphaemissive) never fall back to white.
+    if sheets is None or swatch(sheets.ns, mat) is None:
+        return None
+    if stem in ("blackglass", "gls_limotint"):
+        return "black_glass"
+    return fallback_role(kind, part, mat, sheets)
+
+
+def _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets):
+    insert = lods and kind == "Windows" and part in inserts and mat.params.shader_name == "int_simpleglass"
+    tech = "window" if insert else role(kind, part, mat, sheets=sheets)
+    if not tech and driver:
+        # Keep exterior draws (lods) untouched so damage panels and fh4_backing stay intact.
+        tech = cockpit_backfacing_role(kind, part, mesh, mat, sheets=sheets)
+        if tech:
+            return tech, [], True
+    return tech, lods, False
+
+
+def fallback_role(kind, part, mat, sheets):
+    if section_name(kind, part) in ("interior", "steering_wheel"):
+        return "interior"
+    if getattr(mat, "primary_paint", False):
+        return "body_fh4"
+    # car_limotintglass writes only the opaque reflection target. Reuse the
+    # named gls_limotint technique for unnamed exterior trim (fh4-glass.md).
+    if mat.params.shader_name == "car_limotintglass":
+        return "black_glass"
+    if passive_pattern_lens(kind, part, mat) or zero_emission_lens(kind, part, mat, sheets):
+        return "detail_glass_fh4"
+    return "dsf_trim_art"
+
+
+def swatch(ns, mat):
+    if (colour := getattr(mat, "wheel_paint", None)) is not None:
+        return tuple(round(paint.linear_to_srgb(x) * 255) for x in colour[:3])
+    # This reflection-only program has no diffuse term (fh4-glass.md).
+    # Cockpit trim samples the sheet, including the black_glass technique.
+    if mat.params.shader_name == "car_limotintglass":
+        return (0, 0, 0)
+    keys = ns["ShaderParameterName"]
+    params = mat.params.parameters
+    # Named diffuse constants from the reference reader, then the glass tint.
+    for k in (
+        keys.DiffuseColorAColorParam,
+        keys.ColorColorParam,
+        keys.ColorGroupColorParam,
+        keys.DiffuseColorGroupColorParam,
+        keys.DiffuseColorColorParam,
+        keys.UniqueBaseColorColorParam,
+        keys.PaintColorGroupColorParam,
+        keys.PaintColorColorParam,
+        GLASS_TINT,
+        3272132913,  # RX-7 turn_signal and wheel_emblem RGBA
+    ):
+        if k in params:
+            return tuple(round(paint.linear_to_srgb(x) * 255) for x in params[k].value[:3])
+    return None
+
+
+# FH4 RX-7 int_gauges / int_symbols diffuse and int_ch1_normdiffuseopacity mask hashes.
+# Sheet layout is internal. Leave the bottom 256 rows for solid swatches.
+DIFFUSE = 2165207588
+OPACITY = 1770825295
+SIZE = 2048
+ART = {
+    "gayge_001": (DIFFUSE, 0, 0, 2048, 1024),
+    "symbols": (DIFFUSE, 0, 1024, 768, 768),
+    "symbols_embossed": (OPACITY, 768, 1024, 512, 512),
+    "leather_embossedch1_001": (OPACITY, 768, 1536, 512, 128),
+    "int_symbolscustom_001": (OPACITY, 1280, 1024, 256, 256),
+    "rivet_003": (OPACITY, 1280, 1280, 256, 256),
+    "heater_mask": (OPACITY, 1536, 1024, 512, 512),
+}
+
+
+def gauge_art(mat, sheets=None):
+    if sheets is not None:
+        printed = getattr(sheets, "printed_gauges", None)
+        if isinstance(printed, dict) and id(mat) in printed:
+            return True
+    texture = mat.params.parameters.get(DIFFUSE)
+    return texture is not None and "gauges_diff" in texture.path.lower()
+
+
+EXTERIOR = 0x01
+COCKPIT = 0x02
+LOD0 = 0x02
+
+
+# int_ch1_windshieldlivery_001 CBMP bytes 0, 36, 48 and 52, TXMP t17.
+# See research/fh4-glass.md, "Interior windscreen liveries".
+WINDSCREEN_LIVERY = "int_ch1_windshieldlivery_001"

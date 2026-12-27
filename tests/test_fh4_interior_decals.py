@@ -127,10 +127,10 @@ class ShiftPatterns(unittest.TestCase):
             sheets = planned(data=data)
             body, cabin = {}, {}
             with (
-                patch.object(fh4, "models", return_value=parts),
-                patch.object(fh4, "_window_panels", return_value=({}, set(), {})),
-                patch.object(fh4, "decode", return_value=triangle),
-                patch.object(fh4, "swatch", return_value=(0, 255, 0)),
+                patch.object(fh4.parts, "models", return_value=parts),
+                patch.object(fh4.parts, "_window_panels", return_value=({}, set(), {})),
+                patch.object(fh4.mesh, "decode", return_value=triangle),
+                patch.object(fh4.sheets, "swatch", return_value=(0, 255, 0)),
             ):
                 fh4.read_parts(
                     None, scene, (0, 1), None, sheets, body, cabin, {}, has_clips=False, hidden=(), inputs={}

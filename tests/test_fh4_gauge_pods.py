@@ -54,7 +54,10 @@ def read(*parts):
     scene.part_wheels.models[0].transform[3, 0] = -1
     scene.part_wheels.models[1].transform[3, 0] = 1
     sections, cabin = {}, {}
-    with patch.object(fh4, "models", return_value=parts), patch.object(fh4, "mesh_data", side_effect=geometry):
+    with (
+        patch.object(fh4.parts, "models", return_value=parts),
+        patch.object(fh4.parts, "mesh_data", side_effect=geometry),
+    ):
         fh4.read_parts(None, scene, (None, 1), None, Mock(), sections, cabin, {}, has_clips=False, hidden=(), inputs={})
     return [sub.material for group in (sections, cabin) for sec in group.values() for sub in sec.subsections]
 

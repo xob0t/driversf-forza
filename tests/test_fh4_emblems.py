@@ -252,7 +252,7 @@ class WheelEmblems(unittest.TestCase):
         model = Obj(uvs=[[(0, 0), (-0.25, 1), (1, 0), (0, 1)]])
         sheets = Obj(uv=lambda *_args, **_kw: [(0.5, 0.5)] * 3)
         xyz = np.eye(3)
-        with patch.object(fh4, "decode", return_value=(xyz, xyz, 1, np.arange(3))):
+        with patch.object(fh4.mesh, "decode", return_value=(xyz, xyz, 1, np.arange(3))):
             _, verts, indices, _ = fh4.mesh_data(model, None, mat, "wheel", 0, sheets)
         self.assertEqual([v.uv0 for v in verts], [(0.5, 0.5)] * 3)
         sections = {}
@@ -346,7 +346,7 @@ class WheelEmblems(unittest.TestCase):
         model = Obj(uvs=[[(0, 0)] * 4, [(0, 0), (-0.25, 1), (1, 0), (0, 0.5)]])
         sheets = Obj(uv=lambda *_args, **_kw: [(0.5, 0.5)] * 3)
         xyz = np.eye(3)
-        with patch.object(fh4, "decode", return_value=(xyz, xyz, 1, np.arange(3))):
+        with patch.object(fh4.mesh, "decode", return_value=(xyz, xyz, 1, np.arange(3))):
             _, verts, indices, _ = fh4.mesh_data(model, None, mat, "wheel", 0, sheets)
         self.assertEqual([v.uv0 for v in verts], [(0.5, 0.5)] * 3)
         sections = {}
@@ -385,7 +385,7 @@ class WheelEmblems(unittest.TestCase):
         self.assertEqual(mat.wheel_emblem, fh4_emblems.Diffuse(self.data))
         model = Obj(uvs=[[(0, 1), (1, 1), (0, 0)]])
         sheets = Obj(uv=lambda *_args, **_kw: [(0.5, 0.5)] * 3)
-        with patch.object(fh4, "decode", return_value=(np.eye(3), np.eye(3), 0, np.arange(3))):
+        with patch.object(fh4.mesh, "decode", return_value=(np.eye(3), np.eye(3), 0, np.arange(3))):
             _, verts, indices, _ = fh4.mesh_data(model, None, mat, "wheel", 0, sheets)
         self.assertEqual([v.uv0 for v in verts], [(0.5, 0.5)] * 3)
         sections = {}
