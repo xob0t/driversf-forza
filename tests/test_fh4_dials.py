@@ -39,6 +39,11 @@ def bc1(fmt, *, last=2):
     return header + four + three
 
 
+def solid_dds(width, height, fmt, block):
+    header = dds.dds_header(width, height, 1, fourcc=b"DX10") + struct.pack("<5I", fmt, 3, 0, 1, 0)
+    return header + block * (width // 4 * (height // 4))
+
+
 def part(kind="Gauges", path="odd.swatchbin", shader="int_gauges", *, uvs=None, faces=None):
     fields = {fh4.DIFFUSE: Obj(path=path), 1972415244: Obj(value=(1.0, 1.0)), 3930519298: Obj(path="lit")}
     mat = Obj(name="dial", params=Obj(shader_name=shader, parameters=fields))
@@ -478,6 +483,112 @@ class PrintedDials(unittest.TestCase):
         ):
             self.assertFalse(sheet.images)
             self.assertFalse(sheet.counts.get("gayge_001"))
+
+
+class EngineStartDials(unittest.TestCase):
+    def setUp(self):
+        self.nav = part("CenterStack", "mask")
+        self.model = self.nav[1]
+        self.mat = self.model.materials[0]
+        self.fields = self.mat.params.parameters
+        self.fields[423718142] = Obj(value=12)
+        self.fields[1447328092] = Obj(value=(1, 1))
+        self.mask = solid_dds(4, 4, 80, bytes(8))
+
+    def test_running_engine_blends_unclamped_lit_map_in_linear_light(self):
+        for fmt, rgb in [(98, (0, 137, 254)), (99, (0, 64, 254)), (71, (255, 0, 0)), (72, (255, 0, 0))]:
+            lit = texture(fmt) if fmt >= 98 else bc1(fmt)
+            sheets = planned(self.nav, data={"mask": self.mask, "lit": lit})
+            self.assertIs(sheets.printed_gauge, self.mat)
+            self.assertEqual(sheets.images[0, 0].getpixel((0, 0)), (*rgb, 255))
+            self.assertIsNone(sheets.private_gauge)
+            self.assertEqual(sheets.counts["gayge_001"], 1)
+
+    def test_controller_tiling_and_black_placeholder_required(self):
+        for key, wrong in [(423718142, 46), (1447328092, (1, 2)), (1972415244, (2, 1))]:
+            field = self.fields.pop(key)
+            for value in (None, wrong):
+                if value is not None:
+                    self.fields[key] = Obj(value=value)
+                self.assertFalse(planned(self.nav, data={"mask": self.mask, "lit": texture()}).printed_gauges)
+            self.fields[key] = field
+        nonblack = solid_dds(4, 4, 80, bytes([1]) + bytes(7))
+        for mask in (nonblack, self.mask[:-1], solid_dds(4, 4, 81, bytes(8))):
+            self.assertFalse(planned(self.nav, data={"mask": mask, "lit": texture()}).printed_gauges)
+        diffuse = planned(self.nav, data={"mask": texture(), "lit": texture(99)})
+        self.assertEqual(diffuse.images[0, 0].getpixel((0, 0)), (3, 137, 225, 255))
+
+    def test_minimum_opaque_alpha_is_a_blend_weight(self):
+        # Both BC7 mode 6 P-bits set, giving blue 255 and alpha 253.
+        bits = int.from_bytes(texture(99, 252)[148:164], "little") | (3 << 63)
+        lit = solid_dds(8, 4, 99, bits.to_bytes(16, "little"))
+        sheets = planned(self.nav, data={"mask": self.mask, "lit": lit})
+        self.assertEqual(sheets.images[0, 0].getpixel((0, 0)), (1, 65, 254, 255))
+
+    def test_reject_missing_cutout_or_overflowing_lit_art(self):
+        tall = solid_dds(512, 2048, 99, texture()[148:164])
+        for lit in (None, texture(alpha=252), bc1(72, last=3), tall):
+            data = {"mask": self.mask}
+            if lit:
+                data["lit"] = lit
+            sheets = planned(self.nav, data=data)
+            self.assertFalse(sheets.printed_gauges)
+            self.assertIsNone(sheets.private_gauge)
+        self.model.meshes[0].uv_transforms = [((0, 1), (0, 1))]
+        padded = solid_dds(1024, 1024, 99, texture()[148:164])
+        self.assertFalse(planned(self.nav, data={"mask": self.mask, "lit": padded}).printed_gauges)
+
+
+class LegacyOverflow(unittest.TestCase):
+    def setUp(self):
+        self.uv = [(0, 1), (1, 1), (1, 0.75), (0, 0.25), (1, 0.25), (1, 0)]
+        self.draw = part(path="gauges_diff", uvs=self.uv, faces=[(0, 1, 2), (3, 4, 5)])
+        self.model = self.draw[1]
+        self.mesh = self.model.meshes[0]
+        self.mesh.uv_transforms = [((0, 1), (0, 1))]
+        self.mat = self.model.materials[0]
+        self.data = {"gauges_diff": solid_dds(1024, 1024, 98, texture()[148:164]), "aux": texture(99)}
+
+    def test_private_face_fits_beside_clock_or_both_door_labels(self):
+        for parts in [(part("CenterStack", "aux"),), (part("Doors", "aux"), part("Doors", "aux"))]:
+            sheets = planned(self.draw, *parts, data=self.data)
+            self.assertEqual(len(sheets.printed_gauges), len(parts) + 1)
+            self.assertIsNone(sheets.private_gauge)  # no extra DDS pair
+            self.assertEqual(sheets.counts["gayge_001"], 1)
+            window, pos = sheets.printed_gauge_placements[id(self.mat)]
+            self.assertEqual(pos, (0, 0))
+            self.assertEqual(window.row_gap, (272, 496))
+            self.assertEqual(window.size, (1040, 544))
+            pixels = np.array(sheets.uv(self.mat, self.model, 0, 6)) * fh4.SIZE
+            expected = np.array(self.uv) * (1024, -1024) + (8, 1032)
+            expected[3:, 1] -= 496
+            np.testing.assert_array_equal(pixels, expected)
+            for _, model, _ in parts:
+                _, pos = sheets.printed_gauge_placements[id(model.materials[0])]
+                self.assertEqual(pos, (1040, 0))
+            # Both sides retain their own padding, including the wrap seam.
+            rows = np.arange(1024, dtype=np.int32)[:, None]
+            copy = np.asarray(window.repeat(Image.fromarray(rows)))[:, 0]
+            np.testing.assert_array_equal(copy, np.r_[1016:1024, 0:264, 760:1024, 0:8])
+
+    def test_no_supersession_without_valid_auxiliary_and_a_safe_gap(self):
+        aux = part("Dash", "aux")
+        invalid = self.data | {"aux": texture(alpha=0)}
+        for parts, data in [((), self.data), ((aux,), invalid), ((self.draw, aux), self.data)]:
+            sheets = planned(self.draw, *parts, data=data)
+            self.assertFalse(sheets.printed_gauges)
+            self.assertIsNone(sheets.private_gauge)
+            self.assertEqual(sheets.counts["gayge_001"], 1)
+        # The same vertex extrema with a triangle spanning the middle.
+        self.model.uvs[0][2] = (1, 0)
+        self.assertFalse(planned(self.draw, aux, data=self.data).printed_gauges)
+
+    def test_invalid_sibling_blocks_both_door_draws(self):
+        door = part("Doors", "aux")
+        door[1].meshes.append(Obj(**(vars(door[1].meshes[0]) | {"render_pass": 0x11})))
+        sheets = planned(self.draw, door, data=self.data)
+        self.assertFalse(sheets.printed_gauges)
+        self.assertIsNone(sheets.private_gauge)
 
 
 class PrivateDials(unittest.TestCase):
