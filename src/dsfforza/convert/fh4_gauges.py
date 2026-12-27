@@ -87,15 +87,21 @@ _BACKING_SAFE_DEPTH = digital_dash.SHEET_SAFE_DEPTH
 # quantization of the digital display and the backing face, packed depth stays >= SHEET_SAFE_DEPTH.
 _BACKING_SLAB_DEPTH = _BACKING_SAFE_DEPTH + _DSF_QUANT_PAIR
 _BACKING_RECESS_DEPTH = _BACKING_SLAB_DEPTH
-# Coplanar / shared-edge float32 precision bound at ~1 m cabin coordinates (8 ULPs of float32, 0.95 um):
-# captures exact-coplanar float32 backing (0.000 mm, e.g. MAZ_RX7_97) and welds coincident cuts on
-# shared edges without touching geometry strictly in front of the display or merging distinct vertices.
+# Coplanar / shared-edge float32 precision bound (8 ULPs of float32 = 9.54e-7 m):
+# Forza cabin coordinates lie in [-2, +2] m (per-axis ULP <= 2 * _F32_EPS, Euclidean <=
+# 2 * sqrt(3) * _F32_EPS = 4.13e-7 m; 8 * _F32_EPS bounds the difference of two float32
+# vertices / plane-distance dot products across ~2 m without merging distinct vertices or
+# touching geometry strictly in front of the display).
 _BACKING_F32_TOL = 8.0 * _F32_EPS
 # Exact 45-degree face-vs-wall partition (|dot(n_back, n_island)| >= cos(45 deg) = sqrt(1/2)):
 # keeps opaque backing faces parallel to the display plane and excludes perpendicular recess walls.
 _BACKING_FACE_COS_MIN = math.sqrt(0.5)
-# IEEE-754 float64 / float32 numerical guards for barycentric polygon clipping and non-zero area.
+# Float64 barycentric clip guard (256 ULPs of float64 = 5.68e-14 m): absorbs worst-case
+# float64 dot-product cancellation over ~2 m cabin coordinates across sequential plane clips
+# while remaining 7 orders of magnitude below _BACKING_F32_TOL.
 _BACKING_CLIP_EPS = 256.0 * _F64_EPS
+# Exact square of float32 machine epsilon (1.42e-14 m^2), below which triangle edges cannot be
+# distinguished at float32 vertex precision (6 orders below one 1/4096 m int16 lattice cell).
 _BACKING_MIN_AREA_M2 = _F32_EPS * _F32_EPS
 # Non-opaque / needle techniques excluded from _Interior backing recession:
 # - decals.COCKPIT_CUTOUT (7 alpha-tested decal techniques routed later by decals.plan_cockpit)
@@ -5239,23 +5245,52 @@ def _backing_camera_eyes(eye_or_fit, vo3d_data: bytes | None) -> tuple[np.ndarra
     return eye, tuple(extras)
 
 
+def _tri_max_cos_view(d0: np.ndarray, d1: np.ndarray, d2: np.ndarray, dn: np.ndarray, ek: np.ndarray) -> float:
+    """Exact upper bound on dn · (ek - p) / |ek - p| for p in triangle (d0, d1, d2)
+    expanded by _DSF_QUANT_PAIR in-plane (accounting for int16 display vertex rounding)."""
+    h = float(np.dot(dn, ek - d0))
+    if h <= _BACKING_F32_TOL:
+        return 0.0
+    foot = ek - h * dn
+    # Inside-triangle test in the plane of (d0, d1, d2): if `foot` is inside, max cos = 1.0.
+    s0 = float(np.dot(np.cross(d1 - d0, foot - d0), dn))
+    s1 = float(np.dot(np.cross(d2 - d1, foot - d1), dn))
+    s2 = float(np.dot(np.cross(d0 - d2, foot - d2), dn))
+    if (s0 >= 0.0 and s1 >= 0.0 and s2 >= 0.0) or (s0 <= 0.0 and s1 <= 0.0 and s2 <= 0.0):
+        return 1.0
+    min_d = float("inf")
+    for va, vb in ((d0, d1), (d1, d2), (d2, d0)):
+        ab = vb - va
+        ab2 = float(np.dot(ab, ab))
+        t = 0.0 if ab2 <= _BACKING_MIN_AREA_M2 else max(0.0, min(1.0, float(np.dot(foot - va, ab)) / ab2))
+        d = float(np.linalg.norm(foot - (va + t * ab)))
+        min_d = min(min_d, d)
+    return h / math.hypot(h, max(0.0, min_d - _DSF_QUANT_PAIR))
+
+
 def _slab_extra_pad(
     verts: tuple[np.ndarray, ...],
     dn: np.ndarray,
     inward: np.ndarray,
     eye: np.ndarray,
     extra_eyes: tuple[np.ndarray, ...],
+    z_n_req: float,
     floor: float = 0.0,
 ) -> float:
     pad = floor
     for ek in extra_eyes:
         for dv in verts:
-            if float(np.dot(dn, ek - dv)) <= _BACKING_F32_TOL:
+            h = float(np.dot(dn, ek - dv))
+            if h <= _BACKING_F32_TOL:
                 continue
             ray = dv - ek
             rl = float(np.linalg.norm(ray))
             if rl > _BACKING_F32_TOL:
-                p_back = dv + (_BACKING_SLAB_DEPTH / rl) * ray
+                cos_ek = h / rl
+                d_ray = min(
+                    z_n_req / max(cos_ek, _F32_EPS), _BACKING_SAFE_DEPTH + _DSF_QUANT_PAIR / max(cos_ek, _F32_EPS)
+                )
+                p_back = dv + (d_ray / rl) * ray
                 pad = max(pad, -float(np.dot(p_back - eye, inward)))
     return pad
 
@@ -5267,6 +5302,7 @@ def _slab_bevel_planes(
     side_pads: list[float],
     eye: np.ndarray,
     extra_eyes: tuple[np.ndarray, ...],
+    z_n_req: float,
 ) -> tuple[list[np.ndarray], list[np.ndarray]]:
     """Corner bevel planes whenever an offset corner miter exceeds the right-angle miter sqrt(2)*pad:
     - both adjacent edges expanded: angle < 90 deg (dot(sn_prev, sn_next) < 0)
@@ -5289,7 +5325,7 @@ def _slab_bevel_planes(
         if bl <= _BACKING_MIN_AREA_M2:
             continue
         b /= bl
-        b_pad = _slab_extra_pad((corners[k],), dn, b, eye, extra_eyes, floor=max(p_prev, p_next))
+        b_pad = _slab_extra_pad((corners[k],), dn, b, eye, extra_eyes, z_n_req, floor=max(p_prev, p_next))
         bevel_origins.append(eye - b_pad * b)
         bevel_normals.append(b)
     return bevel_origins, bevel_normals
@@ -5321,16 +5357,16 @@ def _tri_backing_slab(
         expand_edges = (expand_edges[2], expand_edges[1], expand_edges[0])
     if cos_view <= _F32_EPS:
         return None
-    cos_max = max(
-        cos_view,
-        *(
-            float(np.dot(dn, (eye - dv) / max(float(np.linalg.norm(eye - dv)), _BACKING_F32_TOL)))
-            for dv in (d0, d1, d2)
-        ),
-    )
+    front_eyes = [ek for ek in (eye, *extra_eyes) if float(np.dot(dn, ek - d0)) > _BACKING_F32_TOL]
+    cos_max = max(_tri_max_cos_view(d0, d1, d2, dn, ek) for ek in front_eyes)
+    # Exact normal-plane depth guaranteeing quantized ray depth >= SHEET_SAFE_DEPTH from every
+    # eye in `front_eyes` under worst-case opposing int16 rounding (_DSF_QUANT_PAIR along `dn`
+    # is NOT shrunk by cos_max): z_n_unquantized - _DSF_QUANT_PAIR >= SHEET_SAFE_DEPTH * cos_max.
+    z_n_req = _BACKING_SAFE_DEPTH * cos_max + _DSF_QUANT_PAIR
+    d_ray_eye = z_n_req / max(cos_view, _F32_EPS)
     # Worst-case opposing int16 quantization drift across a frustum side plane pivoting at `eye`:
     # display edge vertex moves <= Q_HALF (amplified by 1 + D/L at depth D), backing vertex <= Q_HALF.
-    q_side_pad = _DSF_QUANT_PAIR * (1.0 + _BACKING_SLAB_DEPTH / (2.0 * eye_dist))
+    q_side_pad = _DSF_QUANT_PAIR * (1.0 + d_ray_eye / (2.0 * eye_dist))
     side_origins = []
     side_normals = []
     side_pads = []
@@ -5343,22 +5379,26 @@ def _tri_backing_slab(
         if nl <= _BACKING_MIN_AREA_M2:
             return None
         sn /= nl
-        pad = q_side_pad + _slab_extra_pad((va, vb), dn, sn, eye, extra_eyes) if expand else 0.0
+        pad = q_side_pad + _slab_extra_pad((va, vb), dn, sn, eye, extra_eyes, z_n_req) if expand else 0.0
         max_pad = max(max_pad, pad)
         side_origins.append(eye - pad * sn)
         side_normals.append(sn)
         side_pads.append(pad)
-    bevel_origins, bevel_normals = _slab_bevel_planes((d0, d1, d2), dn, side_normals, side_pads, eye, extra_eyes)
-    o_front = d0 + (_BACKING_F32_TOL * cos_max) * dn
-    o_back = d0 - (_BACKING_SLAB_DEPTH * cos_max) * dn
+    bevel_origins, bevel_normals = _slab_bevel_planes(
+        (d0, d1, d2), dn, side_normals, side_pads, eye, extra_eyes, z_n_req
+    )
+    o_front = d0 + _BACKING_F32_TOL * dn
+    o_back = d0 - z_n_req * dn
     origins = np.array((*side_origins, *bevel_origins, o_front, o_back), dtype=np.float64)
     normals = np.array((*side_normals, *bevel_normals, -dn, dn), dtype=np.float64)
-    front_eyes = [ek for ek in (eye, *extra_eyes) if float(np.dot(dn, ek - d0)) > _BACKING_F32_TOL]
-    box_pts = [d0, d1, d2] + [
-        dv + (_BACKING_SLAB_DEPTH / max(float(np.linalg.norm(dv - ek)), _BACKING_F32_TOL)) * (dv - ek)
-        for ek in front_eyes
-        for dv in (d0, d1, d2)
-    ]
+    box_pts = [d0, d1, d2]
+    for ek in front_eyes:
+        for dv in (d0, d1, d2):
+            ray = dv - ek
+            rl = float(np.linalg.norm(ray))
+            if rl > _BACKING_F32_TOL:
+                cos_ek = max(float(np.dot(dn, ek - dv)) / rl, _F32_EPS)
+                box_pts.append(dv + (z_n_req / (cos_ek * rl)) * ray)
     all_pts = np.array(box_pts, dtype=np.float64)
     aabb_pad = max_pad + _DSF_QUANT_PAIR
     return _BackingSlab(origins, normals, all_pts.min(axis=0) - aabb_pad, all_pts.max(axis=0) + aabb_pad, quad_normal)

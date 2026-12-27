@@ -4069,3 +4069,127 @@ class TestBackingSubtraction(unittest.TestCase):
             (centers[:, 0] > -0.039) & (centers[:, 0] < 0.039) & (centers[:, 1] > -0.0065) & (centers[:, 1] < 0.0065)
         )
         self.assertFalse(bool(inside_box.any()))
+
+    def test_tilted_coplanar_display_clears_quantized_ray_depth_across_camera_envelope(self):
+        # Exact tilted coplanar counterexample (dn = (1, 1, 1)/sqrt(3), 54.7 deg tilt, offset 0.12 mm
+        # near half-lattice 0.5/4096 so display and backing can round oppositely by _DSF_QUANT_PAIR):
+        # after int16 packing, every eye in {rest, p542=150 mm, p583=175 mm} must see 0.0000 mm^2
+        # unsafe overlap and quantized ray depth >= SHEET_SAFE_DEPTH (3.5 mm).
+        from dsfforza.build.handling import VO3D
+        from dsfforza.convert.forza2dsf.materials import POSITION_SCALE
+
+        eye = np.array([0.045, 0.295, 0.745], dtype=np.float64)
+        vo3d = VO3D(1, {542: 0.150, 583: 0.175}).build()
+        corners = 0.00012 + np.array([[-5, 1, 4], [1, -5, 4], [5, -1, -4], [-1, 5, -4]], dtype=np.float64) / 4096.0
+        quad = digital_dash.Quad(
+            [tuple(c) for c in corners],
+            [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            digital_dash.GEAR,
+            [[0, 1, 2], [0, 2, 3]],
+            single_sided=True,
+        )
+        # Coplanar backing sheet extending beyond the tilted display in the same plane dn = (1,1,1)/sqrt(3).
+        u_ax = np.array([1.0, -1.0, 0.0]) / math.sqrt(2.0)
+        v_ax = np.array([1.0, 1.0, -2.0]) / math.sqrt(6.0)
+        dn = np.array([1.0, 1.0, 1.0]) / math.sqrt(3.0)
+        c0 = corners.mean(axis=0)
+        b_pts = [c0 + s * 0.03 * u_ax + t * 0.03 * v_ax for s, t in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+        verts = [carbin.Vertex(tuple(p), (0.0, 0.0), (), tuple(dn)) for p in b_pts]
+        sec = carbin.Section("interior", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        sec.lod0_vertices = verts
+        sec.subsections = [carbin.SubSection("gauge_emissive", 0, 4, (), [0, 1, 2, 0, 2, 3])]
+        sections = [sec]
+        gauges._clip_backing_faces(sections, [quad], eye, vo3d_data=vo3d)
+
+        q_dig = np.rint(corners * POSITION_SCALE) / POSITION_SCALE
+        q_pos = np.rint(gauges._pool_positions(sections[0].lod0_vertices) * POSITION_SCALE) / POSITION_SCALE
+        tris = sections[0].subsections[0].tri_array()
+        tri_pts = q_pos[tris]
+        cross = np.cross(tri_pts[:, 1] - tri_pts[:, 0], tri_pts[:, 2] - tri_pts[:, 0])
+        areas = 0.5 * np.linalg.norm(cross, axis=1)
+        self.assertTrue(np.all(areas > 0.0))
+        c_n = cross / (2.0 * areas[:, None])
+        unit_tri = [np.array((1.0, 0.0, 0.0)), np.array((0.0, 1.0, 0.0)), np.array((0.0, 0.0, 1.0))]
+        for e_test in (eye, eye + np.array([0.0, 0.0, -0.150]), eye + np.array([0.0, 0.0, -0.175])):
+            for ti, tj, tk in quad.triangles():
+                d0, d1, d2 = q_dig[ti], q_dig[tj], q_dig[tk]
+                qdn = np.cross(d1 - d0, d2 - d0)
+                qdn /= float(np.linalg.norm(qdn))
+                to_e = e_test - (d0 + d1 + d2) / 3.0
+                cv = float(np.dot(qdn, to_e / np.linalg.norm(to_e)))
+                if cv < 0.0:
+                    qdn, cv, d1, d2 = -qdn, -cv, d2, d1
+                sn_list = []
+                for va, vb, opp in ((d0, d1, d2), (d1, d2, d0), (d2, d0, d1)):
+                    sn = np.cross(vb - e_test, va - e_test)
+                    if float(np.dot(sn, opp - e_test)) < 0.0:
+                        sn = -sn
+                    sn_list.append(sn / float(np.linalg.norm(sn)))
+                origins = np.array(
+                    (*((e_test,) * 3), d0 + 1e-6 * cv * qdn, d0 - digital_dash.SHEET_SAFE_DEPTH * cv * qdn)
+                )
+                normals = np.array((*sn_list, -qdn, qdn))
+                par = np.abs(c_n @ qdn) >= math.sqrt(0.5)
+                dists = np.einsum("kvc,pc->kvp", tri_pts[par], normals) - (origins * normals).sum(axis=1)
+                for li in np.flatnonzero((dists.max(axis=1) >= 0.0).all(axis=1)):
+                    _, in_p = gauges._split_bary_poly(unit_tri, dists[li].T)
+                    if in_p is not None:
+                        ov = gauges._bary_poly_area(in_p, float(areas[par][li]))
+                        self.assertLess(ov, 1e-10, f"Tilted floor overlap {ov * 1e6:.4f} mm2 at eye {e_test}")
+
+    def test_host_free_backing_camera_vo3d_uses_synthesized_advances(self):
+        # Host-free builds must synthesize the car's final p542/p583 (e.g. donor 286's 275 mm)
+        # instead of template 266's 200 mm / 175 mm, cache across retries, and skip non-host-free
+        # or non-FH4-panel cars.
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from dsfforza.build import handling, port_car
+        from dsfforza.convert import forza2dsf
+
+        fake_car = SimpleNamespace(name="TST_Car_20", scene=SimpleNamespace(digital_panel=object()))
+        no_panel_car = SimpleNamespace(name="TST_Car_20", scene=None)
+        fake_db = Path("fake_fh4.slt")
+        synth_params = {542: 0.275, 583: 0.210}
+        with mock.patch("dsfforza.build.handling_dsf.synthesize_vo3d", return_value=(synth_params, {})) as m_synth:
+            cache: dict = {}
+            raw1 = port_car._backing_camera_vo3d(
+                fake_car, fake_db, host_free=True, handling_mode="fh4", no_handling=False, retry_cache=cache
+            )
+            raw2 = port_car._backing_camera_vo3d(
+                fake_car, fake_db, host_free=True, handling_mode="fh4", no_handling=False, retry_cache=cache
+            )
+            self.assertIsNotNone(raw1)
+            self.assertEqual(raw1, raw2)
+            self.assertEqual(m_synth.call_count, 1)
+            self.assertTrue(m_synth.call_args.kwargs["fh4"])
+            parsed = handling.VO3D.parse(raw1)
+            self.assertAlmostEqual(float(parsed.get(542)), 0.275, places=6)
+            self.assertAlmostEqual(float(parsed.get(583)), 0.210, places=6)
+            # Legacy host, --no-handling, and non-FH4-panel cars must return None (use host VO3D).
+            self.assertIsNone(
+                port_car._backing_camera_vo3d(
+                    fake_car, fake_db, host_free=False, handling_mode="fh4", no_handling=False, retry_cache=cache
+                )
+            )
+            self.assertIsNone(
+                port_car._backing_camera_vo3d(
+                    fake_car, fake_db, host_free=True, handling_mode="fh4", no_handling=True, retry_cache=cache
+                )
+            )
+            self.assertIsNone(
+                port_car._backing_camera_vo3d(
+                    no_panel_car, fake_db, host_free=True, handling_mode="fh4", no_handling=False, retry_cache=cache
+                )
+            )
+        # Verify _backing_camera_eyes extracts the synthesized 275 mm / 210 mm advances along Forza -Z
+        # and forza2dsf.ConvertOptions carries backing_camera_vo3d distinct from template 266's VO3D.
+        opts = forza2dsf.ConvertOptions(backing_camera_vo3d=raw1)
+        self.assertEqual(opts.backing_camera_vo3d, raw1)
+        eye = np.array([0.0, 0.8, 0.4], dtype=np.float64)
+        base_eye, extras = gauges._backing_camera_eyes(eye, opts.backing_camera_vo3d)
+        np.testing.assert_allclose(base_eye, eye)
+        self.assertEqual(len(extras), 2)
+        np.testing.assert_allclose(extras[0], [0.0, 0.8, 0.4 - 0.275], atol=1e-6)
+        np.testing.assert_allclose(extras[1], [0.0, 0.8, 0.4 - 0.210], atol=1e-6)

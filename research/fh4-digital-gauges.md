@@ -1718,14 +1718,20 @@ In `fh4_gauges.Panel.bind`, directly after `_strip_moved_faces(sections, removed
      `forza2dsf.materials.POSITION_SCALE = 4096`): worst-case opposing 3D
      `int16` position quantization error between an independently quantized
      display vertex and backing vertex (`2 * sqrt(3) / (2 * 4096)`).
-   - `_BACKING_SLAB_DEPTH = _BACKING_RECESS_DEPTH = digital_dash.SHEET_SAFE_DEPTH + _DSF_QUANT_PAIR`
-     (`3.92286 mm`): ensures every recessed floor triangle remains strictly
-     beyond `SHEET_SAFE_DEPTH = 3.5 mm` **after** `int16` packing.
-   - `_BACKING_F32_TOL = 8 * float(np.finfo(np.float32).eps)` (`~0.95 µm`):
-     float32 position-match / coplanar tolerance; `_BACKING_CLIP_EPS = 256 *
-     float(np.finfo(np.float64).eps)` (`~5.7e-14`) for barycentric clipping;
-     `_BACKING_MIN_AREA_M2 = float(np.finfo(np.float32).eps) ** 2` for
-     exact-zero area pruning between slabs.
+   - `_BACKING_SAFE_DEPTH = digital_dash.SHEET_SAFE_DEPTH` (`3.5 mm`);
+     normal-plane depth per slab is `z_n_req = SHEET_SAFE_DEPTH * cos_max +
+     _DSF_QUANT_PAIR` where `cos_max` is the exact maximum of
+     `dn · (ek - p) / |ek - p|` over the quantized display triangle and every
+     front camera eye `ek` in `{rest, p542, p583}` (`_tri_max_cos_view`).
+     Because `_DSF_QUANT_PAIR` is NOT shrunk by `cos_max`, worst-case opposing
+     `int16` rounding along `dn` leaves `>= SHEET_SAFE_DEPTH * cos_max` normal
+     separation, guaranteeing quantized ray depth `>= 3.5 mm` from every eye in
+     the camera envelope even on steep tilted coplanar displays.
+   - `_BACKING_F32_TOL = 8 * float(np.finfo(np.float32).eps)` (`9.54e-7 m`,
+     explicit 8-ULP bound across `[-2, +2] m` float32 cabin coordinates);
+     `_BACKING_CLIP_EPS = 256 * float(np.finfo(np.float64).eps)` (`5.68e-14 m`,
+     float64 dot-product cancellation guard); `_BACKING_MIN_AREA_M2 =
+     float(np.finfo(np.float32).eps) ** 2` (`1.42e-14 m²`).
 2. **Quantization- and camera-envelope-safe frustum slabs with acute-corner
    bevels** (`_backing_camera_eyes`, `_quad_backing_slabs`, `_tri_backing_slab`,
    `_slab_bevel_planes`):
@@ -1733,11 +1739,19 @@ In `fh4_gauges.Panel.bind`, directly after `_strip_moved_faces(sections, removed
      host `VO3D` `p542` (steady-state speed advance) and `p583` (full-right
      look advance) along Forza `-Z` (`cockpit/visibility.py:cull_offsets`),
      plus `fit.eye` when `fit.camera` overrides it.
+   - In host-free builds (`port_car._backing_camera_vo3d` ->
+     `ConvertOptions.backing_camera_vo3d` -> `cockpit.convert_interior`),
+     `Panel.bind` receives the car's synthesized `VO3D` (`p542`/`p583` from
+     `handling_dsf.synthesize_vo3d(..., fh4=mode == "fh4")`, matching
+     `apply_handling` — `20 / 64` FH4 cars synthesize `p583 = 200 mm` vs
+     template 266's `175 mm`) rather than template 266's `VO3D`. Legacy donor
+     builds pass the donor's own `VO3D` (`NOT_HANDLING` leaves `p542`/`p583`
+     unchanged).
    - Shared internal edges are detected **geometrically across all quads** via
      `_GeomPointRegistry` (handling unwelded multi-segment displays such as
      `MAZ_RX8R3_11`'s 85-triangle sliced display without cross-segment
      expansion). Outer perimeter edges expand outward by
-     `q_side_pad = _DSF_QUANT_PAIR * (1 + D / (2 * L))` plus the exact
+     `q_side_pad = _DSF_QUANT_PAIR * (1 + d_ray_eye / (2 * L))` plus the exact
      `extra_eyes` back-projection clearance `cam_pad`; internal shared edges
      keep `pad = 0`.
    - Acute offset corners whose miter exceeds the right-angle miter
@@ -1745,8 +1759,8 @@ In `fh4_gauges.Panel.bind`, directly after `_strip_moved_faces(sections, removed
      `dot < -sqrt(1/2)` with one expanded) receive an exact angle-bisector
      bevel plane clamped to `<= pad` (preventing ~25 mm miter spikes on acute
      sliver display triangles such as `POR_911TurboS_14`).
-   - Front plane sits at `+_BACKING_F32_TOL * cos_max`, back plane at
-     `-_BACKING_SLAB_DEPTH * cos_max`.
+   - Front plane sits at `+_BACKING_F32_TOL * dn`, back plane at
+     `-z_n_req * dn`.
 3. **Opaque `_Interior` backing filter + exact 45° face-vs-wall partition**
    (`_is_backing_subsection`):
    - Admits only LOD-0 subsections whose cockpit role is not `fm.GLASS` or

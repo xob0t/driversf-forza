@@ -1738,6 +1738,14 @@ def build_car(
             occupant_rig=host_rig,
             host_free_hierarchy=host_free_hierarchy,
             pod_camera_db=gamedb if host_free and not args.no_handling and args.handling == "dsf" else None,
+            backing_camera_vo3d=_backing_camera_vo3d(
+                car,
+                gamedb,
+                host_free=host_free,
+                handling_mode=args.handling,
+                no_handling=args.no_handling,
+                retry_cache=retry_cache,
+            ),
         )
         if args.damage:  # src/dsfforza/convert/damage/
             from dsfforza.convert import damage
@@ -1978,6 +1986,43 @@ def _extract_forza_overlays(base_params: dict[int, float], report: dict | None =
             if pid in base_params:
                 overlays[pid] = base_params[pid]
     return overlays
+
+
+def _backing_camera_vo3d(
+    car,
+    gamedb: Path | None,
+    *,
+    host_free: bool,
+    handling_mode: str,
+    no_handling: bool,
+    retry_cache: dict | None,
+) -> bytes | None:
+    """Synthesized host-free VO3D for FH4 backing recession so Panel.bind reads the car's
+    final p542/p583 camera advances instead of template 266's VO3D (#1140). Hub offsets
+    only re-anchor the chassis and never enter SYNTH_NON_HANDLING_SETS['cockpit_look']."""
+    if (
+        not host_free
+        or no_handling
+        or handling_mode not in ("dsf", "fh4")
+        or gamedb is None
+        or getattr(getattr(car, "scene", None), "digital_panel", None) is None
+    ):
+        return None
+    cache_key = ("backing_camera_vo3d", car.name, gamedb, handling_mode)
+    if retry_cache is not None and cache_key in retry_cache:
+        return retry_cache[cache_key]
+    from dsfforza.build import handling_dsf
+
+    try:
+        params, _ = handling_dsf.synthesize_vo3d(
+            car.name, [gamedb], hub_y=0.0, axle_mid=0.0, log=lambda _: None, fh4=handling_mode == "fh4"
+        )
+        raw = handling.VO3D(0, params).build()
+    except (SystemExit, LookupError, ValueError, sqlite3.Error):
+        raw = None
+    if retry_cache is not None:
+        retry_cache[cache_key] = raw
+    return raw
 
 
 def apply_handling(

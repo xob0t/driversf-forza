@@ -1471,6 +1471,7 @@ def convert_interior(
     lights_template=None,
     chase=None,
     vo3d_data: bytes | None = None,
+    backing_vo3d_data: bytes | None = None,
     native_trim_lods=frozenset(),
 ) -> dict:
     """Rebuild the interior entry (kind 1) from the Forza cockpit, in place.
@@ -1602,7 +1603,7 @@ def convert_interior(
     # changes material. The original section still occludes sky and chase.
     panel = getattr(getattr(car, "scene", None), "digital_panel", None)
     if panel is not None and mats.needles is not None and cf.digital_plan is None:
-        cf = panel.bind(cf, sections, vo3d_data=vo3d_data, place=place)
+        cf = panel.bind(cf, sections, vo3d_data=backing_vo3d_data or vo3d_data, place=place)
 
     chase_whole: list = []  # the whole cabin; ring/rear cullings run lazily only if the exterior overflows
     if chase is not None:
