@@ -213,7 +213,7 @@ def _eval_wipe(node, px, py, name, vis, op, anc_chain, tst):
         or not tst.has_base
         or vis != "Visible"
         or col is None
-        or node.attrib.keys() & (_UNSUPPORTED_ELEM_ATTRS | {"Stroke", "OpacityMask", "Effect", "ClipToBounds"})
+        or node.attrib.keys() & (_UNSUPPORTED_ELEM_ATTRS | {"Stroke", "ClipToBounds"})
         or any(child.tag != _UI + "Rectangle.RenderTransform" for child in node)
         or any(float(node.get(k, 0)) != 0 for k in ("RadiusX", "RadiusY"))
     ):
@@ -604,7 +604,7 @@ def _eval_tach_path(node, name, px, py, anc_chain, tst):
         or anc_chain
         or _subtree_has_target(node, st.all_targets)
         or node.get("Stretch") != "Fill"
-        or node.attrib.keys() & (_UNSUPPORTED_ELEM_ATTRS | {"Stroke", "OpacityMask", "Effect"})
+        or node.attrib.keys() & (_UNSUPPORTED_ELEM_ATTRS | {"Stroke"})
     ):
         return False
     x, y = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
@@ -636,7 +636,11 @@ def _eval_tach_node(
     tst: _TachEvalState,
 ) -> bool:
     tag = node.tag.split("}")[-1]
-    name = _node_name(node, tag) if tst.composite or tst.plan.wipes else node.get(_NAME, tag)
+    name = _node_name(node, tag) if tst.composite else node.get(_NAME, tag)
+    if tst.plan.wipes:
+        name = _node_name(node)
+    if tst.plan.wipes and node.attrib.keys() & {"OpacityMask", "Effect"}:
+        return False
     if tag == "StoryboardController":
         return True
     if tag == "VisualStateManager.VisualStateGroups":

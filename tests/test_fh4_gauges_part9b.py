@@ -164,6 +164,13 @@ class WipeTests(unittest.TestCase):
         self.assertEqual(bar.bounds((90, 40), 0), (100, 74.25, 105.334, 74.25))
         self.assertAlmostEqual(bar.thresholds(np.array([60]), 40, 1)[0], (74.25 - 60.5) / 26)
 
+    def test_nested_translation_and_scale(self):
+        # Scale about the centre while translating to the right. Left still
+        # moves outward by 3 px and right by 7 px.
+        tracks = _track(_SCALE, ((0, 1), (1, 2))) + _track(_SHIFT, ((0, 0), (1, 2)))
+        bar = gauges._parse_tach_plan(_page(tracks, width=10, origin="0.5,0")).wipes["Bar"]
+        np.testing.assert_allclose(bar.thresholds(np.array([98, 112]), 90, 1), [1.5 / 3, 2.5 / 7])
+
     def test_other_motion_colour_and_literal_readouts_fail_closed(self):
         marker = '<Rectangle x:Name="Mark" Canvas.Left="40" Canvas.Top="10" Width="10" Height="10" Fill="White"/>'
         colour = (
@@ -175,6 +182,8 @@ class WipeTests(unittest.TestCase):
         boost = '<Storyboard x:Key="Boost">' + _track("Width", ((0, 1), (1, 60)), "Mark") + "</Storyboard>"
         controller = '<f:StoryboardController SeekPct="{Binding BoostAnim}" Target="{StaticResource Boost}"/>'
         self.assertIsNone(_panel(_page(extra=marker + controller, resources=boost))[0])
+        self.assertIsNone(gauges._parse_tach_plan(_page(extra=controller.replace("Resource Boost", "Resource Tach"))))
+        self.assertIsNone(_panel(_page(extra=marker.replace("Fill=", 'OpacityMask="mask" Fill=')))[0])
         text = '<f:FastTextBlock Text="123" Width="25" FontSize="14" Canvas.Left="40" Canvas.Top="10"/>'
         self.assertIsNone(_panel(_page(extra=text))[0])
 

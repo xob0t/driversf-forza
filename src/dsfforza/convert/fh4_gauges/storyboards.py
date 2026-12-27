@@ -522,9 +522,15 @@ def _parse_tach_plan(page: ET.Element) -> _TachPlan | None:
     if collected is None:
         return None
     sb_keys, tracks, unsupported, other = collected
+    # A second binding seeking the same storyboard breaks the one-input proof.
+    shared = any(
+        c.get("SeekPct") != "{Binding Tach}" and m.group(1).strip() in sb_keys
+        for c in page.findall(f".//{_LOCAL}StoryboardController")
+        if (m := _TARGET_REF.search(c.get("Target", ""))) is not None
+    )
     wipes = {}
     for name, pending in other.items():
-        bar = _parse_wipe(page, name, pending)
+        bar = None if shared else _parse_wipe(page, name, pending)
         if bar is None or name in tracks:
             unsupported.add(name)
         else:
