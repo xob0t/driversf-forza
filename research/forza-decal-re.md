@@ -287,7 +287,7 @@ across all built LODs). Across all 721 built cars, `cutout.py` explodes
 | `emblem` | 648 | 1,917 | 640,370 | 31,927 | 41,860 | 566,583 | `24,636 -> 368,225` (**14.9x**, 3 FB) | `24,181 -> 365,100` (**15.1x**, 6 FB) | 3.8% | Missing `PaintScale = 0.13`, `CubeScale = 0.8 * E^2 * T.rgb`, and live paint blend |
 | `bump_stitching` | 520 | 733 | 234,190 | 140,656 | 35,823 | 57,711 | — | — | 6.5% | Cockpit trim stitching (`interior_LOD0`) |
 | `wheel_emblem` | 124 | 124 | 7,514 | 43 | 2,071 | 5,282 | — | — | 9.0% | **Not cut out at all** — full unclipped quads on 124 cars' wheels |
-| `liveryBadge` | 119 | 683 | 71,363 | 0 | 0 | 0 | — | — | 0.0% | Player livery slot (correctly skipped) |
+| `liveryBadge` | 119 | 683 | 71,363 | 0 | 0 | 0 | — | — | 0.0% | Historical unconditional skip. See §10 for stock artwork. |
 | `z_gauge_emissive_alpha` | 101 | 142 | 16,449 | 1,233 | 14,391 | 825 | — | — | 25.5% | Cockpit dial overlay (`interior_LOD0`) |
 | `grille1_alpha` | 91 | 112 | 10,951 | 4,907 | 1,736 | 4,308 | — | — | 0.8% | Mapped to opaque `TRIM` (loses mesh see-through holes) |
 | `stitching` | 82 | 146 | 30,699 | 13,472 | 141 | 17,086 | — | — | 1.6% | Cockpit stitching (`interior_LOD0`) |
@@ -896,4 +896,150 @@ Surveying all 723 cached car folders (`175` FH1 + `548` FM4):
     louvers and CHMSL (`trunk/tail_light` `FORZA_LampBacking_Full` opaque behind
     `trunk/grille2_alpha` transparent), eliminating fake binary polka-dot holes
     over the glowing brake light with zero sorting or culling defects.
+
+## 10. Factory liveries (#1201)
+
+### Stock race paint and decals (confirmed-static)
+
+The paint equations in §3.3 include a stock race branch. In both games
+`shaders_v16.fxobj` assigns pixel boolean b6 to `psIsStockRaceCar`.
+Xenos has separate VS and PS halves in the boolean register file. Decoding
+the conditional execs and jumps in all car passes and looking up PS index
+minus 128 in that pass's CTAB gives `psIsStockRaceCar` for all 105 FM4
+and 29 FH1 references to b134. The same mapping gives `premultipliedAlpha`
+for b129 where declared. Inspect with `tools/re/fxl.py dis FILE liveryBadge --vs`
+and repeat for `body`.
+
+* `liveryBadge` (FM4 PS 0x3bf5c, FH1 0xda0bc) starts with
+  `cjmp 4 if b134`. Fallthrough executes `kill_gt 0, -1`, discarding
+  the entire draw. This is the only such stock draw gate in the car passes.
+  The stock path reads `baseSampler` at s0 (FM4 `tfetch r7.zwyx, r0.xyx, tf0`).
+  It skips the alpha multiplication and palette add at FM4 CF11/14 and
+  FH1 CF12/15. Colour is straight PWL RGB times `PristinePaintScale`
+  (FM4 c85, FH1 c169). Output alpha is texture alpha times
+  `alphaDirtAmount.x`. The clean port uses the existing badge coverage
+  and depth test (§§3.2, 6), including the same 0.5 cutout approximation.
+  The gloss inputs from both games' `Shared.zip` car `Normal.xml` are
+  specular 0, power 128, Fresnel index 1.55 and scalar 0.3.
+* `body` (FM4 PS 0x16600, FH1 0x7a3e8) samples **before** the stock
+  branches. FM4 VS 0x51ac computes `r5.xy = r0.yz * c124.yw + c124.xz`
+  (`uv1CompressionFactors`, first UV set in the carbin), then exports
+  `oT0 = r5`. PS CF0 reads `tfetch r10.xyzw, r0.xyx, tf0`. CF7 and CF9
+  run only for `!b134`. Even a zero-alpha texel supplies the full stock
+  pigment. Dropping those triangles to shared garage paint loses the artwork.
+  The DSF decal mode already separates pigment blending from the clear coat.
+  Turn off blending and keep the coat. `stripe_badge` still clips.
+* Replayed both games with `tools/re/forza_lens.py` and `xenos.Machine`
+  using white sky, no direct light, reflection or Fresnel, red paint at
+  scale 0.5, green stripe, `PristinePaintScale` 0.25 and texture RGB
+  (0.5, 0.75, 1). At alpha 0, 0.5 and 1, squared stock output was
+  (0.2483, 0.4985, 1) for `body`, `body_2`, `body_3`, `cockpit_body`,
+  `headlight_paint`, `lights_body` and `stripe_badge`. Non-stock outputs
+  were (0.5, 0, 0), (0.375, 0.375, 0) and (0, 1, 0). Stock `engine`,
+  `cage`, `weatherstrip`, `race_kit_red` and `liveryBadge` gave
+  (0.0621, 0.1246, 0.25) at all three alphas. Only the badges kept
+  texture alpha in these groups. Repeating `liveryBadge` at unit scale
+  with either b129 value produced the same straight RGB. The other
+  b134 references such as `frame`, `interior` and `defrost_lines` do
+  not introduce a stock draw or a palette term to disable here.
+
+### Selecting the atlas
+
+FM4 0x82407bbc–0x82407c0c and FH1 0x82543894–0x825438e8 query
+`SELECT HasRaceLivery FROM Data_Car WHERE Id = %d` and store the equality
+test against 1 at +0x5d. FM4 0x828499d0 copies this byte to +0x1f4.
+This is evidence for stock source data, separate from the shader CTAB.
+The entire run-time path to the constant upload has not been traced.
+The port selects the factory car. It has no player livery to upload.
+
+Join the media row to `Combo_Colors.Ordinal = Data_Car.Id`, using the
+merged DB for DLC. Accept only a nonempty set of bases all naming
+`nodamage.tga` case-insensitively. Each of the 148 qualifying cars has
+exactly one colour row. The main and cockpit files are `nodamage.xds`
+and `nodamage_LOD0.xds` (see `forza-materials.md`, “How FH1 binds
+textures”). Exterior cockpit sections keep their shader. Cabin `body`
+becomes `cockpit_body`, which still reads `baseSampler` (128 triangles
+on the Transit). Cabin badges instead use `CockpitInteriorHiSampler`.
+Never bind a livery slot to cabin artwork. Opaque paint and clipped ink
+can occupy the same sheet, so only clipped draws use its alpha mask.
+
+The sole flagged exception is `KOE_Agera_11`. FH1 ordinal 1397 has seven
+different bases. Sequence 1 uses `nodamage_darkGrey.tga`, whose XDS
+SHA-256 begins 0c27facad3291625. The plain file cached by `port_car`
+starts e805d39980477e5e. Neither UV span nor the presence of a flag
+establishes that the cached sheet represents all finishes. Leave its 64
+stock LOD1 and 140 cockpit slot triangles alone pending #1209. Missing
+data and the absence of a race flag also keep the original route.
+
+### Roster and prediction check
+
+Surveyed the 721 FH1/FM4 ports including DLC, selecting vanilla sections
+before planning. 119 main carbins contain the technique, 115 have it on
+stock LOD1. The old plan drew zero. The new counts below are before
+visibility culling and chase cabin replacement. Cockpit counts include
+the existing bilinear alpha support test.
+
+| LOD | Cars with factory badge routes | Triangles |
+| --- | ---: | ---: |
+| 0 (cockpit) | 81 | 25,138 |
+| 1 | 108 | 41,224 |
+| 2 | 108 | 29,068 |
+| 3 | 107 | 22,816 |
+| 4 | 105 | 18,509 |
+| 5 | 76 | 7,710 |
+
+109 distinct cars gain a badge route. `POR_31_911GT3RSR_05` adds 20
+cockpit-only triangles. `NIS_24_GTR_08` has 174 with no surviving alpha.
+The six unflagged main LOD1 cases are the Scirocco R, Gremlin, AMR-One,
+CR-Z, Hornet and GS350. Two further cockpit-only exclusions are
+`MAS_MC12Corsa_08` and `FOR_MustangBoss302_13`. No cockpit livery
+subsection was in a gauge, needle or cabin section.
+
+All 148 single-base race cars (144 FM4, four FH1) use body RGB. Of
+1,321,793 LOD1 body-family triangle centroids, 1,275,615 sample alpha
+zero. Rasterizing those body meshes with transformed UV0 on the source
+atlas for all 148 showed continuous artwork, including the BMW art cars,
+the Radical's green and white and the Vipers' navy (#91) and yellow (#93)
+roofs. On both Vipers the white circles and green panels are on the body.
+Eight hood and twelve body decal centroids hit the separate number patch
+identified in #1201. LOD1 adds 866 (#91) and 1,072 (#93) badge triangles.
+The exterior cockpit view retains 280 after visibility culling on each.
+Of the other stock RGB techniques only `weatherstrip` and `race_kit_red`
+occur in the surveyed stock draws at LOD0/1/3/4/5 alongside the body
+family and livery badges.
+
+### Main-carbin panels seen from the cockpit
+
+The cockpit entry combines two sources. The LOD0 carbin has the cabin
+remap above. The shell seen through the windows consists of retained
+main-carbin sections at their own LOD (see `cockpit.md`, #1035). A
+stock shell draw therefore uses the same transformed UV0 and stock
+shader branch as that main-carbin draw in the exterior. Its vertices
+address `nodamage.xds`, including the original BC3 alpha blocks for
+cutouts. Keep this sheet separate from `nodamage_LOD0.xds`, as for
+promoted pop-up panels. The same distinction applies to the Lights
+family. A stock weatherstrip uses this UV too, bypassing the shell's
+flat trim colour. The LOD0 classifier skips only keys from its own
+sections. The reference renderer also distinguishes direct RGB and
+remapped cabin materials in its cache, even for the same technique.
+
+Prediction checked on all 148 qualifying cars. With the default LOD1
+shell and stationary cockpit occluders, every car retained stock shell
+triangles. The previous cockpit plan routed none of them. The table
+counts triangles after the converter's 256 × 256 cube-face visibility
+test and before geometry simplification. The test also keeps near-eye
+geometry and one ring of neighbours. The second row uses the default
+head offsets without a host-specific VO3D.
+
+| Eye samples | Opaque stock RGB | Badge triangles kept | Cars with badges | Badge triangles culled by alpha |
+| --- | ---: | ---: | ---: | ---: |
+| Forza eye | 66,990 | 1,519 | 55 | 85 |
+| Head movement volume | 176,613 | 4,689 | 76 | 341 |
+
+At the eye the 2013 #93 Viper has 137 body, 16 weatherstrip and 12
+badge triangles on this shell. The #91 has 128, 16 and 12. The Radical
+SR8 LM has 1,771 in total. The 2000 Dodge #91 keeps 342 of 358, with
+16 transparent badge triangles excluded. Its head movement volume
+adds 26 visible badge triangles. A host's camera offsets and animated
+occluders can change these counts in a built car.
 

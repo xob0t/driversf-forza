@@ -230,6 +230,7 @@ def _scan_section_group(
     target_lod: int | None,
     alpha_stats: dict[str, dict],
     paint_stats: dict[str, dict],
+    factory_livery: bool = False,
 ) -> None:
     """Collect per-technique alpha-tested and paint-blending metrics over one section group."""
     for sec in sections:
@@ -248,10 +249,12 @@ def _scan_section_group(
                 if scope == "cockpit"
                 else fm.classify(tech)
             )
+            if factory_livery and tech == "liveryBadge" and (scope == "body" or fm.is_cockpit_exterior(sec.name)):
+                family = fm.NODAMAGE
             atlas = _atlas_for_sub(atlases, family)
             low = tech.lower()
             is_alpha = _is_alpha_tech(tech)
-            is_paint = low in ALL_PAINT_BLEND_TECHS
+            is_paint = low in ALL_PAINT_BLEND_TECHS and not (factory_livery and low in decals.STOCK_RGB)
             if not is_alpha and not is_paint:
                 continue
             sample = _sample_sub_alpha(sec, sub, atlas)
@@ -486,6 +489,7 @@ def audit_car_static(game: str, media: str, folder: Path, build_dir: Path | None
             atlases,
             settings,
             scope="body",
+            factory_livery=car.factory_livery,
             target_lod=target_lod,
             alpha_stats=alpha_stats,
             paint_stats=paint_stats,
@@ -506,6 +510,7 @@ def audit_car_static(game: str, media: str, folder: Path, build_dir: Path | None
                 atlases_lod0,
                 settings,
                 scope="cockpit",
+                factory_livery=car.factory_livery,
                 target_lod=0,
                 alpha_stats=alpha_stats,
                 paint_stats=paint_stats,
@@ -515,7 +520,9 @@ def audit_car_static(game: str, media: str, folder: Path, build_dir: Path | None
         cutout_lod1 = _measure_cutout_lod1(
             car.body, atlases, target_lod, native=decals.CUTOUT | (trims.CLIPPED & trims.settings(folder).keys())
         )
-        native = decals.plan(folder, car.body, {target_lod}, (wheel_secs, {wheel_lod}), encode=False).report()
+        native = decals.plan(
+            folder, car.body, {target_lod}, (wheel_secs, {wheel_lod}), factory_livery=car.factory_livery, encode=False
+        ).report()
         native["legacy_cutout"] = legacy["by_tech"]
         # Native atlas sizes & LOD 1 nodamage UV footprint crowding against a 512x512 DSF Chassis atlas.
         native_atlases: dict[str, list[int]] = {}
@@ -539,7 +546,7 @@ def audit_car_static(game: str, media: str, folder: Path, build_dir: Path | None
                 for sub in sec.subsections:
                     if sub.lod != target_lod:
                         continue
-                    role, fam = fm.classify(sub.material)
+                    role, fam = fm.classify(sub.material, factory_livery=car.factory_livery)
                     if fam != fm.NODAMAGE or role not in (fm.TEXTURED, fm.TRIM):
                         continue
                     tris = sub.triangles()
@@ -571,7 +578,7 @@ def audit_car_static(game: str, media: str, folder: Path, build_dir: Path | None
                 for sub in sec.subsections
                 if sub.lod == target_lod
                 and _is_alpha_tech(sub.material)
-                and sub.material != "liveryBadge"
+                and (sub.material != "liveryBadge" or car.factory_livery)
                 and len(sub.triangles()) > 0
             }
         )
@@ -582,7 +589,7 @@ def audit_car_static(game: str, media: str, folder: Path, build_dir: Path | None
                     for sub in sec.subsections
                     if sub.lod == target_lod
                     and _is_alpha_tech(sub.material)
-                    and sub.material != "liveryBadge"
+                    and (sub.material != "liveryBadge" or car.factory_livery)
                     and len(sub.triangles()) > 0
                 }
             )

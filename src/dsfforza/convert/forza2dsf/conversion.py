@@ -858,7 +858,7 @@ def convert(
 
     if opts.textures:
         # Plates and damage can replace subsections. Resolve the final UVs and triangle IDs.
-        artwork = decals.plan(car.folder, car.body, lods, wheels)
+        artwork = decals.plan(car.folder, car.body, lods, wheels, factory_livery=car.factory_livery)
         if scene is not None:
             from dsfforza.convert import fh4_emblems
 

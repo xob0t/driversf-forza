@@ -32,6 +32,204 @@ def _template():
 
 
 class DecalTests(unittest.TestCase):
+    def test_factory_livery_requires_race_flag_and_one_supported_atlas(self):
+        import sqlite3
+        from contextlib import closing
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "gamedb.slt"
+            self.assertFalse(fm.has_factory_livery(path, "stock"))
+            self.assertFalse(path.exists())
+            with closing(sqlite3.connect(path)) as db:
+                db.executescript("""
+                    CREATE TABLE Data_Car (Id, MediaName, HasRaceLivery, HasLivery);
+                    CREATE TABLE Combo_Colors (Ordinal, BaseTexture);
+                    INSERT INTO Data_Car VALUES (1,'stock',1,1), (2,'empty',0,1),
+                        (3,'variants',1,1), (4,'missing',1,1), (5,'other',1,1);
+                    INSERT INTO Combo_Colors VALUES (1,'NoDamage.tga'), (1,'nodamage.tga'),
+                        (2,'nodamage.tga'), (3,'nodamage.tga'), (3,'nodamage_red.tga'),
+                        (5,'nodamage_gold.tga');
+                """)
+            self.assertTrue(fm.has_factory_livery(path, "STOCK"))
+            for name in ("empty", "variants", "missing", "other", "unknown"):
+                self.assertFalse(fm.has_factory_livery(path, name), name)
+
+    def test_factory_livery_uses_straight_ink_on_exterior_panels_only(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from dsfforza.formats import carbin
+
+        zero = (0.0,) * 3
+        verts = [carbin.Vertex(zero, uv, (0, 0), zero) for uv in ((0, 0), (1, 0), (0, 1))]
+        sub = carbin.SubSection("liveryBadge", 1, 4, (0.25, 0.5, 0.0, 0.5) + (0.0,) * 4, [0, 1, 2])
+        hood = carbin.Section("hooda", zero, zero, zero, verts, verts, [sub, replace(sub, lod=0)])
+        cabin = replace(hood, name="interior", subsections=[replace(sub, lod=0)])
+        with TemporaryDirectory() as temp, mock.patch.object(fm.AtlasCache, "get", return_value=(8, 8, b"\xff" * 256)):
+            folder = Path(temp)
+            for enabled in (False, True):
+                body = decals.plan(folder, [hood], {1}, ([], set()), factory_livery=enabled, encode=False)
+                cockpit = decals.plan_cockpit(
+                    folder,
+                    [hood, cabin],
+                    atlases=fm.AtlasCache(folder, lod0=True),
+                    classifier=fm.classify_cockpit,
+                    outside=lambda s: fm.is_cockpit_exterior(s.name),
+                    settings={},
+                    factory_livery=enabled,
+                    encode=False,
+                )
+                self.assertEqual(set(body.routes), {id(sub)} if enabled else set())
+                self.assertEqual(set(cockpit.routes), {id(hood.subsections[1])} if enabled else set())
+            np.testing.assert_equal(body.routes[id(sub)].uv, [[[0.25, 0], [0.75, 0], [0.25, 0.5]]])
+            self.assertEqual(body.materials, cockpit.materials)
+            family, spec = body.materials["liverybadge"]
+            self.assertEqual(family, fm.NODAMAGE)
+            self.assertEqual(spec.clip, 0.5)
+            self.assertEqual(spec.mode, (1, 1, 0, 0))
+            np.testing.assert_allclose(spec.gloss, (0, 128, (0.55 / 2.55) ** 2, 0.3))
+            custom = decals.spec("liverybadge", {"liverybadge": {"PristinePaintScale": 0.7, "PaintScale": 0.2}})
+            self.assertEqual(custom.mode, (0.7, 0.2, 0, 0))
+
+    def test_stock_body_keeps_zero_alpha_rgb_beside_clipped_ink(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from dsfforza.formats import carbin
+
+        zero = (0.0,) * 3
+        verts = [carbin.Vertex(zero, uv, (0, 0), zero) for uv in ((0.25, 0.25), (0.75, 0.25), (0.25, 0.75))]
+        xf = (0.0, 1.0, 0.0, 1.0) + (0.0,) * 4
+        paint = carbin.SubSection("body", 1, 4, xf, [0, 1, 2])
+        hood = replace(paint, lod=0)
+        ink = replace(hood, material="liveryBadge")
+        sec = carbin.Section("hooda", zero, zero, zero, verts, verts, [paint, hood, ink])
+        raw = bytes((210, 30, 55, 0)) * 64
+        with TemporaryDirectory() as temp, mock.patch.object(fm.AtlasCache, "get", return_value=(8, 8, raw)):
+            folder = Path(temp)
+            self.assertFalse(decals.plan(folder, [sec], {1}, ([], set()), encode=False).routes)
+            body = decals.plan(folder, [sec], {1}, ([], set()), factory_livery=True, encode=False)
+            self.assertTrue(body.routes[id(paint)].selected.all())
+            cockpit = decals.plan_cockpit(
+                folder,
+                [sec],
+                atlases=fm.AtlasCache(folder, lod0=True),
+                classifier=fm.classify_cockpit,
+                outside=lambda s: fm.is_cockpit_exterior(s.name),
+                settings={},
+                factory_livery=True,
+                encode=False,
+            )
+            self.assertEqual(cockpit.empty_subs, {id(ink)})
+            self.assertTrue(cockpit.routes[id(hood)].selected.all())
+            layout = decals.CockpitAtlasLayout((8, 8), (8, 8), None, np.zeros((9, 9)), np.zeros((8, 8), bool))
+            cockpit.layouts[fm.NODAMAGE] = layout
+            uv = cockpit.routes[id(hood)].uv
+            self.assertFalse(layout.map_batch(uv, xf)[0].any())
+            solid = cockpit.layout_for(cockpit.sub_info[id(hood)])
+            np.testing.assert_equal(solid.map_batch(uv, xf)[1], uv)
+            np.testing.assert_equal(solid.map_single(uv[0], xf)[0], uv[0])
+        for tech in decals.STOCK_RGB:
+            material = decals.spec(tech, {}, factory_livery=True)
+            self.assertEqual(material.mode[2], 0, tech)
+            self.assertEqual(material.mode[3], tech in decals.STOCK_PAINT | {"stripe_badge"}, tech)
+            self.assertEqual(material.clip >= 0, tech in {"liverybadge", "stripe_badge"}, tech)
+        for tech in ("dullplastic", "badge2", "emblem"):
+            self.assertEqual(decals.spec(tech, {}, factory_livery=True), decals.spec(tech, {}))
+
+    def test_cockpit_stock_shell_uses_main_uv_and_alpha_in_both_geometry_paths(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from dsfforza.convert import forza2dsf
+        from dsfforza.convert.cockpit import interior as ci
+        from dsfforza.formats import carbin
+
+        zero = (0.0,) * 3
+        verts = [carbin.Vertex((u, v, 0), (u, v), (0, 0), (0, 0, 1)) for u, v in ((0, 0), (1, 0), (0, 1))]
+        xf = (0.125, 0.25, 0.125, 0.25) + (0.0,) * 4
+        paint = carbin.SubSection("body", 1, 4, xf, [0, 1, 2])
+        trim = replace(paint, material="weatherstrip")
+        empty = replace(paint, material="liveryBadge")
+        ink = replace(empty, uv_transform=(0.625, *xf[1:]))
+        shell = carbin.Section("body", zero, zero, zero, verts, [], [paint, trim, empty, ink, replace(ink, lod=2)])
+        hood = carbin.Section("hooda", zero, zero, zero, [], verts, [replace(empty, lod=0)])
+        # Opposite cutout coverage on the two sheets. Body and trim still sample the transparent half.
+        main = np.full((16, 16, 4), (255, 0, 0, 0), np.uint8)
+        main[:, 8:, 3] = 255
+        cockpit = np.full_like(main, (0, 255, 0, 0))
+        cockpit[:, :8, 3] = 255
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            atlases = ci._CockpitAtlasCache(folder)
+            atlases._cache[fm.NODAMAGE] = (16, 16, cockpit.tobytes())
+            atlases._main._cache[fm.NODAMAGE] = (16, 16, main.tobytes())
+            for enabled in (False, True):
+                plan = decals.plan_cockpit(
+                    folder,
+                    [hood],
+                    shell=[shell],
+                    shell_lod=1,
+                    atlases=atlases,
+                    classifier=fm.classify_cockpit,
+                    outside=lambda _: True,
+                    settings={},
+                    factory_livery=enabled,
+                )
+                if not enabled:
+                    self.assertFalse(plan.routes or plan.empty_subs)
+            self.assertEqual(plan.routed_keys, {("hooda", "liverybadge")})
+            self.assertEqual(plan.empty_subs, {id(empty)})
+            self.assertEqual(plan.sub_info[id(hood.subsections[0])], ("liverybadge", fm.NODAMAGE))
+            self.assertEqual(plan.sub_info[id(ink)], ("main_liverybadge", ci.MAIN_NODAMAGE))
+            self.assertEqual(plan.routes[id(ink)].lod, 1)
+            self.assertEqual(len(plan.routes), 4)
+            self.assertEqual(set(plan.textures), {fm.NODAMAGE, ci.MAIN_NODAMAGE})
+            with mock.patch.object(fm, "texture_path") as path:
+                decals._cockpit_source_path(folder, ci.MAIN_NODAMAGE, lod0=True)
+                path.assert_called_once_with(folder, fm.NODAMAGE, lod0=False)
+
+        uids = {name: bytes([i]) * 8 for i, name in enumerate(plan.materials, 1)}
+        binding = ci.CockpitBinding(None, None, (0, 0), shell_ids={id(shell)}, decal_plan=plan, decal_materials=uids)
+        self.assertIsNone(binding.material(shell, empty, {}))
+        for keep in (None, lambda *_: True):
+            builder = forza2dsf.Builder(b"test", layout=dict.fromkeys(uids.values(), (32, 5)))
+            forza2dsf.add_geometry(
+                builder, [shell], 1, forza2dsf.Placement(0.0, 0.0), wheel=False, textures=binding, keep=keep
+            )
+            self.assertEqual(len(builder.subs), 3)
+            for draw, sub in zip(builder.subs, (paint, trim, ink), strict=True):
+                self.assertEqual(draw.material, uids[plan.sub_info[id(sub)][0]])
+                self.assertEqual(draw.index_count, 3)
+                uv = np.frombuffer(builder.buffers[32], "<f2", count=2, offset=32 * draw.base_vertex + 8)
+                np.testing.assert_equal(uv, (sub.uv_transform[0], 0.125))
+
+    def test_reference_stock_rgb_respects_cockpit_remap_and_cache(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from dsfforza.formats import carbin
+        from dsfforza.harness import forza_render
+
+        zero = (0.0,) * 3
+        verts = [carbin.Vertex(zero, uv, (0, 0), zero) for uv in ((0, 0), (1, 0), (0, 1))]
+        sub = carbin.SubSection("body_2", 0, 4, (0, 1, 0, 1) * 2, [0, 1, 2])
+        cabin = carbin.Section("interior", zero, zero, zero, [], verts, [sub])
+        with TemporaryDirectory() as temp:
+            mats = forza_render._Materials(
+                Path(temp), None, lod0=True, classifier=fm.classify_cockpit, paint_trims=False, factory_livery=True
+            )
+            with mock.patch.object(mats, "_make") as make:
+                mats.get(cabin, sub)
+                self.assertFalse(make.call_args.kwargs["direct"])
+                mats.get(replace(cabin, name="hooda"), sub)
+                self.assertTrue(make.call_args.kwargs["direct"])
+                for tech in ("body", "cockpit_body"):
+                    mats.get(cabin, replace(sub, material=tech))
+                    self.assertTrue(make.call_args.kwargs["direct"])
+
     def test_uv0_scale_offset_and_bilinear_support(self):
         section, sub = mock.Mock(), mock.Mock()
         sub.uv_transform = (0.5, 0.25, 0.25, 0.5, 2, 3, 4, 5)

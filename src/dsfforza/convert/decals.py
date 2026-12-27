@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import cached_property
+from itertools import chain
 
 import numpy as np
 
@@ -22,12 +24,16 @@ _TEXC_OVERHEAD_BYTES = 80
 
 BODY = frozenset({"body", "body_2", "body_3"})
 TRIMS = frozenset({"weatherstrip", "race_kit_red", "cage", "engine", "dullplastic"})
-CUTOUT = frozenset({"badge", "badge2", "emblem", "stripe_badge", "brake_badge", "defrost_lines"})
+CUTOUT = frozenset({"badge", "badge2", "emblem", "stripe_badge", "brake_badge", "defrost_lines", "liverybadge"})
 COCKPIT_CUTOUT = frozenset(
     {"badge", "badge2", "cockpit_badge", "emblem", "stripe_badge", "brake_badge", "z_gauge_emissive_alpha"}
 )
 WHEEL = frozenset({"wheel_emblem", "wheel_emblem_v2"})
 EXTERIOR = BODY | TRIMS | CUTOUT
+# The !psIsStockRaceCar branches in the FH1/FM4 pixel programs skip the
+# palette mix. Other techniques (including dullplastic) still use it (§10).
+STOCK_PAINT = BODY | {"cockpit_body", "lights_body", "headlight_paint"}
+STOCK_RGB = STOCK_PAINT | (TRIMS - {"dullplastic"}) | {"stripe_badge", "liverybadge"}
 PREFIX = "FORZA_Decal_"
 
 
@@ -39,7 +45,7 @@ class Spec:
     tint: tuple[float, float, float, float]  # wheel TintColor, emblem CubeScale
 
 
-def spec(tech: str, settings: dict) -> Spec:
+def spec(tech: str, settings: dict, *, factory_livery=False) -> Spec:
     """Factor the albedo into independent ink and live-paint coefficients (§3.3).
 
     Emblem multiplies *both* terms by PaintScale after the blend. Unlike
@@ -49,7 +55,9 @@ def spec(tech: str, settings: dict) -> Spec:
 
     p = settings.get(tech, {})
     paint = p.get("PaintScale", 1.0)
-    ink = p.get("PristinePaintScale", 1.0) if tech in TRIMS or tech == "defrost_lines" else 1.0
+    # Stock liveryBadge skips both alpha multiplication and the paint add
+    # (FM4 PS 0x3bf5c CF11/14, FH1 0xda0bc CF12/15). Alpha only clips.
+    ink = p.get("PristinePaintScale", 1.0) if tech in TRIMS or tech in {"defrost_lines", "liverybadge"} else 1.0
     if tech in {"badge", "brake_badge"}:
         ink = p.get("PaintScale", 0.5 if tech == "badge" else 1.0)
     elif tech == "emblem":
@@ -57,8 +65,10 @@ def spec(tech: str, settings: dict) -> Spec:
         paint = ink * ink
     elif tech == "dullplastic":
         ink = 1.0
-    finish = tech in BODY or tech == "stripe_badge"
+    finish = tech in STOCK_PAINT or tech == "stripe_badge"
     blend = finish or tech in TRIMS or tech in {"badge2", "emblem"}
+    if factory_livery and tech in STOCK_RGB:
+        blend = False
     # Keep the existing DSF trim specular units (TODO(fit, #796)).
     g = fm.gloss_params(settings, tech)
     if tech == "stripe_badge":
@@ -741,7 +751,14 @@ def _pack_family(result, folder, family, groups, image, routes):
         result.textures[family] = pack(path, image, routes, repeat=family in groups)
 
 
-def plan(folder, sections, lods, wheels, *, encode=True):
+def _nodamage_techniques(native, *, factory_livery):
+    techniques = (EXTERIOR - {"badge2"}) | (trims.RGB & native.keys())
+    if factory_livery:
+        return techniques | (STOCK_PAINT - {"lights_body"})
+    return techniques - {"liverybadge"}
+
+
+def plan(folder, sections, lods, wheels, *, factory_livery=False, encode=True):
     result = Plan()
     atlases = fm.AtlasCache(folder, read_only=True)
     body_settings = fm.shader_settings(folder)
@@ -750,9 +767,10 @@ def plan(folder, sections, lods, wheels, *, encode=True):
     groups = {}
     for tech in native.keys() - trims.RGB:
         groups.setdefault(trims.SHARED.get(tech, "solid"), set()).add(tech)
-    body_techs = (EXTERIOR - {"badge2"}) | (trims.RGB & native.keys())
+    body_techs = _nodamage_techniques(native, factory_livery=factory_livery)
     for family, parts, levels, techniques, settings in (
         (fm.NODAMAGE, sections, lods, body_techs, body_settings),
+        (fm.LIGHTS, sections, lods, {"lights_body"} if factory_livery else set(), body_settings),
         *((family, sections, lods, groups[family], body_settings) for family in sorted(groups)),
         (fm.BADGE2, sections, lods, {"badge2"}, body_settings),
         (fm.WHEEL, *wheels, WHEEL, fm.wheel_shader_settings(folder)),
@@ -775,7 +793,7 @@ def plan(folder, sections, lods, wheels, *, encode=True):
                     continue
                 # A transparent texel still multiplies live paint by PaintScale.
                 # Shared DSF paint can replace it only for the identity scale.
-                if tech in BODY and settings.get(tech, {}).get("PaintScale", 1.0) == 1:
+                if not factory_livery and tech in BODY and settings.get(tech, {}).get("PaintScale", 1.0) == 1:
                     if summed is None:
                         alpha_pos = image[:, :, 3] > 0
                         summed = np.pad(alpha_pos, ((1, 0), (1, 0))).cumsum(0, dtype=np.int32).cumsum(1, dtype=np.int32)
@@ -784,7 +802,11 @@ def plan(folder, sections, lods, wheels, *, encode=True):
                         continue
                 else:
                     chosen = np.ones(len(uv), bool)
-                s = trims.surface(tech, native[tech]) if tech in native else spec(tech, settings)
+                s = (
+                    trims.surface(tech, native[tech])
+                    if tech in native
+                    else spec(tech, settings, factory_livery=factory_livery)
+                )
                 r = Route(tech, uv, chosen, lod=sub.lod)
                 if family in groups:
                     r.origin = trims.transform(uv, family, s.scale)
@@ -1008,6 +1030,10 @@ class CockpitAtlasLayout:
     _pad: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = field(default=None, init=False, repr=False)
     _delta: np.ndarray | None = field(default=None, init=False, repr=False)
 
+    @cached_property
+    def opaque(self) -> CockpitAtlasLayout:
+        return replace(self, summed_128=None, alpha_128=None)
+
     def __post_init__(self) -> None:
         if not self.rects:
             return
@@ -1098,6 +1124,14 @@ class CockpitDecalPlan:
     materials: dict[str, tuple[str, Spec]] = field(default_factory=dict)
     triangles: dict[str, int] = field(default_factory=dict)
 
+    def layout_for(self, info: tuple[str, str]) -> CockpitAtlasLayout:
+        """Stock paint and clipped ink can share a sheet, but only ink culls by alpha."""
+        name, family = info
+        layout = self.layouts[family]
+        if self.materials[name][1].clip < 0:
+            return layout.opaque
+        return layout
+
     def report(self, mips_skipped: dict[str, int] | None = None, final_bytes: dict[str, int] | None = None) -> dict:
         out: dict = {
             "materials": sorted(self.materials),
@@ -1109,10 +1143,10 @@ class CockpitDecalPlan:
         return out
 
 
-def _cockpit_source_path(folder, family: str, *, lod0: bool, main_nodamage_family: str | None):
+def _cockpit_source_path(folder, family: str, *, lod0: bool):
     if fm.decoded_atlas(folder) is not None:
         return None, True
-    use_lod0 = lod0 and family != main_nodamage_family
+    use_lod0 = lod0 and family not in fm.COCKPIT_MAIN.values()
     base_fam = fm.base_family(family)
     try:
         return fm.texture_path(folder, base_fam, lod0=use_lod0), False
@@ -1129,14 +1163,13 @@ def _pack_cockpit_family(
     alpha_128: np.ndarray,
     *,
     lod0: bool,
-    main_nodamage_family: str | None,
 ) -> tuple[bytes, int, CockpitAtlasLayout]:
     """Pack one kind-1 decal family into 1:1 block-aligned DXT5 with sRGB dwCaps 0x8000.
 
     FM4/FH1 `.xds` sources convert Xenos PWL RGB to DSF sRGB and copy the original BC3
     alpha blocks verbatim at mip zero. FH4 `scene_atlas` buffers are already sRGB.
     """
-    path, is_srgb = _cockpit_source_path(folder, family, lod0=lod0, main_nodamage_family=main_nodamage_family)
+    path, is_srgb = _cockpit_source_path(folder, family, lod0=lod0)
     h, w = image.shape[:2]
     layout = None
     if w & (w - 1) or h & (h - 1):
@@ -1190,14 +1223,14 @@ def _classify_cockpit_sub(classifier, name: str, section_name: str):
     return classifier(name)
 
 
-def _cockpit_mat_name(tech: str, family: str, *, is_out: bool, main_nodamage_family: str | None) -> str:
+def _cockpit_mat_name(tech: str, family: str, *, is_out: bool) -> str:
     if is_out and tech in CUTOUT and family != fm.INTERIOR:
         name = tech
     elif family == fm.INTERIOR:
         name = f"cabin_{tech}"
     else:
         name = f"ext_{tech}"
-    return f"main_{name}" if family == main_nodamage_family else name
+    return f"main_{name}" if family in fm.COCKPIT_MAIN.values() else name
 
 
 def _cockpit_family_image(atlases, images: dict, family: str):
@@ -1216,7 +1249,12 @@ def _cockpit_family_image(atlases, images: dict, family: str):
     return cached
 
 
-def _iter_cockpit_cutouts(sections, *, classifier, outside):
+def stock_rgb(tech: str, *, outside: bool) -> bool:
+    """Cabin body remaps to cockpit_body, which also reads baseSampler (§10)."""
+    return tech in STOCK_RGB and (outside or tech in {"body", "cockpit_body"})
+
+
+def _iter_cockpit_decals(sections, *, classifier, outside, factory_livery):
     from dsfforza.convert.cockpit.geometry import FORCE_FLAT
 
     seen: set[int] = set()
@@ -1230,14 +1268,33 @@ def _iter_cockpit_cutouts(sections, *, classifier, outside):
                 continue
             seen.add(sid)
             tech = sub.material.lower()
-            if tech not in COCKPIT_CUTOUT or FORCE_FLAT.match(sub.material):
+            # Cabin badges use a different sampler. Only exterior liveryBadge
+            # can use badge's binding, including promoted main panels (§10).
+            stock = factory_livery and stock_rgb(tech, outside=is_out)
+            if (tech not in COCKPIT_CUTOUT and not stock) or FORCE_FLAT.match(sub.material):
                 continue
-            role, family = _classify_cockpit_sub(classifier, sub.material, section.name)
+            name = "badge" if tech == "liverybadge" else sub.material
+            role, family = _classify_cockpit_sub(classifier, name, section.name)
             if role == fm.SKIP or family is None or not len(carbin.sub_tri_array(sub)):
                 continue
             uv = source_uv(section, sub)
             if np.isfinite(uv).all():
-                yield section, sub, sid, tech, family, is_out, uv
+                yield section, sub, tech, family, is_out, stock, uv
+
+
+def _iter_stock_shell(shell, lod, *, lod0):
+    """Only stock artwork on the retained main-carbin shell uses the cockpit decal pass."""
+    for section in shell:
+        for sub in section.subsections:
+            tech = sub.material.lower()
+            if sub.lod != lod or tech not in STOCK_RGB or not len(carbin.sub_tri_array(sub)):
+                continue
+            _, family = fm.classify(sub.material, factory_livery=True)
+            if family not in fm.COCKPIT_MAIN:
+                continue
+            uv = source_uv(section, sub)
+            if np.isfinite(uv).all():
+                yield section, sub, tech, fm.COCKPIT_MAIN[family] if lod0 else family, True, True, uv
 
 
 def plan_cockpit(
@@ -1248,32 +1305,36 @@ def plan_cockpit(
     classifier,
     outside,
     settings: dict,
+    factory_livery: bool = False,
     lod0: bool = True,
-    main_nodamage_family: str | None = None,
+    shell=(),
+    shell_lod: int = 1,
     encode: bool = True,
 ) -> CockpitDecalPlan:
-    """Plan `FORZA_Decal_LOD1` (`clip(t.a - 0.5)`) routes and 1:1 DXT5 textures for
-    alpha-tested cockpit and outside-in-cockpit subsections (kind 1 + chase cabin)."""
+    """Plan cockpit cutouts and opaque stock race artwork on the same 1:1 DXT5 sheets."""
     result = CockpitDecalPlan()
     images: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     fam_uvs: dict[str, list[np.ndarray]] = {}
-    for section, _sub, sid, tech, family, is_out, uv in _iter_cockpit_cutouts(
-        sections, classifier=classifier, outside=outside
-    ):
+    cabin = _iter_cockpit_decals(sections, classifier=classifier, outside=outside, factory_livery=factory_livery)
+    exterior = _iter_stock_shell(shell, shell_lod, lod0=lod0) if factory_livery else ()
+    for section, sub, tech, family, is_out, stock, uv in chain(cabin, exterior):
+        sid = id(sub)
         cached = _cockpit_family_image(atlases, images, family)
         if cached is None:
             continue
         _img, summed_128, alpha_128 = cached
-        keep = paint_mask(uv, summed_128, alpha_128)
-        result.routed_keys.add((section.name, tech))
+        material = spec(tech, settings, factory_livery=True) if stock else cockpit_spec(tech, settings, outside=is_out)
+        keep = paint_mask(uv, summed_128, alpha_128) if material.clip >= 0 else np.ones(len(uv), bool)
+        if sub.lod == 0:  # Only the LOD0 atlas planner skips these section/technique keys.
+            result.routed_keys.add((section.name, tech))
         if not keep.any():
             result.empty_subs.add(sid)
             continue
-        mat_name = _cockpit_mat_name(tech, family, is_out=is_out, main_nodamage_family=main_nodamage_family)
+        mat_name = _cockpit_mat_name(tech, family, is_out=is_out)
         if mat_name not in result.materials:
-            result.materials[mat_name] = (family, cockpit_spec(tech, settings, outside=is_out))
+            result.materials[mat_name] = (family, material)
         fam_uvs.setdefault(family, []).append(uv[keep])
-        result.routes[sid] = Route(mat_name, uv, keep, lod=0)
+        result.routes[sid] = Route(mat_name, uv, keep, lod=sub.lod)
         result.sub_info[sid] = (mat_name, family)
         result.triangles[mat_name] = result.triangles.get(mat_name, 0) + int(keep.sum())
     if encode:
@@ -1287,7 +1348,6 @@ def plan_cockpit(
                 summed_128,
                 alpha_128,
                 lod0=lod0,
-                main_nodamage_family=main_nodamage_family,
             )
             result.textures[family] = blob
             result.min_bytes[family] = min_sz
