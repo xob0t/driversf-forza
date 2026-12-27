@@ -202,15 +202,24 @@ class BadgePixels(unittest.TestCase):
         self.assertEqual(b.active_paths(mat), (mat.params.parameters[em.CLC_MASK].path,))
 
 
-def _draw(mat, uv=((0, 1), (1, 1), (0, 0))):
-    model = Obj(uvs=[np.asarray(uv, dtype=float)])
-    model.process_mesh = lambda _: (None, [(0, 1, 2)], np.zeros((3, 3)), np.ones((3, 3)), 0, None)
+def _draw(mat, uv=((0, 1), (1, 1), (0, 0)), tris=((0, 1, 2),)):
+    uv_arr = np.asarray(uv, dtype=float)
+    model = Obj(uvs=[uv_arr])
+    model.process_mesh = lambda _: (None, list(tris), np.zeros((len(uv_arr), 3)), np.ones((len(uv_arr), 3)), 0, None)
     return ext.BadgeDraw("Trunk", "trunkbadge", model, object(), mat)
 
 
-def _plan(*draws):
+def _plan(*draws, loader=_load):
     return ext.plan_exterior_badges(
-        draws, Obj(resolve=str.lower), {"Texture": Obj(from_path=lambda path: Obj(buffer=_load(path)))}
+        draws, Obj(resolve=str.lower), {"Texture": Obj(from_path=lambda path: Obj(buffer=loader(path)))}
+    )
+
+
+def _big_rgba_dds(w, h, rgba):
+    return (
+        dds.dds_header(w, h, 1, fourcc=b"DX10")
+        + struct.pack("<5I", 28, 3, 0, 1, 0)
+        + np.ascontiguousarray(rgba, np.uint8).tobytes()
     )
 
 
@@ -237,7 +246,7 @@ class BadgeAtlas(unittest.TestCase):
         original = a.model.uvs[0].copy()
         plan = _plan(a, c)
         self.assertEqual(len(plan.cells), 1)
-        self.assertEqual(plan.rgba.shape, (2048, 2048, 4))
+        self.assertEqual(plan.rgba.shape, (64, 64, 4))
         route = plan.routes[id(a.mesh)]
         self.assertTrue(route.is_cutout)
         self.assertIs(route.cell, plan.routes[id(c.mesh)].cell)
@@ -251,14 +260,142 @@ class BadgeAtlas(unittest.TestCase):
         self.assertIsNone(_plan().rgba)
         self.assertEqual(_plan().routes, {})
 
-    def test_strict_source_and_scaled_uv_bounds(self):
+    def test_nonfinite_and_oversized_uv_bounds(self):
         mat = badge_metal_mat()
         mat.params.parameters[em.BADGE_NORMAL_TILING].value = (2, 1)
         draws = [_draw(mat, [(0, 0), (u, 0), (0, 1)]) for u in (0.5, 0.500001, -1e-12, 1.000001, np.inf, np.nan)]
         plan = _plan(*draws)
-        self.assertEqual(list(plan.routes), [id(draws[0].mesh)])
-        self.assertEqual(len(plan.rejected), 5)
-        self.assertIn("tiled", plan.rejected[id(draws[1].mesh)])
+        self.assertEqual(set(plan.routes), {id(d.mesh) for d in draws[:4]})
+        self.assertEqual(set(plan.rejected), {id(draws[4].mesh), id(draws[5].mesh)})
+        self.assertEqual(plan.rejected[id(draws[4].mesh)], "nonfinite UV")
+
+    def test_pure_wrap_shifted_single_and_multi_island(self):
+        # badge_ch1difnormglossao is pure LinearWrap (clamp_alpha=False).
+        mat = badge_diffuse_mat(lerp=False)
+        # Single island shifted by (+3, -2) in VS UV space (V is flipped by decoder: 1 - v).
+        # VS UVs: (3.125, -1.75), (3.875, -1.75), (3.125, -1.25) -> shift (3, -2) -> (0.125, 0.25) .. (0.875, 0.75)
+        single = _draw(mat, [(3.125, 1 - (-1.75)), (3.875, 1 - (-1.75)), (3.125, 1 - (-1.25))])
+        # Two disconnected islands shifted by (+2, 0) and (-4, +5) in VS UV space.
+        multi_uv = [
+            (2.25, 1 - 0.25),
+            (2.75, 1 - 0.25),
+            (2.25, 1 - 0.75),
+            (-3.75, 1 - 5.25),
+            (-3.25, 1 - 5.25),
+            (-3.75, 1 - 5.75),
+        ]
+        multi = _draw(mat, multi_uv, tris=[(0, 1, 2), (3, 4, 5)])
+        plan = _plan(single, multi)
+        self.assertEqual(len(plan.cells), 1)
+        self.assertEqual(plan.rejected, {})
+        # Zero vertex count change; islands align to identical fractional texels.
+        r_single = plan.routes[id(single.mesh)]
+        r_multi = plan.routes[id(multi.mesh)]
+        self.assertEqual(len(r_single.uv), 3)
+        self.assertEqual(len(r_multi.uv), 6)
+        uv_s = r_single.uv * ext.SIZE
+        uv_m = r_multi.uv * ext.SIZE
+        # Island 0 and island 1 both map to VS UV (0.25, 0.25), (0.75, 0.25), (0.25, 0.75).
+        np.testing.assert_allclose(uv_m[:3], uv_m[3:])
+        np.testing.assert_allclose(uv_m[0] - uv_s[0], (1.0, 0.0))  # (0.25 - 0.125) * 8 = 1.0 texel
+
+    def test_pure_wrap_seam_crossing_and_margin_overshoot(self):
+        # 512x128 tile like Civic TypeR_004 with distinct RGB and alpha per edge.
+        w, h = 512, 128
+        rgba = np.zeros((h, w, 4), np.uint8)
+        rgba[:, :, 0] = np.arange(w, dtype=np.uint16) % 251
+        rgba[:, :, 1] = (np.arange(h, dtype=np.uint16)[:, None] * 2) % 251
+        rgba[:, :, 2] = 77
+        rgba[:, :, 3] = np.where((np.arange(h)[:, None] + np.arange(w)) % 2 == 0, 255, 0)
+        tex = _big_rgba_dds(w, h, rgba)
+        mat = badge_diffuse_mat(lerp=False)
+        # Seam-crossing VS V in [-0.0844, 1.0062] (span ~1.0906) and U in [0.0, 1.0019].
+        vs_uv = np.array([(0.0, -0.0844), (1.0019, -0.0844), (0.0, 1.0062), (1.0019, 1.0062)])
+        blender_uv = np.column_stack((vs_uv[:, 0], 1.0 - vs_uv[:, 1]))
+        draw = _draw(mat, blender_uv, tris=[(0, 1, 2), (1, 3, 2)])
+        plan = _plan(draw, loader=lambda _: tex)
+        self.assertEqual(len(plan.cells), 1)
+        cell = plan.cells[0]
+        self.assertEqual(cell.width % 32, 0)
+        self.assertEqual(cell.height % 32, 0)
+        # Wrapped RGB and alpha texels match modulo (W, H) at negative V and U >= W.
+        route = plan.routes[id(draw.mesh)]
+        px = route.uv * ext.SIZE
+        # Verify binary16 UV rounding error <= 0.5 texel on the packed DDS dimensions.
+        aw, ah = plan.rgba.shape[1], plan.rgba.shape[0]
+        dds_uv = px / (aw, ah)
+        f16_err = np.abs(dds_uv.astype(np.float16).astype(float) - dds_uv) * (aw, ah)
+        self.assertLessEqual(float(f16_err.max()), 0.5)
+        # Check wrapped texel sample at v = -1 (maps to h - 1) and u = w (maps to 0).
+        origin = np.rint(px[0] - vs_uv[0] * (w, h)).astype(int)
+        np.testing.assert_array_equal(plan.rgba[origin[1] - 1, origin[0]], plan.rgba[origin[1] + h - 1, origin[0]])
+        np.testing.assert_array_equal(plan.rgba[origin[1], origin[0] + w], plan.rgba[origin[1], origin[0]])
+
+    def test_hybrid_clamp_alpha_no_shift_and_disjoint_split(self):
+        # CLC cutout has clamp_alpha=True and is_cutout=True: UVs must NOT shift,
+        # alpha clamps to [0, H-1]/[0, W-1] while RGB wraps, and far-disjoint draws
+        # split into separate cells without bloating sibling [0, 1] cells.
+        mat = clc_badge()
+        base = _draw(mat, [(0, 1), (1, 1), (0, 0)])
+        far_a = _draw(mat, [(20.0, 1), (21.0, 1), (20.0, 0)])
+        far_b = _draw(mat, [(20.0, 1), (21.0, 1), (20.0, 0)])
+        plan = _plan(base, far_a, far_b)
+        self.assertEqual(len(plan.cells), 2)
+        r_base = plan.routes[id(base.mesh)]
+        r_far_a = plan.routes[id(far_a.mesh)]
+        r_far_b = plan.routes[id(far_b.mesh)]
+        self.assertIsNot(r_base.cell, r_far_a.cell)
+        self.assertIs(r_far_a.cell, r_far_b.cell)
+        self.assertEqual((r_base.cell.width, r_base.cell.height), (64, 64))
+        self.assertEqual((r_far_a.cell.width, r_far_a.cell.height), (64, 64))
+        # On the far cell (u in [160, 168]), every column > 7 clamps alpha to source[:, 7, 3] = 255
+        # while RGB still wraps modulo 8.
+        fx, fy = (r_far_a.uv[0] * ext.SIZE).astype(int)
+        bx, by = (r_base.uv[0] * ext.SIZE).astype(int)
+        self.assertEqual(plan.rgba[fy, fx, 3], 255)
+        self.assertEqual(plan.rgba[by, bx, 3], 0)
+        np.testing.assert_array_equal(plan.rgba[fy, fx, :3], plan.rgba[by, bx, :3])
+        # Opaque CLC (is_cutout=False) has constant alpha=255 so it DOES wrap-shift and share one cell.
+        opaque = clc_badge()
+        opaque.params.parameters[em.CLC_OPACITY].value = False
+        o_base = _draw(opaque, [(0, 1), (1, 1), (0, 0)])
+        o_far = _draw(opaque, [(20.0, 1), (21.0, 1), (20.0, 0)])
+        o_plan = _plan(o_base, o_far)
+        self.assertEqual(len(o_plan.cells), 1)
+
+    def test_oversized_tiled_draw_rejected_without_poisoning_sibling(self):
+        mat = badge_diffuse_mat(lerp=False)
+        # One huge tiled draw (u spans 0..300 on 8px tile = 2400px > 2048) and one normal [0, 1] sibling.
+        huge = _draw(mat, [(0.0, 1.0), (300.0, 1.0), (0.0, 0.0)])
+        good = _draw(mat, [(0.0, 1.0), (1.0, 1.0), (0.0, 0.0)])
+        plan = _plan(huge, good)
+        self.assertEqual(list(plan.routes), [id(good.mesh)])
+        self.assertEqual(plan.rejected, {id(huge.mesh): "cell exceeds atlas"})
+
+    def test_minimal_po2_packing_prefers_1024x512_over_2048x512(self):
+        # Four cells of sizes (640, 320), (640, 192), (384, 320), (384, 192):
+        # Packing directly into 2048x2048 lays all four along y=0 (2048x512 cropped);
+        # minimal-Po2 packing stacks them into 1024x512 (half the area).
+        cell_specs = [(576, 256, 10), (576, 128, 20), (320, 256, 30), (320, 128, 40)]
+        textures = {}
+        draws = []
+        for idx, (w, h, shade) in enumerate(cell_specs):
+            path = f"tile_{idx}"
+            rgba = np.full((h, w, 4), (shade, shade + 10, shade + 20, 255), np.uint8)
+            textures[path] = _big_rgba_dds(w, h, rgba)
+            mat = badge_diffuse_mat(lerp=False, cutout=False)
+            mat.params.parameters[em.BADGE_DIFFUSE_MAP] = Obj(path=path)
+            draws.append(_draw(mat))
+        plan = _plan(*draws, loader=textures.__getitem__)
+        self.assertEqual(len(plan.cells), 4)
+        self.assertEqual(
+            sorted((c.width, c.height) for c in plan.cells), [(384, 192), (384, 320), (640, 192), (640, 320)]
+        )
+        self.assertEqual(plan.rgba.shape, (512, 1024, 4))
+        blob = plan.texture()
+        h, w = struct.unpack_from("<II", blob, 12)
+        self.assertEqual((w, h), (1024, 512))
+        self.assertTrue(struct.unpack_from("<I", blob, 108)[0] & 0x8000)
 
     def test_capacity_rejects_whole_cell(self):
         a, c = _draw(clc_badge()), _draw(badge_metal_mat())
@@ -282,7 +419,7 @@ def _part(kind, slot, *, opaque=False, outside=False, groups=fh4.EXTERIOR):
     mat.params.parameters[em.CLC_OPACITY].value = not opaque
     model = _draw(mat).model
     if outside:
-        model.uvs[0][0, 0] = -0.01
+        model.uvs[0][0, 0] = np.nan
     model.draw_groups = groups
     model.materials = [mat]
     model.skeleton = Obj(bones=[Obj(name="bone" + kind, transform=np.eye(4))])
