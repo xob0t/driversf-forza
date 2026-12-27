@@ -543,6 +543,29 @@ class _WheelPlanMixin:
                 tri_counts[k] = tri_counts.get(k, 0) + len(t_arr)
         return {k: tri_chunks[k] for k in sorted(tri_chunks, key=lambda k: -tri_counts[k])}
 
+    def _scene_wheel_solids(self, sections, lods, settings, atlas, scales):
+        # FH4 Sheets.solid interns by RGB. Two techniques can point at the
+        # same texel but need different PaintScale values. Resolve the colour
+        # per draw before layout deduplicates the *scaled* swatches. This also
+        # supplies wheel_albedo and wheel_gloss with the correct blur inputs.
+        textured = False
+        for section in sections:
+            for sub in section.subsections:
+                if sub.lod not in lods:
+                    continue
+                m = self.submaterial(section, sub)
+                if m.family != fm.WHEEL or m.kind not in ("textured", "swatch"):
+                    continue
+                k = scales[sub.material] = fm.wheel_paint_scale(sub.material, settings)
+                if m.colour is not None:  # e.g. chrome has its own constant
+                    continue
+                if m.bounds[:2] != m.bounds[2:]:
+                    textured = True
+                    continue
+                r, g, b, a = fm.footprint_colour(atlas, m.bounds)
+                m.colour = (*map(int, fm.scale_texels((r, g, b), k)), a)
+        return not textured
+
     def _wheel_paint_scale(self, sections, lods, *, shared_rim=None) -> dict[str, float]:
         """Scale, in place, the RGB of the wheel texture's texels by the PaintScale
         of the rim technique whose UV triangles cover them (fm.wheel_paint_scale):
@@ -555,8 +578,11 @@ class _WheelPlanMixin:
         from dsfforza.convert import _geom
 
         settings = fm.wheel_shader_settings(self.car_dir)
-        w, h, rgba = self.atlases.get(fm.WHEEL)
         scales: dict[str, float] = {}
+        scene = fm.decoded_atlas(self.car_dir)
+        if scene is not None and self._scene_wheel_solids(sections, lods, settings, scene, scales):
+            return scales
+        w, h, rgba = self.atlases.get(fm.WHEEL)
         primary = self._wheel_paint_groups(shared_rim or sections, lods, settings, (w, h), scales)
         extra = {}
         if shared_rim:
