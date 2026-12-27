@@ -208,13 +208,48 @@ class Controller(unittest.TestCase):
             "bulb_signal",
             "signal_l",
             "signal_r",
+            "lbk_standardch1_026_custom_h+turn",
+            "lbk_standardch1_003_turnlightl",
+            "lturn",
+            "rturn",
+            "gls_lightbulb_lturn",
+            "gls_lightbulb_custom_headturn",
+            "gls_lightbulb_custom_headturnl",
+            "turn2",
+            "glasssignal",
+            "glasssignalr",
+            "bulbturn",
+            "glsturnsignal",
+            "glsturnsignalbulb",
+            "gls_ch1_custom_indi",
+            "lights_smooth_ch1_indi_plain",
+            "gls_lightbulb_indi",
         ):
             with self.subTest(name=name):
                 mat = material(name, "lighting_ch1simple", 70)
                 self.assertEqual(fh4.role("PrimaryLights", "headlightr", mat), "indicator_right")
         bulb = material("turn_bulb", "gls_ch1glossopacityemissive", 70)
         self.assertEqual(fh4.role("SecondaryLights", "taillightl", bulb), "indicator_left")
-        for name in ("return", "headturn", "turnandbrake", "signalman", "turn_off", "turn_off_l", "off_signal_off"):
+        for name in (
+            "return",
+            "turnandbrake",
+            "signalman",
+            "turn_off",
+            "turn_off_l",
+            "off_signal_off",
+            "custom_h_off+turn",
+            "gls_turn_off+head",
+            "gls_turn+off",
+            "gls_window",
+            "gls_windsheild",
+            "indigo",
+            "lights_flashinglights",
+            "amber",
+            "brake",
+            "reverse",
+            "tail",
+            "marker",
+        ):
             self.assertIsNone(lamps.TURN.search(name), name)
         off = material("lights_smooth_CH1_turn_off", "lbk_ch1normal_ch1illumination", 70)
         self.assertEqual(fh4.role("SecondaryLights", "taillightl", off), "dsf_trim_art")
@@ -223,16 +258,75 @@ class Controller(unittest.TestCase):
         for kind, part, name, side in (
             ("Hood", "hoodsidemarkerlbulbs", "gls_lightbulb_turnl", "left"),
             ("BumperF", "bumperfsidemarkerl", "turnleft", "left"),
+            ("BumperR", "bumperrsidemarkerl", "gls_lightbulb_custom_turnl", "left"),
+            ("BumperR", "bumperrsidemarkerr", "lbk_smoothchrome_custom_turnl", "right"),
             ("Fenders", "sidemarkerr", "LBK_smoothchrome_turn", "right"),
+            ("Fenders", "fenderssidemarkerbulbsl", "gls_lightbulb_turn", "left"),
+            ("Fenders", "fenderssidemarkerlbulbs", "gls_lightbulb_custom_headturnl", "left"),
             ("Doors", "wingmirrorr", "LBK_sidesignal", "right"),
             ("Platform", "bodysidemarkerl", "gls_lightbulb_custom_turnl", "left"),
+            ("Platform", "bodysidemarkerl", "gls_lightbulb_lturn", "left"),
         ):
-            with self.subTest(part=part):
+            with self.subTest(part=part, name=name):
                 mat = material(name, "gls_ch1glossopacityemissive", 70)
                 self.assertEqual(fh4.role(kind, part, mat), "indicator_" + side)
         for name, offset, enabled in (("signal", 70, False), ("signal", 13, True), ("amber", 70, True)):
             mat = material(name, "gls_ch1glossopacityemissive", offset, enabled=enabled)
             self.assertIsNone(lamps.emitter("Doors", "wingmirrorr", name, mat.params))
+
+    def test_explicit_null_turn_outer_covers(self):
+        from dsfforza.convert import lenses
+        from dsfforza.convert.fh4.materials import GLASS_TINT
+
+        # Active eo == 70 outer covers with explicit TURN labels on sided cover parts
+        # route to the native v5 emitting lens path (MER_AMGGTR_17, TVR_Sagaris_05,
+        # VW_Type2_63, REN_AlpineA110_73, TOY_HiluxArctic_14).
+        for kind, part, name, shader, expected in (
+            ("SecondaryLights", "lensltl", "gls_leftsignal", "gls_ch1glossopacityemissive", "indicator_left"),
+            ("SecondaryLights", "lensrtl", "gls_rightsignal", "gls_ch1glossopacityemissive", "indicator_right"),
+            ("PrimaryLights", "glasslhl", "gls_sealedbeam_010_turn", "glm_ch1_illuminatingglass", "indicator_left"),
+            ("PrimaryLights", "glassrhl", "reflector_seambeam_turn", "glm_ch1_illuminatingglass", "indicator_right"),
+            (
+                "SecondaryLights",
+                "glassltl",
+                "gls_maskededge_002_turn",
+                "glm_ch1_illuminatingglass_ch1mask",
+                "indicator_left",
+            ),
+            (
+                "SecondaryLights",
+                "glassrtl",
+                "gls_maskededge_002_turn",
+                "glm_ch1_illuminatingglass_ch1mask",
+                "indicator_right",
+            ),
+            ("SecondaryLights", "glassltl", "lturn", "gls_ch1glossopacityemissive", "indicator_left"),
+            ("SecondaryLights", "glassrtl", "rturn", "gls_ch1glossopacityemissive", "indicator_right"),
+            ("SecondaryLights", "glassltl", "gls_ch1_custom_indi", "gls_ch1glossopacityemissive", "indicator_left"),
+        ):
+            with self.subTest(kind=kind, part=part, name=name):
+                mat = material(name, shader, 70)
+                mat.params.parameters[GLASS_TINT] = Obj(value=(1.0, 0.361, 0.0, 1.0))
+                tech = fh4.role(kind, part, mat)
+                self.assertEqual(tech, lamps.EMITTING_LENS + expected)
+                self.assertTrue(lenses.is_glass_technique(tech))
+
+        # Unlabelled, centre, _off, non-turn (windsheild), and inactive eo == 70 covers stay non-emitting.
+        for kind, part, name, kwargs in (
+            ("SecondaryLights", "glassltl", "gls_colored", {}),
+            ("SecondaryLights", "glassctl", "gls_turn", {}),
+            ("SecondaryLights", "glasschmsl", "gls_turn", {}),
+            ("SecondaryLights", "glassltl", "gls_turn_off", {}),
+            ("SecondaryLights", "glassltl", "custom_h_off+turn", {}),
+            ("SecondaryLights", "glassltl", "gls_turn_off+head", {}),
+            ("SecondaryLights", "glassltl", "gls_windsheild", {}),
+            ("SecondaryLights", "glassltl", "gls_turn", {"enabled": False}),
+            ("SecondaryLights", "glassltl", "gls_turn", {"colour": (0.0, 0.0, 0.0, 1.0)}),
+            ("SecondaryLights", "glassltl", "gls_turn", {"gains": (0.0, 1.0)}),
+        ):
+            with self.subTest(kind=kind, part=part, name=name, kwargs=kwargs):
+                mat = material(name, "glm_ch1_illuminatingglass_ch1mask", 70, **kwargs)
+                self.assertIsNone(lamps.cover_function(kind, part, mat.params, name))
 
     def test_int_ch2_scalar_turn(self):
         # MER_AMGGT_15 uses LBK_LeftSignal on both mirrors. This shader
@@ -279,11 +373,32 @@ class Controller(unittest.TestCase):
                     self.assertEqual(fh4.role("SecondaryLights", part, mat), expected)
                     for cover in ("glassctl", "lenschmsl", "reverselightglass", "lightcovers", "damage"):
                         self.assertIsNone(lamps.emitter("SecondaryLights", cover, "diffuser", mat.params))
+                # Active eo == 70 non-cover ILLUMINATING_GLASS diffusers with explicit TURN
+                # labels bind sided indicators (AST_One77_10, AUD_RS7_13, KOE_Agera*, BUG_Chiron_17).
+                self.assertEqual(
+                    fh4.role("PrimaryLights", "headlightl", material("turn", shader, 70)),
+                    "indicator_left",
+                )
+                self.assertEqual(
+                    fh4.role("SecondaryLights", "taillightr", material("led_turn", shader, 70)),
+                    "indicator_right",
+                )
+                # Centre parts and outer covers stay excluded from emitter().
+                self.assertEqual(
+                    fh4.role("SecondaryLights", "taillightc", material("turn", shader, 70)),
+                    "dsf_trim_art",
+                )
+                self.assertIsNone(
+                    lamps.emitter("SecondaryLights", "glassrtl", "turn", material("turn", shader, 70).params)
+                )
                 for mat in (
                     material("diffuser", shader, 32, enabled=False),
                     material("diffuser", shader, 32, gains=(0.0, 1.0)),
                     material("diffuser", shader, 32, colour=(0.0,) * 4),
-                    material("turn", shader, 70),
+                    material("diffuser", shader, 70),
+                    material("turn", shader, 70, enabled=False),
+                    material("turn", shader, 70, gains=(0.0, 1.0)),
+                    material("turn", shader, 70, colour=(0.0,) * 4),
                     material("diffuser", shader, 72),
                 ):
                     self.assertEqual(fh4.role("SecondaryLights", "taillightr", mat), "dsf_trim_art")
@@ -663,9 +778,23 @@ class Controller(unittest.TestCase):
                     ),
                     "dsf_trim_art",
                 )
-        # BumperR stays outside EXTERIOR_TURN_KINDS (HON_CivicTypeR_07 BumperR inactive anyway).
+        # HON_CivicTypeR_07 BumperR alt-20/21 draws have black colour or disabled emission and fail closed.
         self.assertEqual(
-            fh4.role("BumperR", "bumperrsidemarkerl", alt_mat("bulb", "gls_ch1glossopacityemissive", 21, guid_gls)),
+            fh4.role(
+                "BumperR",
+                "bumperrsidemarkerl",
+                alt_mat(
+                    "gls_lightbulbs_custom_01", "gls_ch1glossopacityemissive", 21, guid_gls, colour=(0.0, 0.0, 0.0, 1.0)
+                ),
+            ),
+            "dsf_trim_art",
+        )
+        self.assertEqual(
+            fh4.role(
+                "BumperR",
+                "bumperrsidemarkerl",
+                alt_mat("lbk_smoothchrome_custom_01", "m_ch2normglossalphaemissive", 21, guid_m2, enabled=False),
+            ),
             "dsf_trim_art",
         )
         # Non-turn alt values (e.g. 13/15/69) never override Offset_Null (70).

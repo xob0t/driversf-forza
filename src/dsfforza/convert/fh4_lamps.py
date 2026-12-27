@@ -84,17 +84,20 @@ REAR = {
 # Material slots can name the bulb, side or finish after the function.
 # Reject the complete off variant even if another token names the turn.
 TURN = re.compile(
-    r"^(?!.*_off(?:[_ )]|$))(?:.*[_ (])?"
-    r"(?:(?:left|right)?turn(?:signal(?:bulb)?|light|bulb)?|turn(?:left|right|[lr])"
-    r"|indicator[slr]?|(?:left|right|side)?signal)"
-    r"(?=[_ )]|$)"
+    r"^(?!.*[_+]off(?:[_ )+]|$))(?:.*[_ (+])?"
+    r"(?:(?:left|right|[lr]|head|bulb)?turn(?:signal(?:bulb)?|light[lr]?|bulb|left|right|[lr]|\d+)?"
+    r"|glsturnsignal(?:bulb)?"
+    r"|indi(?:cator[slr]?)?"
+    r"|(?:left|right|side|glass)?signal[lr]?)"
+    r"(?=[_ )+]|$)"
 )
 SIDED = re.compile(r"(?:headlight|taillight|foglight)([lr])(?:bulbs?\d*)?")
+COVER_SIDED = re.compile(r"(?:glass|lens)([lr])[htf]l$")
 # Non-light exterior attachments that carry dedicated turn or reverse housings.
-EXTERIOR_TURN_KINDS = frozenset({"bumperf", "fenders", "doors", "platform", "hood"})
+EXTERIOR_TURN_KINDS = frozenset({"bumperf", "bumperr", "fenders", "doors", "platform", "hood"})
 EXTERIOR_REVERSE_KINDS = frozenset({"bumperr", "platform"})
 EXTERIOR_SIDE = re.compile(
-    r"(?:(?:bumperf|fenders|body|hood|wingmirror)?sidemarker(?:custom)?|wingmirror)([lr])(?:bulbs?\d*)?$"
+    r"(?:(?:bumperf|bumperr|fenders|body|hood|wingmirror)?sidemarker(?:custom|bulbs?)?|wingmirror)([lr])(?:bulbs?\d*)?$"
 )
 EXTERIOR_TURNS = {
     (21, "l"): "indicator_left",
@@ -240,7 +243,7 @@ def _glass_emissive_active(fields):
 EMITTING_LENS = "detail_glass_fh4_"
 
 
-def cover_function(kind, part, params):
+def cover_function(kind, part, params, name=""):
     """Only live glass on a light assembly, with a controller for that end."""
     if kind not in ("PrimaryLights", "SecondaryLights") or not (
         part.startswith(("glass", "lens")) or part.endswith("glass")
@@ -254,6 +257,8 @@ def cover_function(kind, part, params):
     offset = _emissive_offset(fields, allow_alt_turn=True)
     if offset in (20, 21):
         return _glass_turn(kind, part, fields)
+    if offset == 70 and name and (side := COVER_SIDED.fullmatch(part)) and TURN.search(name):
+        return "indicator_left" if side[1] == "l" else "indicator_right"
     return (FRONT if kind == "PrimaryLights" else REAR).get(offset)
 
 
@@ -267,10 +272,7 @@ def _active_offset(part, params, *, allow_alt_turn=False):
     if shader in GLASS_EMISSIVE_SHADERS:
         if part.endswith(("glass", "covers")) or not _glass_emissive_active(fields):
             return None
-        offset = _emissive_offset(fields, allow_alt_turn=allow_alt_turn)
-        # Only active inner diffusers. A name alone would enable the separate
-        # Offset_Null turn fallback on otherwise passive illuminating glass.
-        return None if shader in ILLUMINATING_GLASS and offset == 70 else offset
+        return _emissive_offset(fields, allow_alt_turn=allow_alt_turn)
     if shader in EMISSIVE and getattr(fields.get(EMISSIVE_ENABLED), "value", False):
         if shader == INT_CH2:
             # CarLightScenario PS gates [7].y by [9].z and scales [3].rgb

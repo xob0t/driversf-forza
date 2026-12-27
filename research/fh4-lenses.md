@@ -586,6 +586,106 @@ The FH1 control (`BMW_M3E92_08@fh1`, `port_batch build --no-store`) produced a
 byte-identical `dngvehicles.sp` archive (matching SHA-256) and `0 changed` in
 `render_compare diff`.
 
+## Explicit-turn emitting covers, inner illuminating glass and compound labels (#926, confirmed-static)
+
+The `CarLightScenario.pc.pso` emission proof for `ILLUMINATING_GLASS` and
+`gls_ch1glossopacityemissive` (`_glass_emissive_active`: `EMISSIVE_ENABLED=True`,
+both `GLASS_EMISSION_GAINS > 0`, and either `GLASS_EMISSION_RGB_MAP=True` or
+nonzero scalar RGB `2614023278`) and the `Offset_Null (70)` explicit-label
+rule (`fh4-emitters.md`) extend cleanly to three remaining decodable surfaces:
+
+1. **Active `eo == 70` outer covers (`fh4_lamps.cover_function`, `fh4/materials.py`)**:
+   on sided cover parts (`COVER_SIDED = (?:glass|lens)([lr])[htf]l$`) inside
+   `PrimaryLights`/`SecondaryLights`, an active `_glass_emissive_active` cover
+   at `offset == 70` whose slot matches `TURN` routes through `EMITTING_LENS`
+   (`detail_glass_fh4_indicator_left`/`right`, native v5 `FORZA_EmissiveLensReflect`
+   + shared `FORZA_LensMultiply` after `#1270`). Across all 759 stock player
+   scenes, every matched cover carries `GLASS_TINT`, has no merged `|` mesh
+   name, and shares no `ILLUMINATING_GLASS` MATI with an inner mesh. This fixes
+   4 of the 6 previously one-sided cars (`MER_AMGGTR_17`, `MER_AMGGTR_RETAIL_17`
+   via `SecondaryLights/lensltl|rtl` `gls_leftsignal`/`gls_rightsignal`;
+   `TVR_Sagaris_05`, `TVR_Sagaris_HE_05` via `PrimaryLights/glasslhl|rhl`
+   `gls_sealedbeam_010_turn`/`reflector_seambeam_turn`), adds rear L+R covers
+   on `VW_Type2_63`/`VW_Type2_HE_63` (`gls_maskededge_002_turn`), and upgrades
+   emitting turn covers on 13 more cars (`ASC_KZ1R_12`, `AST_DB4GT_60`,
+   `AST_V12Vantages_14`, `BUG_Chiron_17`, `FIA_X19_75`, `JAG_XJ220_93`,
+   `MER_AMGGT_15`, `MIN_JCWGP_13`, `POR_914_70`, `POR_996GT1_98`,
+   `REN_AlpineA110_73`, `TOY_HiluxArctic_14`, `ope_manta400_84`).
+2. **Non-cover active `eo == 70` `ILLUMINATING_GLASS` diffusers (`fh4_lamps._active_offset`)**:
+   `_active_offset` already rejects passive glass (`not _glass_emissive_active`)
+   and `*glass`/`*covers` parts, and `emitter()` already rejects `glass*`/`lens*`/
+   `damage*` prefixes and gates `offset == 70` on `TURN.search(name)` on sided
+   assemblies. Returning `offset == 70` for active non-cover `ILLUMINATING_GLASS`
+   recovers front L+R on `AST_One77_10` (`headlightl|r` `turn`), rear L+R on
+   `AUD_RS7_13` (`taillightl|r` `turn`), and inner emitters on `BUG_Chiron_17`,
+   `FER_LaFerrari_13`, `KOE_Agera_11`, `KOE_AgeraRS_17`, `koe_one_15`,
+   `MER_C63AMG_12`, and `ope_manta400_84`.
+3. **`BumperR`, `EXTERIOR_SIDE`, and compound explicit `TURN` tokens**:
+   adding `"bumperr"` to `EXTERIOR_TURN_KINDS` (0 live `20`/`21`/`67`/`68`
+   `BumperR` draws across 759 cars; `HON_CivicTypeR_07` `BumperR` alt-20/21
+   draws are black/disabled and fail closed) and extending `EXTERIOR_SIDE` with
+   `bumperr` and `sidemarker(?:custom|bulbs?)?` recovers rear L+R on
+   `NIS_FairladyZ_03` (`BumperR/bumperrsidemarkerl|r`) and side-marker bulbs on
+   `AH_3000_65` (`Fenders/fenderssidemarkerbulbsl|r`). Refining `TURN` for the
+   `+` separator, `turnlight[lr]`, `[lr]turn`, `headturn[lr]?`, `turn\d+`,
+   `glasssignal[lr]?`, `bulbturn`, `glsturnsignal(?:bulb)?`, and standalone
+   `indi` recovers front L+R on `POR_911TurboS_14`, `MAZ_MX5_05`,
+   `FER_512TR_91`, `MER_SL65AMG_09`, `MER_SL65AMG_HE_09`, rear L+R on
+   `TOY_HiluxArctic_14` (unlocking indicators on that car), and additional bulbs
+   on `FIA_595SS_68`, `HEN_VenomGT_12`, `HON_CRXsi_91`, `MAZ_RX8R3_11`,
+   `NIS_SilviaSpecR_00`, and `por_959_87`, while continuing to reject `_off`,
+   `return`, `turnandbrake`, `gls_window`/`gls_windsheild`, `lights_flashinglights`,
+   and unlabelled materials.
+
+### 759-car census and `Offset_Null (70)` ceiling
+
+Replaying all 759 stock player scenes with `Sheets.plan` against `c2f06afe` /
+`4c9cdf73` changes `382` exterior draws across `40` cars (`351` indicator draws
+with `0` false positives and `0` X-sign violations; `31` bonus passive-cover
+upgrades from opaque `dsf_trim_art` to `detail_glass_fh4` on `BUG_Chiron_17`
+and `ope_manta400_84` freed in the 3-cell passive lens strip once their
+emitting turn covers moved to `plan_lamps`). All `40 / 40` changed cars build
+cleanly via `fh4 fleet --host-free` with `0` lint problems after `#1270`.
+
+| Metric (759 stock player cars) | Before (`4c9cdf73`) | After | Delta |
+| --- | ---: | ---: | ---: |
+| Any indicator (plain or combined) | 379 | 380 | +1 (`TOY_HiluxArctic_14`) |
+| Both sides (L and R) | 373 | 378 | +5 |
+| One-sided indicator cars | 6 | 2 | -4 (leaves artist-one-sided `CHE_CamaroIROCZ_90`, `TOY_GT86_13`) |
+| Front indicator (`PrimaryLights`/`BumperF`/`Hood`) | 240 | 246 | +6 |
+| Rear indicator (`SecondaryLights`/`BumperR`) | 284 | 292 | +8 |
+| Both front and rear indicators | 169 | 179 | +10 |
+| All four (`head`, `tail`, `reverse`, `indicator`) | 342 | 343 | +1 |
+| Emitting indicator lenses (`detail_glass_fh4_indicator_*`) | 1 | 20 | +19 |
+
+The remaining `379 / 759` indicator-less cars (including `MAZ_RX7_90` and
+`SUB_Impreza22b_98`) hit the confirmed-static **FH4 `Offset_Null (70)` source-data
+ceiling**: none carries an active turn controller (`20`/`21`/`22`/`67`/`68`; only
+`MIN_CooperS_65` and `BEN_ContinentalSS_17` have `20`/`21`, both with
+`EMISSIVE_ENABLED=False`) or an explicit active **`offset == 70`** turn label.
+Four of those cars carry turn-named draws bound to other live non-70 controllers
+(`42` draws total: `CHE_CamaroZ28_15` offsets `13`/`15`, `CHE_ColoradoZR2_17`
+offset `13`, `DOD_ChargerDaytona_69` offset `69`, and `TOY_LandCruiserArctic_16`
+offset `48`), whose live controller roles current routing preserves. Because FH4
+never actuates player turn signals and binds unlabelled blinkers to
+`Offset_Null (70)` (`0.0`), inferring turn signals from amber RGB alone would
+conflate blinkers with steady amber side markers/reflectors.
+
+### Paired 6-car fleet verification (`4c9cdf73` vs after)
+
+Host-free `fh4 fleet` builds (`0 problem(s)` lint on all 12 paired packages +
+`TVR_Sagaris_HE_05`) rendered with physical `car_render.DARK` (`560 x 260`,
+`layers=12`, masks `8` L / `16` R / `24` hazards vs `0` off):
+
+| Car | View | `vehc_digest` / `car.sp` | Lamps | Ind (L/R) | DARK L px | DARK R px | DARK Hazards px |
+| --- | --- | --- | ---: | :---: | ---: | ---: | ---: |
+| `MER_AMGGTR_17` | rear | changed | 11 -> 12 | 0/1 -> 1/1 | 0 -> 156 | 0 -> 155 | 0 -> 311 |
+| `TVR_Sagaris_05` | front | changed | 9 -> 10 | 1/0 -> 1/1 | 20 -> 30 | 0 -> 26 | 20 -> 56 |
+| `VW_Type2_63` | rear | changed | 6 -> 8 | 1/1 -> 2/2 | 0 -> 25 | 0 -> 26 | 0 -> 51 |
+| `AST_One77_10` | front | changed | 14 -> 16 | 1/1 -> 2/2 | 0 -> 33 | 0 -> 33 | 0 -> 66 |
+| `POR_911TurboS_14` | front | changed | 11 -> 13 | 1/1 -> 2/2 | 0 -> 74 | 0 -> 74 | 0 -> 148 |
+| `MAZ_MX5_16` (control) | rear | identical | 13 -> 13 | 1/1 -> 1/1 | 69 -> 69 | 69 -> 69 | 138 -> 138 (`maxdiff=0`) |
+
 ## Remaining work
 
 FH4 normal maps, other shader layers and view-dependent coefficients
