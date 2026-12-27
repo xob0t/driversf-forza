@@ -496,10 +496,29 @@ def _drop_claimed(unclaimed: list, hit) -> list:
     ]
 
 
+def _tach_coverage(group: _TachGroup | None) -> dict[tuple[str, int, bytes], int]:
+    if group is None:
+        return {}
+    return {
+        (isl.section, id(isl.subsection), isl.selected.tobytes()): isl.last_layer - isl.first_layer + 1
+        for isl in group.islands
+    }
+
+
+def _tach_group_preserves(cand: _TachGroup | None, base: _TachGroup | None) -> bool:
+    """True when `cand` retains every live LED island and layer count present in `base`."""
+    if base is None:
+        return True
+    if cand is None:
+        return False
+    cand_cov = _tach_coverage(cand)
+    return all(cand_cov.get(k, 0) >= n for k, n in _tach_coverage(base).items())
+
+
 def _resolve_tach_features(
     page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, speed_needle_hit, right_limit
 ) -> tuple[_NeedleIsland | None, _TachGroup | None]:
-    """Pack `{Binding Tach}` 2D needle and LED shift-light group without letting a needle drop existing LEDs."""
+    """Pack `{Binding Tach}` 2D needle and LED shift-light group without letting a needle drop any LED."""
     tach_needle_hit = _find_tach_needle_island(
         page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, speed_needle_hit, right_limit
     )
@@ -508,19 +527,17 @@ def _resolve_tach_features(
             page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, speed_needle_hit, None, right_limit
         )
         return None, tach_group
+    base_group = _find_tach_group(
+        page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, speed_needle_hit, None, right_limit
+    )
     rem = _drop_claimed(unclaimed, tach_needle_hit)
     tach_group = _find_tach_group(
         page, resolve, fonts, all_fonts, rem, static_hit, speed_hit, speed_needle_hit, tach_needle_hit, right_limit
     )
-    if tach_group is not None:
+    if _tach_group_preserves(tach_group, base_group):
         return tach_needle_hit, tach_group
-    fallback_group = _find_tach_group(
-        page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, speed_needle_hit, None, right_limit
-    )
-    if fallback_group is None:
-        return tach_needle_hit, None
-    # Full-scale tach needle crowded out a live shift-light group: retry needle at half scale so both fit,
-    # and fall back to preserving the shift-light group alone if both still cannot fit together.
+    # Full-scale tach needle reduced or dropped a live shift-light group: retry needle at half scale so
+    # all LEDs still fit, and fall back to preserving the full shift-light group alone if not.
     if tach_needle_hit.scale > 0.5:
         half_needle = _find_tach_needle_island(
             page,
@@ -548,9 +565,9 @@ def _resolve_tach_features(
                 half_needle,
                 right_limit,
             )
-            if half_group is not None:
+            if _tach_group_preserves(half_group, base_group):
                 return half_needle, half_group
-    return None, fallback_group
+    return None, base_group
 
 
 def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
