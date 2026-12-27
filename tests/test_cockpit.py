@@ -1711,14 +1711,44 @@ def test_chase_uses_only_unambiguous_finer_inserts_for_cockpit_overlap():
     assert chase._fine_triangles(panel, [coarse]).tolist() == left.tri_array().tolist()
 
 
-def test_chase_exterior_keeps_only_bound_livery_badges():
+def test_chase_exterior_keeps_only_bound_badges_supported_by_the_shell():
     from dsfforza.convert.cockpit import chase
 
-    panel = _screen_quad("interior", 1, "liveryBadge", "interior")
-    badge = panel.subsections[0]
-    assert chase.exterior_sections([panel], 1) == []
-    (kept,) = chase.exterior_sections([panel], 1, decals={id(badge): object()})
+    glass = _screen_quad("glassF", 1, "window")
+    panel = _screen_quad("interior", 1, "liveryBadge", "carbon_fiber")
+    badge, tub = panel.subsections
+    bound = {id(badge): object()}
+    assert chase.exterior_sections([panel, glass], 1) == [glass]
+    overlay = _screen_quad("body", 1, "defrost_lines")
+    assert chase.exterior_sections([panel, overlay], 1, decals=bound) == [overlay]
+    # The FLM09's cockpit already has the tub artwork. Keep only the
+    # glass stickers in a mixed draw, including the Astra's reverse face.
+    panel.lod_vertices.extend(_screen_quad("interior", -1, "carbon_fiber").lod_vertices)
+    tub.indices = [4, 5, 6, 4, 6, 7]
+    badge.indices = [4, 5, 6, 0, 1, 2, 2, 1, 0]
+    partial = {}
+    kept, _ = chase.exterior_sections([panel, glass], 1, decals=bound, partial=partial)
     assert len(kept.subsections) == 1 and kept.subsections[0] is badge
+    assert partial == {id(badge): {1, 2}}
+    assert chase.occlusion_sections([kept], partial) == []
+
+
+def test_chase_badge_support_uses_fine_shell_and_source_position_steps():
+    from dataclasses import replace
+
+    from dsfforza.convert.cockpit import chase
+
+    panel = _screen_quad("interior", 1, "liveryBadge", "black")
+    badge, _ = panel.subsections
+    badge.lod = 2
+    shell = _screen_quad("body", 1, "chrome")
+    step = 1 / 65536
+    shell.lod_vertices = [replace(v, position=(*v.position[:2], step)) for v in shell.lod_vertices]
+    bound = {id(badge): object()}
+    assert chase.exterior_sections([panel, shell], 2, decals=bound) == [shell]
+    shell.lod_vertices = carbin._VertexPool(items=shell.lod_vertices, position_step=(0, 0, step))
+    kept, _ = chase.exterior_sections([panel, shell], 2, decals=bound)
+    assert kept.subsections[0] is badge
 
 
 def test_chase_lazy_culling_reuses_selected_faces_without_floating_badges():

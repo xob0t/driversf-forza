@@ -2679,10 +2679,26 @@ The 721-car survey (722 cached sources) found 17 affected LOD 1 cars.
 The centre-spanning strips alone account for 733 faces on 13 cars.
 The full perimeter adds rear frit on the #91 Viper (28), two Viper CC
 intakes (299 each), and both side-window inserts on two Fairlady Zs
-(64 each). Including both McLaren backs gives 1,551 faces. Seven cars
-have bound LOD 1 cabin badge draws (194 triangles, #1213). Only the
-Corvette C5-R also has a panel, giving 23 cars in total. The bindings
-are independent of the supporting panels.
+(64 each). Including both McLaren backs gives 1,551 faces.
+
+Seven cars have bound LOD 1 `interior/liveryBadge` draws (#1213).
+For each triangle centre compare the distance to the nearest surfaces
+in the main carbin's exterior and cabin, excluding floating overlays.
+Use LOD 1 as the support reference even for coarser badges. The C5-R
+keeps the same badge positions at LOD 2 while changing the pane below
+them. Unsigned distance works on both windings of the Astra lettering.
+Count coincident supports within the two position grids as exterior.
+On HKS the outer chrome and inner black surfaces differ in distance
+by only 0.044 mm at one side marking, less than one 0.078 mm cabin step.
+
+Of 194 triangles, 125 belong on the exterior. The C5-R has 23 on
+front and rear Lexan, the HKS 18 on the windscreen and 16 on the sides,
+and the #5 Astra 68 on the two rear side windows. Only the C5-R also
+has a panel, giving 19 cars in total. All 65 on the three FLM09s sit
+on the cabin's carbon fibre (within 4.16 mm), and all four Radical
+triangles on the headrests (within 2.45 mm). The cockpit already carries
+that artwork with different tessellation. Drawing the distant copies too
+brightens the FLM09 emergency stickers and adds hidden Radical logos.
 
 **Confirmed-runtime (#1205).** On each of the four F430GTs the clean
 exterior went from 0 to 48 matching strip triangles, 24 per winding.

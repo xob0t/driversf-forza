@@ -412,7 +412,47 @@ def _panel_triangles(pool, tris, screens, shell, cabin, fine):
     return keep
 
 
-def _outside_subs(section, lod, screens, partial, decals, shell, cabin):
+def _badge_triangles(pool, sub, support):
+    """Keep artwork supported by the exterior. A second copy on the
+    replaced interior would double the cockpit's stickers (FLM09)."""
+
+    from dsfforza.convert.damage.uv import closest_on_triangles
+    from dsfforza.formats.carbin import pool_arrays
+
+    outside, inside = support
+    if not len(outside[0]):
+        return set()
+
+    def nearest(point, surface):
+        triangles, steps = surface
+        if not len(triangles):
+            return math.inf, 0.0
+        d2 = closest_on_triangles(point, triangles)[0]
+        i = d2.argmin()
+        return math.sqrt(d2[i]), steps[i]
+
+    # The Astra has both windings. Compare unsigned distances to the
+    # source surfaces, including coincident exterior and lining within
+    # their two position grids (HKS side markings).
+    keep = set()
+    for k, centre in enumerate(pool_arrays(pool)[0][sub.tri_array()].mean(axis=1)):
+        outer, de = nearest(centre, outside)
+        inner, di = nearest(centre, inside)
+        if outer <= inner + de + di:
+            keep.add(k)
+    return keep
+
+
+def _selected_sub(sub, selected, partial):
+    if len(selected) == len(sub.tri_array()):
+        return sub
+    if partial is None:
+        return _filtered_sub(sub, selected)
+    partial[id(sub)] = selected
+    return sub
+
+
+def _outside_subs(section, lod, screens, partial, decals, shell, cabin, support):
     import numpy as np
 
     lamps = {id(u) for u in chase_lamps.lamp_subsections(section, lod)}
@@ -422,8 +462,12 @@ def _outside_subs(section, lod, screens, partial, decals, shell, cabin):
     for u in section.subsections:
         if u.lod != lod:
             continue
-        if id(u) in lamps or (u.material.lower() == "liverybadge" and id(u) in decals):
+        if id(u) in lamps:
             retained[id(u)] = u
+            continue
+        if u.material.lower() == "liverybadge":
+            if id(u) in decals and (selected := _badge_triangles(pool, u, support())):
+                retained[id(u)] = _selected_sub(u, selected, partial)
             continue
         # The interior technique is the far cabin itself. It shares the
         # window seam too, e.g. the roof lining of the Supra 2.0 GT.
@@ -445,15 +489,8 @@ def _outside_subs(section, lod, screens, partial, decals, shell, cabin):
         end = start + len(arr)
         selected = {k - start for k in keep if start <= k < end}
         start = end
-        if not selected:
-            continue
-        sid = id(u)
-        if len(selected) != len(arr):
-            if partial is None:
-                u = _filtered_sub(u, selected)
-            else:
-                partial[id(u)] = selected
-        retained[sid] = u
+        if selected:
+            retained[id(u)] = _selected_sub(u, selected, partial)
     return [retained[id(u)] for u in section.subsections if id(u) in retained]
 
 
@@ -463,15 +500,14 @@ def exterior_sections(body, lod: int, *, partial=None, decals=(), cabin=(), hidd
     retaining the original subsections and vertex pools."""
     from functools import cache
 
+    import numpy as np
+
     from dsfforza.convert.dsf_materials import WINDOW_SECTIONS
     from dsfforza.convert.forza2dsf.vertices import _non_occluder_techniques
     from dsfforza.convert.vehicle_cameras import _prep_tris
     from dsfforza.formats.carbin import pool_arrays
 
-    @cache
-    def shell():
-        import numpy as np
-
+    def surfaces(level, *, inside):
         # Decals sit on top of the panel. In particular the Viper's
         # liveryBadge is 4.65 mm above its windscreen strip.
         # A pane or its opaque frit closes an opening even where it
@@ -480,16 +516,32 @@ def exterior_sections(body, lod: int, *, partial=None, decals=(), cabin=(), hidd
         # The separate wing assembly (forza2dsf.materials) can shadow the
         # pane but cannot close it. On the Viper the hit is 287 mm above
         # the lower rear frit.
-        parts = [
-            pool_arrays(s.vertices_for(u))[0][u.tri_array()]
-            for s in body
-            if s.name.lower() not in LOD1_CABIN and s.name not in hidden and not s.name.lower().startswith("wing")
-            for u in s.subsections
-            if u.lod == lod
-            and fm.classify(u.material)[0] != fm.SKIP
-            and fm.technique_source(u.material).lower() not in overlays
-        ]
+        for s in body:
+            if (s.name.lower() in LOD1_CABIN) != inside or s.name in hidden or s.name.lower().startswith("wing"):
+                continue
+            for u in s.subsections:
+                if u.lod != level or fm.classify(u.material)[0] == fm.SKIP:
+                    continue
+                if fm.technique_source(u.material).lower() not in overlays:
+                    pool = s.vertices_for(u)
+                    yield pool_arrays(pool)[0][u.tri_array()], _position_error(pool)
+
+    @cache
+    def shell():
+        parts = [tris for tris, _ in surfaces(lod, inside=False)]
         return _prep_tris(np.concatenate(parts) if parts else [])
+
+    @cache
+    def support():
+        # Use Forza's finest exterior reference. The C5-R keeps its badge
+        # positions while simplifying the glass underneath them at LOD 2.
+        def surface(*, inside):
+            parts = list(surfaces(1, inside=inside))
+            if not parts:
+                return (), ()
+            return np.concatenate([t for t, _ in parts]), np.concatenate([np.full(len(t), e) for t, e in parts])
+
+        return surface(inside=False), surface(inside=True)
 
     screens = [
         rim
@@ -500,7 +552,7 @@ def exterior_sections(body, lod: int, *, partial=None, decals=(), cabin=(), hidd
     for section in body:
         if section.name.lower() not in LOD1_CABIN:
             out.append(section)
-        elif subs := _outside_subs(section, lod, screens, partial, decals, shell, cabin):
+        elif subs := _outside_subs(section, lod, screens, partial, decals, shell, cabin, support):
             retained = copy.copy(section)
             retained.subsections = subs
             out.append(retained)
