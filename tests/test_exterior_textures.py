@@ -673,7 +673,7 @@ class TrimArt(unittest.TestCase):
         return out
 
     def top(self, y, x0, x1, uv_box):
-        return self.quad([(x0, y, -0.1), (x1, y, -0.1), (x1, y, 0.1), (x0, y, 0.1)], uv_box)
+        return self.quad([(x0, y, 0.1), (x1, y, 0.1), (x1, y, -0.1), (x0, y, -0.1)], uv_box)
 
     def test_roles(self):
         self.assertEqual(fm.classify(trim_art.ART_TECHNIQUE[fm.NODAMAGE]), (fm.TEXTURED, fm.NODAMAGE))
@@ -934,7 +934,7 @@ class TrimTexels(unittest.TestCase):
             u0, v0, u1, v1 = (c / size for c in box)
             base = len(verts)
             for p, uv in zip(
-                [(x0, y, -0.1), (x1, y, -0.1), (x1, y, 0.1), (x0, y, 0.1)], ((u0, v0), (u1, v0), (u1, v1), (u0, v1))
+                [(x0, y, 0.1), (x1, y, 0.1), (x1, y, -0.1), (x0, y, -0.1)], ((u0, v0), (u1, v0), (u1, v1), (u0, v1))
             ):
                 verts.append(carbin.Vertex(p, uv, (0.5, 0.5), (0.0, 1.0, 0.0), bytes((100, 0, 0, 0))))
             return [base, base + 1, base + 2, base, base + 2, base + 3]

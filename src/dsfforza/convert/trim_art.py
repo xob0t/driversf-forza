@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import threading
+from contextlib import contextmanager
 from functools import lru_cache
 
 from dsfforza.convert import _geom
@@ -313,36 +315,112 @@ def _ordered_view_dirs():
     return tuple(dirs[i] for i in cardinal) + tuple(dirs[i] for i in range(len(dirs)) if i not in cardinal_set)
 
 
+class _BvhEntry:
+    """Ref-counted lease around a cached BVH handle so eviction/clear never closes an in-use handle."""
+
+    __slots__ = ("_lock", "_refs", "bvh")
+
+    def __init__(self, bvh) -> None:
+        self.bvh = bvh
+        self._lock = threading.Lock()
+        self._refs = 1  # owned by the cache until retired
+
+    def acquire(self) -> bool:
+        """Increment refcount while still alive; returns False once reclaimed."""
+        with self._lock:
+            if self._refs <= 0:
+                return False
+            self._refs += 1
+            return True
+
+    def release(self) -> None:
+        """Drop one reference and close the native handle once the last owner/reader finishes."""
+        close_now = False
+        with self._lock:
+            if self._refs <= 0:
+                return
+            self._refs -= 1
+            close_now = self._refs == 0
+        if close_now and hasattr(self.bvh, "close"):
+            self.bvh.close()
+
+    def retire(self) -> None:
+        """Release the cache's ownership reference (closes immediately iff no reader holds a lease)."""
+        self.release()
+
+
 class _BvhCache(dict):
-    """Dict of cached occluder BVHs that closes native BodySkyBvh handles on clear/eviction."""
+    """Thread-safe dict of cached occluder BVHs with ref-counted native BodySkyBvh lifetimes."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._lock = threading.Lock()
 
     @staticmethod
-    def _close_entry(entry) -> None:
-        if hasattr(entry, "close"):
+    def _wrap(value) -> _BvhEntry:
+        return value if isinstance(value, _BvhEntry) else _BvhEntry(value)
+
+    @staticmethod
+    def _retire_entry(entry) -> None:
+        if isinstance(entry, _BvhEntry):
+            entry.retire()
+        elif hasattr(entry, "close"):
             entry.close()
 
+    def acquire(self, key) -> _BvhEntry | None:
+        with self._lock:
+            entry = super().get(key)
+            if entry is not None and entry.acquire():
+                return entry
+            return None
+
+    def put_and_acquire(self, key, bvh, *, max_entries: int) -> _BvhEntry:
+        evicted = []
+        discard = None
+        with self._lock:
+            existing = super().get(key)
+            if existing is not None and existing.acquire():
+                entry = existing
+                discard = bvh if bvh is not existing.bvh else None
+            else:
+                while len(self) >= max_entries and self:
+                    evicted.append(super().pop(next(iter(self))))
+                entry = _BvhEntry(bvh)
+                entry.acquire()
+                super().__setitem__(key, entry)
+        for old in evicted:
+            self._retire_entry(old)
+        if discard is not None and hasattr(discard, "close"):
+            discard.close()
+        return entry
+
     def clear(self) -> None:
-        for entry in list(self.values()):
-            self._close_entry(entry)
-        super().clear()
+        with self._lock:
+            entries = list(super().values())
+            super().clear()
+        for entry in entries:
+            self._retire_entry(entry)
 
     def pop(self, key, *args):
-        present = key in self
-        entry = super().pop(key, *args)
+        with self._lock:
+            present = super().__contains__(key)
+            entry = super().pop(key, *args)
         if present:
-            self._close_entry(entry)
+            self._retire_entry(entry)
         return entry
 
     def __delitem__(self, key) -> None:
-        entry = self[key]
-        super().__delitem__(key)
-        self._close_entry(entry)
+        with self._lock:
+            entry = super().pop(key)
+        self._retire_entry(entry)
 
     def __setitem__(self, key, value) -> None:
-        old = self.get(key)
-        if old is not None and old is not value:
-            self._close_entry(old)
-        super().__setitem__(key, value)
+        wrapped = self._wrap(value)
+        with self._lock:
+            old = super().get(key)
+            super().__setitem__(key, wrapped)
+        if old is not None and old is not wrapped:
+            self._retire_entry(old)
 
 
 _OCCLUDER_CACHE: dict = _BvhCache()
@@ -415,27 +493,34 @@ def _build_bvh(tris, *, use_native: bool):
     return _build_sky_bvh(valid) if len(valid) else None
 
 
-def _occluder_bvh(occluders, *, use_native: bool):
-    """Cached occluder BVH keyed by an order-independent multiset fingerprint so
-    split_trim_art and damage.exposed._seen_zone_triangles share one BVH even
-    after subsection splitting reorders triangles."""
+@contextmanager
+def _lease_occluder_bvh(occluders, *, use_native: bool):
+    """Lease a cached occluder BVH keyed by an order-independent multiset fingerprint so
+    split_trim_art and damage.exposed._seen_zone_triangles share one BVH safely across threads."""
     import numpy as np
 
     if len(occluders) == 0:
-        return None
+        yield None
+        return
     occ_c = np.ascontiguousarray(occluders, dtype=np.float64)
     key = (_occ_multiset_key(occ_c), use_native)
-    if key in _OCCLUDER_CACHE:
-        return _OCCLUDER_CACHE[key]
-    bvh = _build_bvh(occ_c, use_native=use_native)
-    if len(_OCCLUDER_CACHE) >= _OCCLUDER_CACHE_MAX:
-        _OCCLUDER_CACHE.pop(next(iter(_OCCLUDER_CACHE)))
-    _OCCLUDER_CACHE[key] = bvh
-    return bvh
+    entry = _OCCLUDER_CACHE.acquire(key)
+    if entry is None:
+        bvh = _build_bvh(occ_c, use_native=use_native)
+        entry = _OCCLUDER_CACHE.put_and_acquire(key, bvh, max_entries=_OCCLUDER_CACHE_MAX)
+    try:
+        yield entry.bvh
+    finally:
+        entry.release()
 
 
 def _hit_aabb_dir(lo, hi, rox, roy, roz, d_info, idx, t_min: float):
-    """Slab-test rays `idx` with shared direction `d_info` against one AABB `(lo, hi)`."""
+    """Conservative slab-test of rays `idx` with shared direction `d_info` against AABB `(lo, hi)`.
+
+    Pads each AABB bound outward by `1e-7 * max(1, |lo|, |hi|)` (matching C++ `f32_lo`/`f32_hi`'s
+    conservative float32 rounding margin) so grazing boundary rays with near-zero direction
+    components (e.g. `sin(pi) = 1.22e-16`) are never falsely rejected before exact leaf testing.
+    """
     import numpy as np
 
     tmin = np.full(len(idx), t_min, dtype=np.float64)
@@ -443,14 +528,19 @@ def _hit_aabb_dir(lo, hi, rox, roy, roz, d_info, idx, t_min: float):
     ok = np.ones(len(idx), dtype=bool)
     for ro, lo_a, hi_a, inv_a in zip((rox, roy, roz), lo, hi, d_info, strict=True):
         r = ro[idx]
+        lo_f = float(lo_a)
+        hi_f = float(hi_a)
+        pad = 1e-7 * max(1.0, abs(lo_f), abs(hi_f))
+        lo_p = lo_f - pad
+        hi_p = hi_f + pad
         if inv_a is None:
-            ok &= (r >= lo_a - 1e-12) & (r <= hi_a + 1e-12)
+            ok &= (r >= lo_p) & (r <= hi_p)
         else:
-            t0 = (lo_a - r) * inv_a
-            t1 = (hi_a - r) * inv_a
+            t0 = (lo_p - r) * inv_a
+            t1 = (hi_p - r) * inv_a
             tmin = np.maximum(tmin, np.minimum(t0, t1))
             tmax = np.minimum(tmax, np.maximum(t0, t1))
-    return ok & (tmax * (1.0 + 1e-12) + 1e-12 >= tmin)
+    return ok & (tmax + np.abs(tmax) * 1e-9 + 1e-9 >= tmin)
 
 
 def _leaf_ray_hits_py(active, hit, start: int, count: int, a, e1, e2, rox, roy, roz, d, t_min: float) -> None:
@@ -537,8 +627,9 @@ def _query_bvh(bvh, orig, d):
     if hasattr(bvh, "ray_hits"):
         dirs = np.ascontiguousarray(np.broadcast_to(d, orig.shape), dtype=np.float64)
         hits = bvh.ray_hits(orig, dirs, t_min=RAY_EPS, two_sided=True)
-        if hits is not None:
-            return hits
+        if hits is None:
+            raise RuntimeError("BodySkyBvh.ray_hits returned None on an active handle")
+        return hits
     return _trace_ray_hits_py(bvh, orig, d, RAY_EPS)
 
 
@@ -560,34 +651,34 @@ def seen_from_outside(occluders, candidates, extra_occluders=None):
     cr = np.cross(cands[:, 1] - cands[:, 0], cands[:, 2] - cands[:, 0])
     nrms = cr / np.maximum(np.linalg.norm(cr, axis=1, keepdims=True), 1e-12)
     use_native = _accel.load() is not None
-    static_bvh = _occluder_bvh(occluders, use_native=use_native)
-    extra_bvh = None
-    has_extra = extra_occluders is not None and len(extra_occluders) > 0
     seen = np.zeros(len(cands), bool)
-    try:
-        for d in _ordered_view_dirs():
-            todo = np.flatnonzero(~seen & ((nrms @ d) > 1e-3))
-            if not len(todo):
-                continue
-            orig = probes[todo].reshape(-1, 3)
-            hit = _query_bvh(static_bvh, orig, d)
-            if has_extra:
-                miss = np.flatnonzero(~hit)
-                if len(miss):
-                    if extra_bvh is None:
-                        extra_bvh = _build_bvh(extra_occluders, use_native=use_native)
+    with _lease_occluder_bvh(occluders, use_native=use_native) as static_bvh:
+        extra_bvh = None
+        has_extra = extra_occluders is not None and len(extra_occluders) > 0
+        try:
+            for d in _ordered_view_dirs():
+                todo = np.flatnonzero(~seen & ((nrms @ d) > 1e-3))
+                if not len(todo):
+                    continue
+                orig = probes[todo].reshape(-1, 3)
+                hit = _query_bvh(static_bvh, orig, d)
+                if has_extra:
+                    miss = np.flatnonzero(~hit)
+                    if len(miss):
                         if extra_bvh is None:
-                            has_extra = False
-                    if extra_bvh is not None:
-                        hit[miss] = _query_bvh(extra_bvh, orig[miss], d)
-            vis = (~hit).reshape(-1, 4).any(axis=1)
-            if vis.any():
-                seen[todo[vis]] = True
-            if seen.all():
-                break
-    finally:
-        if extra_bvh is not None and hasattr(extra_bvh, "close"):
-            extra_bvh.close()
+                            extra_bvh = _build_bvh(extra_occluders, use_native=use_native)
+                            if extra_bvh is None:
+                                has_extra = False
+                        if extra_bvh is not None:
+                            hit[miss] = _query_bvh(extra_bvh, orig[miss], d)
+                vis = (~hit).reshape(-1, 4).any(axis=1)
+                if vis.any():
+                    seen[todo[vis]] = True
+                if seen.all():
+                    break
+        finally:
+            if extra_bvh is not None and hasattr(extra_bvh, "close"):
+                extra_bvh.close()
     return seen
 
 

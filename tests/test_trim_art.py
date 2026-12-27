@@ -176,6 +176,30 @@ def test_seen_from_outside_matches_reference_and_python_parity():
     trim_art._OCCLUDER_CACHE.clear()
 
 
+def test_seen_from_outside_grazing_boundary_ray_parity():
+    """Boundary ray with d_x = sin(pi) = 1.22e-16 grazing an occluder AABB edge matches across
+    native AVX2/SSE2, Python BVH fallback, and exact Möller-Trumbore reference."""
+    from unittest.mock import patch
+
+    from dsfforza import _accel
+
+    o = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]], dtype=np.float64)
+    c = np.array([[[1.1, 0.5, 0.003], [0.8, 0.2, 0.003], [0.8, 0.8, 0.003]]], dtype=np.float64)
+    e = np.array([[[1.001, 0.0, -1.0], [1.001, 1.0, -1.0], [1.001, 0.5, 1.0]]], dtype=np.float64)
+
+    trim_art._OCCLUDER_CACHE.clear()
+    try:
+        want = _seen_exact_reference(o, c, e)
+        assert want.tolist() == [False]
+        got_native = trim_art.seen_from_outside(o, c, e)
+        assert got_native.tolist() == [False]
+        with patch.object(_accel, "load", return_value=None):
+            got_py = trim_art.seen_from_outside(o, c, e)
+        assert got_py.tolist() == [False]
+    finally:
+        trim_art._OCCLUDER_CACHE.clear()
+
+
 def test_occluder_cache_closes_native_handles_on_clear_and_eviction():
     from dsfforza import _accel
 
@@ -187,9 +211,10 @@ def test_occluder_cache_closes_native_handles_on_clear_and_eviction():
         occ = rng.uniform(-1.0, 1.0, (20 + i, 3, 3))
         trim_art.seen_from_outside(occ, occ[:2])
         for entry in trim_art._OCCLUDER_CACHE.values():
-            if entry is not None and id(entry) not in seen_ids:
-                seen_ids.add(id(entry))
-                handles.append(entry)
+            handle = entry.bvh if isinstance(entry, trim_art._BvhEntry) else entry
+            if handle is not None and id(handle) not in seen_ids:
+                seen_ids.add(id(handle))
+                handles.append(handle)
     if _accel.load() is not None:
         assert len(handles) == trim_art._OCCLUDER_CACHE_MAX + 2
         # First two evicted entries must already be closed.
@@ -199,6 +224,82 @@ def test_occluder_cache_closes_native_handles_on_clear_and_eviction():
     assert len(trim_art._OCCLUDER_CACHE) == 0
     if _accel.load() is not None:
         assert all(h.closed for h in handles)
+
+
+def test_occluder_cache_thread_safe_concurrent_miss_and_clear():
+    """Concurrent cache misses on the same occluders plus a concurrent clear() never close an
+    in-use BodySkyBvh mid-query and deterministically close every built handle after release."""
+    import threading
+    from unittest.mock import patch
+
+    from dsfforza import _accel
+
+    rng = np.random.default_rng(109)
+    occ, cands = rng.uniform(-1.0, 1.0, (80, 3, 3)), rng.uniform(-1.0, 1.0, (24, 3, 3))
+    want = trim_art.seen_from_outside(occ, cands)
+    trim_art._OCCLUDER_CACHE.clear()
+
+    n_workers = 4
+    miss_barrier = threading.Barrier(n_workers)
+    query_entered = threading.Barrier(n_workers + 1)
+    cleared = threading.Event()
+    lock = threading.Lock()
+    built_handles, first_query_seen, errors, results = [], set(), [], []
+    orig_build, orig_query = trim_art._build_bvh, trim_art._query_bvh
+
+    def synced_build(tris, *, use_native: bool):
+        miss_barrier.wait(timeout=5.0)
+        bvh = orig_build(tris, use_native=use_native)
+        with lock:
+            built_handles.append(bvh)
+        return bvh
+
+    def synced_query(bvh, orig, d):
+        tid = threading.get_ident()
+        with lock:
+            wait_now = tid not in first_query_seen
+            first_query_seen.add(tid)
+        if wait_now:
+            query_entered.wait(timeout=5.0)
+            assert cleared.wait(timeout=5.0)
+            assert not getattr(bvh, "closed", False)
+        return orig_query(bvh, orig, d)
+
+    def worker():
+        try:
+            got = trim_art.seen_from_outside(occ, cands)
+            with lock:
+                results.append(got)
+        except BaseException as exc:  # noqa: BLE001
+            with lock:
+                errors.append(exc)
+
+    def clearer():
+        try:
+            query_entered.wait(timeout=5.0)
+            trim_art._OCCLUDER_CACHE.clear()
+        except BaseException as exc:  # noqa: BLE001
+            with lock:
+                errors.append(exc)
+        finally:
+            cleared.set()
+
+    with (
+        patch.object(trim_art, "_build_bvh", side_effect=synced_build),
+        patch.object(trim_art, "_query_bvh", side_effect=synced_query),
+    ):
+        threads = [threading.Thread(target=worker) for _ in range(n_workers)] + [threading.Thread(target=clearer)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15.0)
+            assert not t.is_alive()
+
+    assert not errors, errors
+    assert len(results) == n_workers and all(np.array_equal(got, want) for got in results)
+    assert len(trim_art._OCCLUDER_CACHE) == 0
+    if _accel.load() is not None:
+        assert len(built_handles) == n_workers and all(h.closed for h in built_handles)
 
 
 def _rows(n: int, rgb, alpha: int = 255) -> np.ndarray:
