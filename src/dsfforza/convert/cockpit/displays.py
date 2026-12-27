@@ -177,9 +177,6 @@ HUD_RECTS: tuple[tuple[float, float, float, float], ...] = (
 )
 
 # Virtual display housing & placement parameters (pod_display / wheel_display_pod):
-# - POD_WHEEL_CLEAR: clenched-fist radial overhang outside the 0.177 m vanilla steering rim
-#   measured on posed tanner_in_car_arms / _ica_new_flesh2 (arms.FIST_RIM_OVERHANG = 0.0506 m),
-#   guarding the full 360-degree steering sweep of rim and fists.
 # - DSF vertex quantisation lattice (forza2dsf.POSITION_SCALE = 4096): each int16 axis step
 #   is 1/4096 m = 0.2441 mm, so two adjacent surfaces can close by at most sqrt(3)/4096 =
 #   0.4229 mm (24-bit Z-buffer ULP at 1.1 m with n = 0.1604 m is 0.00045 mm). Using 4 steps
@@ -191,6 +188,7 @@ DSF_POS_STEP = 1.0 / 4096.0
 POD_QUANT_GUARD = 4.0 * DSF_POS_STEP
 POD_BEZEL_INSET = 4.0 * DSF_POS_STEP
 POD_SCREEN_LIFT = POD_BEZEL_INSET + POD_QUANT_GUARD
+# Only for callers without posed arms (hands=False): measured on the vanilla 177 mm rim.
 POD_WHEEL_CLEAR = arms.FIST_RIM_OVERHANG
 POD_RESOLUTION = 256  # pixels across the 90-degree search buffer
 POD_TILE = 16  # screen tile size (pixels) for exact frustum-triangle lookup
@@ -416,6 +414,27 @@ def _disc_mask(rays, eye, centre, normal, radius):
         t = (rel @ normal) / denom
         off = rays * t[:, None] - rel
     return (t > 0) & ((off * off).sum(axis=1) < radius * radius)
+
+
+def _hand_sweep(wheel: Wheel, fists):
+    """Axial position and full-turn radius of each posed hand vertex about the steering column."""
+    import numpy as np
+
+    axis = _norm(wheel.axis)
+    rel = fists - wheel.centre
+    return rel @ axis, np.linalg.norm(np.cross(rel, axis), axis=1)
+
+
+def _wheel_sweep_radius(wheel: Wheel, fists) -> float:
+    """Outer radius of the wheel and both fists through a full steering turn."""
+    if fists is None or not len(fists):
+        return wheel.radius + POD_WHEEL_CLEAR
+    # Rotation preserves each vertex's radius. Its maximum on a triangle is
+    # at a vertex. Projecting that maximum at the rim plane chose the same
+    # pods as revolving the hull edges at their own depths on all 31 cars
+    # (research/cockpit.md, "Posed hand sweep").
+    _, radii = _hand_sweep(wheel, fists)
+    return max(wheel.radius, float(radii.max()))
 
 
 def _is_open_cockpit(static: dict, eye) -> bool:
@@ -646,15 +665,16 @@ def _collect_pod_triangles(sections, wheel: Wheel, avoid, *, cowl: bool, hands: 
         points.append(np.array(avoid, dtype=np.float64).reshape(-1, 3, 3))
         flags.append(np.full(len(avoid), True))
     if not points:
-        return None, None
+        return None, None, None
+    fists = None
     if hands:
         # Posed 3D cockpit arms (tanner_in_car_arms 6-segment hulls + mod_hands.cpp IK)
         # rasterise directly into the depth buffer so hands, wrists and forearms occlude
         # the dash/cowl accurately in perspective (#287, #505).
-        arm_tris = arms.posed_arm_triangles(wheel)
+        arm_tris, fists = arms.posed_arms(wheel)
         points.append(arm_tris)
         flags.append(np.full(len(arm_tris), True))
-    return np.concatenate(points), np.concatenate(flags)
+    return np.concatenate(points), np.concatenate(flags), fists
 
 
 def _prepare_pod_view(
@@ -673,7 +693,7 @@ def _prepare_pod_view(
     import numpy as np
 
     sections = list(sight_sections if sight_sections is not None else static.values())
-    points, flags = _collect_pod_triangles(sections, wheel, avoid, cowl=cowl, hands=hands)
+    points, flags, fists = _collect_pod_triangles(sections, wheel, avoid, cowl=cowl, hands=hands)
     if points is None:
         return None
     res, half = POD_RESOLUTION, POD_RESOLUTION / 2
@@ -698,7 +718,7 @@ def _prepare_pod_view(
     # already flag exterior sections as bad so every non-bad surface is cabin geometry.
     excluded_centres = (-hits[:, 2] > z_cap) if cowl else np.zeros(res * res, dtype=bool)
     bad = (~hit & (not cowl)) | (hit & ((ids < 0) | flags[np.maximum(ids, 0)]))
-    bad |= _disc_mask(rays, eye, wheel.centre, wheel.axis, wheel.radius + POD_WHEEL_CLEAR)
+    bad |= _disc_mask(rays, eye, wheel.centre, wheel.axis, _wheel_sweep_radius(wheel, fists))
     u_pix, v_pix = project_uv(rays, hfov=camera.rest)
     bad |= (u_pix < 0.0) | (u_pix > 1.0) | (v_pix < 0.0) | (v_pix > 1.0)
     # Rays have no placement depth. Only reject centres at rest here, then
@@ -916,8 +936,8 @@ def pod_display(
     are not skipped; a tilted source display has slightly smaller true foreshortened
     angular extent) or by explicit `sizes` ((width, height) in m, largest first). Every
     bezel corner must stay inside both vanilla frusta including the active near
-    plane throughout the speed sweep. The pod must clear the wheel rim + fist
-    overhang (POD_WHEEL_CLEAR), Forza's own gauges/displays, DSF's posed 3D cockpit arms
+    plane throughout the speed sweep. The pod must clear the swept rim and fists,
+    Forza's own gauges/displays, DSF's posed 3D cockpit arms
     (`hands`), and DSF's HUD (`hud`, HUD_RECTS).
 
     With `cowl` (open cockpits), the bodywork round the wheel (`hood*`, `a_pillar`) holds
