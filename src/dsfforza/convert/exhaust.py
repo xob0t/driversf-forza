@@ -160,8 +160,33 @@ class Tip:
 # --- the Forza tips ---------------------------------------------------------------
 
 
+@dataclass
+class _ExhaustDraws:
+    """Only the pipe draws of a mixed FH4 section, still owned by that section."""
+
+    owner: object
+    subsections: list
+
+    @property
+    def name(self):
+        return self.owner.name
+
+
 def exhaust_sections(body) -> list:
-    return [s for s in body if SECTION.match(s.name)]
+    sections = []
+    mixed = False
+    for section in body:
+        if SECTION.match(section.name):
+            sections.append(section)
+        elif draws := [s for s in section.subsections if getattr(s, "is_exhaust", False)]:
+            sections.append(_ExhaustDraws(section, draws))
+            mixed = True
+    if mixed:
+        # FH4 can join L/R into one C mesh at another LOD (or the reverse).
+        # Read one exterior LOD across both owners, never both copies.
+        finest = min(sub.lod for group in sections for sub in group.subsections)
+        return [group for group in sections if any(sub.lod == finest for sub in group.subsections)]
+    return sections
 
 
 def _place_pool(pool, place) -> np.ndarray:
@@ -182,12 +207,19 @@ def _triangles(sections, place, *, sources=None) -> np.ndarray:
 
     chunks = []
     placed_cache: dict[int, np.ndarray] = {}
-    for section in sections:
-        lods = {sub.lod for sub in section.subsections}
+    for group in sections:
+        # Keep the original identities for exhaust_mounts._bands. A pipe in
+        # the body must not count as its own bumper when measuring inset.
+        if isinstance(group, _ExhaustDraws):
+            section, draws = group.owner, group.subsections
+        else:
+            section = group
+            draws = [s for s in section.subsections if not getattr(s, "is_exhaust", False)]
+        lods = {sub.lod for sub in draws}
         if not lods:
             continue
         use = min(lods)
-        for sub in section.subsections:
+        for sub in draws:
             if sub.lod != use:
                 continue
             t_arr = carbin.sub_tri_array(sub)
