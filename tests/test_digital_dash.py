@@ -178,9 +178,9 @@ def test_needle_uses_the_pivot_face_across_recesses_and_beyond_the_display():
         image[y, 5 - y] = (255, 0, 0, 255)
     rt = [(100, 200), (900, 200), (900, 600), (100, 600)]
     assert p.point(*rt[2])[2] == -0.71
-    corners = dd._needle_corners(p, (300, 300), rt)
+    _, corners = dd._needle_frame(p, (300, 300), rt)
     np.testing.assert_allclose(corners[2], (0.2, 0, -0.7 + dd.NEEDLE_LIFT), atol=1e-15)
-    assert dd._needle_corners(p, (901, 300), rt) is None
+    assert dd._needle_frame(p, (901, 300), rt) is None
     section = displays._needle_section({"family": "speed", "patch": p, "rgba": image, "corners": corners}, 3)
     for vertex in section.lod0_vertices:
         u, v = vertex.uv0
@@ -189,7 +189,7 @@ def test_needle_uses_the_pivot_face_across_recesses_and_beyond_the_display():
     # A tip outside the patch follows the same tangent frame. Even a
     # tilted pivot triangle cannot tilt the sprite out of its sweep plane.
     pivot = (700, 550)
-    beyond = dd._needle_corners(p, pivot, [(1000, 700)])
+    _, beyond = dd._needle_frame(p, pivot, [(1000, 700)])
     np.testing.assert_allclose(beyond[0], (0.225, -0.025, p.point(*pivot)[2] + dd.NEEDLE_LIFT))
 
 
@@ -204,10 +204,23 @@ def test_needle_pivot_on_edge_survives_rounded_barycentrics():
     )
     assert p._locate(2, 0)[-1] < 0
     rt = [(0, 0), (10, 0), (10, 10), (0, 10)]
-    assert dd._needle_corners(p, (2, 0), rt) is not None
-    assert dd._needle_corners(p, (2, math.nextafter(8.0, 9.0)), rt) is None
+    assert dd._needle_frame(p, (2, 0), rt) is not None
+    assert dd._needle_frame(p, (2, math.nextafter(8.0, 9.0)), rt) is None
     p.points[0][2] = (2, 0, 0)
-    assert dd._needle_corners(p, (2, 0), rt) is None
+    assert dd._needle_frame(p, (2, 0), rt) is None
+
+
+def test_needle_pivot_uses_actual_face_when_both_sides_round_outside():
+    p = _patch()
+    p.transform = (0, 1, 0, 1)
+    # Distinct depths and scales expose either a wrong anchor or a wrong basis.
+    p.points[1] = [(0, 0, -0.6), (0.1, 0.1, -0.6), (0, 0.1, -0.6)]
+    pivot = (89.60000000000001, 669.6)
+    hit = p._locate(*pivot)
+    assert hit[0] == 1 and min(hit[1:]) < 0
+    anchor, corners = dd._needle_frame(p, pivot, [(0, 720), (1280, 0)])
+    np.testing.assert_allclose(anchor, (0.014, 0.007, -0.7))
+    np.testing.assert_allclose(corners, [(0, 0, -0.7 + dd.NEEDLE_LIFT), (0.2, 0.1, -0.7 + dd.NEEDLE_LIFT)], atol=1e-15)
 
 
 def test_needle_geometry_covers_exact_texels_and_splits_shared_edges():

@@ -1356,35 +1356,53 @@ def _fit_needle_turn(pose0, poses, values, top: float):
     return pivot, rate, rest, rate * top
 
 
-def _inside_triangle(xy, pivot):
-    """Exact fallback for a negative barycentric weight on a shared edge.
-
-    Work with the represented RT coordinates, avoiding any expansion of the
-    display footprint. Subtracting two rounded weights from 1 can go negative
-    even at an exact hit (e.g. 1 - 0.8 - 0.2).
-    """
+def _needle_pivot(patch, pivot):
+    """Return the frontmost triangle and pivot point, without extrapolation."""
     from fractions import Fraction
 
-    x, y = map(Fraction, pivot)
-    a, b, c = [(Fraction(u) - x, Fraction(v) - y) for u, v in xy]
-    signs = [u[0] * v[1] - u[1] * v[0] for u, v in ((a, b), (b, c), (c, a))]
-    return min(signs) >= 0 or max(signs) <= 0
+    def point(k, weights):
+        a, b, c = patch.points[k]
+        u, v, w = weights
+        return tuple(u * a[i] + v * b[i] + w * c[i] for i in range(3))
+
+    hit = patch._locate(*pivot)
+    if hit is None:
+        return None
+    if min(hit[1:]) >= 0:
+        return hit[0], point(hit[0], hit[1:])
+
+    # Rounded barycentrics can miss both sides of a shared edge and the
+    # smallest miss may be on the wrong side. Recheck every candidate at
+    # the represented RT coordinates without widening the footprint.
+    x, y = (Fraction(float(q)) for q in pivot)
+    best, depth = None, -math.inf
+    for k, ax, ay, bx, by, cx, cy, _, _, xlo, xhi, ylo, yhi in patch._tri_meta():
+        if not (xlo <= pivot[0] <= xhi and ylo <= pivot[1] <= yhi):
+            continue
+        a, b, c = [(Fraction(float(u)) - x, Fraction(float(v)) - y) for u, v in ((ax, ay), (bx, by), (cx, cy))]
+        areas = [u[0] * v[1] - u[1] * v[0] for u, v in ((b, c), (c, a), (a, b))]
+        total = sum(areas)
+        if not total or min(areas) < 0 < max(areas):
+            continue
+        p = point(k, [float(area / total) for area in areas])
+        z = np.dot(p, patch.towards_eye)
+        if z > depth:
+            best, depth = (k, p), z
+    return best
 
 
-def _needle_corners(patch, pivot, rt):
+def _needle_frame(patch, pivot, rt):
     """Extend the pivot triangle's RT-to-3D map over one rigid sweep plane.
 
     The pivot is the only point fixed throughout the sweep. Other faces
     under a moving crop can be recessed or absent (Omni, Aventador, #1203).
     Project displacements perpendicular to DSF's existing rotation axis.
     """
-    hit = patch._locate(*pivot)
+    hit = _needle_pivot(patch, pivot)
     if hit is None:  # no UV triangle with a usable area
         return None
-    k, *weights = hit
+    k, pivot3d = hit
     xy = np.array([patch.rt(uv) for uv in patch.uv0[k]])
-    if min(weights) < 0 and not _inside_triangle(xy, pivot):
-        return None
     xyz = np.array(patch.points[k])
     normal = np.asarray(patch.towards_eye)
     edges = xyz[1:] - xyz[0]
@@ -1398,7 +1416,7 @@ def _needle_corners(patch, pivot, rt):
         return None
     offset = (np.asarray(rt) - pivot) @ basis
     offset -= (offset @ normal)[:, None] * normal
-    return (np.asarray(patch.point(*pivot, NEEDLE_LIFT)) + offset).tolist()
+    return pivot3d, (pivot3d + normal * NEEDLE_LIFT + offset).tolist()
 
 
 def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list, set]:
@@ -1470,10 +1488,11 @@ def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list
         ]
         # A bounding rectangle can span holes or overlap another display.
         for p in patches:
-            if p.contains(*pivot) and (corners := _needle_corners(p, pivot, ends)) is not None:
+            if p.contains(*pivot) and (frame := _needle_frame(p, pivot, ends)) is not None:
                 break
         else:
             continue
+        pivot3d, corners = frame
         # The scene turns counter-clockwise for positive angles (y up); seen on the
         # display the same, so a negative angle is clockwise for the driver.
         found.append(
@@ -1481,7 +1500,7 @@ def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list
                 "family": family,
                 "patch": p,
                 "pivot": pivot,  # render-target pixels
-                "pivot3d": p.point(*pivot),
+                "pivot3d": pivot3d,
                 "rt": [tuple(float(c) for c in e) for e in ends],
                 "corners": corners,
                 "rgba": img,
