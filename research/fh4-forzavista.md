@@ -1442,3 +1442,39 @@ targets. The only accepted strut bones have a role suffix.
 | `ZEN_ST1_16 #8` | T | `boneStrutLowerR 144`, `boneStrutUpperR 92` |
 
 </details>
+
+### Damage verification (confirmed runtime)
+
+The final candidate pass over all 759 scenes (`out/final.jsonl`)
+selected eleven opaque draws on the five cars above, 6,562 triangles
+in total. No other liner draws changed. The two ownership cases
+predict different results after `removeAllPanels`. The liner must
+leave with the bonnet and the feet must remain in the bay.
+
+The remote ocean runs used `-Damage -DamagePanels` on a parked copy.
+The probe logged both driving entries unloaded for that model and
+successful `forceOpenPanels` and `removeAllPanels` calls. The driving
+car in the screenshot caption is the camera host.
+
+| Parked model | Before | After | Observation |
+| --- | --- | --- | --- |
+| 304 M4 GTS | ocean-20261227-043430 frame 22 | ocean-20261227-043244 frame 24 | The raised bonnet carries the vent opening, ribs and two latch loops. After removal the bay is clear in frame 44. |
+| 307 Monaro GTS | ocean-20261227-052953 frame 72 | ocean-20261227-053033 frame 75 | The lower pivot stays on the inner wing beside the cylindrical motor after bonnet removal. No free strut arm remains. |
+
+### Package costs
+
+Paired one-worker host-free fleets in `out/before` and `out/after`
+used the same stock specifications at 8184c5de, varying only the
+Forzavista converter. The table counts uncompressed kind 0 bytes.
+Reading the MODL index spans and vertex s9 pairs back gives the same
+triangle delta in the individual part and the merged part 0, only
+in mask 4. The BMW replaces a 66-triangle driving liner. The feet
+add to the existing chassis. No extra texture bytes were needed.
+
+| Car | Before | After | Mask 4 net triangles | s9 pair | Role |
+| --- | ---: | ---: | ---: | --- | ---: |
+| BMW_M4GTS_16 | 10,686,464 | 10,858,496 | +5,344 | 15, 17 | 4 |
+| HOL_MonaroGTS_73 | 12,042,240 | 12,054,528 | +260 | 0, 0 | 38 |
+| HON_NSXR_05 | 8,843,264 | 8,847,360 | +106 | 0, 0 | 38 |
+| HON_NSXRGT_05 | 8,843,264 | 8,847,360 | +106 | 0, 0 | 38 |
+| VAU_CorsaVXR_16 | 11,001,856 | 11,030,528 | +680 | 0, 0 | 38 |
