@@ -53,11 +53,6 @@ BASE_RGB_TRIMS = fm.TEXEL_PAINT_SCALE.keys() | {
     "cage",
     "rotor",
 }
-# TODO(fit, #508): keep the existing mean body colour as a gloss swatch until
-# DiffuseColor and BumperFrameSampler can be drawn with gloss. Shared trim loses
-# the specular term (rubber_trim 0x89034, bumper_frame 0xd9050). Neither shader
-# reads body RGB, so variation under those UVs cannot justify a picture.
-GLOSS_ATLAS_FALLBACK = frozenset({"rubber_trim", "rubber_trim_2", "bumper_frame"})
 # formats.dds._colour_blocks_chunk writes RGB565 endpoints for DXT1 and DXT5.
 # For a uniform block the inset is zero, so the rounded channel codes below are
 # exactly what the encoder writes. Compare *scaled* texels before pooling colours.
@@ -243,9 +238,8 @@ def has_gloss(settings, technique: str) -> bool:
 
 
 def keeps_trim(technique: str) -> bool:
-    """Leave non-RGB techniques on shared trim except the legacy gloss fallback."""
-    name = technique.lower()
-    return name not in BASE_RGB_TRIMS and name not in GLOSS_ATLAS_FALLBACK
+    """Leave non-RGB techniques on shared trim."""
+    return technique.lower() not in BASE_RGB_TRIMS
 
 
 def _view_directions():
@@ -868,7 +862,7 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
     named with the technique's texel scale (fm.with_scale; `settings`: the car's
     ShaderSettings, read from the atlases' folder when None) and its source technique
     (fm.with_source). The other triangles keep theirs. Only the textured and swatch
-    subsections of BASE_RGB_TRIMS and GLOSS_ATLAS_FALLBACK on nodamage at `lods` (None: all).
+    subsections of BASE_RGB_TRIMS on nodamage at `lods` (None: all).
     Unchanged sections are returned as they are. Report: per section/technique, the
     triangles moved, how many of them as detail, grey and gloss, and their area (m2)."""
     import numpy as np
@@ -922,8 +916,8 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
             pool = section.vertices_for(sub)
             t_arr = carbin.sub_tri_array(sub)
             every, offsets = triangles_texels(image, texel_points(m, pool, t_arr, width, height))
-            # One colour per source swatch or deferred gloss subsection.
-            swatch = m.kind == "swatch" or sub.material.lower() in GLOSS_ATLAS_FALLBACK
+            # One colour per source swatch.
+            swatch = m.kind == "swatch"
             charts = [list(range(len(t_arr)))] if swatch else uv_charts(pool, t_arr)
             classes = classify_charts(
                 charts, every, offsets, scale, flat=swatch, glossy=has_gloss(settings, sub.material)

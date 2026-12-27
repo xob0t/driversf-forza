@@ -144,8 +144,10 @@ def _rows(n: int, rgb, alpha: int = 255) -> np.ndarray:
 
 
 def test_base_sampler_techniques_keep_or_judge():
-    # Shaders that don't fetch RGB, except for the deferred gloss approximation.
+    # Shaders that don't fetch baseSampler RGB stay on shared trim.
     for name in ("black", "black_glass", "black_glass_breakable", "bottom", "bottom_2", "undercarriage"):
+        assert trim_art.keeps_trim(name), name
+    for name in ("rubber_trim", "rubber_trim_2", "bumper_frame"):
         assert trim_art.keeps_trim(name), name
     for name in ("numberplate", "numplate", "mirrorLeft", "smooth_metal", "mottled", "cloth", "cloth2"):
         assert trim_art.keeps_trim(name), name
@@ -217,6 +219,13 @@ def test_shader_scale_defaults():
     assert fm.texel_scale({}, "rotor", fm4=True) == 1.0
     assert fm.texel_scale({"rotor": {"PaintScale": 0.4}}, "rotor", fm4=True) == 0.4
     assert fm.texel_scale({"matte_colors": {"PaintScale": 0.1}}, "matte_colors") == 0.1
+    # Shaders multiply by PaintScale / PristinePaintScale with no 4.0 upper clamp;
+    # linear_to_srgb clamps the resulting output to [0, 1].
+    assert fm.texel_scale({"misc": {"PaintScale": 4.821}}, "misc") == 4.821
+    assert fm.texel_scale({"rotor": {"PaintScale": 5.0}}, "rotor", fm4=True) == 5.0
+    assert fm.texel_scale({"frame": {"PristinePaintScale": 6.5}}, "frame") == 6.5
+    assert fm.texel_scale({"misc": {"PaintScale": -1.0}}, "misc") == 0.0
+    assert fm.scale_texels(np.array([0, 100, 255]), 5.0).tolist() == [0, 209, 255]
     assert "misc" not in fm.PAINT_TECHNIQUES
 
 
@@ -261,22 +270,19 @@ def _planned_trim(image, names, uvs, settings=None):
     return out, plan
 
 
-def test_specular_fallback_keeps_source_gloss():
+def test_rubber_and_bumper_frame_do_not_use_body_rgb():
+    # rubber_trim* (DiffuseColor) and bumper_frame (BumperFrameSampler) never sample
+    # nodamage.xds in shaders_v16.fxobj; split_trim_art leaves them untouched.
     names = ["rubber_trim", "rubber_trim_2", "bumper_frame"]
     image = np.full((32, 32, 4), 255, np.uint8)
     image[..., :3] = 24
-    # Body artwork under these UVs must not compete for picture space.
     image[8:, :, :3] = 128
-    # Override SpecularAmount above GLOSS_MIN after sRGB->linear SpecularColor (0.5 -> 0.214, #796).
     settings = {"rubber_trim": {"SpecularAmount": 3.0}, "rubber_trim_2": {"SpecularAmount": 3.0}}
-    section, plan = _planned_trim(image, names, [(0.1, 0.1), (0.8, 0.1), (0.1, 0.8)], settings=settings)
-    assert set(plan.gloss_report) == set(names)
-    for name, sub in zip(names, section.subsections, strict=True):
+    section, _ = _planned_trim(image, names, [(0.1, 0.1), (0.8, 0.1), (0.1, 0.8)], settings=settings)
+    for name in names:
         assert name not in trim_art.BASE_RGB_TRIMS
-        assert fm.technique_source(sub.material) == name
-        assert id(sub) in plan.gloss
-        assert id(sub) not in plan.art_flat
-        assert plan.submaterial(section, sub).kind == "swatch"
+        assert trim_art.keeps_trim(name)
+    assert [s.material for s in section.subsections] == names
 
 
 def test_stripe_masks_do_not_use_body_rgb():

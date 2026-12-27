@@ -877,8 +877,6 @@ TEXEL_PAINT_SCALE = {
 # dullplastic (0xb425c) scales only the paint behind the RGBA texel. The other
 # three read tf0.w alone to mix paint and stripe, with no RGB texel to scale.
 TEXEL_UNSCALED = frozenset({"dullplastic", "mottled", "cloth", "cloth2"})
-# TODO(fit, #508): the existing upper clamp has no verified shader limit.
-TEXEL_SCALE_MAX = 4.0
 
 
 def texel_scale(settings: dict[str, dict[str, float]], technique: str, *, fm4: bool = False) -> float:
@@ -887,7 +885,8 @@ def texel_scale(settings: dict[str, dict[str, float]], technique: str, *, fm4: b
     PaintScale for the shaders that scale the texel by it (TEXEL_PAINT_SCALE,
     TRIM_PAINT_SCALE, wheel_paint_scale), 1 for the paint shaders without a texel scale
     (TEXEL_UNSCALED), PristinePaintScale for the others (the paint shaders with it:
-    race_kit_red, engine, cage, weatherstrip; frame, defrost_lines); 1 when nothing applies."""
+    race_kit_red, engine, cage, weatherstrip; frame, defrost_lines); 1 when nothing applies.
+    Unclamped above (shaders multiply directly; linear_to_srgb clamps output to [0, 1])."""
     n = technique.lower()
     params = settings.get(n, {})
     if n in TEXEL_UNSCALED:
@@ -901,7 +900,7 @@ def texel_scale(settings: dict[str, dict[str, float]], technique: str, *, fm4: b
         value = params.get("PaintScale", TRIM_PAINT_SCALE[n])
     else:
         value = params.get("PristinePaintScale", 1.0)
-    return min(TEXEL_SCALE_MAX, max(0.0, value))
+    return max(0.0, value)
 
 
 # --- the trim and rim shaders' specular and reflection -------------------------------

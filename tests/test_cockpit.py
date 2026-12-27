@@ -2481,19 +2481,23 @@ def test_derived_flat_colour_forza_shaders_and_atlas_sampling():
     c_wood = cg.derived_flat_colour(sec, sec.subsections[7], wood_lin=(0.4967, 0.1456, 0.0448))
     assert c_wood == (137, 76, 41, 255), c_wood
 
-    # Outside procedural shaders: black, rubber_trim, grille1/grille1_alpha/grille2/grille2_alpha
-    # (Xenos PWL gamma on grille{1,2}_alpha.xds, alpha^2 over black cavity on _alpha variants).
+    # Outside procedural shaders: black, rubber_trim, bumper_frame (Xenos PWL linear mean of
+    # bumper_frame.xds -> (97, 97, 97, 255), never sampling nodamage.xds), and
+    # grille1/grille1_alpha/grille2/grille2_alpha (Xenos PWL gamma on grille{1,2}_alpha.xds,
+    # alpha^2 over black cavity on _alpha variants).
     out_sec = _quad_section(
         "hooda",
         [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)],
-        ("black", "rubber_trim", "grille1", "grille1_alpha", "grille2", "grille2_alpha"),
+        ("black", "rubber_trim", "bumper_frame", "grille1", "grille1_alpha", "grille2", "grille2_alpha"),
     )
     assert cg.derived_flat_colour(out_sec, out_sec.subsections[0], outside=True) == (51, 51, 51, 255)
     assert cg.derived_flat_colour(out_sec, out_sec.subsections[1], outside=True) == (38, 38, 38, 255)
-    assert cg.derived_flat_colour(out_sec, out_sec.subsections[2], outside=True) == (36, 37, 36, 255)
-    assert cg.derived_flat_colour(out_sec, out_sec.subsections[3], outside=True) == (33, 34, 33, 255)
-    assert cg.derived_flat_colour(out_sec, out_sec.subsections[4], outside=True) == (21, 21, 21, 255)
-    assert cg.derived_flat_colour(out_sec, out_sec.subsections[5], outside=True) == (19, 20, 19, 255)
+    assert cg.derived_flat_colour(out_sec, out_sec.subsections[2], red_atlases, outside=True) == cg.BUMPER_FRAME_COLOR
+    assert cg.BUMPER_FRAME_COLOR == (97, 97, 97, 255)
+    assert cg.derived_flat_colour(out_sec, out_sec.subsections[3], outside=True) == (36, 37, 36, 255)
+    assert cg.derived_flat_colour(out_sec, out_sec.subsections[4], outside=True) == (33, 34, 33, 255)
+    assert cg.derived_flat_colour(out_sec, out_sec.subsections[5], outside=True) == (21, 21, 21, 255)
+    assert cg.derived_flat_colour(out_sec, out_sec.subsections[6], outside=True) == (19, 20, 19, 255)
 
     # Per-car ShaderSettings.xml RGB & cabin PaintScale overrides:
     # - exterior carbon_fiber override must NOT leak into cockpit_carbon_fiber
