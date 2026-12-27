@@ -8,13 +8,24 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from dsfforza.convert import fh4_forzavista
 from dsfforza.convert import forza_materials as fm
+from dsfforza.convert.damage.uv import _closest
 from dsfforza.formats import carbin
 
 from .materials import PANELS
 
 # UPVH roles of the canonical PANELS sections (damage/host.py).
 _LID_ROLES = {"hooda": 4, "trunk": 5}
+# Canonical rigid root bone names in FH4 Modelbin skeletons (#1272).
+_ROOT_BONES = frozenset({"root", "<root>"})
+# Stock Hood/Trunk accessory suffixes joined with the lid token (#1272).
+_ROOT_ACCESSORY_SUFFIXES = frozenset({"badge", "emblem", "trim", "vent", "handle", "honeycomb", "diamond"})
+# Wheel sections live at the car origin before DSF places them at the hubs.
+_WHEEL_SECTIONS = frozenset({"wheel", "rear_wheel"})
+# Conservative float64 rounding guard for AABB prefiltering before exact _closest.
+_AABB_REL_GUARD = 1.0 + 1e-12
+_AABB_ABS_GUARD = 1e-15
 
 
 @dataclass
@@ -125,3 +136,282 @@ def lid_accessories(body, sections, lod):
                 role = _LID_ROLES[PANELS[kind]]
                 if owners.get((bone, transform)) == {role}:
                     yield sub, role
+
+
+def _animated_lids(archive) -> set[str]:
+    """Lids with opening or closing GR2 clips in the car archive (#1272)."""
+    if archive is None:
+        return set()
+    animated = set()
+    for member in archive.namelist():
+        low = member.lower()
+        if low.startswith("animations/") and low.endswith(".gr2"):
+            for kind in ("hood", "trunk"):
+                if kind in low:
+                    animated.add(kind)
+    return animated
+
+
+def _is_root_draw(model, mesh) -> bool:
+    """True for an unskinned rigid draw bound to the skeleton root."""
+    if mesh.skinning_elements_count:
+        return False
+    bones = model.skeleton.bones
+    return 0 <= mesh.bone_index < len(bones) and bones[mesh.bone_index].name.casefold() in _ROOT_BONES
+
+
+def _root_accessory_tokens(mesh_name: str, kind: str) -> bool:
+    """True when every |-joined mesh token is <lid> or <lid><suffix>, with at least one accessory."""
+    allowed = {kind} | {kind + suffix for suffix in _ROOT_ACCESSORY_SUFFIXES}
+    tokens = [seg.split("_")[0].strip().lower() for seg in mesh_name.split("|")]
+    return bool(tokens) and all(tok in allowed for tok in tokens) and any(tok != kind for tok in tokens)
+
+
+def _tri_geometry(tris: np.ndarray) -> tuple:
+    """Precompute AABBs and component/edge arrays for exact point-to-triangle distance."""
+    lo = tris.min(axis=1)
+    hi = tris.max(axis=1)
+    ax, ay, az = tris[:, 0, 0], tris[:, 0, 1], tris[:, 0, 2]
+    bx, by, bz = tris[:, 1, 0], tris[:, 1, 1], tris[:, 1, 2]
+    cx, cy, cz = tris[:, 2, 0], tris[:, 2, 1], tris[:, 2, 2]
+    edges = (bx - ax, by - ay, bz - az, cx - ax, cy - ay, cz - az)
+    return lo, hi, (ax, ay, az, bx, by, bz, cx, cy, cz), edges
+
+
+def _point_aabb_d2(p: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
+    dx = np.maximum(np.maximum(lo[:, 0] - p[0], 0.0), p[0] - hi[:, 0])
+    dy = np.maximum(np.maximum(lo[:, 1] - p[1], 0.0), p[1] - hi[:, 1])
+    dz = np.maximum(np.maximum(lo[:, 2] - p[2], 0.0), p[2] - hi[:, 2])
+    return dx * dx + dy * dy + dz * dz
+
+
+def _closest_subset(p: np.ndarray, corners: tuple, edges: tuple, idx: np.ndarray | None = None) -> float:
+    if idx is None:
+        return float(_closest(p, *corners, edges)[0].min())
+    c = tuple(arr[idx] for arr in corners)
+    e = tuple(arr[idx] for arr in edges)
+    return float(_closest(p, *c, e)[0].min())
+
+
+def _min_dist2_to_triangles(points: np.ndarray, geom: tuple) -> np.ndarray:
+    """Exact minimum squared Euclidean distance from each point to a triangle soup."""
+    lo, hi, corners, edges = geom
+    n = len(lo)
+    out = np.empty(len(points), dtype=np.float64)
+    for i, p in enumerate(points):
+        if n <= 16:
+            out[i] = _closest_subset(p, corners, edges)
+            continue
+        box_d2 = _point_aabb_d2(p, lo, hi)
+        near = np.argpartition(box_d2, 8)[:8]
+        ub = _closest_subset(p, corners, edges, near)
+        cand = np.flatnonzero(box_d2 <= ub * _AABB_REL_GUARD + _AABB_ABS_GUARD)
+        out[i] = ub if not len(cand) else _closest_subset(p, corners, edges, cand)
+    return out
+
+
+def _any_competing_closer_or_equal(points: np.ndarray, lid_d2: np.ndarray, comp_geom: tuple) -> bool:
+    """True when any query point has a competing triangle at distance <= its lid distance."""
+    lo, hi, corners, edges = comp_geom
+    r_max = float(np.sqrt(lid_d2.max())) + 1e-6
+    pmin = points.min(axis=0) - r_max
+    pmax = points.max(axis=0) + r_max
+    idx = np.flatnonzero(
+        (hi[:, 0] >= pmin[0])
+        & (lo[:, 0] <= pmax[0])
+        & (hi[:, 1] >= pmin[1])
+        & (lo[:, 1] <= pmax[1])
+        & (hi[:, 2] >= pmin[2])
+        & (lo[:, 2] <= pmax[2])
+    )
+    if not len(idx):
+        return False
+    sub_lo, sub_hi = lo[idx], hi[idx]
+    sub_corners = tuple(arr[idx] for arr in corners)
+    sub_edges = tuple(arr[idx] for arr in edges)
+    # Test the furthest points from the lid first for immediate rejection of stationary draws.
+    for i in np.argsort(-lid_d2):
+        p = points[i]
+        thresh = lid_d2[i]
+        box_d2 = _point_aabb_d2(p, sub_lo, sub_hi)
+        cand = np.flatnonzero(box_d2 <= thresh * _AABB_REL_GUARD + _AABB_ABS_GUARD)
+        if len(cand) and _closest_subset(p, sub_corners, sub_edges, cand) <= thresh:
+            return True
+    return False
+
+
+def _sub_triangles(xyz: np.ndarray, sub, *, need_points: bool) -> tuple[np.ndarray, np.ndarray | None]:
+    """Return (triangles (T,3,3), query_points (V+T,3) or None) for a subsection."""
+    tri_idx = sub.tri_array()
+    if not len(tri_idx):
+        return np.empty((0, 3, 3), dtype=np.float64), None
+    tris = np.asarray(xyz[tri_idx], dtype=np.float64)
+    if not need_points:
+        return tris, None
+    used = np.unique(tri_idx)
+    pts = np.vstack((np.asarray(xyz[used], dtype=np.float64), tris.mean(axis=1)))
+    return tris, pts
+
+
+def _promote_subsections(section, target_ids: set[int], bind_key: tuple) -> None:
+    """Replace eligible plain/DrivingSection subsections in-place with LidSection."""
+    for i, sub in enumerate(section.subsections):
+        if id(sub) in target_ids and type(sub) in (carbin.SubSection, fh4_forzavista.DrivingSection):
+            section.subsections[i] = LidSection(
+                sub.material,
+                sub.lod,
+                sub.index_type,
+                sub.uv_transform,
+                sub.indices,
+                bind_key,
+                getattr(sub, "assembly", None),
+            )
+
+
+class RootLidTracker:
+    """Bind un-boned root Hood/Trunk accessories via unanimous strict Voronoi proximity (#1272).
+
+    Only un-boned, un-animated canonical ``hood``/``trunk`` skins are eligible; boned (#1161)
+    and animated lids are never overridden. Candidate ``body`` draws with joined
+    ``<lid> + badge/emblem/trim/vent/handle/honeycomb/diamond`` mesh tokens are grouped by
+    ``(kind, part)`` and promoted via the unique greatest fixed point: every referenced
+    vertex and triangle centroid of every promoted draw across every emitted LOD must be
+    strictly closer (exact Euclidean point-to-triangle distance) to the matching lid section
+    than to any remaining non-lid exterior triangle.
+    """
+
+    def __init__(self, archive=None):
+        self.excluded: set[str] = _animated_lids(archive)
+        self.root_skins: dict[str, list] = {"hood": [], "trunk": []}
+        self.candidates: dict[str, dict[str, list]] = {"hood": defaultdict(list), "trunk": defaultdict(list)}
+
+    def record(self, kind, ext_name, ext_tech, model, mesh, part, lid_bind, subs) -> None:
+        if not subs:
+            return
+        k = kind.casefold()
+        if ext_name in _LID_ROLES:
+            target = "hood" if ext_name == "hooda" else "trunk"
+            if lid_bind is not None or not _is_root_draw(model, mesh):
+                self.excluded.add(target)
+            elif k == target and part == target and fm.classify(ext_tech)[1] != fm.LIGHTS:
+                self.root_skins[target].extend(subs)
+            return
+        if (
+            k in ("hood", "trunk")
+            and ext_name == "body"
+            and lid_bind is None
+            and fm.classify(ext_tech)[1] != fm.LIGHTS
+            and _is_root_draw(model, mesh)
+            and _root_accessory_tokens(mesh.name, k)
+        ):
+            eligible = [s for s in subs if type(s) in (carbin.SubSection, fh4_forzavista.DrivingSection)]
+            if eligible:
+                self.candidates[k][part].extend(eligible)
+
+    def bind(self, sections: dict[str, carbin.Section]) -> None:
+        eligible = [
+            k for k in ("hood", "trunk") if k not in self.excluded and self.root_skins[k] and self.candidates[k]
+        ]
+        if not eligible:
+            return
+        lods_needed = {sub.lod for k in eligible for subs in self.candidates[k].values() for sub in subs}
+        cand_ids = {id(sub) for k in eligible for subs in self.candidates[k].values() for sub in subs}
+        by_lod = _collect_exterior_triangles(sections, lods_needed, cand_ids)
+        for k in eligible:
+            self._resolve_lid(k, sections, by_lod)
+
+    def _resolve_lid(self, kind: str, sections: dict[str, carbin.Section], by_lod: dict) -> None:
+        target_sec = PANELS[kind]
+        parts_map = self.candidates[kind]
+        d2_lid, pts_map = _lid_distances(target_sec, parts_map, by_lod)
+        active = _voronoi_fixed_point(target_sec, parts_map, d2_lid, pts_map, by_lod)
+        if not active:
+            return
+        bind_key = (kind, "root", (kind,))
+        skin_ids = {id(s) for s in self.root_skins[kind]}
+        cand_ids = {id(s) for p in active for s in parts_map[p]}
+        _promote_subsections(sections[target_sec], skin_ids, bind_key)
+        _promote_subsections(sections["body"], cand_ids, bind_key)
+
+
+def _collect_exterior_triangles(sections: dict[str, carbin.Section], lods: set[int], cand_ids: set[int]) -> dict:
+    """Decode triangles once per exterior (non-wheel) subsection at needed LODs."""
+    by_lod: dict[int, list[tuple[str, int, np.ndarray, np.ndarray | None]]] = defaultdict(list)
+    for name, sec in sections.items():
+        if name in _WHEEL_SECTIONS:
+            continue
+        xyz_cache: dict[int, np.ndarray] = {}
+        for sub in sec.subsections:
+            if sub.lod not in lods:
+                continue
+            pool = sec.vertices_for(sub)
+            pid = id(pool)
+            if pid not in xyz_cache:
+                xyz_cache[pid] = carbin.pool_arrays(pool)[0]
+            tris, pts = _sub_triangles(xyz_cache[pid], sub, need_points=id(sub) in cand_ids)
+            if len(tris):
+                by_lod[sub.lod].append((name, id(sub), tris, pts))
+    return by_lod
+
+
+def _lid_distances(target_sec: str, parts_map: dict[str, list], by_lod: dict) -> tuple[dict, dict]:
+    """Precompute exact point-to-lid squared distances for every candidate subsection."""
+    lid_geoms = {}
+    pts_map = {sid: pts for entries in by_lod.values() for _, sid, _, pts in entries if pts is not None}
+    for lod, entries in by_lod.items():
+        lid_tris = [tris for name, _, tris, _ in entries if name == target_sec]
+        if lid_tris:
+            lid_geoms[lod] = _tri_geometry(np.concatenate(lid_tris, axis=0))
+    d2_lid = {}
+    for subs in parts_map.values():
+        for sub in subs:
+            sid = id(sub)
+            geom = lid_geoms.get(sub.lod)
+            pts = pts_map.get(sid)
+            d2_lid[sid] = None if geom is None or pts is None else _min_dist2_to_triangles(pts, geom)
+    return d2_lid, pts_map
+
+
+def _voronoi_fixed_point(
+    target_sec: str, parts_map: dict[str, list], d2_lid: dict, pts_map: dict, by_lod: dict
+) -> set[str]:
+    """Greatest fixed point of unanimous strict Voronoi proximity over (kind, part) groups."""
+    active = set(parts_map)
+    while active:
+        active_ids = {id(s) for p in active for s in parts_map[p]}
+        comp_cache: dict[int, tuple | None] = {}
+        next_active = {
+            p
+            for p in active
+            if _part_passes_voronoi(parts_map[p], target_sec, active_ids, d2_lid, pts_map, by_lod, comp_cache)
+        }
+        if next_active == active:
+            return active
+        active = next_active
+    return active
+
+
+def _part_passes_voronoi(
+    subs: list,
+    target_sec: str,
+    active_ids: set[int],
+    d2_lid: dict,
+    pts_map: dict,
+    by_lod: dict,
+    comp_cache: dict[int, tuple | None],
+) -> bool:
+    for sub in subs:
+        sid = id(sub)
+        d2 = d2_lid.get(sid)
+        if d2 is None:
+            return False
+        lod = sub.lod
+        if lod not in comp_cache:
+            comp_tris = [
+                tris for name, oid, tris, _ in by_lod.get(lod, ()) if name != target_sec and oid not in active_ids
+            ]
+            comp_cache[lod] = _tri_geometry(np.concatenate(comp_tris, axis=0)) if comp_tris else None
+        comp_geom = comp_cache[lod]
+        if comp_geom is not None and _any_competing_closer_or_equal(pts_map[sid], d2, comp_geom):
+            return False
+    return True

@@ -1317,6 +1317,66 @@ has rigid `boneTrunk` meshes only at LOD3/4/5. LODS0 and LOD2 have
 two skinning elements and index 0 (`<root>`). A rigid owner cannot
 be inferred from those fields.
 
+### Un-boned root lid accessories (#1272, confirmed static)
+
+Some stock FH4 scenes have no `boneHood`/`boneTrunk` bones and no
+opening GR2 clips for a lid. On `HON_CivicTypeR_97` every stock
+`Hood` and `Trunk` draw (the canonical skins `hood_a`, `trunk_a`,
+the liners, and `hoodBadge`, `trunkBadge`, `trunkEmblem`) binds
+rigidly to `root` with zero skinning elements. Across all 759 stock
+player scenes, all 5,204 stock `Hood`/`Trunk` attachments use
+`<root>` identity transforms, so attachment identity alone cannot
+distinguish lid-mounted parts from stationary pieces stored in the
+same attachment (`HON_NSXR_05` rear badge 798 mm from boot,
+`NIS_SkylineGTR_93` rear GT-R badge 246 mm from boot, `MAS_MC12_04`
+lower hood latches, `LR_RangeRover_70` rear emblem 364 mm from
+boot).
+
+Extend `#1161` only for un-boned, un-animated lids: require at least
+one emitted rigid `root` canonical skin (`part == kind` in `hooda`
+or `trunk`), zero boned/skinned/non-root draws in that lid section,
+and no `Animations/*hood*.gr2`/`*trunk*.gr2` clip in the archive.
+Candidate non-light rigid `root` draws in `sections["body"]` from
+the matching `Hood`/`Trunk` attachment must have every `|`-joined
+mesh token in `{<lid>, <lid>badge, <lid>emblem, <lid>trim, <lid>vent,
+<lid>handle, <lid>honeycomb, <lid>diamond}` with at least one
+accessory token. Group candidates by `(kind, part)` and take the
+unique greatest fixed point of unanimous strict Voronoi proximity:
+for every draw and every emitted LOD in an accepted group, every
+referenced vertex and every triangle centroid must be strictly closer
+(exact Euclidean point-to-triangle distance via `damage.uv._closest`)
+to the matching lid section (`hooda`/`trunk`) than to every remaining
+non-wheel exterior triangle outside that lid and the accepted set.
+Promoted draws and their root skin become `LidSection` entries with
+sentinel bind `(kind, "root", (kind,))`, reusing `lid_accessories`
+and `#1161`'s box/hinge preservation unchanged.
+
+Across all 759 stock player scenes (verified via `read_parts` +
+`lid_accessories` on `ocean` against `master` `d30849d`), this
+promotes 1,253 draws / 296,283 triangles across 122 cars (392 bonnet
+draws / 104,220 triangles on 61 cars; 861 boot draws / 192,063
+triangles on 99 cars; 405 exterior-badge decal draws / 32,859
+triangles on 77 cars), preserves all 9,487 existing `#1161`/`#1218`
+boned draws, and moves 0 root draws on animated lids. On
+`HON_CivicTypeR_97` all 15 badge/emblem draws (2,486 triangles across
+LODs 1–5) move to bonnet/boot. `HON_NSXR_05`, `MAS_MC12_04`,
+`LR_RangeRover_70`, and `NIS_SkylineGTR_93`'s rear `trunkBadge` stay
+stationary (`NIS_SkylineGTR_93`'s front `hoodBadge`, 4.8 mm from the
+hood and 50.9 mm from the nearest competing panel, moves to bonnet).
+
+In five paired `--host-free` builds on `ocean`, both controls
+(`HON_NSXR_05` and `LR_RangeRover_70`) produce byte-identical
+packages and `car.sp` chunks. All three moved cars
+(`HON_CivicTypeR_97`, `LOT_Elise111S_05`, `AUD_RS4_06`) keep
+byte-identical UPVH chunks, identical `render_compare.vehc_digest`
+across all three VEHC entries, and zero pixel differences in rest
+renders (front and rear 3/4), while moving packed `MODL` semantic-9
+pairs from chassis/front structure to bonnet/boot across mask 2 and
+full masks 4/8/16 (both merged part 0 and separate damage panels).
+Clearing UPVH roles 4 and 5 in `car_render` confirms the Civic's red
+`H` badges and `TYPE R` emblem, the Elise's bonnet roundel, and the
+RS4's Audi rings and `RS4` emblem detach cleanly with their lids.
+
 ## Verification
 
 In `vm2-20261222-231310` observe-10 the I-PACE lacks the triangular
