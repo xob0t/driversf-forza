@@ -604,7 +604,15 @@ class DamagePlan(
                     stats[0].update(clean)
                     stats[1].update(total)
                 found = {p for p in swings if stats[0][p] >= PART_MIN_AREA and stats[0][p] >= PART_SHARE * stats[1][p]}
-                self.swinging = {p for p in found if self._partner(p) is None or self._partner(p) in found}
+                proved_doors: set = set()
+                if self._host_free_mesh and door_bones:
+                    from dsfforza.convert import fh4_doors
+
+                    proved_roles = {role for bone, role in fh4_doors.DOOR_ROLES if bone in door_bones}
+                    proved_doors = {p for p in found if self.panels[p].role in proved_roles}
+                self.swinging = {
+                    p for p in found if p in proved_doors or self._partner(p) is None or self._partner(p) in found
+                }
                 self.report["shut_line_parts"] = {
                     self.label(p): {
                         "part m2": round(stats[0][p], 3),

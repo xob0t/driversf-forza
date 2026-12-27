@@ -7,6 +7,7 @@ import numpy as np
 from dsfforza.convert.damage.core import BODY, Box, Grid
 from dsfforza.convert.damage.exposed import BAY_DEPTH, BOOT_DEPTH, exposed_zones
 from dsfforza.convert.damage.host import HostField, Panel
+from dsfforza.convert.damage.parts import SWINGS
 from dsfforza.convert.damage.tree import trimmed_box
 from dsfforza.formats import upvh as upvh_mod
 
@@ -224,7 +225,7 @@ def _panel_norm_tris(
         return None
     raw_tris = None if panel.role == 37 else layout.panel_tris.get(panel.role)
     has_real = raw_tris is not None and len(raw_tris) > 0
-    if not has_real and panel.role in (33, 34):
+    if not has_real and panel.role in SWINGS:
         chassis_tris = layout.panel_tris.get(38)
         if chassis_tris is not None and len(chassis_tris):
             return None

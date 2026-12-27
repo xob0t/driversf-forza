@@ -563,16 +563,17 @@ class SyntheticHierarchyGen(unittest.TestCase):
         d2_old, _ = closest_on_triangle(q_forza, *old_chassis[0][0])
         self.assertGreater(math.sqrt(d2_old), PAINT_REACH)
 
-        # Synthetic 12-tri AABB faces for 33/34 are skipped when 38 already has real panel_tris,
-        # while 33/34 remain registered in f.by_pair.
-        wing_pairs = {gen.role_to_pair[33], gen.role_to_pair[34]}
-        for wp in wing_pairs:
-            self.assertIn(wp, f.by_pair)
-        self.assertEqual({t[1] for t in f.tris} & wing_pairs, set())
+        # Synthetic 12-tri AABB faces for all SWINGS (doors + wings) are skipped when 38 already
+        # has real panel_tris (preventing synthetic door boxes from capturing brakes/suspension on
+        # doorless cars), while those panels remain registered in f.by_pair.
+        swing_pairs = {gen.role_to_pair[r] for r in (31, 32, 33, 34) if r in gen.role_to_pair}
+        for sp in swing_pairs:
+            self.assertIn(sp, f.by_pair)
+        self.assertEqual({t[1] for t in f.tris} & swing_pairs, set())
 
-        # Without real panel_tris on 38, synthetic 33/34 fallback boxes still emit triangles.
+        # Without real panel_tris on 38, synthetic fallback boxes still emit triangles.
         f_synth = plan_fields._build_host_free_field(panels, base, gen.upvh, norm_box=forza_box)
-        self.assertEqual({t[1] for t in f_synth.tris} & wing_pairs, wing_pairs)
+        self.assertEqual({t[1] for t in f_synth.tris} & swing_pairs, swing_pairs)
 
     def test_detect_doors_and_wings_paint_priority_axle_bounds_and_proved_fh4_doors(self):
         from types import SimpleNamespace
@@ -581,12 +582,12 @@ class SyntheticHierarchyGen(unittest.TestCase):
         from dsfforza.formats import carbin
 
         def _quad_tris(x0, x1, y0, y1, z0, z1):
-            # Side-facing quad at x=x0..x1 (placed coords after -x, -z flip).
+            # Outward side-facing quad at x=x0..x1 (placed coords after -x, -z flip).
             # Invert Forza->placed transform: forza_x = -placed_x, forza_z = -placed_z.
-            p0 = (-x0, y0, -z0)
-            p1 = (-x1, y0, -z1)
-            p2 = (-x1, y1, -z1)
-            p3 = (-x0, y1, -z0)
+            if x0 >= 0.0:
+                p0, p1, p2, p3 = (-x0, y0, -z1), (-x1, y0, -z0), (-x1, y1, -z0), (-x0, y1, -z1)
+            else:
+                p0, p1, p2, p3 = (-x0, y0, -z0), (-x1, y0, -z1), (-x1, y1, -z1), (-x0, y1, -z0)
             return [p0, p1, p2, p3], [0, 1, 2, 0, 2, 3]
 
         def _build_body(pieces):
@@ -755,13 +756,11 @@ class SyntheticHierarchyGen(unittest.TestCase):
         self.assertIn(34, pts_2e)
 
         # 2. TG_TrackTor_18 pattern: painted front fender crossing front_z (hi_z > front_z)
-        #    plus inboard painted cowling (outer_x <= 0.5 * half_w) -> 31/32 claim neither, 33/34 keep fender.
+        #    is rejected by the symmetric front-axle door bound and stays on 33/34.
         car_tractor = _build_body(
             [
                 ("body_fh4", (0.85, 0.85, -0.10, 0.45, -0.10, 1.70), 1.0, None),  # cz=0.80, hi_z=1.70 > front_z
                 ("body_fh4", (-0.85, -0.85, -0.10, 0.45, -0.10, 1.70), -1.0, None),
-                ("body_fh4", (0.42, 0.48, -0.05, 0.40, -0.20, 0.60), 1.0, None),  # outer_x=0.48 <= 0.50
-                ("body_fh4", (-0.48, -0.42, -0.05, 0.40, -0.20, 0.60), -1.0, None),
             ]
         )
         _, pts_tr, _ = hg._detect_doors_and_wings(
@@ -837,18 +836,28 @@ class SyntheticHierarchyGen(unittest.TestCase):
         self.assertAlmostEqual(panels_u[33].hi[1], 0.42, places=4)
         self.assertNotIn(34, pts_u)
 
-        # 2. Painted fender always beats a larger valid unpainted exterior fender on the same side.
-        painted_small_pos = ((0.84, 0.45, 1.05), (0.84, 0.45, 1.55), (0.98, 0.45, 1.55), (0.98, 0.45, 1.05))
-        car_mix = _build_body([("dsf_trim_art", ext_fender_pos), ("body_fh4", painted_small_pos)])
+        # 2. Large valid unpainted/carbon fender (BUG_VeyronSS_11@fh1 pattern) beats a tiny
+        #    painted speck, while a painted downward suspension arm/spring (CAN_Maverick_18)
+        #    with out_xy <= 0 is rejected outright.
+        painted_speck_pos = ((0.84, 0.45, 1.05), (0.84, 0.45, 1.55), (0.98, 0.45, 1.55), (0.98, 0.45, 1.05))
+        painted_down_neg = ((-0.95, 0.20, 1.00), (-0.65, 0.20, 1.00), (-0.65, 0.20, 1.60), (-0.95, 0.20, 1.60))
+        car_mix = _build_body(
+            [
+                ("carbon_fiber", ext_fender_pos),
+                ("body", painted_speck_pos),
+                ("body_fh4", painted_down_neg),
+            ]
+        )
         panels_m, pts_m, _ = hg._detect_doors_and_wings(
             car_mix, place, body_box, front_z, rear_z, doors=2, front_rad=front_rad, front_hub=front_hub
         )
         self.assertIn(33, pts_m)
-        self.assertAlmostEqual(panels_m[33].hi[1], 0.45, places=4)
+        self.assertAlmostEqual(panels_m[33].hi[1], 0.42, places=4)
+        self.assertNotIn(34, pts_m)
 
-        # 3. Clamshell hood enclosing an unpainted under-hood arch rejects it, while an exterior
-        #    fender extending outside hood_box is kept.
-        clamshell_hood = Box((-0.98, -0.05, 0.50), (0.98, 0.55, 2.00))
+        # 3. Clamshell hood / under-hood liner (within MOUNT_TOUCH) rejects unpainted inner
+        #    geometry, while an exterior fender extending well outside hood_box is kept.
+        clamshell_hood = Box((-0.94, -0.05, 0.50), (0.94, 0.55, 2.00))  # 10 mm inside fender (<= MOUNT_TOUCH)
         narrow_hood = Box((-0.50, -0.05, 0.50), (0.50, 0.55, 2.00))
         car_clam = _build_body([("dsf_trim_art", ext_fender_pos)])
         _, pts_clam, _ = hg._detect_doors_and_wings(
@@ -875,6 +884,75 @@ class SyntheticHierarchyGen(unittest.TestCase):
             hood_box=narrow_hood,
         )
         self.assertIn(33, pts_narrow)
+
+    def test_single_proved_fh4_door_stays_swinging_without_partner(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+
+        from dsfforza.convert import fh4_glass
+        from dsfforza.convert.damage import plan as plan_mod
+        from dsfforza.convert.damage.host import host_panels
+        from dsfforza.convert.damage.plan_fields import _build_host_free_field
+        from dsfforza.formats import carbin
+
+        # Build a synthetic single-door car (bmw_isetta_62 / LOT_Eleven_56 pattern):
+        # proved boneDoorLF (+x, role 31) has >= PART_MIN_AREA, while -x (role 32) has no door.
+        def _side_quad(x, y0, y1, z0, z1, sign):
+            if sign > 0:
+                pts = [(-x, y0, -z1), (-x, y0, -z0), (-x, y1, -z0), (-x, y1, -z1)]
+            else:
+                pts = [(-x, y0, -z0), (-x, y0, -z1), (-x, y1, -z1), (-x, y1, -z0)]
+            return [carbin.Vertex(p, (0.0, 0.0), (0.0, 0.0), (1.0, 0.0, 0.0)) for p in pts]
+
+        verts = _side_quad(0.90, -0.10, 0.45, -0.40, 0.50, 1.0) + _side_quad(-0.90, -0.10, 0.45, -1.80, -0.80, -1.0)
+        door_origin = fh4_glass.DoorDraw(0, "p", 0, "Doors", "doorlf", "carpaint_standard", "boneDoorLF", ())
+        subs = [
+            fh4_glass.DoorSection("body_fh4", 1, 4, (0.0, 1.0, 0.0, 1.0) * 2, [0, 1, 2, 0, 2, 3], door_origin),
+            carbin.SubSection("body_fh4", 1, 4, (0.0, 1.0, 0.0, 1.0) * 2, [4, 5, 6, 4, 6, 7]),
+        ]
+        body_sec = carbin.Section("body", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), verts, [], subs)
+        car = SimpleNamespace(
+            name="SYN_SingleDoor",
+            body=[body_sec],
+            scene=SimpleNamespace(door_bones=("boneDoorLF",), panel_groups=None),
+        )
+        place = SimpleNamespace(dy=0.0, dz=0.0)
+        base = _synthetic_layout(doors=2)
+        dw_paint: dict[int, np.ndarray] = {}
+        dw_panels, dw_pts, chassis_pts = hg._detect_doors_and_wings(
+            car, place, base.body_box, 1.30, -1.30, doors=2, panel_tris_paint=dw_paint
+        )
+        panels_map = dict(base.panels)
+        panels_map.update(dw_panels)
+        panel_tris = {r: pts.reshape(-1, 3, 3) for r, pts in dw_pts.items() if len(pts)}
+        panel_tris[38] = chassis_pts.reshape(-1, 3, 3)
+        layout = replace(base, panels=panels_map, panel_tris=panel_tris, panel_tris_paint=dw_paint)
+        gen = hg.generate_hierarchy(layout, spool_id=304, uid_prefix=b"sgl1")
+        modl = hg.build_modl_skeleton(gen, kind=0)
+        panels = host_panels(gen.upvh, modl)
+        field = _build_host_free_field(panels, layout, gen.upvh, norm_box=layout.body_box)
+
+        dmg = object.__new__(plan_mod.DamagePlan)
+        dmg._host_free_mesh = True
+        dmg.car = car
+        dmg.place = place
+        dmg.upvh = gen.upvh
+        dmg.panels = panels
+        dmg.full_field = dmg.ext_field = field
+        dmg.forza_box = layout.body_box
+        dmg.chassis = (0, 0)
+        dmg._host_cache = None
+        dmg._assign = {}
+        dmg._members = {}
+        dmg._grids = {}
+        dmg.swinging = set()
+        dmg.report = {"panels": {}}
+        dmg.independent = None
+        dmg.log = lambda *_a: None
+        dmg.assignment(car.body, 1)
+
+        self.assertIn(gen.role_to_pair[31], dmg.swinging)
+        self.assertNotIn(gen.role_to_pair[32], dmg.swinging)
 
 
 class VanillaAndCacheValidation(unittest.TestCase):

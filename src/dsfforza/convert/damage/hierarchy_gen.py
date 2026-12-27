@@ -769,36 +769,40 @@ def _body_shutline_components(car, place) -> tuple[list[_BodyComponent], list[in
     return out, comps
 
 
-def _under_box(inner: Box, outer: Box) -> bool:
-    """True when ``inner`` lies horizontally within ``outer`` and below ``outer.hi[1]``
-    (e.g. an under-hood inner arch tucked beneath a flip-front clamshell bonnet)."""
+def _under_box(inner: Box, outer: Box, margin: float = MOUNT_TOUCH) -> bool:
+    """True when ``inner`` lies horizontally within ``outer`` (up to ``MOUNT_TOUCH``) and
+    below ``outer.hi[1] + margin`` (e.g. an under-hood liner or clamshell inner arch)."""
     return (
-        inner.lo[0] >= outer.lo[0]
-        and inner.hi[0] <= outer.hi[0]
-        and inner.lo[2] >= outer.lo[2]
-        and inner.hi[2] <= outer.hi[2]
-        and inner.hi[1] <= outer.hi[1]
+        inner.lo[0] >= outer.lo[0] - margin
+        and inner.hi[0] <= outer.hi[0] + margin
+        and inner.lo[2] >= outer.lo[2] - margin
+        and inner.hi[2] <= outer.hi[2] + margin
+        and inner.hi[1] <= outer.hi[1] + margin
     )
 
 
-def _valid_unpainted_wing(
+def _valid_wing_component(
     comp: _BodyComponent,
     side_sign: float,
     front_hub: Vec3,
     hood_box: Box | None,
 ) -> bool:
-    """Verify an unpainted front-wing candidate is a genuine exterior fender rather than an
-    inner wheel-well liner, under-hood arch, engine-bay wall, undertray, or structural frame.
+    """Verify a front-wing candidate is a genuine exterior fender rather than an inner
+    wheel-well liner, under-hood arch/liner, suspension spring/arm, or structural frame.
 
     Uses pure 3D geometry and Forza material classification (zero fitted thresholds):
-    1. Not exclusively internal Xbox structural techniques (``_INTERNAL_STRUCTURAL_MATS``).
-    2. Not tucked underneath ``hood`` (clamshell bonnet inner arch).
-    3. Area-weighted mean normal points into the exterior outward/upward half-space
-       ``(side_sign, +1, 0) > 0`` (rejects inward engine-bay walls and downward undertrays).
-    4. Area-weighted mean normal faces away from the front wheel hub
-       ``(n · (centroid - hub) > 0)`` (rejects concave wheel-well liners facing the wheel).
+    1. Area-weighted mean normal points into the exterior outward/upward half-space
+       ``(side_sign, +1, 0) > 0`` (rejects inward walls, downward undertrays, and
+       suspension coil springs/wishbones).
+    2. For unpainted components (``paint_area <= 0``):
+       - not exclusively internal Xbox structural techniques (``_INTERNAL_STRUCTURAL_MATS``);
+       - not tucked underneath ``hood`` within ``MOUNT_TOUCH`` (under-hood liners and
+         flip-front clamshell inner arches);
+       - area-weighted mean normal faces away from the front wheel hub
+         ``(n · (centroid - hub) > 0)`` (rejects concave wheel-well liners facing the wheel).
     """
-    if comp.internal_only or (hood_box is not None and _under_box(comp.box, hood_box)):
+    unpainted = comp.paint_area <= 0.0
+    if unpainted and (comp.internal_only or (hood_box is not None and _under_box(comp.box, hood_box))):
         return False
     tri_pts = comp.pts.reshape(-1, 3, 3)
     cr = np.cross(tri_pts[:, 1] - tri_pts[:, 0], tri_pts[:, 2] - tri_pts[:, 0])
@@ -810,6 +814,8 @@ def _valid_unpainted_wing(
     nrms = cr[valid] / clen[valid, None]
     if float(((nrms[:, 0] * side_sign + nrms[:, 1]) * areas).sum()) <= 0.0:
         return False
+    if not unpainted:
+        return True
     cents = tri_pts[valid].mean(axis=1)
     hub = np.array([abs(front_hub[0]) * side_sign, front_hub[1], front_hub[2]], dtype=np.float64)
     rel = cents - hub
@@ -825,38 +831,38 @@ def _pick_side_component(
     used: set[int],
     *,
     z_bounds: tuple[float | None, float | None] = (None, None),
-    min_outer_frac: float = 0.0,
     require_paint: bool = False,
-    unpainted_ok=None,
+    cand_ok=None,
+    rank_by_area: bool = False,
 ) -> tuple[int, _BodyComponent] | None:
     """Pick the best unclaimed side-skin shut-line component on ``side_sign`` (+1/-1)
     whose z-centre lies in ``z_window`` and sits near the outer side of ``body_box``.
 
-    Ranks painted exterior skins ahead of unpainted ones via ``(paint_area > 0, paint_area,
-    area)``. Unpainted candidates are rejected when ``require_paint=True`` or when
-    ``unpainted_ok(comp, side_sign)`` returns False.
+    When ``rank_by_area=True`` (front wings, after ``cand_ok`` filters out invalid
+    liners/under-hood/structural geometry), candidates rank by ``(area, paint_area)``
+    so a small painted speck never overrides a large valid unpainted/carbon fender.
+    Otherwise candidates rank by ``(paint_area, area)``.
     """
     half_w = max(abs(body_box.lo[0]), abs(body_box.hi[0]))
     z_lo, z_hi = z_window
     min_z_lo, max_z_hi = z_bounds
-    best: tuple[tuple[bool, float, float], int, _BodyComponent] | None = None
+    best: tuple[tuple[float, float], int, _BodyComponent] | None = None
     for idx, comp in enumerate(components):
         if idx in used or comp.area < 0.05:
             continue
         box = comp.box
         cx, _, cz = box.centre
-        outer_x = box.hi[0] if side_sign > 0 else -box.lo[0]
-        if cx * side_sign <= 0.35 * half_w or outer_x <= min_outer_frac * half_w:
+        if cx * side_sign <= 0.35 * half_w:
             continue
         if not (z_lo <= cz <= z_hi) or box.size[2] > 0.65 * body_box.size[2]:
             continue
         if (min_z_lo is not None and box.lo[2] < min_z_lo) or (max_z_hi is not None and box.hi[2] > max_z_hi):
             continue
-        if comp.paint_area <= 0.0 and (
-            require_paint or (unpainted_ok is not None and not unpainted_ok(comp, side_sign))
-        ):
+        if require_paint and comp.paint_area <= 0.0:
             continue
-        score = (comp.paint_area > 0.0, comp.paint_area, comp.area)
+        if cand_ok is not None and not cand_ok(comp, side_sign):
+            continue
+        score = (comp.area, comp.paint_area) if rank_by_area else (comp.paint_area, comp.area)
         if best is None or score > best[0]:
             best = (score, idx, comp)
     return (best[1], best[2]) if best is not None else None
@@ -892,9 +898,9 @@ def _assign_side_pair(
     *,
     fallback: tuple[float, float, float, float, float] | None = None,
     z_bounds: tuple[float | None, float | None] = (None, None),
-    min_outer_frac: float = 0.0,
     require_paint: bool = False,
-    unpainted_ok=None,
+    cand_ok=None,
+    rank_by_area: bool = False,
     claim_proved: bool = False,
 ) -> None:
     """Resolve a symmetric +x/-x panel pair from shut-line components (or synthetic fallback box)."""
@@ -914,9 +920,9 @@ def _assign_side_pair(
             body_box,
             used,
             z_bounds=z_bounds,
-            min_outer_frac=min_outer_frac,
             require_paint=require_paint,
-            unpainted_ok=unpainted_ok,
+            cand_ok=cand_ok,
+            rank_by_area=rank_by_area,
         )
         if hit is not None:
             used.add(hit[0])
@@ -978,7 +984,6 @@ def _detect_doors_and_wings(
             panel_tris_paint,
             fallback=(0.72, y_lo, y_door_hi, fd_z_lo, fd_z_hi),
             z_bounds=(rear_z, front_z),
-            min_outer_frac=0.5,
             require_paint=has_body_paint,
             claim_proved=True,
         )
@@ -997,7 +1002,6 @@ def _detect_doors_and_wings(
             panel_tris_paint,
             fallback=(0.72, y_lo, y_door_hi, rd_z_lo, rd_z_hi),
             z_bounds=(rear_z - rear_rad, front_z),
-            min_outer_frac=0.5,
             require_paint=has_body_paint,
         )
 
@@ -1014,7 +1018,6 @@ def _detect_doors_and_wings(
             panel_pts,
             panel_tris_paint,
             z_bounds=(rear_z - rear_rad, front_z),
-            min_outer_frac=0.5,
             require_paint=has_body_paint,
         )
 
@@ -1029,7 +1032,8 @@ def _detect_doors_and_wings(
         panel_pts,
         panel_tris_paint,
         fallback=(0.78, y_lo, y_mid_hi, fw_z_lo, fw_z_hi),
-        unpainted_ok=lambda comp, sign: _valid_unpainted_wing(comp, sign, hub, hood_box),
+        cand_ok=lambda comp, sign: _valid_wing_component(comp, sign, hub, hood_box),
+        rank_by_area=True,
     )
 
     rem = [comp for idx, comp in enumerate(comps) if idx not in used]
