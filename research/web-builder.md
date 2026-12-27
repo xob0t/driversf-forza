@@ -493,7 +493,10 @@ installed car it opens `dsfcars/cars/<key>/car.sp` at click time. Direct
 builds wait for the staging commit before exposing the preview. ZIP builds
 reuse the downloadable Blob, which survives the transfer of the original
 package bytes to the manager worker. The file picker also accepts a local
-car or package. The existing stored ZIP reader extracts just `car.sp`.
+car or package. The stored ZIP reader extracts `car.sp` and, when present, `car.json`.
+The viewer uses the garage card's make, model and year, preserving the
+race number and team. A package opened from disk uses those fields from
+its manifest. Missing metadata falls back to the display label or filename.
 
 The discovery worker mounts two files read-only under `/preview` through
 WORKERFS. The existing game and Forza mounts stay in place. The browser

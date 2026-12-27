@@ -10,6 +10,7 @@ import {
   decodeOpfsBundle,
   encodeOpfsBundle,
   mapWithConcurrency,
+  packageCarTitle,
   readStoredZipMember,
 } from "./fs-bridge.js";
 
@@ -1608,8 +1609,11 @@ async function handleBackdropAbort() {
 // An isolated, read-only WORKERFS mount keeps the vanilla archive lazy and
 // leaves the converter's current game, sources and build caches undisturbed.
 export async function previewModel(runtime, { vanilla, car, packaged }) {
+  let title = null;
   if (packaged) {
-    const member = readStoredZipMember(await car.arrayBuffer(), "car.sp");
+    const bytes = await car.arrayBuffer();
+    const member = readStoredZipMember(bytes, "car.sp");
+    title = packageCarTitle(bytes);
     if (!member) throw new Error("No car.sp in this package.");
     car = new File([member], "car.sp");
   }
@@ -1625,7 +1629,7 @@ from pathlib import Path
 from dsfforza.game import model_preview
 model_preview.pack(Path("/preview/dngvehicles.sp"), Path("/preview/car.sp"))
 `);
-    return proxy.toJs({ create_proxies: false });
+    return { bytes: proxy.toJs({ create_proxies: false }), title };
   } finally {
     proxy?.destroy();
     FS.unmount(path);
@@ -1851,7 +1855,7 @@ if (typeof self !== "undefined") {
       } else if (type === "previewModel") {
         const result = await previewModel(py, payload);
         const transfer = [];
-        pushTransferableBuffer(transfer, new Set(), result);
+        pushTransferableBuffer(transfer, new Set(), result.bytes);
         self.postMessage({ type: "result", id, result }, transfer);
       } else if (type === "buildCar") {
         const { result, transfer } = await handleBuildCar(id, payload);
