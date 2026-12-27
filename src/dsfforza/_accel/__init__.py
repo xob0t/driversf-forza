@@ -132,6 +132,7 @@ from .gui import (
     harmonic_fill,
     image_resize,
     match_glyph,
+    plate_coverage,
     refine_box,
 )
 from .mesh import (
@@ -184,7 +185,6 @@ from .surface import (
     atlas_render_block,
     cutout_tri,
     paint_solve,
-    plate_coverage,
     plates_depth_map,
     plates_rest,
     trim_classify_batch,

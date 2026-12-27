@@ -760,7 +760,7 @@ def _collapse_accel_frames(text: str) -> str:
     # from convert/damage.py both for the cause and for the --damage retry.
     import re
 
-    return re.sub(r"(_accel)[\\/]\w+\.py", r"\1.py", text)
+    return re.sub(r"(dsfforza[\\/]_accel)[\\/]\w+\.py", r"\1.py", text)
 
 
 def cause_of(text: str) -> str:
