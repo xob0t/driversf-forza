@@ -384,3 +384,89 @@ The PR includes the matched nose frames and offline close-ups of the
 packed exterior and full entries. Only the Civic was checked in game.
 Local evidence under out/1239/final includes the package, panel, lint
 and render comparison logs.
+
+## Periodic / OOB UVs, disjoint-cell grouping, and minimal-Po2 packing (#1239, PR 3)
+
+The 3,709 UV rejections in the PR 1/2 survey fell into periodic integer-shifted
+UV islands, narrow seam-crossing / margin-overshoot quads (such as
+`HON_CivicTypeR_18` front `HON_badge_005` LOD2–4 at `U = 1.00000253`,
+`TypeR_004` at `V = -0.0844263` / `U = 1.001858`, and `FOR_MustangGT_18` rear
+`GT` at `U = 1.002318`), and 27 oversized tiled draws whose padded cell exceeds
+`2048 × 2048`.
+
+### Exact sampler addressing (confirmed-static)
+
+From the `Shaders.zip` DXBC/SPMP evidence above:
+
+* The 5 non-clamp shaders (`badge_ch1difnormglossao`,
+  `dnu_badge_ch1difnormglossao`, `badge_ch1difgloss`,
+  `badge_ch1difnormglossao_rtint`, `badge_simplemetal`) use `LinearWrap`
+  (`s1` / SPMP word `1`) on every active map, and opaque draws on all 8 shaders
+  have constant `alpha = 255`. Shifting each connected triangle component `c`
+  (via `part_components_arrays`) by `floor((lo_c + hi_c) / 2)` preserves exact
+  modulo-1 texel sampling without splitting vertices, leaves `[0, 1]` draws at
+  zero shift, and centers shifted or seam-crossing islands near `[0, 1)`.
+* On the 3 hybrid shaders (`badge_clc_diffusemetallerpch1masknorm`,
+  `badge_clc_2metaldiffuselerpch1`, `badge_metal_ch1normalglossopacitylocalao`)
+  when `is_cutout` is true, `s12` (`4004298235`, SPMP word `3 = CLAMP`) clamps
+  coverage while chromatic maps wrap. Keep UVs unshifted so `_Group.install`
+  wraps RGB (`rows % H`, `cols % W`) and clamps alpha (`rows.clip(0, H - 1)`,
+  `cols.clip(0, W - 1)`) identically to FH4.
+* Reject a single draw early (`cell exceeds atlas`) when its own 32-aligned
+  padded cell exceeds `(2048, 2048)`, preventing oversized tiled draws (e.g.
+  `KOE_CCX_06` `LOD0`) from poisoning sibling LODs sharing the same tile.
+* In `plan_exterior_badges`, keep identical tiles in one `_Group` only when
+  merging stays within `(2048, 2048)` and adds no more area than placing the
+  draw in its own cell (`merged_w * merged_h <= cur_w * cur_h + dw * dh`),
+  splitting far-disjoint draws into separate cells.
+* Pack accepted groups into the smallest power-of-two `(w, h) <= (2048, 2048)`
+  ordered by `(w * h, max(w, h))` via `dm.skyline_pack`, keeping the
+  incremental `(2048, 2048)` capacity fallback and `dwCaps |= 0x8000` (sRGB).
+
+### 759-car stock survey on ocean (`8f6a99e9` before vs after)
+
+| Shader | Draws | Tris | Before (tris) | After (tris) |
+| --- | ---: | ---: | ---: | ---: |
+| badge_ch1difnormglossao | 3,674 | 164,271 | 2,268 (148,982) | 3,647 (160,352) |
+| badge_clc_diffusemetallerpch1masknorm | 2,077 | 122,280 | 1,391 (113,628) | 2,076 (122,175) |
+| badge_simplemetal | 1,396 | 22,053 | 609 (18,207) | 1,394 (22,045) |
+| badge_metal_ch1normalglossopacitylocalao | 1,175 | 70,244 | 642 (64,243) | 1,175 (70,244) |
+| badge_ch1difgloss | 359 | 5,649 | 168 (2,220) | 357 (5,257) |
+| badge_ch1difnormglossao_rtint | 125 | 9,683 | 76 (9,408) | 125 (9,683) |
+| dnu_badge_ch1difnormglossao | 94 | 19,673 | 60 (19,579) | 94 (19,673) |
+| badge_clc_2metaldiffuselerpch1 | 81 | 4,550 | 53 (4,441) | 81 (4,550) |
+| Unique totals | 8,981 | 418,403 | 5,267 (380,708) | 8,949 (413,979) |
+
+* Admitted cars: `646 -> 685 / 686` candidate cars (`98.94%` of candidate
+  triangles; `8,717` cutout + `232` opaque draws; `1,419 -> 1,990` cells).
+* Remaining 32 rejected draws: `5` `missing texture` (genuinely absent from
+  the ZIPs: `FOR_MustangGT390_68` LOD2–4 `gt_021_diff`, `NSH_MetropolitanHW_57`
+  LOD2–3 `metropolitan_001_nrml`) and `27` `cell exceeds atlas` (oversized
+  tiled geometry on `AUS_Seven_24` (3), `FOR_Supervan3_94` (4),
+  `KOE_AgeraRS_17` (1), `KOE_CCX_06` (1), `LR_Velar_18` (9), `MER_SSK_29` (7),
+  `RIM_Concept2_19` (1), `koe_one_15` (1)).
+* `0` `atlas capacity` rejects, `0` baseline regressions (every draw admitted
+  before kept identical `is_cutout` and vertex-sampled RGBA), `0` guard errors.
+* `dwCaps = 0x409008` (`sRGB=True`) on all 685 rebuilt badge DDS headers.
+* Max binary16 UV error across all admitted vertices: `0.499990` texels
+  (`<= 0.5`), minimum cell border margin: `4.500` texels (`>= 4.0`).
+* Total badge DDS bytes across 759 cars: `675,560,688 -> 959,399,040`
+  (`+283,838,352` / `+270.69 MiB`). Minimal-Po2 + disjoint-cell splitting
+  halved `MCL_Speedtail_19` (`1,392,768 -> 696,448` bytes while going
+  `12 -> 20/20` draws), `MAS_LevanteS_17` (`5,570,688 -> 2,785,408` bytes),
+  and `HON_CivicTypeR_97` (`2,785,408 -> 1,392,768` bytes).
+
+### Paired `--host-free` builds on ocean (7 cars)
+
+Built before (`8f6a99e9`) and after on `ocean` (`dsfcar.validate` and
+`port_car.run_lint`: `0` issues across all 14 packages):
+
+| Car | Draws | Badge tris | Badge DDS before -> after | `dwCaps` | Visual check (physical `car_render`, 7 views) |
+| --- | ---: | ---: | --- | --- | --- |
+| `HON_CivicTypeR_18` | 7->18/18 | 504->528 | 1024×512 (696 KB) -> 1024×1024 (1.39 MB) | `0x409008` | `full-front3q`/`full-rear3q`: front H + Type R and rear Civic + Type R rescued |
+| `FOR_MustangGT_18` | 8->13/13 | 18->30 | 2048×256 (696 KB) -> 2048×256 (696 KB) | `0x409008` | `full-rear3q`: rear decklid GT emblem rescued |
+| `MCL_Speedtail_19` | 12->20/20 | 248->324 | 2048×512 (1.39 MB) -> 1024×512 (696 KB) | `0x409008` | `exterior` + `full` badges gained at half DDS size |
+| `REN_Clio197_07` | 0->22/22 | 0->64 | none -> 2048×1024 (2.79 MB) | `0x409008` | `exterior` side + `full` rear `197` / diamond / `RENAULT SPORT` rescued |
+| `EAE_Speedster_12` | 20->23/23 | 588->1,436 | 2048×1024 (2.79 MB) -> 2048×2048 (5.57 MB) | `0x409008` | `rear` + `full-front3q` badges rescued |
+| `POR_914_70` (control) | 0->0/0 | 0->0 | none -> none | — | Chunk byte-identical; pixel-identical across all 7 views |
+| `HON_CivicTypeR_97` (control) | 19->19/19 | 2,492->2,492 | 2048×1024 (2.79 MB) -> 1024×1024 (1.39 MB) | `0x409008` | Same 19/19 draws at half DDS size; 2–14 1-px alpha-clip edge toggles from binary16 packing shift |
