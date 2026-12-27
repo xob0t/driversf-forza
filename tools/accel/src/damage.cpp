@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 
 #if defined(__SSE2__) || defined(_M_X64) || defined(__wasm_simd128__)
 #include <emmintrin.h>
@@ -1164,6 +1165,7 @@ struct VotesIndex {
     int shift = 0;
     bool use_blocks = false;
     bool all_finite = false;
+    double max_tn_norm = 0.0;
     int64_t blo_min[3] = {0, 0, 0};
     int64_t bs0 = 0, bs1 = 0, bs2 = 0;
     int32_t* blk_head = nullptr;
@@ -1179,6 +1181,7 @@ struct VotesIndex {
         tbox = nullptr;
         use_blocks = false;
         all_finite = false;
+        max_tn_norm = 0.0;
     }
 
     bool build_blocks() {
@@ -1188,6 +1191,7 @@ struct VotesIndex {
         tbox = static_cast<double*>(std::malloc(tbox_bytes));
         if (!tbox) return false;
         bool fin = true;
+        double tn_max = 0.0;
         for (int64_t t = 0; t < n_tris; ++t) {
             const double* co = corners + t * 9;
             const double* tn = tnormals + t * 3;
@@ -1198,6 +1202,11 @@ struct VotesIndex {
             tb[3] = std::max(co[1], std::max(co[4], co[7]));
             tb[4] = std::min(co[2], std::min(co[5], co[8]));
             tb[5] = std::max(co[2], std::max(co[5], co[8]));
+            const double tn_l2 = (tn[0] * tn[0] + tn[1] * tn[1]) + tn[2] * tn[2];
+            if (std::isfinite(tn_l2)) {
+                const double tn_l = std::sqrt(tn_l2);
+                if (tn_l > tn_max) tn_max = tn_l;
+            }
             if (fin) {
                 for (int k = 0; k < 9; ++k) {
                     if (!std::isfinite(co[k])) {
@@ -1211,6 +1220,7 @@ struct VotesIndex {
             }
         }
         all_finite = fin;
+        max_tn_norm = tn_max;
         constexpr int64_t MAX_BLOCKS = 262144;
         const int64_t max_refs = std::max<int64_t>(n_tris * 12, 65536);
 
@@ -1397,7 +1407,7 @@ static int32_t damage_votes_query_impl(
         int32_t t;
         int32_t dlo;
         int32_t dhi;
-        double lb;
+        double d_box2;
         double pen;
     };
     PodBuf<VoteCand> cands;
@@ -1405,6 +1415,8 @@ static int32_t damage_votes_query_impl(
     PodBuf<DefCand> deferred;
     const double* tbox = vi.tbox;
     const bool tri_fin = vi.all_finite && (tbox != nullptr);
+    const bool fw_nonneg = std::isfinite(facing_weight) && facing_weight >= 0.0;
+    const double inf_d = std::numeric_limits<double>::infinity();
     uint32_t gen = 0;
     const double inv_cell = 1.0 / cell;
     double limit[8];
@@ -1420,6 +1432,13 @@ static int32_t damage_votes_query_impl(
         const double ny = nrm_pts[qi * 3 + 1];
         const double nz = nrm_pts[qi * 3 + 2];
         const bool can_reject = tri_fin && (!has || (std::isfinite(nx) && std::isfinite(ny) && std::isfinite(nz)));
+        const bool can_blk_reject = can_reject && fw_nonneg;
+        double min_pen = 0.0;
+        if (can_blk_reject && has) {
+            const double n_norm = std::sqrt((nx * nx + ny * ny) + nz * nz);
+            const double p_lo = facing_weight * (1.0 - n_norm * vi.max_tn_norm);
+            if (p_lo < 0.0) min_pen = p_lo;
+        }
         out_pair[qi] = -1;
         out_slow[qi] = 0;
         if (!(std::isfinite(px) && std::isfinite(py) && std::isfinite(pz))) {
@@ -1439,20 +1458,68 @@ static int32_t damage_votes_query_impl(
             }
         }
 
+        // Exact top-3 upper bound guaranteed to appear in `scored` at every possible stopping ring >= min_r.
+        double top3[3] = {inf_d, inf_d, inf_d};
+        auto insert_top3 = [&](double s, int32_t mult) {
+            if (!(s < top3[2])) return;
+            const int32_t reps = mult > 3 ? 3 : mult;
+            for (int32_t r = 0; r < reps; ++r) {
+                if (s < top3[0]) {
+                    top3[2] = top3[1];
+                    top3[1] = top3[0];
+                    top3[0] = s;
+                } else if (s < top3[1]) {
+                    top3[2] = top3[1];
+                    top3[1] = s;
+                } else if (s < top3[2]) {
+                    top3[2] = s;
+                } else {
+                    break;
+                }
+            }
+        };
+        auto add_top3_cand = [&](double score, int32_t dlo_c, int32_t dhi_c, int32_t min_r) {
+            if (dlo_c <= min_r) {
+                const int32_t m_min = ((dhi_c < min_r) ? dhi_c : min_r) - dlo_c + 1;
+                if (m_min > 0) insert_top3(score, m_min);
+            } else if (score >= limit[dlo_c - 1] - 1e-12) {
+                insert_top3(score, 1);
+            }
+        };
+        auto rebuild_top3 = [&](int32_t min_r) {
+            top3[0] = top3[1] = top3[2] = inf_d;
+            for (int64_t c = 0; c < cands.len; ++c) {
+                const VoteCand& vc = cands.data[c];
+                add_top3_cand(vc.score, vc.dlo, vc.dhi, min_r);
+            }
+        };
+
         bool bad = false;
         int32_t stop_r = -1;
         int32_t prev_rmax = -1;
 
         for (int step = 0; step < 5; ++step) {
             const int32_t rmax = RMAX_STEPS[step];
+            const int32_t min_r = prev_rmax + 1;
             const double lim_rmax = limit[rmax];
+            if (step > 0 && cands.len > 0) {
+                rebuild_top3(min_r);
+            }
 
-            // Drain any deferred triangles that could now contribute at this rmax.
+            // Drain any deferred triangles that could now contribute at this rmax,
+            // permanently dropping any whose AABB lower bound already exceeds top3[2].
             if (deferred.len > 0) {
                 int64_t keep_n = 0;
                 for (int64_t di = 0; di < deferred.len && !bad; ++di) {
                     const DefCand dc = deferred.data[di];
-                    if (dc.lb > lim_rmax + 1e-9) {
+                    if (top3[2] < inf_d) {
+                        const double p_bud = (top3[2] - dc.pen) + 1e-9;
+                        if (p_bud < 0.0 || dc.d_box2 > p_bud * p_bud) {
+                            continue;
+                        }
+                    }
+                    const double s_bud = (lim_rmax - dc.pen) + 1e-9;
+                    if (s_bud < 0.0 || dc.d_box2 > s_bud * s_bud) {
                         deferred.data[keep_n++] = dc;
                         continue;
                     }
@@ -1475,6 +1542,7 @@ static int32_t damage_votes_query_impl(
                         break;
                     }
                     cands.push({score, rank[t], pair_id[t], dc.dlo, dc.dhi});
+                    add_top3_cand(score, dc.dlo, dc.dhi, min_r);
                 }
                 deferred.len = keep_n;
                 if (bad) break;
@@ -1511,12 +1579,16 @@ static int32_t damage_votes_query_impl(
                     const double bx = (px < tb[0]) ? (tb[0] - px) : ((px > tb[1]) ? (px - tb[1]) : 0.0);
                     const double by = (py < tb[2]) ? (tb[2] - py) : ((py > tb[3]) ? (py - tb[3]) : 0.0);
                     const double bz = (pz < tb[4]) ? (tb[4] - pz) : ((pz > tb[5]) ? (pz - tb[5]) : 0.0);
-                    const double lb = std::sqrt((bx * bx + by * by) + bz * bz) + pen;
-                    if (lb > limit[7] + 1e-9) {
-                        return;
+                    const double d_box2 = (bx * bx + by * by) + bz * bz;
+                    if (top3[2] < inf_d) {
+                        const double p_bud = (top3[2] - pen) + 1e-9;
+                        if (p_bud < 0.0 || d_box2 > p_bud * p_bud) {
+                            return;
+                        }
                     }
-                    if (lb > lim_rmax + 1e-9) {
-                        deferred.push({static_cast<int32_t>(t), static_cast<int32_t>(dmin), dhi_c, lb, pen});
+                    const double s_bud = (lim_rmax - pen) + 1e-9;
+                    if (s_bud < 0.0 || d_box2 > s_bud * s_bud) {
+                        deferred.push({static_cast<int32_t>(t), static_cast<int32_t>(dmin), dhi_c, d_box2, pen});
                         return;
                     }
                 }
@@ -1537,7 +1609,9 @@ static int32_t damage_votes_query_impl(
                     bad = true;
                     return;
                 }
-                cands.push({score, rank[t], pair_id[t], static_cast<int32_t>(dmin), dhi_c});
+                const int32_t dlo_c = static_cast<int32_t>(dmin);
+                cands.push({score, rank[t], pair_id[t], dlo_c, dhi_c});
+                add_top3_cand(score, dlo_c, dhi_c, min_r);
             };
 
             if (use_blocks) {
@@ -1562,8 +1636,24 @@ static int32_t damage_votes_query_impl(
                 const bool has_skip = (sx0 <= sx1 && sy0 <= sy1 && sz0 <= sz1);
 
                 for (int64_t bx = bx0; bx <= bx1 && !bad; ++bx) {
+                    const double x_lo = static_cast<double>((blo0 + bx) * blk_w) * cell;
+                    const double x_hi = static_cast<double>((blo0 + bx + 1) * blk_w) * cell;
+                    const double dx_b = (px < x_lo) ? (x_lo - px) : ((px > x_hi) ? (px - x_hi) : 0.0);
+                    const double dx_b2 = dx_b * dx_b;
+                    if (can_blk_reject && top3[2] < inf_d) {
+                        const double b_bud = (top3[2] - min_pen) + 1e-9;
+                        if (b_bud < 0.0 || dx_b2 > b_bud * b_bud) continue;
+                    }
                     const bool in_x = has_skip && (bx >= sx0 && bx <= sx1);
                     for (int64_t by = by0; by <= by1 && !bad; ++by) {
+                        const double y_lo = static_cast<double>((blo1 + by) * blk_w) * cell;
+                        const double y_hi = static_cast<double>((blo1 + by + 1) * blk_w) * cell;
+                        const double dy_b = (py < y_lo) ? (y_lo - py) : ((py > y_hi) ? (py - y_hi) : 0.0);
+                        const double dxy_b2 = dx_b2 + dy_b * dy_b;
+                        if (can_blk_reject && top3[2] < inf_d) {
+                            const double b_bud = (top3[2] - min_pen) + 1e-9;
+                            if (b_bud < 0.0 || dxy_b2 > b_bud * b_bud) continue;
+                        }
                         const bool in_xy = in_x && (by >= sy0 && by <= sy1);
                         const int64_t base = (bx * bs1 + by) * bs2;
                         for (int64_t bz = bz0; bz <= bz1 && !bad; ++bz) {
@@ -1571,6 +1661,14 @@ static int32_t damage_votes_query_impl(
                             const int64_t bid = base + bz;
                             const int32_t st = blk_head[bid];
                             const int32_t en = blk_head[bid + 1];
+                            if (st >= en) continue;
+                            if (can_blk_reject && top3[2] < inf_d) {
+                                const double z_lo = static_cast<double>((blo2 + bz) * blk_w) * cell;
+                                const double z_hi = static_cast<double>((blo2 + bz + 1) * blk_w) * cell;
+                                const double dz_b = (pz < z_lo) ? (z_lo - pz) : ((pz > z_hi) ? (pz - z_hi) : 0.0);
+                                const double b_bud = (top3[2] - min_pen) + 1e-9;
+                                if (b_bud < 0.0 || (dxy_b2 + dz_b * dz_b) > b_bud * b_bud) continue;
+                            }
                             for (int32_t p = st; p < en && !bad; ++p) {
                                 eval_tri(blk_items[p]);
                             }
@@ -1606,17 +1704,59 @@ static int32_t damage_votes_query_impl(
             if (stop_r >= 0) break;
         }
 
-        if (bad || stop_r < 0) {
+        if (bad) {
             out_slow[qi] = 1;
             continue;
         }
 
-        const double lim_s = limit[stop_r];
+        // Complete sparse queries (stop_r < 0) in C++ by evaluating remaining deferred
+        // triangles within ring 7 against top3[2], avoiding the pure-Python _vote fallback.
+        if (stop_r < 0 && deferred.len > 0) {
+            rebuild_top3(7);
+            for (int64_t di = 0; di < deferred.len && !bad; ++di) {
+                const DefCand dc = deferred.data[di];
+                if (top3[2] < inf_d) {
+                    const double p_bud = (top3[2] - dc.pen) + 1e-9;
+                    if (p_bud < 0.0 || dc.d_box2 > p_bud * p_bud) {
+                        continue;
+                    }
+                }
+                const int64_t t = dc.t;
+                const double* co = corners + t * 9;
+                const double* ed = edges + t * 6;
+                double b0, b1, b2;
+                const double d = closest_on_tri(
+                    px, py, pz,
+                    co[0], co[1], co[2],
+                    co[3], co[4], co[5],
+                    co[6], co[7], co[8],
+                    ed[0], ed[1], ed[2],
+                    ed[3], ed[4], ed[5],
+                    b0, b1, b2
+                );
+                const double score = std::sqrt(d) + dc.pen;
+                if (!std::isfinite(score)) {
+                    bad = true;
+                    break;
+                }
+                cands.push({score, rank[t], pair_id[t], dc.dlo, dc.dhi});
+                const int32_t m7 = dc.dhi - dc.dlo + 1;
+                if (m7 > 0) insert_top3(score, m7);
+            }
+            if (bad) {
+                out_slow[qi] = 1;
+                continue;
+            }
+        }
+
+        const int32_t final_r = (stop_r >= 0) ? stop_r : 7;
+        const bool filter_lim = (stop_r >= 0);
+        const double lim_s = limit[final_r];
         active.len = 0;
         for (int64_t c = 0; c < cands.len; ++c) {
             const VoteCand& vc = cands.data[c];
-            if (vc.score <= lim_s && vc.dlo <= stop_r) {
-                const int32_t m = ((vc.dhi < stop_r) ? vc.dhi : stop_r) - vc.dlo + 1;
+            if ((!filter_lim || vc.score <= lim_s) && vc.dlo <= final_r) {
+                const int32_t m = ((vc.dhi < final_r) ? vc.dhi : final_r) - vc.dlo + 1;
                 if (m > 0) {
                     active.push({vc.score, vc.rank, vc.pair, m, 0});
                 }

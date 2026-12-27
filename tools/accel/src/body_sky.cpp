@@ -65,6 +65,16 @@ bool cpu_has_avx2() {
         return (regs[1] & (1 << 5)) != 0;
     }();
     return detected;
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+    static const bool detected = []() -> bool {
+        const char* env = std::getenv("DSFF_ACCEL_NO_AVX2");
+        if (env != nullptr && env[0] != '\0' && (env[0] != '0' || env[1] != '\0')) {
+            return false;
+        }
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx2") != 0;
+    }();
+    return detected;
 #else
     return false;
 #endif
@@ -1656,7 +1666,7 @@ struct SkyBvh {
         const double d_l1_d = std::fabs(dir_bvh.x) + std::fabs(dir_bvh.y) + std::fabs(dir_bvh.z);
         const bool can_f32_leaf = (d_l1_d > 1e-3 && d_l1_d < 1e4 && std::fabs(t_min) < 1e4 && (!has_tmax || std::fabs(f_tmax) < 1e4f));
 
-#if defined(_MSC_VER) && defined(_M_X64)
+#if DSFF_HAS_X64_AVX2_DISPATCH
         if (use_avx2) {
             if (TRANSFORMED) {
                 return dsff_sky::any_hit_ray_transformed_avx2(
@@ -1906,7 +1916,7 @@ static int32_t body_sky_query_range_impl(
     double normal_eps,
     double* sky_out
 ) {
-#if defined(_MSC_VER) && defined(_M_X64)
+#if DSFF_HAS_X64_AVX2_DISPATCH
     if (bvh.use_avx2 && (!extra_bvh || extra_bvh->use_avx2)) {
         if (extra_bvh) {
             return dsff_sky::query_range_union_avx2(

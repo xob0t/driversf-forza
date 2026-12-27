@@ -121,3 +121,46 @@ class FleetTests(unittest.TestCase):
         self.limits.assert_called_once()
         self.assertEqual(self.render.call_count, 2)
         self.assertEqual(len(list((self.root / "packages").glob("*.dsfcar"))), 2)
+
+    def test_fleet_hygiene_shared_cache_blas_prewarm_and_vgmstream_cap(self):
+        import os
+
+        from dsfforza.convert import fh4_sound
+
+        # _PackageInputs uses shared gui.CACHE (out/cache/gui).
+        fh4._package_inputs.cache_clear()
+        _ = fh4._package_inputs(self.cars).backdrop
+        self.assertEqual(self.backdrop.call_args.kwargs["cache_dir"], gui.CACHE)
+
+        # _limit_blas_threads sets BLAS/OMP env defaults without clobbering an explicit caller override.
+        with patch.dict(os.environ, {"OMP_NUM_THREADS": "2"}, clear=False):
+            os.environ.pop("OPENBLAS_NUM_THREADS", None)
+            os.environ.pop("MKL_NUM_THREADS", None)
+            fh4._limit_blas_threads()
+            self.assertEqual(os.environ["OPENBLAS_NUM_THREADS"], "1")
+            self.assertEqual(os.environ["MKL_NUM_THREADS"], "1")
+            self.assertEqual(os.environ["OMP_NUM_THREADS"], "2")
+
+        # _init_fleet_worker seeds backdrop/emblem (zero worker calls) and caps vgmstream when workers > 1.
+        fh4._package_inputs.cache_clear()
+        self.backdrop.reset_mock()
+        self.emblem.reset_mock()
+        prewarmed_bd = gui.Image(*gui.PICTURE_SIZE)
+        prewarmed_emb = dds()
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(fh4_sound._VGMSTREAM_WORKERS_ENV, None)
+            fh4._init_fleet_worker(self.cars, prewarmed_bd, prewarmed_emb, 4)
+            self.assertEqual(os.environ.get(fh4_sound._VGMSTREAM_WORKERS_ENV), "1")
+            self.assertEqual(fh4_sound._decode_workers(), 1)
+            self.assertIs(fh4._package_inputs(self.cars).backdrop, prewarmed_bd)
+            self.assertIs(fh4._package_inputs(self.cars).game_emblem, prewarmed_emb)
+            self.backdrop.assert_not_called()
+            self.emblem.assert_not_called()
+
+        # Single-worker init leaves vgmstream at its default 4 threads.
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(fh4_sound._VGMSTREAM_WORKERS_ENV, None)
+            fh4._init_fleet_worker(self.cars, prewarmed_bd, prewarmed_emb, 1)
+            self.assertNotIn(fh4_sound._VGMSTREAM_WORKERS_ENV, os.environ)
+            self.assertEqual(fh4_sound._decode_workers(), 4)
+            self.assertEqual(fh4_sound._decode_workers(2), 2)

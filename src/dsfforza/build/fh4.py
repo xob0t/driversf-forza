@@ -7,10 +7,12 @@ import hashlib
 import io
 import json
 import math
+import os
 import re
 import shutil
 import sqlite3
 import struct
+import sys
 import zipfile
 from dataclasses import asdict, dataclass
 from functools import cached_property, lru_cache
@@ -18,7 +20,6 @@ from pathlib import Path
 
 from PIL import Image
 
-from dsfforza import REPO
 from dsfforza.build import (
     car_compression,
     car_package,
@@ -30,6 +31,7 @@ from dsfforza.build import (
     port_batch,
     port_car,
 )
+from dsfforza.build.port_batch.runtime import WORKER_ENV
 from dsfforza.convert import fh4 as scene_data
 from dsfforza.convert import fh4_sound, lights
 from dsfforza.convert import forza_materials as fm
@@ -40,6 +42,17 @@ from dsfforza.game import fh4_badges, game_paths
 from dsfforza.game import gui_assets as gui
 
 SPOOL = 1  # single new model in the standalone merged archive
+# Measured on ocean across 8 FH4 cars with _release_car() + glibc malloc_trim(0):
+# post-release RSS stayed <= 951 MiB (VmHWM 1540 MiB at car 6, 1759 MiB at car 8).
+FLEET_MAX_TASKS_PER_CHILD = 8
+
+
+def _limit_blas_threads() -> None:
+    """Pin BLAS/OpenMP pools to one thread (matching port_batch.runtime.WORKER_ENV)
+    so multi-core hosts do not spin-wait inside OpenBLAS."""
+    for key, value in WORKER_ENV.items():
+        os.environ.setdefault(key, value)
+    gui.one_blas_thread()
 
 
 @dataclass(frozen=True)
@@ -133,9 +146,7 @@ class _PackageInputs:
 
     @cached_property
     def backdrop(self):
-        backdrop, _ = gui.vanilla_backdrop_with_coverage(
-            jobs=1, cache_dir=REPO / "out" / "fh4-gui-cache", fill_unknown=True
-        )
+        backdrop, _ = gui.vanilla_backdrop_with_coverage(jobs=1, cache_dir=gui.CACHE, fill_unknown=True)
         return backdrop
 
     @cached_property
@@ -818,12 +829,28 @@ def _release_car():
     wheels._ARCH_TREE_CACHE.clear()
     trim_art._SPLIT_TRIM_CACHE.clear()
     gc.collect()
+    if sys.platform == "linux":
+        import ctypes
+
+        with contextlib.suppress(OSError, AttributeError):
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+
+
+def _init_fleet_worker(cars, backdrop, game_emblem, worker_count: int) -> None:
+    _limit_blas_threads()
+    gentle.set_idle()
+    if worker_count > 1:
+        os.environ.setdefault(fh4_sound._VGMSTREAM_WORKERS_ENV, "1")
+    inputs = _package_inputs(cars)
+    inputs.__dict__["backdrop"] = backdrop
+    inputs.__dict__["game_emblem"] = game_emblem
 
 
 def _fleet_worker(task):
     import traceback
 
     cars, out, spec, database, compression = task
+    _limit_blas_threads()
     gentle.set_idle()
     folder = out / "work" / spec.media
     with (
@@ -851,10 +878,21 @@ def fleet(cars, out, specs, jobs, database=None, *, prepared=False, compression=
     if not prepared:
         out.mkdir(parents=True, exist_ok=False)
     (out / "packages").mkdir()
-    # The five-car RSS probe peaked at 1370 MiB with cleanup. Recycle at
-    # that measured batch size to bound native buffer retention.
+    # Set single-thread BLAS env vars before spawning workers so child processes
+    # initialize OpenBLAS single-threaded on import instead of spinning across cores.
+    _limit_blas_threads()
+    worker_count = min(jobs, len(specs))
+    # Prewarm shared backdrop and game emblem once in the parent to avoid an N-worker
+    # cold backdrop thundering herd and redundant Anthem.zip decodes.
+    backdrop, _ = gui.vanilla_backdrop_with_coverage(jobs=min(worker_count, 8), cache_dir=gui.CACHE, fill_unknown=True)
+    game_emblem = emblem(cars)
     results = {}
-    with multiprocessing.get_context("spawn").Pool(min(jobs, len(specs)), maxtasksperchild=5) as pool:
+    with multiprocessing.get_context("spawn").Pool(
+        worker_count,
+        initializer=_init_fleet_worker,
+        initargs=(cars, backdrop, game_emblem, worker_count),
+        maxtasksperchild=FLEET_MAX_TASKS_PER_CHILD,
+    ) as pool:
         for name, failure in pool.imap_unordered(
             _fleet_worker, ((cars, out, spec, database, compression) for spec in specs)
         ):
@@ -1032,6 +1070,7 @@ def main(argv=None):
     p = parser()
     args = p.parse_args(argv)
     gentle.set_idle()
+    _limit_blas_threads()
     try:
         if args.command == "stage":
             with jobpool.acquire("FH4 roster"):

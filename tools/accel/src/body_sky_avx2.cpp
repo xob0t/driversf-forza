@@ -1,9 +1,11 @@
 #include "body_sky_internal.h"
 
-#if defined(__AVX2__) && defined(_MSC_VER) && defined(_M_X64)
+#if defined(__AVX2__) && DSFF_HAS_X64_AVX2_DISPATCH
 
 #include <immintrin.h>
+#if defined(_MSC_VER)
 #include <intrin.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -12,6 +14,24 @@
 namespace dsff_sky {
 
 namespace {
+
+inline uint32_t ctz32(uint32_t x) {
+#if defined(_MSC_VER)
+    unsigned long idx = 0;
+    _BitScanForward(&idx, x);
+    return static_cast<uint32_t>(idx);
+#else
+    return static_cast<uint32_t>(__builtin_ctz(x));
+#endif
+}
+
+inline uint32_t popcnt32(uint32_t x) {
+#if defined(_MSC_VER)
+    return __popcnt(x);
+#else
+    return static_cast<uint32_t>(__builtin_popcount(x));
+#endif
+}
 
 inline void build_coherent_ray_order(const double* hemi, int32_t n_rays, int32_t* order) {
     for (int32_t i = 0; i < n_rays; ++i) order[i] = i;
@@ -161,10 +181,8 @@ inline bool hit_leaf_oct_cert_avx2(
         _mm256_store_ps(det_a, det);
         _mm256_store_ps(t_tol_a, t_tol);
         while (cert_mask) {
-            unsigned long k = 0;
-            _BitScanForward(&k, cert_mask);
+            const uint32_t k = ctz32(cert_mask);
             cert_mask &= cert_mask - 1u;
-            const int32_t ti = lo.start + static_cast<int32_t>(k);
             const double df = static_cast<double>(dist_a[k]);
             const double adf = static_cast<double>(abs_det_a[k]);
             const double dtf = static_cast<double>(lo.det_tol[k]);
@@ -189,8 +207,7 @@ inline bool hit_leaf_oct_cert_avx2(
         }
     }
     while (exact_mask) {
-        unsigned long k = 0;
-        _BitScanForward(&k, exact_mask);
+        const uint32_t k = ctz32(exact_mask);
         exact_mask &= exact_mask - 1u;
         const int32_t ti = lo.start + static_cast<int32_t>(k);
         double d = 0.0;
@@ -307,8 +324,7 @@ inline bool hit_leaf_oct_exact_avx2(
     }
     uint32_t mask = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_or_ps(m, uncertain)));
     while (mask) {
-        unsigned long k = 0;
-        _BitScanForward(&k, mask);
+        const uint32_t k = ctz32(mask);
         mask &= mask - 1u;
         const int32_t ti = lo.start + static_cast<int32_t>(k);
         double d = 0.0;
@@ -427,8 +443,7 @@ inline bool solid_hit_one_exact_avx2(
         uint32_t mask = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_cmp_ps(tmax_pad, tmin, _CMP_GE_OQ))) &
                         static_cast<uint32_t>(on.valid_mask);
         while (mask) {
-            unsigned long c = 0;
-            _BitScanForward(&c, mask);
+            const uint32_t c = ctz32(mask);
             mask &= mask - 1u;
             stack[sp++] = on.child[c];
         }
@@ -542,8 +557,7 @@ inline bool solid_hit_one_from_avx2(
         uint32_t mask = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_cmp_ps(tmax_pad, tmin, _CMP_GE_OQ))) &
                         static_cast<uint32_t>(on.valid_mask);
         if (!mask) continue;
-        unsigned long c0 = 0;
-        _BitScanForward(&c0, mask);
+        const uint32_t c0 = ctz32(mask);
         mask &= mask - 1u;
         if (!mask) {
             stack[sp++] = on.child[c0];
@@ -553,8 +567,7 @@ inline bool solid_hit_one_from_avx2(
         (void)far_first;
         alignas(32) float dists[8];
         _mm256_store_ps(dists, tmin);
-        unsigned long c1 = 0;
-        _BitScanForward(&c1, mask);
+        const uint32_t c1 = ctz32(mask);
         mask &= mask - 1u;
         if (!mask) {
             if (dists[c0] < dists[c1]) {
@@ -577,8 +590,7 @@ inline bool solid_hit_one_from_avx2(
         }
         int nh = 2;
         while (mask) {
-            unsigned long c = 0;
-            _BitScanForward(&c, mask);
+            const uint32_t c = ctz32(mask);
             mask &= mask - 1u;
             const float dc = dists[c];
             const int32_t ch = on.child[c];
@@ -631,8 +643,7 @@ inline void solid_hit_packet_avx2(
     if (view.root == CHILD_EMPTY || !alive) return;
 
     if ((alive & (alive - 1u)) == 0u) {
-        unsigned long k = 0;
-        _BitScanForward(&k, alive);
+        const uint32_t k = ctz32(alive);
         const int32_t ro = r_orig[k];
         if (solid_hit_one_from_avx2(
                 view, view.root, orig, r_dir[k],
@@ -674,8 +685,7 @@ inline void solid_hit_packet_avx2(
         if (!mask) continue;
 
         if ((mask & (mask - 1u)) == 0u) {
-            unsigned long k = 0;
-            _BitScanForward(&k, mask);
+            const uint32_t k = ctz32(mask);
             const int32_t ro = r_orig[k];
             if (solid_hit_one_from_avx2(
                     view, item.node, orig, r_dir[k],
@@ -720,8 +730,7 @@ inline void solid_hit_packet_avx2(
 
                 uint32_t rm = mask;
                 while (rm) {
-                    unsigned long k = 0;
-                    _BitScanForward(&k, rm);
+                    const uint32_t k = ctz32(rm);
                     rm &= rm - 1u;
                     const __m256 vdx = _mm256_set1_ps(r_dx[k]);
                     const __m256 vdy = _mm256_set1_ps(r_dy[k]);
@@ -836,8 +845,7 @@ inline void solid_hit_packet_avx2(
                         _mm256_store_ps(abs_det_a, abs_det);
                         _mm256_store_ps(det_a, det);
                         while (cert_m) {
-                            unsigned long c = 0;
-                            _BitScanForward(&c, cert_m);
+                            const uint32_t c = ctz32(cert_m);
                             cert_m &= cert_m - 1u;
                             const double df = static_cast<double>(dist_a[c]);
                             const double adf = static_cast<double>(abs_det_a[c]);
@@ -872,8 +880,7 @@ inline void solid_hit_packet_avx2(
                     }
                     if (killed) continue;
                     while (exact_m) {
-                        unsigned long c = 0;
-                        _BitScanForward(&c, exact_m);
+                        const uint32_t c = ctz32(exact_m);
                         exact_m &= exact_m - 1u;
                         const int32_t ti = lo.start + static_cast<int32_t>(c);
                         double d = 0.0;
@@ -908,8 +915,7 @@ inline void solid_hit_packet_avx2(
             const int32_t end = lf.start + lf.count;
             uint32_t rm = mask;
             while (rm) {
-                unsigned long k = 0;
-                _BitScanForward(&k, rm);
+                const uint32_t k = ctz32(rm);
                 rm &= rm - 1u;
                 for (int32_t i = lf.start; i < end; ++i) {
                     double d = 0.0;
@@ -956,7 +962,7 @@ inline void solid_hit_packet_avx2(
 
         uint32_t child_masks[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         uint32_t any_child = 0u;
-        const int n_active = static_cast<int>(__popcnt(mask));
+        const int n_active = static_cast<int>(popcnt32(mask));
         int active_g[4];
         int ng = 0;
         if (n_active >= 4) {
@@ -965,7 +971,7 @@ inline void solid_hit_packet_avx2(
             if (mask & 0x00FF0000u) active_g[ng++] = 2;
             if (mask & 0xFF000000u) active_g[ng++] = 3;
         }
-        const int n_cand = static_cast<int>(__popcnt(y_vmask));
+        const int n_cand = static_cast<int>(popcnt32(y_vmask));
         if (n_active >= 4 && ng * n_cand <= n_active * 2) {
             alignas(32) float dlx_a[8], dhx_a[8], dly_a[8], dhy_a[8], dlz_a[8], dhz_a[8];
             _mm256_store_ps(dlx_a, dlx);
@@ -976,8 +982,7 @@ inline void solid_hit_packet_avx2(
             _mm256_store_ps(dhz_a, dhz);
             uint32_t ym = y_vmask;
             while (ym) {
-                unsigned long c = 0;
-                _BitScanForward(&c, ym);
+                const uint32_t c = ctz32(ym);
                 ym &= ym - 1u;
                 const __m256 clx = _mm256_set1_ps(dlx_a[c]);
                 const __m256 chx = _mm256_set1_ps(dhx_a[c]);
@@ -1016,8 +1021,7 @@ inline void solid_hit_packet_avx2(
         } else {
             uint32_t rm = mask;
             while (rm) {
-                unsigned long k = 0;
-                _BitScanForward(&k, rm);
+                const uint32_t k = ctz32(rm);
                 rm &= rm - 1u;
                 const __m256 vix = _mm256_set1_ps(r_ix[k]);
                 const __m256 viy = _mm256_set1_ps(r_iy[k]);
@@ -1038,8 +1042,7 @@ inline void solid_hit_packet_avx2(
                 any_child |= cm;
                 const uint32_t bit = 1u << k;
                 while (cm) {
-                    unsigned long c = 0;
-                    _BitScanForward(&c, cm);
+                    const uint32_t c = ctz32(cm);
                     cm &= cm - 1u;
                     child_masks[c] |= bit;
                 }
@@ -1059,8 +1062,7 @@ inline void solid_hit_packet_avx2(
         float hd[8];
         int nh = 0;
         while (any_child) {
-            unsigned long c = 0;
-            _BitScanForward(&c, any_child);
+            const uint32_t c = ctz32(any_child);
             any_child &= any_child - 1u;
             const float dc = cdist2[c];
             const int32_t ch = on.child[c];
@@ -1212,8 +1214,7 @@ inline bool hit_leaf_oct_any_avx2_impl(
                         }
                         const uint32_t cm = static_cast<uint32_t>(_mm256_movemask_ps(mc));
                         if (cm) {
-                            unsigned long ck = 0;
-                            _BitScanForward(&ck, cm);
+                            const uint32_t ck = ctz32(cm);
                             last_hit = lo.start + static_cast<int32_t>(ck);
                             return true;
                         }
@@ -1224,8 +1225,7 @@ inline bool hit_leaf_oct_any_avx2_impl(
     }
     uint32_t mask = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_or_ps(m, uncertain)));
     while (mask) {
-        unsigned long k = 0;
-        _BitScanForward(&k, mask);
+        const uint32_t k = ctz32(mask);
         mask &= mask - 1u;
         const int32_t ti = lo.start + static_cast<int32_t>(k);
         const bool hit = TRANSFORMED
@@ -1371,8 +1371,7 @@ inline bool any_hit_ray_avx2_impl(
         uint32_t mask = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_cmp_ps(tmax_pad, tmin, _CMP_GE_OQ))) &
                         static_cast<uint32_t>(on.valid_mask);
         if (!mask) continue;
-        unsigned long c0 = 0;
-        _BitScanForward(&c0, mask);
+        const uint32_t c0 = ctz32(mask);
         mask &= mask - 1u;
         if (!mask) {
             stack[sp++] = on.child[c0];
@@ -1380,8 +1379,7 @@ inline bool any_hit_ray_avx2_impl(
         }
         alignas(32) float dists[8];
         _mm256_store_ps(dists, tmin);
-        unsigned long c1 = 0;
-        _BitScanForward(&c1, mask);
+        const uint32_t c1 = ctz32(mask);
         mask &= mask - 1u;
         if (!mask) {
             if (dists[c0] < dists[c1]) {
@@ -1404,8 +1402,7 @@ inline bool any_hit_ray_avx2_impl(
         }
         int nh = 2;
         while (mask) {
-            unsigned long c = 0;
-            _BitScanForward(&c, mask);
+            const uint32_t c = ctz32(mask);
             mask &= mask - 1u;
             const float dc = dists[c];
             const int32_t ch = on.child[c];
@@ -1526,8 +1523,7 @@ int32_t query_range_avx2(
             );
             uint32_t chk = alive;
             while (chk) {
-                unsigned long k = 0;
-                _BitScanForward(&k, chk);
+                const uint32_t k = ctz32(chk);
                 chk &= chk - 1u;
                 if (r_tf_lo[k] < r_tb_hi[k]) {
                     double mtf = inf_d, mtb = -1.0;
@@ -1540,7 +1536,7 @@ int32_t query_range_avx2(
                     }
                 }
             }
-            open_sky += static_cast<int32_t>(__popcnt(alive));
+            open_sky += static_cast<int32_t>(popcnt32(alive));
             na = 0;
         };
 
@@ -1721,8 +1717,7 @@ int32_t query_range_union_avx2(
             }
             uint32_t chk = alive;
             while (chk) {
-                unsigned long k = 0;
-                _BitScanForward(&k, chk);
+                const uint32_t k = ctz32(chk);
                 chk &= chk - 1u;
                 if (r_tf_lo[k] < r_tb_hi[k]) {
                     double mtf = inf_d, mtb = -1.0;
@@ -1741,7 +1736,7 @@ int32_t query_range_union_avx2(
                     if (blk) alive &= ~(1u << k);
                 }
             }
-            open_sky += static_cast<int32_t>(__popcnt(alive));
+            open_sky += static_cast<int32_t>(popcnt32(alive));
             na = 0;
         };
 

@@ -1,6 +1,7 @@
 #include "accel.h"
+#include "body_sky_internal.h"
 
-#if defined(__AVX2__) && defined(_MSC_VER) && defined(_M_X64)
+#if defined(__AVX2__) && DSFF_HAS_X64_AVX2_DISPATCH
 
 #include <immintrin.h>
 #include <algorithm>

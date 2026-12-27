@@ -736,3 +736,144 @@ def test_zones_at_on_exact_thresholds():
     want = [damage.zone_of(maps, 1, p, zones) for p in pts]
     assert [zones[z][0] if z >= 0 else None for z in got] == want
     assert {None, *(z[0] for z in zones)} == set(want) and exact > 30
+
+
+def test_repartition_nearest_labels_skips_door_unaffected_bit_exact():
+    """Pass-2 _repartition_nearest_labels skips re-queries outside removed pairs' expanded
+    7-cell bbox while matching a full Pass-2 recompute bit-for-bit."""
+    import numpy as np
+
+    rng = np.random.default_rng(73)
+    # Build host triangles: chassis (0,0) across the car, front/rear bumpers (0,2)/(0,3) at +/-z,
+    # and a left door (1,1) strictly in the mid-z band (-0.25..0.25) on -x.
+    host_tris = []
+    up = (0.0, 1.0, 0.0)
+    for z_c, x_c, pair in (
+        (-0.9, 0.0, (0, 3)),
+        (-0.85, 0.2, (0, 3)),
+        (-0.85, -0.2, (0, 3)),
+        (0.9, 0.0, (0, 2)),
+        (0.85, 0.2, (0, 2)),
+        (0.85, -0.2, (0, 2)),
+        (0.0, 0.0, (0, 0)),
+        (0.1, 0.4, (0, 0)),
+        (-0.1, 0.4, (0, 0)),
+        (0.0, -0.7, (1, 1)),
+        (0.1, -0.7, (1, 1)),
+        (-0.1, -0.7, (1, 1)),
+    ):
+        for _ in range(4):
+            a = (x_c + float(rng.uniform(-0.04, 0.04)), 0.0, z_c + float(rng.uniform(-0.04, 0.04)))
+            b = (a[0] + 0.05, 0.0, a[2])
+            c = (a[0], 0.0, a[2] + 0.05)
+            host_tris.append(((a, b, c), pair, up, True))
+
+    f = damage.HostField([], [], [], damage.Box((-1.0, -1.0, -1.0), (1.0, 1.0, 1.0)), tris=host_tris)
+    plan = _plan()
+    plan.forza_box = damage.Box((-1.0, -1.0, -1.0), (1.0, 1.0, 1.0))
+    plan._grids = {}
+
+    # 3 subsections: sub 100 (far rear, unaffected), sub 200 (skipped door), sub 300 (mid + far front)
+    c1 = np.column_stack((rng.uniform(-0.3, 0.3, 40), np.zeros(40), rng.uniform(-0.95, -0.82, 40)))
+    c2 = np.column_stack((rng.uniform(-0.8, -0.6, 20), np.zeros(20), rng.uniform(-0.15, 0.15, 20)))
+    c3 = np.vstack(
+        (
+            np.column_stack((rng.uniform(-0.8, 0.4, 30), np.zeros(30), rng.uniform(-0.2, 0.2, 30))),
+            np.column_stack((rng.uniform(-0.3, 0.3, 40), np.zeros(40), rng.uniform(0.82, 0.95, 40))),
+        )
+    )
+    cents_p1 = np.vstack((c1, c2, c3))
+    nrms_p1 = np.tile(np.array([0.0, 1.0, 0.0]), (len(cents_p1), 1))
+    good_p1 = np.ones(len(cents_p1), dtype=bool)
+    paint_p1 = np.ones(len(cents_p1), dtype=bool)
+    allowed_1 = {(0, 0), (0, 2), (0, 3), (1, 1)}
+    allowed_2 = {(0, 0), (0, 2), (0, 3)}
+    p1_raw = plan._nearest_pairs_arrays(cents_p1, allowed_1, f, nrms_p1, good_p1, paint_p1)
+    pass1 = (allowed_1, [(100, len(c1)), (200, len(c2)), (300, len(c3))], p1_raw)
+
+    # Pass 2 keeps sub 100 and sub 300 (drops DoorSection sub 200).
+    cents_p2 = np.vstack((c1, c3))
+    nrms_p2 = np.tile(np.array([0.0, 1.0, 0.0]), (len(cents_p2), 1))
+    good_p2 = np.ones(len(cents_p2), dtype=bool)
+    paint_p2 = np.ones(len(cents_p2), dtype=bool)
+
+    queried_counts = []
+    orig_nearest = plan._nearest_pairs_arrays
+
+    def counting_nearest(pts_arr, *args, **kwargs):
+        queried_counts.append(len(pts_arr))
+        return orig_nearest(pts_arr, *args, **kwargs)
+
+    plan._nearest_pairs_arrays = counting_nearest
+    got = plan._repartition_nearest_labels(
+        pass1, [(100, len(c1)), (300, len(c3))], cents_p2, nrms_p2, good_p2, paint_p2, allowed_2, f
+    )
+    want = orig_nearest(cents_p2, allowed_2, f, nrms_p2, good_p2, paint_p2)
+    assert got == want
+    assert queried_counts and queried_counts[0] < len(cents_p2), f"expected skip, queried {queried_counts}"
+
+
+def test_build_and_remap_host_free_field_array_native():
+    """Array-native _build_host_free_field & _remap_host_free_field match tuple construction
+    and pre-populate identical _tri_arrays / _tri_meta caches."""
+    import numpy as np
+
+    from dsfforza.convert.damage import plan_fields
+    from dsfforza.convert.damage.uv import _tri_arrays
+    from dsfforza.formats import upvh as upvh_mod
+
+    body_box = damage.Box((-1.0, 0.0, -2.0), (1.0, 1.5, 2.0))
+    panels = {
+        (0, 0): damage.Panel((0, 0), [SimpleNamespace(index=0)], 0, 38),
+        (1, 2): damage.Panel((1, 2), [SimpleNamespace(index=1)], 1, 31),
+        (2, 3): damage.Panel((2, 3), [SimpleNamespace(index=2)], 2, 37),
+    }
+    rng = np.random.default_rng(79)
+    door_tris = rng.uniform(-0.8, 0.8, (30, 3, 3))
+    door_tris[5, 1] = door_tris[5, 0]  # degenerate triangle filtered out
+    layout = SimpleNamespace(
+        body_box=body_box,
+        panels={
+            38: body_box,
+            31: damage.Box((-1.0, 0.2, -0.5), (-0.7, 1.1, 0.5)),
+            37: damage.Box((-0.9, 0.1, 1.0), (0.9, 0.9, 2.0)),
+        },
+        panel_tris={31: door_tris},
+        windscreen=None,
+        rear_glass=None,
+    )
+    orig_parse = upvh_mod.parse
+    try:
+        upvh_mod.parse = lambda _data: SimpleNamespace(records=[])
+        f = plan_fields._build_host_free_field(panels, layout, b"")
+    finally:
+        upvh_mod.parse = orig_parse
+
+    assert len(f.tris) > 0
+    assert bool(f.tris)
+    # Materialised tuples match direct indexing and slicing.
+    as_list = list(f.tris)
+    assert f.tris[0] == as_list[0]
+    assert f.tris[-1] == as_list[-1]
+    assert f.tris[1:4] == as_list[1:4]
+
+    # Pre-populated _tri_arrays and _tri_meta match fresh computation from plain tuples bit-for-bit.
+    plain = damage.HostField(f.points, f.disp, f.pairs, f.box, f.by_pair, f.all_grid, None, set(), as_list)
+    c_got, n_got, e_got = _tri_arrays(f)
+    c_ref, n_ref, e_ref = _tri_arrays(plain)
+    for a, b in zip((*c_got, *n_got, *e_got), (*c_ref, *n_ref, *e_ref), strict=True):
+        np.testing.assert_array_equal(a, b)
+    m_got = damage.DamagePlan._tri_meta(f)
+    m_ref = damage.DamagePlan._tri_meta(plain)
+    assert m_got[0] == m_ref[0] and m_got[1] == m_ref[1] and m_got[4] == m_ref[4]
+    np.testing.assert_array_equal(m_got[2], m_ref[2])
+    np.testing.assert_array_equal(m_got[3], m_ref[3])
+    np.testing.assert_array_equal(m_got[5], m_ref[5])
+
+    # Remap preserves exact remapped pairs and pre-populated arrays.
+    moved = np.tile(np.arange(256, dtype=np.uint8), (2, 1))
+    moved[0, 1], moved[1, 2] = 7, 9
+    remapped = plan_fields._remap_host_free_field(f, moved)
+    assert remapped.tris[0][1] == (0, 0)
+    assert {(t[1]) for t in remapped.tris} == {(0, 0), (7, 9), (2, 3)}
+    assert "_tri_arrays" in remapped.__dict__ and "_tri_meta" in remapped.__dict__

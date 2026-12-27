@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <cmath>
 
-#if defined(_MSC_VER) && defined(_M_X64)
+#if DSFF_HAS_X64_AVX2_DISPATCH
 namespace dsff_trim {
 void trim_fill_views_avx2(
     const double* tris,
@@ -55,7 +55,7 @@ DSFF_API void dsff_trim_fill_views(
     const int32_t* view_h,
     double* const* view_bufs
 ) {
-#if defined(_MSC_VER) && defined(_M_X64)
+#if DSFF_HAS_X64_AVX2_DISPATCH
     if (dsff_sky::cpu_has_avx2()) {
         dsff_trim::trim_fill_views_avx2(
             tris, n_tris, spacing, inv_px, n_axes, axis_vecs, n_views,
