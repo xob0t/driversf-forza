@@ -1,0 +1,472 @@
+"""AnalogSpeed storyboard recognition, needle extraction and binding."""
+
+from __future__ import annotations
+
+import math
+import struct
+from dataclasses import dataclass
+from types import SimpleNamespace
+from xml.etree import ElementTree as ET
+
+import numpy as np
+
+from dsfforza.convert import digital_dash
+from dsfforza.convert.fh4_gauges.canvas import _eval_node, _make_eval_state
+from dsfforza.convert.fh4_gauges.geometry import _consistent_uv_winding, _is_planar_3d, _locate_island
+from dsfforza.convert.fh4_gauges.resources import (
+    _LOCAL,
+    _MPH_PER_MS,
+    _NEEDLE_LINEAR_TOL_DEG,
+    _PAGE,
+    _PLANAR_MAX_DEV_M,
+    _SIZE,
+    _TARGET_REF,
+    _UI,
+    _X,
+    _Font,
+    _mask,
+)
+from dsfforza.convert.fh4_gauges.storyboards import (
+    _has_default_timing,
+    _is_single_play,
+    _page_context,
+    _parse_double_keyframe,
+)
+from dsfforza.formats import carbin
+
+# --- Live AnalogSpeed 2D rotating speedo needles (dash_needles / GAUGE_IDS["speed"] = 2) ---
+
+
+@dataclass(frozen=True)
+class _AnalogSpeedPlan:
+    sb_key: str
+    target_name: str
+    max_speed_ms: float
+    a0: float
+    a1: float
+
+
+@dataclass
+class _SpeedNeedleIsland:
+    section: str
+    subsection: carbin.SubSection
+    selected: np.ndarray
+    orig_xy: np.ndarray  # Canvas (x, y) matching np.unique(subsection.indices[selected])
+    uv: np.ndarray  # normalized into 512x512 atlas at (dst_x, dst_y)
+    scale: float
+    pixels: np.ndarray  # static dial face WITHOUT the needle
+    dst_x: int
+    dst_y: int
+    max_speed_ms: float
+    a0: float
+    a1: float
+    pivot_canvas: tuple[float, float]
+    rt_corners: tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float]]
+    needle_rgba: np.ndarray  # straight-alpha sRGB sprite at native resolution
+    target_name: str
+
+
+def _page_max_speed(page: ET.Element) -> float | None:
+    """Read FH4's `<local:DigitalGaugeConfig MaxSpeed="..."/>` (metres per second)."""
+    cfgs = list(page.iter(f"{_LOCAL}DigitalGaugeConfig"))
+    if len(cfgs) != 1:
+        return None
+    raw = cfgs[0].get("MaxSpeed")
+    if raw is None:
+        return None
+    try:
+        val = float(raw)
+    except ValueError:
+        return None
+    return val if math.isfinite(val) and val > 0.0 else None
+
+
+def _parse_analog_speed_track(tr: ET.Element) -> tuple[str, float, float] | None:
+    if (
+        not _is_single_play(tr)
+        or not _has_default_timing(tr)
+        or "Duration" in tr.attrib
+        or "By" in tr.attrib
+        or "EasingFunction" in tr.attrib
+        or tr.get("IsAdditive", "False") != "False"
+        or tr.get("IsCumulative", "False") != "False"
+    ):
+        return None
+    if tr.tag.split("}")[-1] != "DoubleAnimationUsingKeyFrames" or len(tr) < 2:
+        return None
+    target = next((v for k, v in tr.items() if k.endswith("TargetName")), None)
+    prop = tr.get("Storyboard.TargetProperty", "")
+    if not target or not (
+        prop.startswith("(UIElement.RenderTransform).") and prop.endswith(".(RotateTransform.Angle)")
+    ):
+        return None
+    parsed = [_parse_double_keyframe(kf, unit_range=False) for kf in tr]
+    if any(p is None or p[2] for p in parsed):
+        return None
+    kfs = [(p[0], p[1]) for p in parsed if p is not None]
+    if kfs[0][0] != 0.0 or kfs[-1][0] != 1.0 or any(kfs[i + 1][0] <= kfs[i][0] for i in range(len(kfs) - 1)):
+        return None
+    a0, a1 = kfs[0][1], kfs[-1][1]
+    if abs(a1 - a0) <= 1e-3:
+        return None
+    if any(abs(ai - (a0 + ti * (a1 - a0))) > _NEEDLE_LINEAR_TOL_DEG for ti, ai in kfs):
+        return None
+    return target, a0, a1
+
+
+def _parse_analog_speed(page: ET.Element) -> _AnalogSpeedPlan | None:
+    """Parse single-track linear `<StoryboardController SeekPct="{Binding AnalogSpeed}"/>` + `MaxSpeed`."""
+    max_speed = _page_max_speed(page)
+    if max_speed is None:
+        return None
+    ctrls = [c for c in page.findall(f".//{_LOCAL}StoryboardController") if c.get("SeekPct") == "{Binding AnalogSpeed}"]
+    if len(ctrls) != 1:
+        return None
+    match = _TARGET_REF.search(ctrls[0].get("Target", ""))
+    if match is None:
+        return None
+    sb_key = match.group(1).strip()
+    sbs = [sb for sb in page.findall(f".//{_UI}Storyboard") if sb.get(f"{_X}Key") == sb_key]
+    if len(sbs) != 1:
+        return None
+    sb = sbs[0]
+    if not _is_single_play(sb) or not _has_default_timing(sb) or "Duration" in sb.attrib or len(sb) != 1:
+        return None
+    parsed = _parse_analog_speed_track(sb[0])
+    if parsed is None:
+        return None
+    target_name, a0, a1 = parsed
+    for other_sb in page.findall(f".//{_UI}Storyboard"):
+        if other_sb is sb:
+            continue
+        for e in other_sb.iter():
+            if next((v for k, v in e.items() if k.endswith("TargetName")), None) == target_name:
+                return None
+    return _AnalogSpeedPlan(sb_key, target_name, max_speed, a0, a1)
+
+
+def _needle_canvas_mapper(
+    rx: float,
+    ry: float,
+    rw: float,
+    rh: float,
+    rto_x: float,
+    rto_y: float,
+    sx: float,
+    sy: float,
+    tx: float,
+    ty: float,
+    sw: int,
+    sh: int,
+    ang_deg: float,
+):
+    piv_x = rx + rto_x * rw + tx
+    piv_y = ry + rto_y * rh + ty
+    rad = math.radians(ang_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+
+    def map_pt(u_px: float, v_px: float) -> tuple[float, float]:
+        lx = ((u_px / sw) - rto_x) * rw * sx
+        ly = ((v_px / sh) - rto_y) * rh * sy
+        return piv_x + lx * ca - ly * sa, piv_y + lx * sa + ly * ca
+
+    return (piv_x, piv_y), map_pt
+
+
+def _pack_static_box(w: int, h: int, right_x: int, occupied: list[tuple[int, int, int, int]]) -> tuple[int, int] | None:
+    """Pack a BC3-aligned (w, h) box inside [0, right_x) x [0, _SIZE), clear of `occupied`."""
+    if w <= 0 or h <= 0 or w > right_x or h > _SIZE:
+        return None
+    cand_xs = sorted({0, *(ox1 for _, _, ox1, _ in occupied)})
+    cand_ys = sorted({0, *(oy1 for _, _, _, oy1 in occupied)})
+    for cy in cand_ys:
+        if cy + h > _SIZE:
+            continue
+        for cx in cand_xs:
+            if cx + w > right_x:
+                continue
+            if all(cx + w <= ox0 or cx >= ox1 or cy + h <= oy0 or cy >= oy1 for ox0, oy0, ox1, oy1 in occupied):
+                return cx, cy
+    return None
+
+
+def _swept_disk_unchanged(
+    before: np.ndarray,
+    after: np.ndarray,
+    crop_s: tuple[int, int, int, int],
+    scale: float,
+    piv: tuple[float, float],
+    radius: float,
+) -> bool:
+    """Confirm no layer after Speedo_Needle painted pixels inside the needle's swept disk."""
+    ox, oy, x_end, y_end = crop_s
+    diff = np.any(before != after, axis=-1)
+    if not diff.any():
+        return True
+    yy, xx = np.mgrid[oy:y_end, ox:x_end]
+    cx = (xx + 0.5) / scale
+    cy = (yy + 0.5) / scale
+    inside = (cx - piv[0]) ** 2 + (cy - piv[1]) ** 2 <= (radius + 1.0 / scale) ** 2
+    return not np.any(diff & inside)
+
+
+def _speed_needle_island_inner(
+    page: ET.Element,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    plan: _AnalogSpeedPlan,
+    xy: np.ndarray,
+    triangles: np.ndarray,
+    *,
+    section: str,
+    sub: carbin.SubSection,
+    selected: np.ndarray,
+    occupied: list[tuple[int, int, int, int]],
+    right_limit: int,
+) -> _SpeedNeedleIsland | None:
+    if not _consistent_uv_winding(xy, triangles):
+        return None
+    pts = xy[triangles]
+    lo_n, hi_n = pts.min((0, 1)), pts.max((0, 1))
+    if (lo_n < 0).any() or (hi_n > _PAGE).any():
+        return None
+    (root,) = page.findall(_UI + "Canvas")
+    page_ctx = _page_context(page)
+    for scale in (1.0, 0.5):
+        ox = (math.floor(float(lo_n[0] * scale) - 1.0) // 4) * 4
+        oy = (math.floor(float(lo_n[1] * scale) - 1.0) // 4) * 4
+        x_end = ((math.ceil(float(hi_n[0] * scale) + 1.0) + 3) // 4) * 4
+        y_end = ((math.ceil(float(hi_n[1] * scale) + 1.0) + 3) // 4) * 4
+        if ox < 0 or oy < 0 or x_end > int(_PAGE[0] * scale) or y_end > int(_PAGE[1] * scale):
+            continue
+        tw, th = x_end - ox, y_end - oy
+        dst = _pack_static_box(tw, th, right_limit, occupied)
+        if dst is None:
+            continue
+        box_n = (int(ox / scale), int(oy / scale), int(x_end / scale), int(y_end / scale))
+        crop_s = (ox, oy, x_end, y_end)
+        st = _make_eval_state(
+            crop_s, box_n, scale, fonts, all_fonts, page_ctx, resolve, analog_speed_target=plan.target_name
+        )
+        if not _eval_node(root, root, 0.0, 0.0, st) or st.rgb is None or st.post_needle_rgb is None:
+            continue
+        if len(st.speed_needle_hits or ()) != 1 or st.gear_blocks or st.speed_blocks:
+            continue
+        rx, ry, rw, rh, rto_x, rto_y, sx, sy, tx, ty, sprite = st.speed_needle_hits[0]
+        ys, xs = np.nonzero(digital_dash.needle_mask(sprite))
+        if not len(xs):
+            continue
+        sh, sw = sprite.shape[:2]
+        piv, map_pt = _needle_canvas_mapper(rx, ry, rw, rh, rto_x, rto_y, sx, sy, tx, ty, sw, sh, plan.a0)
+        # Pivot must lie inside the island's UV0 triangle union.
+        tri_mask = _mask(pts * scale - (ox, oy), tw, th)
+        px_i, py_i = int(math.floor(piv[0] * scale)) - ox, int(math.floor(piv[1] * scale)) - oy
+        if not (0 <= px_i < tw and 0 <= py_i < th and tri_mask[py_i, px_i]):
+            continue
+        # The WPF rotation preserves radius. Use the farthest corner of
+        # each covered texel after Stretch and Scale, before rotation.
+        dx = np.maximum(abs(xs - sw * rto_x), abs(xs + 1 - sw * rto_x)) * rw * sx / sw
+        dy = np.maximum(abs(ys - sh * rto_y), abs(ys + 1 - sh * rto_y)) * rh * sy / sh
+        radius = float(np.hypot(dx, dy).max())
+        if radius <= 1.0 or not _swept_disk_unchanged(st.post_needle_rgb, st.rgb, crop_s, scale, piv, radius):
+            continue
+        # _eval_speed_needle_image validates premultiplied sRGB. Map the
+        # entire image, including sub-threshold edges, through the same WPF
+        # transform. _Dials reads straight RGB. The mesh supplies coverage.
+        rt_corners = (map_pt(0, 0), map_pt(sw, 0), map_pt(sw, sh), map_pt(0, sh))
+        rgba = sprite.copy()
+        rgba[..., :3] = np.rint(sprite[..., :3].astype(float) * 255 / np.maximum(sprite[..., 3:], 1))
+        used = np.unique(triangles)
+        uv_norm = np.column_stack(
+            ((xy[used, 0] * scale - ox + dst[0]) / _SIZE, (xy[used, 1] * scale - oy + dst[1]) / _SIZE)
+        )
+        return _SpeedNeedleIsland(
+            section=section,
+            subsection=sub,
+            selected=selected,
+            orig_xy=xy[used],
+            uv=uv_norm,
+            scale=scale,
+            pixels=st.rgb,
+            dst_x=dst[0],
+            dst_y=dst[1],
+            max_speed_ms=plan.max_speed_ms,
+            a0=plan.a0,
+            a1=plan.a1,
+            pivot_canvas=piv,
+            rt_corners=rt_corners,
+            needle_rgba=rgba,
+            target_name=plan.target_name,
+        )
+    return None
+
+
+def _speed_needle_island(
+    page, resolve, fonts, all_fonts, plan, xy, triangles, *, section, sub, selected, occupied, right_limit
+) -> _SpeedNeedleIsland | None:
+    try:
+        return _speed_needle_island_inner(
+            page,
+            resolve,
+            fonts,
+            all_fonts,
+            plan,
+            xy,
+            triangles,
+            section=section,
+            sub=sub,
+            selected=selected,
+            occupied=occupied,
+            right_limit=right_limit,
+        )
+    except (KeyError, ValueError, OverflowError, IndexError, struct.error):
+        return None
+
+
+def _find_speed_needle_island(
+    page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, right_limit
+) -> _SpeedNeedleIsland | None:
+    plan = _parse_analog_speed(page)
+    if plan is None or not unclaimed:
+        return None
+    occupied: list[tuple[int, int, int, int]] = []
+    if static_hit is not None:
+        sh, sw = static_hit.pixels.shape[:2]
+        occupied.append((0, 0, ((sw + 3) // 4) * 4, ((sh + 3) // 4) * 4))
+    if speed_hit is not None:
+        ch, cw = speed_hit.comp_pixels.shape[:2]
+        occupied.append(
+            (
+                speed_hit.comp_dst_x,
+                speed_hit.comp_dst_y,
+                speed_hit.comp_dst_x + ((cw + 3) // 4) * 4,
+                speed_hit.comp_dst_y + ((ch + 3) // 4) * 4,
+            )
+        )
+    hit: _SpeedNeedleIsland | None = None
+    for section, sub, selected, xy, sel_tris in unclaimed:
+        ndata = _speed_needle_island(
+            page,
+            resolve,
+            fonts,
+            all_fonts,
+            plan,
+            xy,
+            sel_tris,
+            section=section,
+            sub=sub,
+            selected=selected,
+            occupied=occupied,
+            right_limit=right_limit,
+        )
+        if ndata is not None:
+            if hit is not None:
+                return None
+            hit = ndata
+    return hit
+
+
+def _speed_needle_plane(
+    section: carbin.Section, isl: _SpeedNeedleIsland
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Verify strict 3D planarity and exact planar UV->3D affine mapping for a 2D speedo needle island."""
+    if not any(getattr(sub, "_source_sub", sub) is isl.subsection for sub in section.subsections):
+        return None
+    orig_indices = np.asarray(isl.subsection.indices).reshape(-1, 3)
+    used_verts = np.unique(orig_indices[isl.selected])
+    if len(used_verts) != len(isl.orig_xy) or len(used_verts) < 3:
+        return None
+    pos3 = np.asarray([section.lod0_vertices[int(vi)].position for vi in used_verts], dtype=float)
+    if not _is_planar_3d(pos3):
+        return None
+    a_mat = np.column_stack((isl.orig_xy, np.ones(len(isl.orig_xy), dtype=float)))
+    coef, _, _, _ = np.linalg.lstsq(a_mat, pos3, rcond=None)
+    if float(np.linalg.norm(a_mat @ coef - pos3, axis=1).max()) > _PLANAR_MAX_DEV_M:
+        return None
+    n_cross = np.cross(coef[0], coef[1])
+    if float(np.linalg.norm(n_cross)) <= 1e-9:
+        return None
+    return coef, pos3.mean(axis=0), n_cross
+
+
+def _build_speed_needle_dict(
+    section: carbin.Section, isl: _SpeedNeedleIsland, eye: tuple[float, float, float] | tuple
+) -> dict | None:
+    plane = _speed_needle_plane(section, isl)
+    if plane is None:
+        return None
+    coef, centre, n_cross = plane
+    n_unit = n_cross / float(np.linalg.norm(n_cross))
+    if len(eye) == 3 and all(math.isfinite(c) for c in eye):
+        eye_dir = np.asarray(eye, dtype=float) - centre
+        towards = n_unit if float(np.dot(n_unit, eye_dir)) >= 0.0 else -n_unit
+    else:
+        # Forza cabin faces +z toward the driver.
+        towards = n_unit if n_unit[2] >= 0.0 else -n_unit
+    towards_t = (float(towards[0]), float(towards[1]), float(towards[2]))
+    # Positive WPF RotateTransform.Angle turns +e_x toward +e_y (right-handed about n_cross).
+    # DSF gauge normal = -towards_t (into the dash); reverse=True flips that axis.
+    axis_sign = 1.0 if float(np.dot(n_cross, -towards)) > 0.0 else -1.0
+    reverse = bool(axis_sign * (isl.a1 - isl.a0) < 0.0)
+    top_mph = isl.max_speed_ms * _MPH_PER_MS
+    per_unit = abs(isl.a1 - isl.a0) / top_mph
+
+    def map_3d(cx: float, cy: float, lift: float = 0.0) -> tuple[float, float, float]:
+        p = cx * coef[0] + cy * coef[1] + coef[2] + lift * towards
+        return (float(p[0]), float(p[1]), float(p[2]))
+
+    lift = digital_dash.NEEDLE_LIFT
+    return {
+        "family": "speed",
+        "patch": SimpleNamespace(towards_eye=towards_t),
+        "pivot": isl.pivot_canvas,
+        "pivot3d": map_3d(*isl.pivot_canvas, 0.0),
+        "rt": list(isl.rt_corners),
+        "corners": [map_3d(cx, cy, lift) for cx, cy in isl.rt_corners],
+        "rgba": isl.needle_rgba,
+        "per_unit": per_unit,
+        "rest_deg": 0.0,
+        "reverse": reverse,
+        "top": top_mph,
+    }
+
+
+def _bind_speed_needle_face(
+    sections: list,
+    isl: _SpeedNeedleIsland,
+    rgba: np.ndarray,
+    quads: list,
+    removed: dict[tuple[int, int], np.ndarray],
+) -> tuple[int, carbin.Section | None]:
+    found = _locate_island(sections, isl)
+    if found is None:
+        return 0, None
+    si, ui = found
+    section = sections[si]
+    sub = section.subsections[ui]
+    if _speed_needle_plane(section, isl) is None:
+        return 0, None
+    indices = np.asarray(isl.subsection.indices).reshape(-1, 3)
+    vertices = np.unique(indices[isl.selected])
+    visible = np.asarray(sub.indices).reshape(-1, 3)
+    keep = np.isin(visible[:, 0], vertices)
+    if not keep.any():
+        return 0, None
+    prev = removed.get((si, ui))
+    removed[si, ui] = keep if prev is None else (prev | keep)
+    chosen = visible[keep]
+    used, local = np.unique(chosen, return_inverse=True)
+    corners = [section.lod0_vertices[i].position for i in used]
+    quads.append(
+        digital_dash.Quad(
+            corners,
+            isl.uv[np.searchsorted(vertices, used)],
+            digital_dash.STATIC,
+            local.reshape(-1, 3).tolist(),
+            single_sided=True,
+        )
+    )
+    h, w = isl.pixels.shape[:2]
+    rgba[isl.dst_y : isl.dst_y + h, isl.dst_x : isl.dst_x + w, :3] = isl.pixels
+    return len(chosen), section

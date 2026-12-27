@@ -1,0 +1,910 @@
+"""Live tachometer layers, shift lights, atlas packing and binding."""
+
+from __future__ import annotations
+
+import math
+import struct
+from dataclasses import dataclass
+from xml.etree import ElementTree as ET
+
+import numpy as np
+
+from dsfforza.convert import dash_tracks, digital_dash
+from dsfforza.convert import forza_materials as fm
+from dsfforza.convert.fh4_gauge_layers import _over
+from dsfforza.convert.fh4_gauges.canvas import (
+    _UNSUPPORTED_ELEM_ATTRS,
+    _UNSUPPORTED_TEXT_ATTRS,
+    _canvas_children_ok,
+    _GearEvalState,
+    _image_resolved_dims,
+    _is_centre_origin,
+    _is_empty_path,
+    _make_eval_state,
+    _rect_or_image_outside,
+    _resolve_rgba8,
+    _resolve_text_style,
+    _sort_children_zindex,
+    _subtree_outside_crop,
+    _text_node_outside_crop,
+    _text_transform,
+)
+from dsfforza.convert.fh4_gauges.geometry import _elem_transformed_bounds, _locate_island
+from dsfforza.convert.fh4_gauges.resources import (
+    _NAME,
+    _PAGE,
+    _SIZE,
+    _TACH_MAX_LAYERS,
+    _TACH_SLIDE_DUR,
+    _UI,
+    _blit_padded_rgb,
+    _blit_padded_rgba,
+    _composite_dx11_image,
+    _composite_dx11_rect,
+    _edram_premul_from_srgb_premul,
+    _encode_tach_tile,
+    _Font,
+    _mask,
+    _sample_dx11_image,
+    _sample_dx11_rect,
+    _valid_image_stretch,
+    _vfont_coverage,
+    _xaml_colour,
+)
+from dsfforza.convert.fh4_gauges.storyboards import _chain_opacity_curve, _page_context, _sum_curves, _TachPlan
+from dsfforza.formats import carbin
+
+
+def _curve_constant_value(curve: tuple[tuple[float, float, float], ...]) -> float | None:
+    v0 = curve[0][2]
+    if all(abs(vl - v0) <= 1e-6 and abs(vr - v0) <= 1e-6 for _, vl, vr in curve):
+        return v0
+    return None
+
+
+def _curve_to_slide(curve: tuple[tuple[float, float, float], ...]) -> dash_tracks.Slide | None:
+    """Compile a piecewise-linear/step opacity curve onto a FORZA_Dashboard `Slide` (<= 6 keys)."""
+    if _curve_constant_value(curve) is not None:
+        return None
+    # Expand into raw (tick, pct) pairs; FORZA_Dashboard holds first/last value outside [t0, t_last].
+    raw: list[tuple[int, float]] = []
+    for i, (t, vl, vr) in enumerate(curve):
+        tick = round(t * _TACH_SLIDE_DUR)
+        if i > 0 and abs(vl - vr) > 1e-6:
+            raw.append((tick, vl * 100.0))
+            raw.append((tick, vr * 100.0))
+        else:
+            raw.append((tick, vr * 100.0))
+    # Trim leading/trailing constant holds (FORZA_Dashboard clamps s=0 before first key, returns last after).
+    while len(raw) >= 3 and abs(raw[0][1] - raw[1][1]) <= 1e-4 and abs(raw[1][1] - raw[2][1]) <= 1e-4:
+        raw.pop(0)
+    if len(raw) >= 2 and abs(raw[0][1] - raw[1][1]) <= 1e-4:
+        raw.pop(0)
+    while len(raw) >= 3 and abs(raw[-1][1] - raw[-2][1]) <= 1e-4 and abs(raw[-2][1] - raw[-3][1]) <= 1e-4:
+        raw.pop()
+    if len(raw) >= 2 and abs(raw[-1][1] - raw[-2][1]) <= 1e-4:
+        raw.pop()
+    if not (2 <= len(raw) <= dash_tracks.KEYS):
+        return None
+    if any(raw[i + 1][0] < raw[i][0] for i in range(len(raw) - 1)):
+        return None
+    keys: list[tuple[int, float, int, float, int, float]] = []
+    for i, (ti, vi) in enumerate(raw):
+        if i + 1 < len(raw):
+            _, vj = raw[i + 1]
+            # Exact linear interpolation in cubic Bezier form: h1 = v0 + (v1-v0)/3, h2 = v0 + 2*(v1-v0)/3.
+            h1 = vi + (vj - vi) / 3.0
+            h2 = vi + 2.0 * (vj - vi) / 3.0
+            keys.append((ti, vi, 0, h1, 0, h2))
+        else:
+            keys.append((ti, vi, 0, 0.0, 0, 0.0))
+    return dash_tracks.Slide(_TACH_SLIDE_DUR, tuple(keys))
+
+
+@dataclass
+class _TachOp:
+    kind: str  # "static" | "live"
+    # For static: ("fill", col) | ("rect", col, bounds, op) | ("img", img, bounds, op) | ("text", ...)
+    # For live: (py0, py1, px0, px1, rgba_sub, curve)
+    payload: tuple
+
+
+@dataclass
+class _TachEvalState:
+    base_st: _GearEvalState
+    plan: _TachPlan
+    ops: list[_TachOp]
+    has_base: bool = False
+
+
+def _tach_static_skip(name: str, vis: str, op: float, st: _GearEvalState) -> bool:
+    """True when an un-animated element is a harmless startup opacity=0/hidden mask or static hidden node."""
+    if name in st.startup_hidden:
+        return True
+    if op == 0.0 and name not in st.controlled_targets:
+        return True
+    return vis in {"Hidden", "Collapsed"} and name not in st.all_targets
+
+
+def _eval_tach_rect_live(
+    col: tuple[int, int, int],
+    bounds: tuple[float, float, float, float],
+    clipped: tuple[float, float, float, float],
+    chain: tuple[tuple[str, str, float], ...],
+    tst: _TachEvalState,
+) -> bool:
+    curve = _chain_opacity_curve(tst.plan, chain)
+    if curve is None:
+        return False
+    const_v = _curve_constant_value(curve)
+    if const_v is not None:
+        if const_v > 0.0:
+            tst.ops.append(_TachOp("static", ("rect", col, bounds, clipped, const_v)))
+        return True
+    rgba = _sample_dx11_rect(col, bounds, tst.base_st.crop_s, tst.base_st.scale)
+    yy, xx = np.nonzero(rgba[..., 3] > 0.0)
+    if not len(xx):
+        return True
+    py0, py1, px0, px1 = int(yy.min()), int(yy.max()) + 1, int(xx.min()), int(xx.max()) + 1
+    tst.ops.append(_TachOp("live", (py0, py1, px0, px1, rgba[py0:py1, px0:px1].copy(), curve)))
+    return True
+
+
+def _eval_tach_rect(
+    node: ET.Element,
+    px: float,
+    py: float,
+    name: str,
+    vis: str,
+    op: float,
+    anc_chain: tuple[tuple[str, str, float], ...],
+    tst: _TachEvalState,
+) -> bool:
+    st = tst.base_st
+    if node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
+        return False
+    chain = (*anc_chain, (name, vis, op))
+    self_managed = name in tst.plan.tracks or name in tst.plan.flash_t0
+    is_live = self_managed or any(nm in tst.plan.tracks or nm in tst.plan.flash_t0 for nm, _, _ in anc_chain)
+    if not self_managed and _tach_static_skip(name, vis, op, st):
+        return True
+    if _rect_or_image_outside(node, "Rectangle", px, py, name, st):
+        return True
+    if name in tst.plan.unsupported or (name in st.all_targets and not self_managed):
+        return False
+    rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
+    rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
+    rad_x, rad_y = float(node.get("RadiusX", 0)), float(node.get("RadiusY", 0))
+    if not all(math.isfinite(v) for v in (rx, ry, rw, rh, rad_x, rad_y)) or rw < 0 or rh < 0:
+        return False
+    has_stroke = "Stroke" in node.attrib
+    if has_stroke and node.get("Stroke") != node.get("Fill"):
+        return False
+    bounds = _elem_transformed_bounds(node, "Rectangle", rx, ry, rw, rh)
+    col = _xaml_colour(node.get("Fill"))
+    if bounds is None or col is None:
+        return False
+    nx0, ny0, nx1, ny1 = st.box_n
+    clipped = (max(nx0, bounds[0]), max(ny0, bounds[1]), min(nx1, bounds[2]), min(ny1, bounds[3]))
+    if clipped[2] <= clipped[0] or clipped[3] <= clipped[1]:
+        return True
+    if rad_x != 0.0 or rad_y != 0.0:
+        return False
+    if not is_live:
+        if vis != "Visible":
+            return False
+        if op == 1.0 and clipped == st.box_n:
+            tst.ops.append(_TachOp("static", ("fill", col)))
+            tst.has_base = True
+            return True
+        if not tst.has_base or (
+            has_stroke and (not math.isfinite(sw := float(node.get("StrokeThickness", 1.0))) or sw != 0.0)
+        ):
+            return False
+        tst.ops.append(_TachOp("static", ("rect", col, bounds, clipped, op)))
+        return True
+    if not tst.has_base or (
+        has_stroke and (not math.isfinite(sw := float(node.get("StrokeThickness", 1.0))) or sw != 0.0)
+    ):
+        return False
+    return _eval_tach_rect_live(col, bounds, clipped, chain, tst)
+
+
+def _eval_tach_image_live(
+    img: np.ndarray,
+    bounds: tuple[float, float, float, float],
+    chain: tuple[tuple[str, str, float], ...],
+    tst: _TachEvalState,
+) -> bool:
+    curve = _chain_opacity_curve(tst.plan, chain)
+    if curve is None:
+        return False
+    const_v = _curve_constant_value(curve)
+    if const_v is not None:
+        if const_v > 0.0:
+            tst.ops.append(_TachOp("static", ("img", img, bounds, const_v)))
+        return True
+    bx0, by0, bx1, by1 = bounds
+    rgba = _sample_dx11_image(img, bx0, by0, bx1 - bx0, by1 - by0, tst.base_st.crop_s, tst.base_st.scale)
+    if rgba is None:
+        return False
+    yy, xx = np.nonzero(rgba[..., 3] > 0.0)
+    if not len(xx):
+        return True
+    py0, py1, px0, px1 = int(yy.min()), int(yy.max()) + 1, int(xx.min()), int(xx.max()) + 1
+    tst.ops.append(_TachOp("live", (py0, py1, px0, px1, rgba[py0:py1, px0:px1].copy(), curve)))
+    return True
+
+
+def _resolve_tach_image(
+    node: ET.Element,
+    rx: float,
+    ry: float,
+    st: _GearEvalState,
+) -> tuple[np.ndarray, tuple[float, float, float, float]] | str | None:
+    """Resolve Image bounds, cull off-crop before loading explicit-sized Sources, and validate Stretch."""
+    img: np.ndarray | None = None
+    if "Width" in node.attrib and "Height" in node.attrib:
+        rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
+        if not (math.isfinite(rw) and math.isfinite(rh)) or rw <= 0 or rh <= 0:
+            return None
+    else:
+        img = _resolve_rgba8(node, st)
+        if img is None:
+            return None
+        dims = _image_resolved_dims(node, img.shape[1], img.shape[0])
+        if dims is None:
+            return None
+        rw, rh = dims
+    bounds = _elem_transformed_bounds(node, "Image", rx, ry, rw, rh)
+    if bounds is None:
+        return None
+    bx0, by0, bx1, by1 = bounds
+    nx0, ny0, nx1, ny1 = st.box_n
+    if bx1 <= bx0 or by1 <= by0:
+        return None
+    if bx1 <= nx0 or bx0 >= nx1 or by1 <= ny0 or by0 >= ny1:
+        return "outside"
+    if img is None:
+        img = _resolve_rgba8(node, st)
+        if img is None:
+            return None
+    sh, sw = img.shape[:2]
+    if not _valid_image_stretch(node, rw, rh, sw, sh):
+        return None
+    return img, bounds
+
+
+def _eval_tach_image(
+    node: ET.Element,
+    px: float,
+    py: float,
+    name: str,
+    vis: str,
+    op: float,
+    anc_chain: tuple[tuple[str, str, float], ...],
+    tst: _TachEvalState,
+) -> bool:
+    st = tst.base_st
+    if node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
+        return False
+    chain = (*anc_chain, (name, vis, op))
+    self_managed = name in tst.plan.tracks or name in tst.plan.flash_t0
+    is_live = self_managed or any(nm in tst.plan.tracks or nm in tst.plan.flash_t0 for nm, _, _ in anc_chain)
+    if not self_managed and _tach_static_skip(name, vis, op, st):
+        return True
+    if _rect_or_image_outside(node, "Image", px, py, name, st):
+        return True
+    if name in tst.plan.unsupported or (name in st.all_targets and not self_managed):
+        return False
+    rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
+    if not (math.isfinite(rx) and math.isfinite(ry)) or not tst.has_base:
+        return False
+    resolved = _resolve_tach_image(node, rx, ry, st)
+    if resolved == "outside":
+        return True
+    if resolved is None:
+        return False
+    img, bounds = resolved
+    if not is_live:
+        if vis != "Visible":
+            return False
+        tst.ops.append(_TachOp("static", ("img", img, bounds, op)))
+        return True
+    return _eval_tach_image_live(img, bounds, chain, tst)
+
+
+def _eval_tach_text(
+    node: ET.Element,
+    px: float,
+    py: float,
+    name: str,
+    vis: str,
+    op: float,
+    anc_chain: tuple[tuple[str, str, float], ...],
+    tst: _TachEvalState,
+) -> bool:
+    st = tst.base_st
+    if node.attrib.keys() & _UNSUPPORTED_TEXT_ATTRS:
+        return False
+    st_props = _resolve_text_style(node, st)
+    if (
+        st_props is None
+        or st_props.get("Visibility", "Visible") != "Visible"
+        or st_props.keys() & _UNSUPPORTED_TEXT_ATTRS
+    ):
+        return False
+    if _text_node_outside_crop(node, px, py, st):
+        return True
+    if any(nm in tst.plan.tracks or nm in tst.plan.flash_t0 for nm, _, _ in (*anc_chain, (name, vis, op))):
+        return False
+    if name in st.startup_hidden:
+        return True
+    if vis != "Visible":
+        return False
+    if op == 0.0 and name not in st.controlled_targets:
+        return True
+    ff = node.get("FontFamily") or st_props.get("FontFamily")
+    align = node.get("TextAlignment") or st_props.get("TextAlignment") or "Left"
+    fg = _xaml_colour(node.get("Foreground") or st_props.get("Foreground"))
+    rto = node.get("RenderTransformOrigin") or st_props.get("RenderTransformOrigin")
+    left = px + float(node.get("Canvas.Left", 0))
+    top = py + float(node.get("Canvas.Top", 0))
+    w = float(node.get("Width", 0))
+    sz = float(node.get("FontSize", st_props.get("FontSize", 0)))
+    sx, sy, skew_x, other = _text_transform(node)
+    if not all(math.isfinite(v) for v in (left, top, w, sz, sx, sy, skew_x)) or w <= 0 or sz <= 0 or sx <= 0:
+        return False
+    if name in st.all_targets or other or sy != 1.0 or skew_x != 0.0 or (sx != 1.0 and not _is_centre_origin(rto)):
+        return False
+    font = st.fonts.get(ff or "")
+    text = node.get("Text", "")
+    if font is None or fg is None or not tst.has_base or align not in ("Center", "Right"):
+        return False
+    if len(text) != 1 or text not in font.glyphs:
+        return False
+    tst.ops.append(_TachOp("static", ("text", font, text, left, top, w, sz, align, sx, fg, op)))
+    return True
+
+
+def _eval_tach_canvas_bg(
+    node: ET.Element,
+    root: ET.Element,
+    px: float,
+    py: float,
+    cx: float,
+    cy: float,
+    *,
+    is_tach_canvas: bool,
+    tst: _TachEvalState,
+) -> bool:
+    bg = node.get("Background", "Transparent")
+    if bg in {"Transparent", "#00000000"}:
+        return True
+    if is_tach_canvas:
+        return False
+    col = _xaml_colour(bg)
+    if col is None:
+        return False
+    if node is root:
+        tst.ops.append(_TachOp("static", ("fill", col)))
+        tst.has_base = True
+        return True
+    cw, ch = float(node.get("Width", 0)), float(node.get("Height", 0))
+    nx0, ny0, nx1, ny1 = tst.base_st.box_n
+    if not (math.isfinite(cw) and math.isfinite(ch)):
+        return False
+    if px + cx < nx1 and px + cx + cw > nx0 and py + cy < ny1 and py + cy + ch > ny0:
+        if px + cx <= nx0 and px + cx + cw >= nx1 and py + cy <= ny0 and py + cy + ch >= ny1:
+            tst.ops.append(_TachOp("static", ("fill", col)))
+            tst.has_base = True
+            return True
+        return False
+    return True
+
+
+def _eval_tach_canvas(
+    node: ET.Element,
+    root: ET.Element,
+    px: float,
+    py: float,
+    name: str,
+    anc_chain: tuple[tuple[str, str, float], ...],
+    tst: _TachEvalState,
+) -> bool:
+    st = tst.base_st
+    op = float(node.get("Opacity", 1))
+    if not (math.isfinite(op) and 0.0 <= op <= 1.0):
+        return False
+    vis = node.get("Visibility", "Visible")
+    is_tach_canvas = name in tst.plan.tracks
+    if name in tst.plan.unsupported:
+        return name not in st.geom_targets and _subtree_outside_crop(node, px, py, st)
+    if not is_tach_canvas:
+        if name in st.startup_hidden or (op == 0.0 and name not in st.controlled_targets):
+            return True
+        if name in st.startup_visible and op == 1.0:
+            vis = "Visible"
+        elif name in st.all_targets or vis != "Visible" or op != 1.0:
+            return name not in st.geom_targets and _subtree_outside_crop(node, px, py, st)
+    if node.get("ClipToBounds", "False") == "True" or node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
+        return False
+    if not _canvas_children_ok(node, name, st):
+        return False
+    cx, cy = float(node.get("Canvas.Left", 0)), float(node.get("Canvas.Top", 0))
+    if not (math.isfinite(cx) and math.isfinite(cy)):
+        return False
+    if not _eval_tach_canvas_bg(node, root, px, py, cx, cy, is_tach_canvas=is_tach_canvas, tst=tst):
+        return False
+    next_chain = (*anc_chain, (name, vis, op)) if is_tach_canvas else anc_chain
+    return all(
+        _eval_tach_node(child, root, px + cx, py + cy, next_chain, tst)
+        for child in _sort_children_zindex(node)
+        if child.tag != f"{_UI}Canvas.RenderTransform"
+    )
+
+
+def _eval_tach_node(
+    node: ET.Element,
+    root: ET.Element,
+    px: float,
+    py: float,
+    anc_chain: tuple[tuple[str, str, float], ...],
+    tst: _TachEvalState,
+) -> bool:
+    tag = node.tag.split("}")[-1]
+    name = node.get(_NAME, tag)
+    if tag == "StoryboardController":
+        return True
+    if tag == "VisualStateManager.VisualStateGroups":
+        return not any(
+            e.tag not in {_UI + "VisualState", _UI + "VisualStateGroup"} or e.attrib.keys() - {_NAME}
+            for e in node.iter()
+            if e is not node
+        )
+    if tag == "Path":
+        return _is_empty_path(node, name, tst.base_st)
+    if tag == "Canvas":
+        return _eval_tach_canvas(node, root, px, py, name, anc_chain, tst)
+    vis = node.get("Visibility", "Visible")
+    op = float(node.get("Opacity", 1))
+    if not (math.isfinite(op) and 0.0 <= op <= 1.0):
+        return False
+    if tag == "Rectangle":
+        return _eval_tach_rect(node, px, py, name, vis, op, anc_chain, tst)
+    if tag == "Image":
+        return _eval_tach_image(node, px, py, name, vis, op, anc_chain, tst)
+    if tag == "FastTextBlock":
+        return _eval_tach_text(node, px, py, name, vis, op, anc_chain, tst)
+    return False
+
+
+def _apply_static_op_srgb(
+    rgb: np.ndarray, op_data: tuple, crop_s: tuple[int, int, int, int], box_n: tuple[int, int, int, int], scale: float
+) -> bool:
+    kind = op_data[0]
+    ox, oy, x_end, y_end = crop_s
+    if kind == "fill":
+        rgb[:] = op_data[1]
+        return True
+    if kind == "rect":
+        _, col, bounds, clipped, op = op_data
+        if op == 1.0 and clipped == box_n:
+            rgb[:] = col
+            return True
+        se = [v * scale for v in clipped]
+        if any(abs(v - round(v)) > 1e-6 for v in se):
+            _composite_dx11_rect(rgb, col, bounds, crop_s, scale, op)
+            return True
+        ix0, iy0, ix1, iy1 = (int(round(v)) for v in se)
+        _over(rgb[iy0 - oy : iy1 - oy, ix0 - ox : ix1 - ox], np.array((*col, 255), np.uint8), op)
+        return True
+    if kind == "img":
+        _, img, (bx0, by0, bx1, by1), op = op_data
+        bw, bh = bx1 - bx0, by1 - by0
+        sh, sw = img.shape[:2]
+        exact_aligned = (
+            (sh, sw) == (bh, bw)
+            and bx0.is_integer()
+            and by0.is_integer()
+            and (scale == 1.0 or (scale == 0.5 and all(int(v) % 2 == 0 for v in (bx0, by0, bw, bh))))
+        )
+        if exact_aligned:
+            nx0, ny0, nx1, ny1 = box_n
+            ex0, ey0, ex1, ey1 = max(nx0, bx0), max(ny0, by0), min(nx1, bx1), min(ny1, by1)
+            ix0, iy0, ix1, iy1 = int(ex0), int(ey0), int(ex1), int(ey1)
+            src = img[iy0 - int(by0) : iy1 - int(by0), ix0 - int(bx0) : ix1 - int(bx0)]
+            if scale == 1.0:
+                _over(rgb[iy0 - ny0 : iy1 - ny0, ix0 - nx0 : ix1 - nx0], src, op)
+            else:
+                nat = np.repeat(np.repeat(rgb, 2, axis=0), 2, axis=1)
+                _over(nat[iy0 - ny0 : iy1 - ny0, ix0 - nx0 : ix1 - nx0], src, op)
+                rgb[:] = np.rint(nat.reshape(y_end - oy, 2, x_end - ox, 2, 3).mean((1, 3))).astype(np.uint8)
+            return True
+        return _composite_dx11_image(rgb, img, bx0, by0, bw, bh, crop_s, scale, op)
+    if kind == "text":
+        _, font, ch, left, top, w, sz, align, sx, fg, op = op_data
+        cov = _vfont_coverage(
+            font, ch, crop_s, left=left, top=top, width=w, size=sz, align=align, scale_x=sx, opacity=op, scale=scale
+        )
+        rgb[:] = np.rint(rgb * (1.0 - cov[..., None]) + np.array(fg, float) * cov[..., None]).astype(np.uint8)
+        return True
+    return False
+
+
+def _static_op_edram_rgba(
+    op_data: tuple, crop_s: tuple[int, int, int, int], scale: float
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Premultiplied EDRAM (E_rgb, alpha) of one static op over crop_s, for folding static foreground over live layers."""
+    ox, oy, x_end, y_end = crop_s
+    kind = op_data[0]
+    if kind == "fill":
+        e = np.sqrt(np.maximum(fm.srgb_to_linear(np.array(op_data[1], float) / 255.0), 0.0))
+        return np.broadcast_to(e, (y_end - oy, x_end - ox, 3)).copy(), np.ones((y_end - oy, x_end - ox), float)
+    if kind == "rect":
+        _, col, bounds, _, op = op_data
+        rgba = _sample_dx11_rect(col, bounds, crop_s, scale) * op
+        return _edram_premul_from_srgb_premul(rgba)
+    if kind == "img":
+        _, img, (bx0, by0, bx1, by1), op = op_data
+        rgba = _sample_dx11_image(img, bx0, by0, bx1 - bx0, by1 - by0, crop_s, scale)
+        if rgba is None:
+            return None
+        return _edram_premul_from_srgb_premul(rgba * op)
+    if kind == "text":
+        _, font, ch, left, top, w, sz, align, sx, fg, op = op_data
+        cov = _vfont_coverage(
+            font, ch, crop_s, left=left, top=top, width=w, size=sz, align=align, scale_x=sx, opacity=op, scale=scale
+        )
+        e = np.sqrt(np.maximum(fm.srgb_to_linear(np.array(fg, float) / 255.0), 0.0))
+        return cov[..., None] * e, cov
+    return None
+
+
+def _merge_identical_live_ops(ops: list[_TachOp]) -> list[_TachOp]:
+    """Collapse matching `*_On` + `*_Flashing` pairs with identical box & RGBA across time-disjoint live ops."""
+    out = list(ops)
+    i = 0
+    while i < len(out):
+        if out[i].kind != "live":
+            i += 1
+            continue
+        py0, py1, px0, px1, rgba_a, curve_a = out[i].payload
+        merged = False
+        for j in range(i + 1, len(out)):
+            if out[j].kind == "static":
+                # Any static layer between i and j could alter painter order -> stop searching.
+                break
+            qy0, qy1, qx0, qx1, rgba_b, curve_b = out[j].payload
+            same_box = (py0, py1, px0, px1) == (qy0, qy1, qx0, qx1)
+            if same_box and rgba_a.shape == rgba_b.shape and np.allclose(rgba_a, rgba_b, atol=1e-6):
+                # Commuting j backward past intervening live ops k in (i, j) is exact when every
+                # spatially overlapping k has strictly disjoint non-zero time support with j.
+                can_commute = all(
+                    not (
+                        out[k].payload[0] < qy1
+                        and out[k].payload[1] > qy0
+                        and out[k].payload[2] < qx1
+                        and out[k].payload[3] > qx0
+                    )
+                    or _sum_curves(out[k].payload[5], curve_b) is not None
+                    for k in range(i + 1, j)
+                )
+                summed = _sum_curves(curve_a, curve_b) if can_commute else None
+                if summed is not None and _curve_to_slide(summed) is not None:
+                    out[i] = _TachOp("live", (py0, py1, px0, px1, rgba_a, summed))
+                    out.pop(j)
+                    merged = True
+                    break
+        if not merged:
+            i += 1
+    return out
+
+
+def _build_tach_island_layers(
+    ops: list[_TachOp],
+    plan: _TachPlan,
+    crop_s: tuple[int, int, int, int],
+    box_n: tuple[int, int, int, int],
+    scale: float,
+    tri_mask: np.ndarray,
+) -> tuple[np.ndarray, list[tuple[tuple[int, int, int, int], dash_tracks.Track, np.ndarray]]] | None:
+    ox, oy, x_end, y_end = crop_s
+    tw, th = x_end - ox, y_end - oy
+    base_rgb = np.zeros((th, tw, 3), dtype=np.uint8)
+    last_fill = -1
+    for idx, op in enumerate(ops):
+        if op.kind == "static" and op.payload[0] == "fill":
+            last_fill = idx
+    active_ops = _merge_identical_live_ops(ops[last_fill:] if last_fill >= 0 else ops)
+    if not any(o.kind == "live" for o in active_ops):
+        return None
+    for op in active_ops:
+        if op.kind == "static" and not _apply_static_op_srgb(base_rgb, op.payload, crop_s, box_n, scale):
+            return None
+    # Precompute static foreground above each live op in painter order.
+    step = round(1.0 / scale)
+    fg_rgb = np.zeros((th, tw, 3), dtype=float)
+    fg_a = np.zeros((th, tw), dtype=float)
+    has_fg = False
+    layers_rev: list[tuple[tuple[int, int, int, int], dash_tracks.Track, np.ndarray]] = []
+    any_visible_on_tris = False
+    for op in reversed(active_ops):
+        if op.kind == "static":
+            ed = _static_op_edram_rgba(op.payload, crop_s, scale)
+            if ed is None:
+                return None
+            er, ea = ed
+            # Static op lies beneath already-accumulated foreground `fg`.
+            fg_rgb = fg_rgb + (1.0 - fg_a[..., None]) * er
+            fg_a = fg_a + (1.0 - fg_a) * ea
+            has_fg = True
+            continue
+        py0, py1, px0, px1, rgba_sub, curve = op.payload
+        slide = _curve_to_slide(curve)
+        if slide is None:
+            return None
+        e_premul, a = _edram_premul_from_srgb_premul(rgba_sub)
+        if has_fg:
+            f_r = fg_rgb[py0:py1, px0:px1]
+            f_a = fg_a[py0:py1, px0:px1]
+            # Affine foreground fold: F(L over B) = F(B) + (a * f_r + (1 - f_a) * e_premul - a * F(B)).
+            e_premul = a[..., None] * f_r + (1.0 - f_a[..., None]) * e_premul
+        tile = _encode_tach_tile(e_premul, a)
+        if np.any((tile[..., 3] > 0) & tri_mask[py0:py1, px0:px1]):
+            any_visible_on_tris = True
+        x0, x1 = (ox + px0) * step, (ox + px1) * step
+        y0, y1 = (oy + py0) * step, (oy + py1) * step
+        if not (0 <= x0 < x1 <= _PAGE[0] and 0 <= y0 < y1 <= _PAGE[1]):
+            return None
+        track = dash_tracks.Track(slide, None, plan.max_rpm, square_alpha=False)
+        layers_rev.append(((x0, x1, y0, y1), track, tile))
+    if not any_visible_on_tris or not layers_rev:
+        return None
+    layers_rev.reverse()
+    return base_rgb, layers_rev
+
+
+def _tach_island_inner(
+    page: ET.Element,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    plan: _TachPlan,
+    xy: np.ndarray,
+    triangles: np.ndarray,
+    *,
+    max_scale: float = 1.0,
+):
+    pts = xy[triangles]
+    lo_n, hi_n = pts.min((0, 1)), pts.max((0, 1))
+    if (lo_n < 0).any() or (hi_n > _PAGE).any():
+        return None
+    (root,) = page.findall(_UI + "Canvas")
+    page_ctx = _page_context(page)
+    for scale in (s for s in (1.0, 0.5) if s <= max_scale):
+        ox = (math.floor(float(lo_n[0] * scale) - 1.0) // 4) * 4
+        oy = (math.floor(float(lo_n[1] * scale) - 1.0) // 4) * 4
+        x_end = ((math.ceil(float(hi_n[0] * scale) + 1.0) + 3) // 4) * 4
+        y_end = ((math.ceil(float(hi_n[1] * scale) + 1.0) + 3) // 4) * 4
+        if ox < 0 or oy < 0 or x_end > int(_PAGE[0] * scale) or y_end > int(_PAGE[1] * scale):
+            continue
+        tw, th = x_end - ox, y_end - oy
+        if tw <= 0 or th <= 0 or tw > _SIZE or th > _SIZE:
+            continue
+        step = round(1.0 / scale)
+        box_n = (ox * step, oy * step, x_end * step, y_end * step)
+        crop_s = (ox, oy, x_end, y_end)
+        base_st = _make_eval_state(crop_s, box_n, scale, fonts, all_fonts, page_ctx, resolve)
+        tst = _TachEvalState(base_st, plan, [])
+        if not _eval_tach_node(root, root, 0.0, 0.0, (), tst) or not tst.has_base:
+            continue
+        tri_mask = _mask(pts * scale - (ox, oy), tw, th)
+        built = _build_tach_island_layers(tst.ops, plan, crop_s, box_n, scale, tri_mask)
+        if built is not None:
+            base_rgb, layers = built
+            return scale, (ox, oy), base_rgb, layers
+    return None
+
+
+def _tach_island(
+    page: ET.Element,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    plan: _TachPlan,
+    xy: np.ndarray,
+    triangles: np.ndarray,
+    *,
+    max_scale: float = 1.0,
+):
+    try:
+        return _tach_island_inner(page, resolve, fonts, all_fonts, plan, xy, triangles, max_scale=max_scale)
+    except (KeyError, ValueError, OverflowError, IndexError, struct.error):
+        return None
+
+
+@dataclass
+class _TachBaseTile:
+    dst_x: int
+    dst_y: int
+    pixels: np.ndarray  # (th, tw, 3) uint8
+
+
+@dataclass
+class _TachLayerRecord:
+    box: tuple[int, int, int, int]  # (x0, x1, y0, y1) in 1280x720 Canvas
+    track: dash_tracks.Track
+    tile: np.ndarray  # (th, tw, 4) uint8 sRGB-EDRAM premul
+    uv_rect: tuple[int, int, int, int]  # (a, b, c, d) inside 512x512 atlas
+
+
+@dataclass
+class _TachIsland:
+    section: str
+    subsection: carbin.SubSection
+    selected: np.ndarray
+    uv4: np.ndarray  # (N_used, 4): (u_base, v_base, page_x - 640, page_y - 360)
+    first_layer: int
+    last_layer: int
+    scale: float
+
+
+@dataclass
+class _TachGroup:
+    max_rpm: int
+    bases: tuple[_TachBaseTile, ...]
+    layers: tuple[_TachLayerRecord, ...]
+    islands: tuple[_TachIsland, ...]
+
+
+def _shelf_pack_rects(
+    rects: list[tuple[int, int, int]], width: int, y_start: int, height: int
+) -> dict[int, tuple[int, int]] | None:
+    """Pack BC3-aligned (idx, cw, ch) rectangles into [0, width) x [y_start, height)."""
+    x, y, row = 0, y_start, 0
+    placed: dict[int, tuple[int, int]] = {}
+    for idx, cw, ch in sorted(rects, key=lambda r: (-r[2], -r[1], r[0])):
+        if cw > width:
+            return None
+        if x + cw > width:
+            x, y, row = 0, y + row, 0
+        if y + ch > height:
+            return None
+        placed[idx] = (x, y)
+        x += cw
+        row = max(row, ch)
+    return placed
+
+
+def _pack_tach_group(
+    matched: list[tuple[tuple, tuple]],
+    max_rpm: int,
+    *,
+    right_limit: int,
+    reserved_y: int,
+) -> _TachGroup | None:
+    """Deduplicate identical base crops / live layer sequences and BC3-pack into 512x512."""
+    # Deduplicate layer sequences so symmetric/shared-UV LED islands share identical layer ranges.
+    global_layers: list[tuple[tuple[int, int, int, int], dash_tracks.Track, np.ndarray]] = []
+    seq_to_range: dict[tuple, tuple[int, int]] = {}
+    island_ranges: list[tuple[int, int]] = []
+    for _, (_, _, _, layers) in matched:
+        seq_key = tuple((box, track.pack(), tile.shape, tile.tobytes()) for box, track, tile in layers)
+        rng = seq_to_range.get(seq_key)
+        if rng is None:
+            first = len(global_layers)
+            global_layers.extend(layers)
+            last = len(global_layers) - 1
+            if len(global_layers) > _TACH_MAX_LAYERS:
+                return None
+            rng = (first, last)
+            seq_to_range[seq_key] = rng
+        island_ranges.append(rng)
+
+    # Deduplicate identical base crops.
+    base_list: list[tuple[float, int, int, np.ndarray]] = []
+    base_map: dict[tuple, int] = {}
+    island_base_idx: list[int] = []
+    for _, (scale, (ox, oy), base_rgb, _) in matched:
+        bkey = (scale, ox, oy, base_rgb.shape, base_rgb.tobytes())
+        bidx = base_map.get(bkey)
+        if bidx is None:
+            bidx = len(base_list)
+            base_list.append((scale, ox, oy, base_rgb))
+            base_map[bkey] = bidx
+        island_base_idx.append(bidx)
+
+    ctrl_h = dash_tracks.BLOCK * ((len(global_layers) + 1) // 2)
+    y_start = max(ctrl_h, reserved_y)
+    # Build packing items: base crops (0..nb-1) with 1-px edge pad + layer tiles (nb..nb+nl-1) with 1-px edge pad.
+    nb = len(base_list)
+    rects: list[tuple[int, int, int]] = []
+    for i, (_, _, _, rgb) in enumerate(base_list):
+        bh, bw = rgb.shape[:2]
+        rects.append((i, ((bw + 5) // 4) * 4, ((bh + 5) // 4) * 4))
+    for j, (_, _, tile) in enumerate(global_layers):
+        th, tw = tile.shape[:2]
+        rects.append((nb + j, ((tw + 5) // 4) * 4, ((th + 5) // 4) * 4))
+    placed = _shelf_pack_rects(rects, right_limit, y_start, _SIZE)
+    if placed is None:
+        return None
+
+    bases = tuple(_TachBaseTile(placed[i][0] + 1, placed[i][1] + 1, base_list[i][3]) for i in range(nb))
+    layer_recs: list[_TachLayerRecord] = []
+    for j, (box, track, tile) in enumerate(global_layers):
+        px, py = placed[nb + j]
+        th, tw = tile.shape[:2]
+        layer_recs.append(_TachLayerRecord(box, track, tile, (px + 1, px + 1 + tw, py + 1, py + 1 + th)))
+
+    islands: list[_TachIsland] = []
+    for k, ((section, sub, selected, xy, sel_tris), (scale, (ox, oy), _, _)) in enumerate(matched):
+        b_tile = bases[island_base_idx[k]]
+        used = np.unique(sel_tris)
+        pts_u = xy[used]
+        u_base = (pts_u[:, 0] * scale - ox + b_tile.dst_x) / _SIZE
+        v_base = (pts_u[:, 1] * scale - oy + b_tile.dst_y) / _SIZE
+        uv4 = np.column_stack((u_base, v_base, pts_u[:, 0] - _PAGE[0] / 2.0, pts_u[:, 1] - _PAGE[1] / 2.0))
+        first, last = island_ranges[k]
+        islands.append(_TachIsland(section, sub, selected, uv4, first, last, scale))
+    return _TachGroup(max_rpm, bases, tuple(layer_recs), tuple(islands))
+
+
+def _bind_tach(
+    sections: list,
+    tach: _TachGroup,
+    rgba: np.ndarray,
+    quads: list,
+    removed: dict[tuple[int, int], np.ndarray],
+) -> tuple[int, int, list[dash_tracks.Track], list[tuple]]:
+    tach_tris = 0
+    bound_islands = 0
+    for isl in tach.islands:
+        found = _locate_island(sections, isl)
+        if found is None:
+            continue
+        si, ui = found
+        section = sections[si]
+        sub = section.subsections[ui]
+        indices = np.asarray(isl.subsection.indices).reshape(-1, 3)
+        vertices = np.unique(indices[isl.selected])
+        visible = np.asarray(sub.indices).reshape(-1, 3)
+        keep = np.isin(visible[:, 0], vertices)
+        if not keep.any():
+            continue
+        prev = removed.get((si, ui))
+        removed[si, ui] = keep if prev is None else (prev | keep)
+        chosen = visible[keep]
+        used, local = np.unique(chosen, return_inverse=True)
+        corners = [section.lod0_vertices[i].position for i in used]
+        code = 1 + isl.first_layer + dash_tracks.ROW * isl.last_layer
+        quads.append(
+            digital_dash.Quad(
+                corners,
+                isl.uv4[np.searchsorted(vertices, used)].tolist(),
+                (-code, 0),
+                local.reshape(-1, 3).tolist(),
+                single_sided=True,
+            )
+        )
+        tach_tris += len(chosen)
+        bound_islands += 1
+    if not tach_tris:
+        return 0, 0, [], []
+    for base in tach.bases:
+        _blit_padded_rgb(rgba, base.dst_x, base.dst_y, base.pixels)
+    tracks: list[dash_tracks.Track] = []
+    layers_meta: list[tuple] = []
+    for i, rec in enumerate(tach.layers):
+        a, _, c, _ = rec.uv_rect
+        _blit_padded_rgba(rgba, a, c, rec.tile)
+        if rec.track not in tracks:
+            tracks.append(rec.track)
+        tidx = tracks.index(rec.track)
+        data = bytearray(rec.track.pack())
+        struct.pack_into("<4H", data, 52, *rec.box)
+        struct.pack_into("<4H", data, dash_tracks.HALF + 52, *rec.uv_rect)
+        xx, yy = (i % 2) * 256, (i // 2) * dash_tracks.BLOCK
+        rgba[yy : yy + dash_tracks.BLOCK, xx : xx + 256, 3] = np.repeat(np.frombuffer(data, np.uint8), 2)
+        layers_meta.append((rec.box, rec.uv_rect, tidx))
+    return tach_tris, bound_islands, tracks, layers_meta
