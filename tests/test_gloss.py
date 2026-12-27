@@ -206,6 +206,24 @@ class DsfGloss(unittest.TestCase):
         self.assertEqual(merged, {a: a, b: a, c: c})
         self.assertEqual(dm.merge_gloss({a: 1, b: 1}, limit=8), {a: a, b: b})
 
+    def test_exterior_keeps_twelve_most_used(self):
+        mats = [dm.GlossMaterial(0.01, n, 1.0, 5.0, 0.06) for n in range(1, 14)]
+        counts = {m: n for n, m in enumerate(mats, 1)}
+        self.assertEqual(dm.Texturing(Path()).gloss_max, 12)
+        self.assertEqual(dm.merge_gloss(counts), {mats[0]: mats[1], **{m: m for m in mats[1:]}})
+        self.assertEqual(dm.merge_gloss(counts, None), {m: m for m in mats})
+
+    def test_merge_closest_gloss_preserves_technique_totals(self):
+        t = dm.Texturing(Path(), gloss_max=None)
+        a, b, c = [dm.GlossMaterial(0.01, p, 1.0, 5.0, 0.06) for p in (4, 32, 33)]
+        t.gloss_materials = [a, b, c]
+        t.gloss = {10: 0, 11: 1, 12: 2, 13: 1}
+        t.gloss_report = {"misc": {0: 1, 1: 2, 2: 6}, "frame": {1: 3}}
+        t.merge_closest_gloss()
+        self.assertEqual(t.gloss_materials, [a, c])
+        self.assertEqual(t.gloss, {10: 0, 11: 1, 12: 1, 13: 1})
+        self.assertEqual(t.gloss_report, {"misc": {0: 1, 1: 8}, "frame": {1: 3}})
+
 
 def _marp(name: str, kind: int, value: bytes) -> Entry:
     data = name.encode().ljust(32, b"\0") + value.ljust(16, b"\0") + struct.pack("<I", kind) + b"\0" * 12
@@ -304,7 +322,7 @@ class _Section:
 
 class TexturingGloss(unittest.TestCase):
     """Flat black trims with Forza's specular (trim_art.GLOSS_TECHNIQUE cells) and rims take
-    gloss kinds; the cockpit's Texturing (a classifier) never does."""
+    gloss kinds. Cockpit classifiers also require an explicit gloss filter."""
 
     def setUp(self):
         size = 32

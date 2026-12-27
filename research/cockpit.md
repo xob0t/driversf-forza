@@ -43,9 +43,9 @@ See [hosts.md](hosts.md) for legacy donor builds. Evidence levels follow
     explicitly request a coarser `shell_lod > 1` still step finer while
     `shell_blocks_view` or `shell_lids_cockpit` (#157) triggers. Over the MDXN
     limit (`0x12D000` vanilla max, `--mdxn-limit` override or the batch plugin
-    budget of `0x2000000`) or the rounded VEHC read limit, vertex clustering
-    (`DECIMATE_LADDER`) runs on both cockpit and culled shell without dropping
-    back to LOD 5.
+    budget of `0x2000000`) or the rounded VEHC read limit, the converter fits
+    decal mips and merges gloss pairs as needed before trying a coarser vertex
+    cluster (`DECIMATE_LADDER`) on both cockpit and culled shell.
   - Placeholder Forza cockpit (`is_stub`): main carbin's cabin at finest LOD, or
     the host's vanilla interior when `same_vehicle` is true (Express, F-350,
     Taurus SHO).
@@ -56,8 +56,8 @@ See [hosts.md](hosts.md) for legacy donor builds. Evidence levels follow
   keep their exterior techniques on `nodamage_LOD0` / `lights_LOD0`, packed into
   one DXT1 atlas on local `_Interior` (`forza_materials.classify_cockpit`). On
   outside parts and the shell, chrome uses `GLOBAL_LOD_Chrome` and specular/
-  reflective trims use up to 6 (`COCKPIT_GLOSS_MATERIALS`) copies of the full
-  entry's Lights material (#232). Rearview and side mirrors use
+  reflective cockpit trims use copies of the full entry's Lights material
+  subject to the serialized entry budgets (#232, #507). Rearview and side mirrors use
   `GLOBAL_Chassis_Chrome` (`INTERIOR_MIRROR`, 147/147 vanilla interiors), tiling
   cabin chrome uses `GLOBAL_LOD_Chrome`, and flat detail/tiling/stitching trims
   use Forza-derived flat atlas cells (`CockpitBinding`, #507). Paint uses
@@ -121,9 +121,9 @@ mirrors sat, proving the exterior entry is not rendered in cockpit view.
 
 | Material | UID / scope | Stride | MODL flag | Notes |
 | --- | --- | ---: | ---: | --- |
-| `_Interior` | local MACO | 28 | 5 | Samples kind-1 TEXC (512² DXT5, 10 mips; 8 vanilla interiors use DXT1). `rs_cullmode` 1 (`D3DCULL_NONE`). `g_hSpecularIntensity` 0.03, power 24, no reflection. |
+| `_Interior` | local MACO | 28 | 5 | All 147 vanilla interiors sample 512² DXT5. The nine kind-1 DXT1 textures belong to digital dials. `rs_cullmode` 1 (`D3DCULL_NONE`). `g_hSpecularIntensity` 0.03, power 24, no reflection. |
 | `_Dials` | local MACO | 20 | 1 | GPCH 151 samples kind-1 TEXC RGB only (see #1203). |
-| `GLOBAL_Chassis_LOD1` | `10122b9653b14e2a` | 32 | — | Shared clean-exterior paint (`lights.md`, "Paint"); specular power 1500, second specular, sky + cubemap reflection. |
+| `GLOBAL_Chassis_LOD1` | `10122b9653b14e2a` | 32 | 5 | Shared clean-exterior paint in 145/147 interiors (`lights.md`, "Paint"), specular power 1500, second specular, sky + cubemap reflection. |
 | `GLOBAL_Glass_LOD5` | `0012cc8576953429` | — | 7 | Shared glass, reflects (`vehicle-model.md`, "Interior glass"). |
 | `GLOBAL_Chassis_Simple` | `0012833b12fe1027` | — | — | Shared trim. |
 | `GLOBAL_Chassis_Simple_LOD1` | `10122b9753b14e2a` | — | — | Shared exterior trim (also on vanilla mirrors/grilles of 116 interiors). |
@@ -349,7 +349,7 @@ centre, not a pivot. The main carbin's `interior`, `seatL/R`, `steering_wheel`
   Immediately following `SteeringWheelPositionLOD0` (`0x228` FM4 v2 / `0x22C` FH1 v3),
   the cockpit carbin header stores `CDriverControls::SteeringWheelAxisLOD0` (`4 x f32` BE
   at `0x238` FM4 v2 / `0x23C` FH1 v3; `carbin.read_header_wheel_axis`): a unit steering-column
-  axis pointing toward the driver (`+z`) directly in carbin space. Across all **729** cached
+  axis pointing toward the driver (`+z`) directly in carbin space. The 2026-12-26 audit covered **729** cached
   FM4/FH1 car folders (**709** real non-stub cockpits, 10 stubs, 10 missing):
   - **709/709** real cockpits carry valid `(position, axis)` pairs (`||a||` in
     `0.99999988..1.00000010`, `max |w| = 0.0`, `az > 0` on 709/709). Direct carbin-space
@@ -438,8 +438,10 @@ when diagnosing missing geometry in kind 1.
   18 FH1 traffic cars have placeholder 17-vertex/8-triangle or missing cockpit
   carbins (with leftover Prius `_LOD0` atlases). `is_stub` (<1000 tris,
   `interior` <100 tris, or extent <0.5 m) promotes the main carbin's finest-LOD
-  cabin (`promote_lod`, `lod0_atlases=False`, skipping `seatL` which carries a
-  baked driver, and renaming `blur_*` wheels to dark trim).
+  cabin (`promote_lod`, `lod0_atlases=False`), skipping the driver's seat with
+  its baked driver. The `blur*` rename was removed in #431. Body models
+  substitute `missing` for wheel-blur techniques (`CCarBodyModel`, FH1
+  `0x82da0c58`, FM4 `0x828fa3b0`, `forza_materials.BODY_WHEEL_BLUR_TECHNIQUES`).
   - With an explicitly coarser shell (#157), `shell_blocks_view` tests
     a 3×3 fan from 0–11° up. Six or more hits within 2.5 m trigger a
     finer LOD. `shell_lids_cockpit` tests rays to the hub and eight rim
@@ -554,19 +556,55 @@ and the outer shell) lacked reflection on `_Interior` (specular 0.03, power 24).
 
 - Outside and shell chrome (`role == chrome`) draws with `GLOBAL_LOD_Chrome`
   (`a012f01306d57a2a`, stride 32, flag 5) at `CHROME_UV`.
-- Outside atlas trims with Forza specular/reflection get up to
-  `COCKPIT_GLOSS_MATERIALS` (6) copies of the full entry's Lights material (56
-  of 87 hosts lack a Lights MACO in kind 1), diffuse rebound to the interior
-  atlas, UIDs seeded with `seed[3] ^ 0x2B`.
-- Cabin trims keep `_Interior`; non-chrome shell trims keep shared trim.
+- Outside cockpit atlas trims with Forza specular/reflection get a copy of
+  the full entry's Lights material per distinct quantised parameter set. The
+  diffuse texture is rebound to the interior atlas and the UIDs are seeded
+  with `seed[3] ^ 0x2B`. Only the head-view sections at LOD 0 enter
+  `Texturing.plan`. Shell-only sections add no gloss copies.
+- Cabin trims keep `_Interior`. Flat shell trims sample the main carbin's atlas.
 
-**Roster (564 non-stub cars, unculled upper bound):** 554 get gloss materials
+**Historical roster (2026-12-13, 564 non-stub cars, unculled upper bound):** 554 get gloss materials
 (1–4 on 535 cars, cap of 6 merges on 3; median 4,350 tris; mostly `plastic2`,
 `rubber_trim`, `misc`, `emblem`), 306 get cockpit-carbin chrome (median 1,478
 tris) and 265 shell chrome; 4 get neither. MDXN growth on 5 test cars: +0x8800
 to +0x14000 (largest interior MC12 GT1 `0x248000` still has `0x78000` headroom
 under `0x2C0000`). Confirmed-runtime on Camaro Z28, Boss 429 and Cougar
 Eliminator (overcast daylight; direct sunlight and night not tested).
+
+### Kind-1 gloss budget (#507, confirmed-static, 2026-12-27)
+
+The old `COCKPIT_GLOSS_MATERIALS = 6` approximated space for Lights copies.
+Driver.exe has no such count check. In the vanilla spool's 150 vehicles,
+147 kind-1 entries have an `_Interior` MACO. Counting local MACOs under
+`MDXN/DRSP` and distinct material UIDs at `SBMC/SBBH +8` gives maxima of
+5 and 13 respectively. The largest such MDXN is `0x12D000`, the converter's
+default interior budget. These measurements describe vanilla content.
+The engine reads the enclosing VEHC with both rounds of alignment
+(`FUN_008FB720`, [spool limits](spool-limits.md), “Shared spool read buffer”).
+
+The cockpit starts each geometry attempt with `gloss_max=None`. After decal
+mip fitting, `_interior_over` checks `chnk.entry_size(mdxn)` and
+`vehc_read_size(interior)` against the configured limits. A no-glass probe
+cannot reject the cell while a merge could save it. On overflow, merge the
+closest pair by the existing gloss parameter distance, keeping the member
+covering more triangles. Sorted material order breaks ties. Rebuild with
+fresh window donors and the original DRSP, including the decal textures,
+until the entry fits or one gloss material remains. Only then step down
+the geometry ladder. Full and exterior entries still keep the twelve most
+used materials and map the rest to the nearest retained one.
+
+**Prediction and check.** The stock plans should be unchanged. On ocean at
+`ca94d153`, replaying the old and new planners on the same culled cockpit
+sections gave identical parameters, subsection bindings, material routes
+and triangle reports for all 1,480 cars. The 721 Xbox cars had 550 gloss
+subsections. Counts of cars with 0, 1, 2, 3 and 4 materials were 422, 235,
+55, 8 and 1. All 64 with a pair available fit on the first serialized pass
+under the batch budget. Only `FER_12_333SP_98` had four, across six `misc`
+subsections (5,794 triangles). All 759 FH4 player cars had zero. A synthetic
+kind-1 entry kept eight at exact fit and seven at one byte below that MDXN
+or VEHC read size. The five paired builds (FM4 Ferrari, `aud_r8v10_10`,
+FH1 `BMW_M5_12`, FH4 `ACU_NSX_16` and `VOL_IronKnight_16`) passed archive
+lint and `render_compare diff` reported no changed cars.
 
 ## Gauges
 
@@ -2915,7 +2953,38 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 | Arms' grips (`hierarchy.hand_grips`, `ARMS_GRIPS`; `displays.rim_grips`) | vanilla median 0.176 m on 24° column, ±45° from screenshot | fists logged by `dsfcars.asi [hands] debug=1`: left `(0.140, 0.099, 0.044)`, right `(-0.133, 0.105, 0.050)` about `A`; 0.177 m, 52°/49° | confirmed-runtime (one of two `FUN_00559F50` arm sets) |
 | Hinge shift along column (`hand_shift`) | capped at 12 cm | uncapped | bound 0/570 cars (max 8.9 cm, tour bus); no engine limit |
 
-### Left fitted or unknown, with their issues
+### #507 status on 2026-12-27
+
+The original 570 reports, the later cache surveys and the current stock
+roster cover different sets of cars. The following checks use the stock
+selection from `port_batch plan --roster --cache-only` and `fh4 stock --all`.
+
+- **Steering (confirmed-static).** All 708 real Xbox cockpits in the 721-car
+  selection use the authored position and axis. The 10 stubs and 3 missing
+  cockpits use promoted geometry in this replay. All 759 FH4 player scenes
+  use geometry. Replaying `align_main_wheel` gave main radii
+  `0.1014..0.2330 m` on Xbox and `0.1202..0.2231 m` on FH4, with maximum
+  moves of `0.4114 m` and `0.0628 m` respectively. Neither roster had a
+  rejection. The former `1.3 r + 5 cm` retry window was retired after the
+  2026-12-26 cache audit. The header supplies the rotation line only.
+  Replacing the rim selection with a radial gap shifted mean radius by
+  up to +98 mm in the #507 audit, so the rim fraction remains fitted.
+- **Materials (confirmed-static).** The fitted `cutout_colour` was retired
+  by the kind-1 `FORZA_Decal_LOD1` alpha test (PR C below). Flat trims come
+  from shader parameters, shared or car atlas texels and PWL-decoded
+  `wood.xds`. Off-state displays evaluate to black and `FLAT_DEFAULT`
+  follows the `missing` shader (PR B below, zero real fallback hits across
+  1,480 cars in the #507 audit). The synthetic bezel remains under #505.
+  The `blur*` body-model workaround was retired under #431.
+  `INTERIOR_PAINT` covers all 145 painted vanilla interiors. The other two
+  have no kind-1 paint. The six-copy gloss ceiling is retired (see
+  “Kind-1 gloss budget” above).
+- **Visibility.** The Xbox shell starts at visibility-culled LOD 1 (#1035).
+  DriverEye offsets are decoded, but culling still reads template VO3D
+  before post-conversion updates to `p542` and `p583`. That timing change
+  remains separate (#507 P1).
+
+### Remaining fits and issue history
 
 | Rule | Value | Class | Why it stays | Issue |
 | --- | --- | --- | --- | --- |
@@ -2924,10 +2993,9 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 | `VIRTUAL_MIN_AREA`, `VIRTUAL_MAX_TILT_DEG`, `VIRTUAL_MIN_SIGHT`, `FACE_FRONT_DEPTH`, `_touching_groups` 1 cm, `VIRTUAL_INSET`, dial proportions/colours | | removed 2026-11-19 | virtual dials removed | #505, #507 |
 | Dash-scene clock & standalone race counters (`dash_scene.apply_state`): `TEXT_CLOCK` `"12:00"`, lap/place/lap-time defaults (blanked in DSF via `BLANK_TEXT`) | | fitted (TODO) | `g_fDigiData` holds rpm/speed/gear only (`FUN_00891670`); fuel, water/oil/oil-pressure bars & texts, external temp (°F/°C), odometer/trip (mi/km), G-accel and boost are now derived from FM4/FH1 XEX (`Undriven digital-dash readouts` above) | #506 |
 | `LIT_DIFFERENCE`, `SEGMENT_*`, `STATIC_DETAIL`, `STATIC_SHARE`, `CELL_BLUR`, `CELL_SHOWN`, `EDGE_SHOWN`, `PIECE_SIZE`, `MAX_BAR_COLUMNS`, `PALETTE`, morphology radii on unsupported mixed tracks | | fitted (TODO) | 43 hand-keyframed MFD L-bars (`Tach_Dial` non-monotonic `position.x/y` jitter), 2 non-monotonic rotating `METER_TACH` (`fh1/KOE_Agera_11`, `fh1/VIP_Viper_13`), 2 2D `GEARED_RPM_PROGRESS_BAR` (`LAM_Reventon_08`, `LAM_ReventonRoadster_09`), and 2 FM4 `opacity+RGB` `METER_SHIFT_LIGHTS` (`WIE_GTMF5_10`/`11`) still use the sampled fallback (down from 102 `METER_TACH` + 3 `METER_SHIFT_LIGHTS`); strictly monotonic continuous-wipe tachometers (`#506` PR B, +45 `METER_TACH` scenes -> 60/115 native via `FORZA_DashboardWipe*` v3, plus 2 needle-only scenes skipping fallback), `_shown_box` legacy-only clipping, sRGB flag, `SHIFT_LIGHTS_REDLINE_FRAC = 0.9` + `frac > 1.0` `FLASH` trigger, `Dash.number()`, vfont curves/metrics, `BAR_LIT_FROM`/`BAR_MAX`, `NEEDLE_ASPECT`, undriven readouts, and Anark Xenos EDRAM blend/resolve (#813) are derived | #506 |
-| `cutout_colour` `(34, 34, 36)` | | fitted (TODO) | mirror glass (`GLOBAL_Chassis_Chrome` 147/147 vanilla interiors), tiling chrome (`GLOBAL_LOD_Chrome` 99/147), Forza procedural/shared trims (`Normal.xml` + `ShaderSettings.xml` + `Shared.zip`), car-atlas flat trims (`mottled`, `stitching`, `bump_stitching`, tiling `metal`/`plastic`/`leather` via `interior_LOD0`/`nodamage_LOD0`), on-demand `wood.xds` extraction + Xenos PWL linear decode (`port_car.extract_wood`, `interior._load_wood_linear`), outside `wood` -> `missing` (`MISSING_BLACK_LINEAR`), unbound cabin `CockpitWoodSampler` -> `(0, 0, 0, 255)`, `DISPLAY_COLOUR = (0, 0, 0, 255)` (`cockpit_digital_gauge` PS `FH1 0x9f250` / `FM4 0x25cdc`), and `FLAT_DEFAULT = MISSING_BLACK_RGBA` `(3, 3, 3, 255)` derived (#507); `dsf_dial_bezel` re-tagged to #505 alongside `POD_BEZEL`; `cutout_colour` needs per-region backing in `dsf_materials` | #507 |
 | `visibility.visible_triangles` `near_keep` 0.25 m, `tiny_slack` 3%, chase cull `tiny_slack` 0.5%, `CHASE_AZIMUTHS` 12 | | fitted (TODO) | rasteriser visibility guards. `CULL_OFFSETS` / `HEAD_OFFSETS` retain the sway and rearward samples (#507). Host-aware `cull_offsets` also samples parked right look (`0x005b8252..0x005b82a7`, #937) and steady-state speed advance `p542` (`0x005b6660..0x005b6792`, `0x005b8a3e..0x005b8b06`, #937). Per-host chase camera `chase_camera` (`p302`, `p301 + p304`) derived from `Driver.exe` `0x005b2c2f` / `0x005af51b` (#507) | #507 |
-| DXT1 atlas, interior weight 4, `COCKPIT_GLOSS_MATERIALS` 6, `headlights` off | | budget (TODO) | MDXN/resolution budgets toward `INTERIOR_MDXN_LIMIT` (`0x12D000`); `shell_lod` moved to visibility-culled LOD 1 (#1035); 147/147 vanilla `_Interior` textures are 512² DXT5 and GPCH 169 masks specular (`0.03`, power 24) by diffuse alpha (9 kind-1 DXT1s are small digital-dial textures); 0/703 cars exceed 6 outside cockpit gloss materials; 147 FH1 cars carry `headlight*` in `cockpit.carbin` (28 with non-glass tris visible from the eye) and stay skipped by default (#507) | #507 |
-| `MAIN_WHEEL_RADIUS`, `MAIN_WHEEL_MAX_MOVE`, `RIM_RADIUS_FRAC` (0.75), header-less fallback `COLUMN_DEPTH` / `WHEEL_DEPTH` | | fitted (TODO) | `SteeringWheelPositionLOD0` + `SteeringWheelAxisLOD0` (`0x228`/`0x238` FM4, `0x22C`/`0x23C` FH1) retire PCA and `COLUMN_DEPTH` / `WHEEL_DEPTH` from all 709/709 real FM4/FH1 cockpits (`header_wheel`), and `fit_main_wheel`'s `1.3 r + 5 cm` retry window is removed (0/709 retries; main radii `0.1014..0.2315 m`, moves max `0.3522 m`, 0/709 rejected); `RIM_RADIUS_FRAC` (`0.75`) beat radial-gap/Otsu/histogram alternatives on 709 cockpits and stays `TODO(fit, #507)` alongside `MAIN_WHEEL_*` and the header-less fallback guards; main wheel `blur*` workaround removed in #431 (derived from `CCarBodyModel` -> `missing` in `forza_materials.py`) | #507 |
+| `CockpitOptions.atlas_format`, `atlas_weights`, `headlights` | DXT1, interior weight 4, fixed Xbox lamps off | budget (TODO) | All 147 vanilla interior atlases use DXT5. GPCH 169 masks specular by diffuse alpha (#796). The 2026-12-16 survey found headlight sections on 147/703 cars, 28 with visible non-glass triangles. Seven projected fixed-lamp candidates still need verification. Pop-ups and FH4 follow separate paths. | #507 |
+| `RIM_RADIUS_FRAC`, `COLUMN_DEPTH`, `WHEEL_DEPTH`, `MAIN_WHEEL_RADIUS`, `MAIN_WHEEL_MAX_MOVE` | 0.75, 0.30 m, 0.22 m, 0.08–0.30 m, 0.50 m | fitted (TODO) | The rim fraction and main-wheel plausibility bounds lack a derivation. The depth guards apply only to the geometry fallback (`fit_wheel_points`). | #507 |
 | `steering_axle` `NEAR` 0.3, `TURN_DEG` 105 | | tooling | survey bounds only (chase grips now use `BODY_GRIPS`/`BODY_GRIP_OUT` and head uses `OCCUPANT_HEAD_ABOVE_SEAT`/`OCCUPANT_CROWN_CAP`, #509) | — |
 | `trim_art` ART/GREY/DETAIL/METAL thresholds, `METAL_WORDS`, `ART_MIN_OPAQUE`, `KEEP_TRIM*`, seen-test views | | fitted / unknown | exterior-wide; depends on `dsf_materials` & shader RE | #508 |
 
@@ -3039,7 +3107,7 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
   `CockpitWheelPosition/RotationOffset` (`SetSteeringWheelAngle` `0x823143f8` /
   `XMMatrixRotationX` `0x82363db0`), `SteeringWheelPositionLOD0` (`0x228`/`0x22C`)
   and `SteeringWheelAxisLOD0` (`0x238`/`0x23C`, `carbin.read_header_wheel_axis`,
-  `header_wheel`, 709/709 non-stub cached cockpits, #507), level `p433..435`
+  `header_wheel`, 708/708 non-stub Xbox stock cockpits, #507), level `p433..435`
   look-at (`Driver.exe` `0x005b6324` / Forza `CCamCockpit::vt[29]`).
 - **Choices among Forza evidence:** header-less fallback `fit_wheel_points`
   (`rim_scatter`, `COLUMN_DEPTH`), main wheel without `ALPHA_TESTED` decals (#86), `is_stub`
@@ -3227,7 +3295,7 @@ stubs, 11 missing tick tables) and confirmed-runtime on VM 2
 - **Root cause:** Forza's `<car>_cockpit.carbin` (LOD 0) pairs with the
   exterior carbin's finest body (`<car>_lod0.carbin` / main-carbin LOD 1),
   never far-distance LOD 5 (~500 triangles for the whole body). Previously
-  `CockpitOptions.shell_lod` defaulted to `5` (`TODO(fit, #507)`) only because
+  `CockpitOptions.shell_lod` defaulted to `5` (retired under #1035) only because
   `shell` was never visibility-culled; `shell_closes()` stepped finer on just
   26/697 cars (15 to LOD 1, 11 to LOD 4), leaving 671/697 at LOD 5. Across the
   697 non-stub cached cars, coarse LOD-5 shell chords intruded `>= 5 mm` in
@@ -3319,7 +3387,7 @@ stubs, 11 missing tick tables) and confirmed-runtime on VM 2
 7. **Label cut-out colour:** Retired in `#507` PR C (`FORZA_Decal_LOD1` GPU
    `clip(t.a - 0.5)` in kind 1; see section below).
 8. **Open issues:**
-   #287 (HUD/pod sizing & Panoz LMP), #431 (Taurus SHO `blur_lip` chase wheel),
+   #287 (HUD/pod sizing & Panoz LMP),
    #505–#508 (fitted-rule audit items), #547 (DSF Enhanced FOV scalar).
 
 ## Digital dash tracks: BGF action flags, shift lights, static nested sub-components, and mixed meters (#506 PR A)

@@ -93,7 +93,8 @@ MISSING_BLACK_RGBA = (3, 3, 3, 255)
 # Real Forza cabin/outside trims derive their flat colour from Forza's shaders,
 # Normal.xml / ShaderSettings.xml, Shared.zip means, car `wood.xds`, and
 # interior_LOD0/nodamage_LOD0 texels (`derived_flat_colour`); mirror glass and tiling
-# chrome use DSF's shared chrome.
+# chrome use DSF's shared chrome. The #507 audit found no real FLAT_DEFAULT
+# hits across 1,480 cars. Label cutouts now use FORZA_Decal_LOD1 in kind 1.
 # TODO(fit, #505): dsf_dial_bezel (synthetic converter pod housing alongside POD_BEZEL = 0.006).
 FLAT_COCKPIT = [
     (re.compile(r"^dsf_dial_display$"), DISPLAY_COLOUR),  # a virtual display's screen (pod_display)
@@ -612,7 +613,7 @@ class Wheel:
 
 
 # TODO(fit, #507): RIM_RADIUS_FRAC (0.75) selects rim-tube vertices from the
-# wheel's radial profile. Tested on 709 cached FM4/FH1 cockpits against radial-gap
+# wheel's radial profile. Tested in 2026-12-26's 709-cockpit cache audit against radial-gap
 # (< 2 mm gap on 191/709 cars due to continuous spokes, max -37.4 mm drift), Otsu
 # (max -34.3 mm), and histogram peak/valley (up to 74.4 mm / +22.3 mm regressions).
 RIM_RADIUS_FRAC = 0.75
@@ -625,9 +626,9 @@ def header_wheel(
 ) -> Wheel:
     """Steering wheel centre, column axis and rim radius from Forza's authored
     CDriverControls::SteeringWheelPositionLOD0 and SteeringWheelAxisLOD0 (carbin
-    header 0x228/0x238 FM4, 0x22C/0x23C FH1; present on 709/709 non-stub cached
-    cockpits). Falls back to fit_wheel only when the header pair is absent (FH4,
-    stub/missing cockpits, or synthetic header-less sections).
+    header 0x228/0x238 FM4, 0x22C/0x23C FH1, present on all 708 real cockpits
+    in the 721-car Xbox stock roster). Absent or unusable data falls back to
+    fit_wheel. FH4 and promoted main-carbin wheels use geometry directly.
 
     `position` lies on Forza's exact rotation axis (zero eccentricity on flat-bottom
     and butterfly wheels and immune to 1 m columns such as FOR_5_FGFalcon_11), while
@@ -678,7 +679,8 @@ def fit_wheel(section: carbin.Section) -> Wheel:
 
 
 # Fallback column-slice guards for fit_wheel_points ONLY (FH4, stubs, header-less
-# meshes; retired from all 709 real FM4/FH1 cockpits by header_wheel).
+# meshes). The #507 stock replay used geometry for 759 FH4 cars and the
+# 10 stub and 3 missing Xbox cockpits, and header_wheel for the other 708.
 # Some Forza wheels are modelled with their column (the FM4 FG Falcon racers: a
 # 1 m shaft to the bulkhead) or a deep quick-release spacer (FM4 TT-R): the
 # column pulls the least-spread direction off the wheel's own (the Falcons'
@@ -775,8 +777,9 @@ def fit_wheel_points(pts: list[tuple]) -> Wheel:
     return min(((rim_scatter(w, rim), n, w) for n, (_, w, rim) in enumerate(_wheel_candidates(pts))))[2]
 
 
-# TODO(fit, #507): align_main_wheel plausibility guard (709-car roster: main radii
-# 0.101..0.232 m, moves max 0.352 m, 0/709 rejected; guards synthetic/broken far wheels).
+# TODO(fit, #507): align_main_wheel plausibility guard. Stock replay, research/cockpit.md:
+# Xbox 0.1014..0.2330 m, max move 0.4114 m; FH4 0.1202..0.2231 m, max move 0.0628 m.
+# No rejections in either roster. These bounds still guard synthetic or broken wheels.
 MAIN_WHEEL_RADIUS = (0.08, 0.30)
 MAIN_WHEEL_MAX_MOVE = 0.5
 CIRCLE_REFITS = 10  # rim picked again about the new circle; it settles in 2 to 4 on the roster
@@ -873,7 +876,7 @@ def fit_main_wheel(section: carbin.Section, near: Wheel) -> Wheel | None:
     """The rim of a main-carbin steering wheel at its finest LOD (main_wheel_points,
     fit_rim_circle from the cockpit wheel's axis, `near`: the same wheel, modelled
     apart). Seeding Kasa's circle fit with `near.axis` excludes any modelled column
-    on iteration 0 (0/709 cached cars need a neighbourhood retry, including FH1
+    on iteration 0 (0/709 neighbourhood retries in the 2026-12-26 cache audit, including FH1
     Mustang Boss 429 at r = 0.1638 m)."""
     pts = main_wheel_points(section)
     if len(pts) < 3:
