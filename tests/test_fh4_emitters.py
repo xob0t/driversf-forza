@@ -4,6 +4,7 @@ import struct
 import unittest
 from types import SimpleNamespace as Obj
 
+from dsfforza.build import fh4 as build
 from dsfforza.convert import fh4
 from dsfforza.convert import fh4_lamps as lamps
 
@@ -37,6 +38,14 @@ def emitting_glass(offset):
 
 
 class Controller(unittest.TestCase):
+    def test_combination_indicator_report(self):
+        lamps = [{"function": f} for f in ("head", "tail", "reverse")]
+        self.assertEqual(build.missing_lamp_functions(lamps), ["indicator"])
+        for function in ("indicator", "drl_ind", "brake_ind"):
+            combined = [{"function": function}]
+            self.assertEqual(build.missing_lamp_functions(lamps + combined), [])
+            self.assertEqual(build.missing_lamp_functions(combined), ["head", "reverse", "tail"])
+
     def test_integer_reader(self):
         class Stream:
             def __init__(self, data):
@@ -114,6 +123,72 @@ class Controller(unittest.TestCase):
             self.assertEqual(fh4.role("SecondaryLights", "taillightrbulbs", m), "indicator_right")
         m = material("turnsignal", "m_ch2normglossalphaemissive", 70)
         self.assertEqual(fh4.role("SecondaryLights", "taillightr", m), "indicator_right")
+
+    def test_explicit_null_turn_tokens(self):
+        # lol_6_t70_69 rightsignal would otherwise become a headlight. The
+        # Civic and Ghibli reuse a left-named material on the right assembly.
+        for name in (
+            "rightsignal",
+            "LBK_LeftSignal",
+            "leftturnsignal",
+            "rightturnsignal",
+            "turnsignal_left",
+            "turnsignal_right",
+            "leftturnsignalbulb",
+            "rightturnbulb",
+            "LBK_smoothchrome_turnl",
+            "hl_turnr",
+            "turn_gls_lightbulb",
+            "gls_lightbulb_turn_null",
+            "LBK_custom_002_B_IndicatorL",
+            "bulb_signal",
+            "signal_l",
+            "signal_r",
+        ):
+            with self.subTest(name=name):
+                mat = material(name, "lighting_ch1simple", 70)
+                self.assertEqual(fh4.role("PrimaryLights", "headlightr", mat), "indicator_right")
+        bulb = material("turn_bulb", "gls_ch1glossopacityemissive", 70)
+        self.assertEqual(fh4.role("SecondaryLights", "taillightl", bulb), "indicator_left")
+        for name in ("return", "headturn", "turnandbrake", "signalman", "turn_off", "turn_off_l", "off_signal_off"):
+            self.assertIsNone(lamps.TURN.search(name), name)
+        off = material("lights_smooth_CH1_turn_off", "lbk_ch1normal_ch1illumination", 70)
+        self.assertEqual(fh4.role("SecondaryLights", "taillightl", off), "dsf_trim_art")
+
+    def test_exterior_null_turn_assemblies(self):
+        for kind, part, name, side in (
+            ("Hood", "hoodsidemarkerlbulbs", "gls_lightbulb_turnl", "left"),
+            ("BumperF", "bumperfsidemarkerl", "turnleft", "left"),
+            ("Fenders", "sidemarkerr", "LBK_smoothchrome_turn", "right"),
+            ("Doors", "wingmirrorr", "LBK_sidesignal", "right"),
+            ("Platform", "bodysidemarkerl", "gls_lightbulb_custom_turnl", "left"),
+        ):
+            with self.subTest(part=part):
+                mat = material(name, "gls_ch1glossopacityemissive", 70)
+                self.assertEqual(fh4.role(kind, part, mat), "indicator_" + side)
+        for name, offset, enabled in (("signal", 70, False), ("signal", 13, True), ("amber", 70, True)):
+            mat = material(name, "gls_ch1glossopacityemissive", offset, enabled=enabled)
+            self.assertIsNone(lamps.emitter("Doors", "wingmirrorr", name, mat.params))
+
+    def test_int_ch2_scalar_turn(self):
+        # MER_AMGGT_15 uses LBK_LeftSignal on both mirrors. This shader
+        # has one gain and no second glass multiplier.
+        for key, inactive in (
+            (200487307, False),
+            (2614023278, (0, 0, 0, 1)),
+            (1866843633, 0.0),
+            (1227912096, 13),
+        ):
+            with self.subTest(key=key):
+                mat = material("LBK_LeftSignal", "int_m_ch2normglossalphaemissive", 70)
+                fields = mat.params.parameters
+                fields[2614023278] = Obj(value=(0.6239604, 0.1778884, 0, 1))
+                fields[1866843633] = Obj(value=2.0)
+                self.assertEqual(fh4.role("Doors", "wingmirrorsidemarkerr", mat), "indicator_right")
+                fields[key].value = inactive
+                self.assertEqual(fh4.role("Doors", "wingmirrorsidemarkerr", mat), "dsf_trim_art")
+                del fields[key]
+                self.assertEqual(fh4.role("Doors", "wingmirrorsidemarkerr", mat), "dsf_trim_art")
 
     def test_glass_turn_needs_a_matching_rear_controller(self):
         for part, index, side in (("glassltl", 21, "left"), ("glassrtl", 20, "right")):

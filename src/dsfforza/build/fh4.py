@@ -31,7 +31,7 @@ from dsfforza.build import (
     port_car,
 )
 from dsfforza.convert import fh4 as scene_data
-from dsfforza.convert import fh4_sound
+from dsfforza.convert import fh4_sound, lights
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.fh4 import SIZE, member, palette, read_car, reader, scene_file
 from dsfforza.formats import fh4_db
@@ -193,6 +193,13 @@ def _write_archive(stream, entries, clones, spec, report, dest, dsf):
         raise ValueError("Archive lint failed")
 
 
+def missing_lamp_functions(lamps):
+    functions = {lamp["function"] for lamp in lamps}
+    if functions & {lights.DRL_IND, lights.BRAKE_IND}:
+        functions.add(lights.INDICATOR)
+    return sorted({lights.HEAD, lights.TAIL, lights.INDICATOR, lights.REVERSE} - functions)
+
+
 def run(cars, out, spec, database=None, *, previews=True, merged_archive: bool = True):
     out.mkdir(parents=True, exist_ok=False)
     work = out / "work"
@@ -257,8 +264,7 @@ def run(cars, out, spec, database=None, *, previews=True, merged_archive: bool =
             "lamp_hinges": {k: p for k, (p, _) in tracks.items()},
         }
         lamps = report.get("lights", {}).get("lamps", [])
-        functions = {x["function"] for x in lamps}
-        missing = sorted({"head", "tail", "indicator", "reverse"} - functions)
+        missing = missing_lamp_functions(lamps)
         report["fh4"]["missing_lamp_functions"] = missing
         (out / "report.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
         if missing:
