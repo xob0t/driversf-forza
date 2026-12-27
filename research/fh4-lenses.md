@@ -799,6 +799,120 @@ strip lose their white glow while the main lamps remain lit.
 | NIS_GTR_12 | .697, −.034, 1.978 | .56, .32, .94 | 31° | 16,252 | 12,133 |
 | BMW_M5_18 | .687, −.052, 2.096 | .48, .14, 1.02 | 37° | 14,971 | 10,313 |
 
+## Passive inner lenses and side markers (#1243 Part 2, confirmed-static)
+
+The two Fiestas put both `gls_colored_pattern` and `gls_colored` on
+`taillightL` and `taillightR`. The outer glass already transmitted light.
+These inner draws still used opaque trim and hid the brake emitters.
+The Lancer's `glassLHL` and `glassRHL` use a third shader for the
+`gls_ridgesCH2_001` and `gls_ridgesCH2_002` slots.
+
+### Which tint reaches the transmission output
+
+Read the Steam shaderbin CBMP records as in Source tint above. The
+following offsets are relative to the shaderbin file for CBMP and to the
+start of the SM5.1 SHEX payload for the final `mad o1.xyz` in each
+`CarLightScenario.pc.pso`.
+
+| Shader | CBMP tint record | Hash | CB0[0] | SHEX |
+| --- | --- | ---: | --- | --- |
+| glm_ch1bumpglass | 0x65e | 421910975 | [0].rgb | 0x16064 |
+| gls_ch2glossopacityemissive | 0x766 | 421910975 | [0].rgb | 0x12b38 |
+| glm_ch2bumpch1mask | 0x6a4 | 1661209993 | [1].rgb | 0x164cc |
+
+All three multiply the destination by a factor containing the linear
+tint. None reads an indexed emission controller, including the program
+named `gls_ch2glossopacityemissive`. By contrast, `gls_ch1_alphatest`
+writes only `o0`. Its 14 opaque light-group draws stay on trim.
+
+In `glm_ch2bumpch1mask`, CBMP at 0x804, 0x81a and 0x830 binds
+3655031411, 3570293091 and 3745540453 to [7].xyz. At SHEX 0x6e8
+the nonzero tests feed r0.xyz. The selector at 0x740 and tint mask
+at 0x7dc give the following branches.
+
+```text
+if_nz r0.x
+  mov r1.xyz, CB0[0][0].xyzx
+else
+  mov r1.xyz, CB0[0][1].xyzx
+endif
+mul r2.xy, v0.xyxx, CB0[0][2].xyxx
+sample r0.w, r2.xyxx, T8[18].yzwx, S1[1]
+if_nz r0.y
+  mul r2.xyz, r1.xyzx, CB0[0][3].xxxx
+  mad r3.xyz, -r1.xyzx, CB0[0][3].xxxx, r1.xyzx
+  mad r1.xyz, r0.wwww, r3.xyzx, r2.xyzx
+endif
+```
+
+Require both [7].x and [7].y explicitly false and a bound second
+float4. The independent [7].z switch affects the opacity pattern and
+normal. It is on for 428 of 1,184 changed draws, including the Lancer's
+white ridges. The Fiesta inner slots both bind linear
+(1, 0.0129830325, 0.0030352699), which predicts a shared (255, 30, 10)
+swatch after one sRGB encode. The lens tests check both predictions.
+
+### Draw selection and stock replay
+
+Compare `_mesh_role` against `757e5d32` after `selected_meshes` and
+`Sheets.plan` on each stock player scene. Require exterior LODs,
+pass 0x3c and an existing `dsf_trim_art` fallback. Keep every prior
+emitter, named material, cover and pane binding. Reject `damage*`,
+including the mixed `damage_taillightR_a_LODS0|taillightR_a_LODS0` on
+`VUH_05_17`, and unexpected controller offsets. Outside PrimaryLights
+and SecondaryLights require a side marker or sided lamp part on the
+bumper, fenders, platform, doors, hood, roof or trunk. Every additional
+stock match names the marker in the mesh part, including `sidemaker`.
+Material names alone give no assembly evidence.
+
+All 759 scenes loaded. Of 607,249 selected non-wheel draws including
+161,870 exterior light-group draws, only these 6,356 on 487 cars
+changed, all from trim to `detail_glass_fh4`. The 176 also selected
+for the driver view use the existing cockpit glass binding. No
+cockpit-only draw changed.
+
+| Shader | Light groups | Side markers | Total | Cars |
+| --- | ---: | ---: | ---: | ---: |
+| glm_ch1bumpglass | 2,602 | 526 | 3,128 | 256 |
+| gls_ch2glossopacityemissive | 1,736 | 308 | 2,044 | 323 |
+| glm_ch2bumpch1mask | 724 | 460 | 1,184 | 126 |
+
+For each of the 487 changed cars, run the host-free conversion through
+both calls to `rebuild_modl`. Read back each part and LOD with
+`modl_part_lods` and count flag 7 after merging the multiply passes.
+The full entries peak at 8. The exterior entries peak at 10 of 15 on
+`TVR_Sagaris_05` and `TVR_Sagaris_HE_05` (part 0, mask 2).
+
+The existing solid cells and shared identity `FORZA_LensMultiply`
+restore transmission with the source tint. This adds no shader,
+controller, MACO type or atlas strip. DSF still supplies reflection and
+damage. Per-texel opacity patterns, perturbed normals and directional
+emission remain separate optical work under #1243.
+
+### Packed verification
+
+Compare physical DARK RGB with the indicated mask against off at
+exterior LOD 1, 12 layers, shadows off. Aim at each packed lamp
+position. For the Fiestas use a 768 × 288 frame, 32° horizontal FOV
+and eye offset (0.4, 0.12, −1) on the left, (−0.4, 0.12, −1) on the
+right. For the Lancer use 520 × 156, 38° and (0, 0.08749, 1).
+
+| Car | Mask | Before L / R | After L / R |
+| --- | --- | ---: | ---: |
+| FOR_14_FiestaGRC_17 | Brake 2 | 0 / 0 | 17,042 / 17,035 |
+| FOR_FiestaSTRX43_15 | Brake 2 | 0 / 0 | 17,138 / 17,146 |
+| MIT_LancerEvoVIGSR_99 | Headlights 1 and DRL 4 separately | 0 / 0 | 6,834 / 6,834 |
+
+The Lancer's LOD 3 already passed 9,365 pixels on each side and
+still does. All ten host-free pairs retain identical lamp tables.
+All 20 archive lints pass. With FH4 source scenes, `render_compare diff`
+reports only front and rear lamp regions on these three, rear lamps
+on both Sagaris variants, and front lamps on the 1997 RX-7 and 2016
+MX-5. The RX-7's amber fender and bumper markers look darker with
+transmission. The MX-5 changes at its two front fog lamps.
+Every package member matches byte for byte on `ALF_GTA_65`,
+`BMW_M4_14` and `VW_94_IDR_18`.
+
 ## Remaining work
 
 FH4 normal maps, other shader layers and view-dependent coefficients
