@@ -909,7 +909,7 @@ def convert(
         # Plates and damage can replace subsections. Resolve the final UVs and triangle IDs.
         artwork = decals.plan(car.folder, car.body, lods, wheels, factory_livery=car.factory_livery)
         if scene is not None:
-            from dsfforza.convert import fh4_emblems
+            from dsfforza.convert import fh4_emblems, fh4_ext_badges
 
             # Include the new CH2 routes without counting duplicate rims in the shared atlas.
             fh4_emblems.plan(
@@ -922,6 +922,8 @@ def convert(
             )
         if brakes:
             calipers.plan(artwork, car.folder, brakes)
+        if scene is not None:
+            fh4_ext_badges.bind(artwork, car.body, lods, fm.scene_sheets(car.folder))
         report["decals"] = artwork.report()
         report["decals"]["uids"] = decals.install(
             stream,

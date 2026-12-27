@@ -1,17 +1,26 @@
 """One dedicated, mip-safe FORZA_Decal sheet per FH4 car. See research/fh4-badges.md."""
 
+import struct
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple
 
 import numpy as np
 
+from dsfforza.convert import decals, fh4_emblems
 from dsfforza.convert import dsf_materials as dm
 from dsfforza.convert import fh4_badge_bake as bake
+from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.fh4.materials import CABIN, SIZE, part_type
 from dsfforza.convert.fh4.mesh import decode
 from dsfforza.convert.fh4.scene import Library
-from dsfforza.formats import dds
+from dsfforza.formats import carbin, dds
+
+# upvh._check_decal_maco uses the stem before the first dot to identify
+# cutouts with dedicated clean and damaged depth passes.
+CUTOUT = "badge.fh4"
+OPAQUE = "badge_opaque.fh4"
+FAMILY = "ext_badges"
 
 
 class BadgeDraw(NamedTuple):
@@ -42,6 +51,10 @@ class BadgeRoute:
     def is_cutout(self) -> bool:
         return self.cell.is_cutout
 
+    @property
+    def material(self) -> str:
+        return CUTOUT if self.is_cutout else OPAQUE
+
 
 @dataclass
 class BadgePlan:
@@ -50,11 +63,46 @@ class BadgePlan:
     routes: dict[int, BadgeRoute] = field(default_factory=dict)
     rejected: dict[int, str] = field(default_factory=dict)
 
+    def texture(self) -> bytes | None:
+        """Crop only unused right/bottom space, like decals._pack_slices."""
+        if self.rgba is None:
+            return None
+        width = 1 << (max(c.x + c.width for c in self.cells) - 1).bit_length()
+        height = 1 << (max(c.y + c.height for c in self.cells) - 1).bit_length()
+        # bake_badge encodes sRGB ink. As on wheel emblems, dwCaps bit 15
+        # enables D3DSAMP_SRGBTEXTURE (Driver.exe 0xbc017e -> 0xbc3b2c).
+        return bytes(fh4_emblems._srgb(np.ascontiguousarray(self.rgba[:height, :width])))
+
+
+@dataclass(frozen=True)
+class BadgeSheets(fm.SceneSheets):
+    """Carry the shared DDS through the existing per-car scene_atlas scope."""
+
+    badges: bytes
+
+
+def bind(artwork: decals.Plan, sections, lods, sheets: fm.SceneSheets | None) -> None:
+    """Resolve final triangle IDs after plate and damage splits, as for wheel emblems."""
+    if not isinstance(sheets, BadgeSheets):
+        return
+    height, width = struct.unpack_from("<II", sheets.badges, 12)  # DDS_HEADER.dwHeight/dwWidth
+    scale = np.array((SIZE / width, SIZE / height))
+    spec = decals.spec("wheel_emblem", {})
+    for section in sections:
+        for sub in section.subsections:
+            if sub.lod not in lods or sub.material not in (CUTOUT, OPAQUE):
+                continue
+            uv = carbin.pool_arrays(section.vertices_for(sub))[3][sub.tri_array()] * scale
+            artwork.routes[id(sub)] = decals.Route(sub.material, uv, np.ones(len(uv), bool), lod=sub.lod)
+            artwork.textures[FAMILY] = sheets.badges
+            artwork.materials[sub.material] = FAMILY, spec if sub.material == CUTOUT else replace(spec, clip=-1.0)
+
 
 def is_exterior_badge(kind: str, part: str, mat: Any) -> bool:
     """Filter exterior draws only. Wheels and driver art have separate owners."""
     return (
-        part_type(kind) not in CABIN
+        not getattr(mat, "primary_paint", False)
+        and part_type(kind) not in CABIN
         and part_type(kind) not in ("Wheels", "Brakes", "TireCompound", "InteriorWindows", "ControlArm", "Plate")
         and not part.casefold().startswith(("doorcard", "steeringwheel"))
         and getattr(getattr(mat, "params", None), "shader_name", None) in bake.SHADERS

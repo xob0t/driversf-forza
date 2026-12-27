@@ -209,6 +209,13 @@ class Texturing(
         detail_ids = set()  # id(sub) of the detail ones
         from dsfforza.formats.carbin import pool_arrays, sub_tri_array
 
+        native_art = frozenset()
+        if self.native_decals:
+            from dsfforza.convert import decals, fh4_ext_badges
+
+            # Both FH4 badge passes sample the dedicated ext_badges DDS.
+            native_art = decals.CUTOUT | decals.WHEEL | {fh4_ext_badges.CUTOUT, fh4_ext_badges.OPAQUE}
+
         for section, section_lods in work:
             not_cabin = not CABIN_SECTIONS.fullmatch(section.name)
             for sub in section.subsections:
@@ -218,11 +225,8 @@ class Texturing(
                 sid = id(sub)
                 m = self.resolved.get((id(section), sid)) or self._resolve(section, sub)
                 self.resolved[(id(section), sid)] = m
-                if self.native_decals:
-                    from dsfforza.convert import decals
-
-                    if sub.material.lower() in decals.CUTOUT | decals.WHEEL:
-                        continue
+                if native_art and sub.material.lower() in native_art:
+                    continue
                 alpha_tested = m.technique in fm.ALPHA_TESTED
                 if self._uses_atlas(m) and m.kind == "textured":
                     technique = fm.technique_scale(m.technique)[0]

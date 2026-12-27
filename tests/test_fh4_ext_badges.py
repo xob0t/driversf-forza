@@ -2,17 +2,23 @@
 
 import struct
 import unittest
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace as Obj
 from unittest.mock import patch
 
 import numpy as np
 from tests.test_fh4_emblems import badge_diffuse_mat, badge_metal_mat, bc7, clc_badge, constant_badge, rgba8_dds
 
-from dsfforza.convert import decals, paint
+from dsfforza.convert import decals, fh4, paint
+from dsfforza.convert import dsf_materials as dm
 from dsfforza.convert import fh4_badge_bake as b
 from dsfforza.convert import fh4_emblems as em
 from dsfforza.convert import fh4_ext_badges as ext
-from dsfforza.formats import dds
+from dsfforza.convert import forza_materials as fm
+from dsfforza.convert.fh4.lids import LidSection
+from dsfforza.convert.forza2dsf import vertices
+from dsfforza.formats import carbin, dds
 
 
 def _dds(fmt, blocks):
@@ -98,6 +104,17 @@ class BadgePixels(unittest.TestCase):
         mat.params.parameters[em.COLOUR].value = (0.5, 0.25, 1, 1)
         tile = b.bake_badge(mat, _load)
         self.assertEqual(tuple(tile.rgba[0, 0, :3]), _ink(0, (0.25, 0.125, 0.5)))
+        self.assertEqual(tuple(tile.rgba[0, 7, :3]), _ink((0.007, 0.25, 0.9), 0.04))
+
+    def test_rtint_without_lerp_needs_neither_tint_map_nor_constant(self):
+        mat = constant_badge()
+        mat.params.shader_name = b.RTINT
+        fields = mat.params.parameters
+        fields[em.LERP].value = False
+        fields[em.DIFFUSE_MAP].value = True
+        del fields[em.COLOUR]
+        tile = b.bake_badge(mat, _load)
+        self.assertEqual(tuple(tile.rgba[0, 0, :3]), _ink(0, 0.04))
         self.assertEqual(tuple(tile.rgba[0, 7, :3]), _ink((0.007, 0.25, 0.9), 0.04))
 
     def test_pony_and_tint_alpha(self):
@@ -192,6 +209,9 @@ class BadgeAtlas(unittest.TestCase):
         ):
             self.assertFalse(ext.is_exterior_badge(kind, part, mat))
         self.assertTrue(ext.is_exterior_badge("Doors", "doorlfbadge", mat))
+        mat.primary_paint = True
+        self.assertFalse(ext.is_exterior_badge("Doors", "doorlfbadge", mat))
+        mat.primary_paint = False
         mat.params.shader_name = "badge_unverified"
         self.assertFalse(ext.is_exterior_badge("Trunk", "trunkbadge", mat))
 
@@ -237,3 +257,124 @@ class BadgeAtlas(unittest.TestCase):
         plan = _plan(a, c)
         self.assertEqual(list(plan.routes), [id(c.mesh)])
         self.assertEqual(list(plan.rejected), [id(a.mesh)])
+
+
+def _part(kind, slot, *, opaque=False, outside=False, groups=fh4.EXTERIOR):
+    mat = clc_badge()
+    mat.name = slot
+    mat.params.parameters[em.CLC_OPACITY].value = not opaque
+    model = _draw(mat).model
+    if outside:
+        model.uvs[0][0, 0] = -0.01
+    model.draw_groups = groups
+    model.materials = [mat]
+    model.skeleton = Obj(bones=[Obj(name="bone" + kind, transform=np.eye(4))])
+    model.attachment = (0, kind + "_a.modelbin")
+    model.meshes = [
+        Obj(
+            name=kind + "Badge_a",
+            material_id=0,
+            render_pass=0x11,
+            levels_of_detail=2 | 8,  # LODS0 and LOD2
+            skinning_elements_count=0,
+            bone_index=0,
+        )
+    ]
+    return kind, model, 2 | 8, 0, False
+
+
+def _read(*models):
+    scene = Obj(part_wheels=Obj(models=[]))
+    sheets = fh4.Sheets({"Texture": Obj(from_path=lambda path: Obj(buffer=_load(path)))})
+    sections, cabin = {}, {}
+    with (
+        patch.object(fh4.parts, "models", return_value=models),
+        patch.object(fh4.sheets, "swatch", return_value=(10, 20, 30)),
+    ):
+        fh4.read_parts(
+            Obj(resolve=str.lower),
+            scene,
+            (None, 1),
+            None,
+            sheets,
+            sections,
+            cabin,
+            {},
+            has_clips=False,
+            hidden=(),
+            inputs={},
+        )
+    sheets.finish()
+    return sections, cabin, sheets.raw
+
+
+class DrivingBadges(unittest.TestCase):
+    def test_shared_draw_preserves_driver_role_and_original_panel_binding(self):
+        body, cabin, sheets = _read(
+            _part("Trunk", "carpaint", groups=fh4.EXTERIOR | fh4.COCKPIT),
+            _part("BumperF", "backfacingGeo", groups=fh4.EXTERIOR | fh4.COCKPIT),
+            _part("BumperR", "gls_clear", outside=True),
+            _part("Hood", "blackGlass", opaque=True),
+        )
+        self.assertEqual(set(body), {"body", "bumperFa"})
+        self.assertEqual(set(cabin), {"body"})
+        self.assertEqual([(s.material, s.lod) for s in cabin["body"].subsections], [("body_fh4", 0)])
+        uv0, uv1 = carbin.pool_arrays(cabin["body"].lod0_vertices)[2:4]
+        np.testing.assert_array_equal(uv0, uv1)
+        self.assertFalse(np.all(uv0 == 0.5))
+        self.assertIsInstance(sheets, ext.BadgeSheets)
+        self.assertIs(sheets.rgba, sheets.lights)
+        self.assertEqual(
+            [(s.material, s.lod) for s in body["bumperFa"].subsections], [(ext.CUTOUT, 1), (ext.CUTOUT, 2)]
+        )
+        self.assertEqual(
+            [(s.lid_bind[0], s.material, s.lod) for s in body["body"].subsections if isinstance(s, LidSection)],
+            [("trunk", ext.CUTOUT, 1), ("trunk", ext.CUTOUT, 2), ("hood", ext.OPAQUE, 1), ("hood", ext.OPAQUE, 2)],
+        )
+
+    def test_cropped_shared_dds_and_final_indices(self):
+        body, _, sheets = _read(_part("BumperF", "chrome"), _part("BumperR", "carpaint", opaque=True))
+        front = body["bumperFa"]
+        original = front.subsections[0]
+        front.subsections[0] = split = replace(original, indices=[2, 0, 1])
+        plan = decals.Plan()
+        folder = Path("synthetic")
+        with fm.scene_atlas(folder, fh4.SIZE, fh4.SIZE, sheets):
+            ext.bind(plan, body.values(), {1}, fm.scene_sheets(folder))
+        self.assertEqual(set(plan.textures), {ext.FAMILY})
+        self.assertTrue(struct.unpack_from("<I", plan.textures[ext.FAMILY], 108)[0] & 0x8000)
+        h, w = struct.unpack_from("<II", sheets.badges, 12)
+        self.assertLess(w * h, fh4.SIZE**2)
+        self.assertEqual(len(sheets.badges), dds.dds_size(w, h, dds.DEFAULT_MIPS))
+        self.assertEqual(set(plan.routes), {id(split), id(body["bumperRa"].subsections[0])})
+        uv = plan.routes[id(split)].uv[0] * (w, h)
+        np.testing.assert_array_equal(uv - uv[1], [(0, 4), (0, 0), (8, 0)])
+        spec = decals.spec("wheel_emblem", {})
+        self.assertEqual(plan.materials[ext.CUTOUT], (ext.FAMILY, spec))
+        self.assertIn(ext.CUTOUT.split(".")[0], decals.CUTOUT)
+        self.assertEqual(plan.materials[ext.OPAQUE], (ext.FAMILY, replace(spec, clip=-1)))
+        unused = decals.Plan()
+        ext.bind(unused, body.values(), {3}, sheets)
+        self.assertEqual(unused, decals.Plan())
+
+    def test_exterior_only_badges_skip_both_swatch_allocators(self):
+        with patch.object(fh4.Sheets, "uv", side_effect=AssertionError("unused exterior swatch")):
+            body, cabin, sheets = _read(_part("BumperF", "backfacingGeo"), _part("Hood", "gls_clear", opaque=True))
+        self.assertFalse(cabin)
+        folder = Path("synthetic")
+        with fm.scene_atlas(folder, fh4.SIZE, fh4.SIZE, sheets):
+            native = dm.Texturing(folder, native_decals=True).plan(body.values(), {1})
+            fallback = dm.Texturing(folder).plan(body.values(), {1})
+        self.assertEqual(set(native.solids), {("paint",)})
+        self.assertTrue(any(key[0] == "swatch" for key in fallback.solids))
+
+    def test_only_opaque_badges_occlude_sky(self):
+        body, _, _ = _read(_part("BumperF", "chrome"), _part("Hood", "chrome", opaque=True))
+        self.assertEqual(len(vertices.body_occluder_triangles([body["bumperFa"]])), 0)
+        self.assertEqual(len(vertices.body_occluder_triangles([body["body"]])), 1)
+
+    def test_misses_do_not_allocate_texture_or_restore_hidden_draws(self):
+        body, _, raw = _read(_part("BumperF", "chrome", outside=True), _part("BumperR", "backfacingGeo", outside=True))
+        self.assertIsInstance(raw, bytes)
+        self.assertEqual(list(body), ["bumperFa"])
+        self.assertEqual([s.material for s in body["bumperFa"].subsections], ["chrome", "chrome"])

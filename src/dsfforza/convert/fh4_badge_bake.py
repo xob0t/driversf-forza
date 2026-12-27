@@ -147,7 +147,7 @@ class _Inputs:
             if mapped:
                 yield em.BADGE_DIFFUSE_MAP, em.BADGE_DIFFUSE_TILING
             tinted = self.flag(em.DIFFUSE_MAP)
-            if tinted:
+            if tinted and (s != RTINT or self.flag(em.LERP)):
                 yield TINT, TINT_SCALE
             if not mapped and (s == RTINT or self.flag(em.LERP)) and not (s == LOCAL and tinted):
                 yield em.GLOSS, em.BADGE_GLOSS_TILING
@@ -204,8 +204,10 @@ def _ch1(p: _Inputs) -> tuple[np.ndarray, np.ndarray]:
         w = p.sample(em.GLOSS, "r")
         if p.shader == RTINT:
             d = d * w
-    tint = p.sample(TINT) if TINT in p.textures else p.rgb(em.COLOUR)
     high = p.rgb(em.MULTIPLIER)
+    if p.shader == RTINT and not p.flag(em.LERP):
+        return d, high
+    tint = p.sample(TINT) if TINT in p.textures else p.rgb(em.COLOUR)
     if p.shader != RTINT:
         high = high * tint
     if not p.flag(em.LERP):
