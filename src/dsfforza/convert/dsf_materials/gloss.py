@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 import os
 from dataclasses import dataclass
@@ -45,7 +46,7 @@ GLOSS_GREEN_FLOOR = 16  # texel green the reflection amount is scaled for at lea
 GLOSS_CELL_GREEN_FLOOR = 2  # ... and colour cells (one exact colour: the Cougar's scoop sides, 4)
 GLOSS_REFLECTION_MAX = 16.0
 GLOSS_MIN = 0.005  # specular intensity and reflection below this: none (both: no gloss material)
-GLOSS_MAX_MATERIALS = 12  # per entry; more distinct ones merge into the nearest
+GLOSS_MAX_MATERIALS = 12  # full/exterior entries; more distinct ones merge into the nearest
 # Grid steps (ratios) of the parameters: few distinct materials, a reflection within a
 # factor of 2 of Forza's.
 GLOSS_STEPS = {"intensity": 2.0, "power": 2**0.5, "reflection": 4.0}
@@ -105,21 +106,42 @@ def gloss_material(g: fm.Gloss, green: float, floor: float = GLOSS_GREEN_FLOOR) 
     return GlossMaterial(intensity, power if intensity else 1.0, amount, fresnel_power, bias)
 
 
-def merge_gloss(counts: dict[GlossMaterial, int], limit: int = GLOSS_MAX_MATERIALS) -> dict:
+def _distance(a: GlossMaterial, b: GlossMaterial) -> float:
+    d = 0.0
+    for x, y in ((a.intensity, b.intensity), (a.power, b.power), (a.reflection, b.reflection)):
+        d += (math.log(x + 0.01) - math.log(y + 0.01)) ** 2
+    return d + (a.bias - b.bias) ** 2 + (a.fresnel_power != b.fresnel_power)
+
+
+def merge_gloss(counts: dict[GlossMaterial, int], limit: int | None = GLOSS_MAX_MATERIALS) -> dict:
     """{material: the material it is drawn with}: the `limit` most used (by triangles) as
     they are, the others the nearest of those (log distance over the parameters)."""
+    if limit is None or len(counts) <= limit:
+        return {m: m for m in counts}
     kept = sorted(counts, key=lambda m: (-counts[m], m))[:limit]
-
-    def distance(a: GlossMaterial, b: GlossMaterial) -> float:
-        d = 0.0
-        for x, y in ((a.intensity, b.intensity), (a.power, b.power), (a.reflection, b.reflection)):
-            d += (math.log(x + 0.01) - math.log(y + 0.01)) ** 2
-        return d + (a.bias - b.bias) ** 2 + (a.fresnel_power != b.fresnel_power)
-
-    return {m: m if m in kept else min(kept, key=lambda k: (distance(m, k), k)) for m in counts}
+    return {m: m if m in kept else min(kept, key=lambda k: (_distance(m, k), k)) for m in counts}
 
 
 class _GlossMixin:
+    def merge_closest_gloss(self) -> None:
+        """Release one cockpit MACO. Keep the more used of the closest pair,
+        breaking ties by the sorted material order, and compact the UID indices."""
+        mats = self.gloss_materials
+        a, b = min(itertools.combinations(range(len(mats)), 2), key=lambda p: _distance(mats[p[0]], mats[p[1]]))
+        counts = [0] * len(mats)
+        for per in self.gloss_report.values():
+            for index, triangles in per.items():
+                counts[index] += triangles
+        keep, drop = (a, b) if counts[a] >= counts[b] else (b, a)
+        remap = [i - (i > drop) for i in range(len(mats))]
+        remap[drop] = remap[keep]
+        del mats[drop]
+        self.gloss = {sid: remap[i] for sid, i in self.gloss.items()}
+        for technique, per in self.gloss_report.items():
+            if drop in per:
+                per[keep] = per.get(keep, 0) + per.pop(drop)
+            self.gloss_report[technique] = {remap[i]: n for i, n in per.items()}
+
     def _gloss_texels(self, section, sub, m, image):
         from dsfforza.convert import trim_art
         from dsfforza.formats import carbin
@@ -159,7 +181,7 @@ class _GlossMixin:
         Chassis material from nodamage (trims, badges) or the wheel texture (rims) whose
         Forza technique has a specular or a reflection (fm.gloss_params with the car's
         ShaderSettings; a wheel's with its own chain, fm.wheel_shader_settings): Forza's terms
-        on the green its texels average as drawn. At most
+        on the green its texels average as drawn. Full and exterior entries keep at most
         gloss_max distinct ones (merge_gloss). With a classifier (the cockpit), only where
         gloss_filter allows; the green is then taken after lift and tone, as drawn."""
         if not self.gloss_enabled or self.atlases is None:

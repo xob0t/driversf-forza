@@ -161,11 +161,6 @@ def _needle_vertex(pos, uv, gauge_id: int, normal, stride: int = 20, comp: int =
     return head + struct.pack("<4B", p0, p1, 128, 128)
 
 
-# Gloss materials (copies of the car's Lights material, about 11 KB each) the interior
-# entry takes at most for the outside parts it holds.
-# TODO(fit, #507): MDXN budget cap (0/703 cars exceed 6 on cockpit outside sections alone;
-# 3 exceed 6 with shell sections included); no hard DSF material-count limit decoded.
-COCKPIT_GLOSS_MATERIALS = 6
 # Vertex-cluster cells (m) tried in turn until the interior MDXN and VEHC read size fit.
 DECIMATE_LADDER = (0.0, 0.004, 0.007, 0.01, 0.015, 0.02, 0.03)
 # Largest vanilla interior MDXN (Sports Coupe 10); port_car enforces the same unless --mdxn-limit raises it.
@@ -201,11 +196,10 @@ class CockpitOptions:
     # triangles (median 16,660 -> 2,067 tris across 697 non-stub cars).
     shell_lod: int = 1  # main-carbin LOD for the outer body seen through the windows
     shell: bool = True
-    # TODO(fit, #507): headlights, atlas_format and atlas_weights are MDXN/resolution
-    # budget choices toward INTERIOR_MDXN_LIMIT (0x12D000).
-    # 147/703 cached cars (all FH1) carry headlight* sections in cockpit.carbin, 28 with
-    # non-glass triangles visible from the eye; kept off by default so lights_LOD0 does not
-    # take a third atlas family or keep 3-7k uncullable lights_glass tris.
+    # TODO(fit, #507): headlights, atlas_format and atlas_weights remain budget choices.
+    # Xbox audit (2026-12-16): 147/703 carry headlight* sections (all FH1), 28 with
+    # visible non-glass triangles. Fixed lamps still default off to save lights_LOD0
+    # space. Animated pop-ups are handled separately and FH4 enables headlights.
     headlights: bool = False  # the cockpit carbin's headlight sections (lights_LOD0)
     atlas_size: tuple[int, int] | None = None
     # DXT1 halves the atlas (175 KiB vs 349 KiB for 512^2 w/ mips toward INTERIOR_MDXN_LIMIT).
@@ -1604,8 +1598,8 @@ def convert_interior(
     body from the main carbin at `shell_lod` (default 1), visibility-culled
     from the head alongside the cockpit, fills the window views. If the MDXN
     is over `mdxn_limit` or the kind-1 VEHC spool read size is over
-    `read_limit`, both cockpit and shell are vertex-clustered with growing
-    cells (DECIMATE_LADDER).
+    `read_limit`, merge the nearest gloss pair until it fits or only one remains,
+    then retry cockpit and shell with growing vertex clusters (DECIMATE_LADDER).
     lights_template: (Lights MACO, its texture UID) of the car (forza2dsf.lights_template):
     the outside parts the cockpit holds then take Forza's specular and reflection from
     copies of it, as on the exterior; None: no gloss.
@@ -1878,7 +1872,10 @@ def convert_interior(
             fourcc=opts.atlas_format.encode(),
             gloss_enabled=lights_template is not None,
             gloss_filter=gloss_filter,
-            gloss_max=COCKPIT_GLOSS_MATERIALS,
+            # No six-MACO limit in Driver.exe. Size the actual entry below
+            # (research/cockpit.md #507, 150 vanilla and 1,480 stock cars,
+            # research/spool-limits.md "Shared spool read buffer").
+            gloss_max=None,
             atlases=atlases,
         )
 
@@ -2043,9 +2040,9 @@ def convert_interior(
         t.plan(current, {0}, extra_solids=needle_colours, pack=is_last)
         if "skipped" in cf.digital_displays:
             log(f"digital displays: not drawn ({cf.digital_displays['skipped']})")
-        # Size-only probe without sky ray tracing, chase_flats, atlas packing, or InteriorGlass:
-        # if non-glass geometry alone exceeds the budget, adding glass can only increase size.
-        if not is_last:
+        # An oversized no-glass probe rules out this cell only if no gloss pair can
+        # merge. Otherwise measure the complete entry before sacrificing any copies.
+        if not is_last and len(t.gloss_materials) < 2:
             mesh_tris = 0
             max_subs = len(animated) + (1 if digital_pre is not None else 0)
             for sec, target_lod in (*((s, 0) for s in current), *((s, lod) for s in cur_shell)):
@@ -2126,9 +2123,6 @@ def convert_interior(
         if not packed:
             t.solids = {}
             t._pack()
-        # Each vanilla window to one converted window, cockpit sections first; side glass
-        # behind the driver's eye takes none (glass.InteriorGlass._kind).
-        host_left = host_glass.fresh(place.point(cf.eye)[2])
         cur_sky, shell_sky, chase_sky = _trace_cockpit_skies(
             current,
             cur_shell,
@@ -2142,18 +2136,26 @@ def convert_interior(
             swap_up_occluders=swap_up_occluders,
             want_chase=chase is not None,
         )
-        (
-            builder,
-            size,
-            read_size,
-            over,
-            digital_report,
-            binding,
-            needle_subs,
-            win_layout,
-            win_mips_skipped,
-            win_decal_bytes,
-        ) = build_pass(t, current, cur_shell, lod, mats.shared, host_left, cur_sky, shell_sky, decal_plan)
+        while True:
+            # Each pass consumes its own window donors. Rebuild from the original
+            # DRSP so a merge also refits decals and remeasures aligned CHNK sizes.
+            host_left = host_glass.fresh(place.point(cf.eye)[2])
+            (
+                builder,
+                size,
+                read_size,
+                over,
+                digital_report,
+                binding,
+                needle_subs,
+                win_layout,
+                win_mips_skipped,
+                win_decal_bytes,
+            ) = build_pass(t, current, cur_shell, lod, mats.shared, host_left, cur_sky, shell_sky, decal_plan)
+            if not over or len(t.gloss_materials) < 2:
+                break
+            log(f"interior gloss: {'; '.join(over)}, merging closest pair of {len(t.gloss_materials)}")
+            t.merge_closest_gloss()
         win_decal_plan = decal_plan
         attempts.append(
             {"decimate": cell, "shell_lod": lod if cur_shell else None, "mdxn": size, "vehc_read": read_size}

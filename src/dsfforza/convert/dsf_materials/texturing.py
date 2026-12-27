@@ -138,7 +138,7 @@ class Texturing(
     # only the subsections gloss_filter(section, sub) accepts (the outside parts it holds).
     gloss_enabled: bool = True
     gloss_filter: object = None
-    gloss_max: int = GLOSS_MAX_MATERIALS
+    gloss_max: int | None = GLOSS_MAX_MATERIALS  # None for the cockpit, sized after serialization
     gloss: dict = field(default_factory=dict)  # id(sub) -> index into gloss_materials
     gloss_materials: list = field(default_factory=list)  # [GlossMaterial]
     gloss_report: dict = field(default_factory=dict)  # technique -> {material index: triangles}

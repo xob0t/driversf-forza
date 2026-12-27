@@ -5723,6 +5723,72 @@ def _synthetic_decal_cockpit_fit() -> cockpit.CockpitFit:
     )
 
 
+def test_convert_interior_gloss_uses_serialized_budget():
+    """Eight gloss draws survive an exact fit. A one-byte overflow costs only the closest pair."""
+    import tempfile
+    from pathlib import Path
+    from unittest import mock
+
+    from tests.test_gloss import LIGHTS, _maco
+
+    from dsfforza.convert import dsf_materials as dm
+    from dsfforza.convert import forza2dsf, glass
+    from dsfforza.convert.cockpit import interior as ci
+    from dsfforza.convert.dsf_materials import gloss
+
+    cf = _synthetic_decal_cockpit_fit()
+    hood = cf.static["hooda"]
+    cf.static = {"hooda": hood}
+    powers = [4, 8, 16, 32, 64, 65, 96, 128]
+    hood.subsections = [carbin.SubSection("misc", 0, 4, (0, 1, 0, 1) * 2, [0, 1, 2]) for _ in powers]
+    template = _maco(b"L" * 8, "Car_Lights.matxml", LIGHTS, b"T" * 8)
+    # Make each copy span at least one MDXN alignment block, so one merge always saves space.
+    template.children.append(_leaf("DATA", bytes(0x800)))
+
+    def build(mdxn_limit, read_limit=None):
+        interior, drsp = _minimal_kind1_interior_with_stride32()
+        opts = ci.CockpitOptions(shell=False, cull=False, mdxn_limit=mdxn_limit, read_limit=read_limit)
+        materials = [dm.GlossMaterial(0.01, p, 1.0, 5.0, 0.06) for p in powers]
+        with mock.patch.object(gloss, "gloss_material", side_effect=materials):
+            report = ci.convert_interior(
+                None,
+                interior,
+                car,
+                cf,
+                forza2dsf.Placement(0.0, 0.0),
+                b"seed",
+                (0.5, 0.5),
+                opts,
+                bytes(4),
+                log=lambda _m: None,
+                lights_template=(template, b"T" * 8),
+            )
+        size = chnk.entry_size(chnk.child(interior, "MDXN"))
+        read = ci.vehc_read_size(interior)
+        assert report["attempts"] == [{"decimate": 0.0, "shell_lod": None, "mdxn": size, "vehc_read": read}]
+        assert report["gloss"] == {"misc": len(powers)}
+        copies = [e for e in drsp.children if e.tag == "MACO"][1:]  # after the host _Interior
+        drawn = {chnk.child(e, "SBBH").payload[8:16] for e in drsp.children if e.tag == "SBMC"}
+        assert drawn == {dm.material_info(None, e)["uid"] for e in copies}
+        return size, read, [dm.material_params(None, e)["g_hSpecularPower"] for e in copies]
+
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        mock.patch.object(glass, "donor_library", return_value=types.SimpleNamespace(fresh=lambda _z: None)),
+        mock.patch.object(fm.AtlasCache, "get", return_value=(64, 64, bytes([128, 128, 128, 255]) * 4096)),
+    ):
+        car = types.SimpleNamespace(folder=Path(tmp), body=[], sections=[])
+        size, read, all_powers = build(ci.INTERIOR_MDXN_LIMIT)
+        assert all_powers == powers
+        assert build(size, read) == (size, read, powers)
+        smaller = build(size - 1)
+        assert smaller[0] < size and smaller[2] == [4, 8, 16, 32, 64, 96, 128]
+        assert build(size - 1) == smaller
+        assert build(size, read - 1) == smaller
+        smaller_again = build(smaller[0] - 1)
+        assert smaller_again[0] < smaller[0] and len(smaller_again[2]) == 6
+
+
 def test_convert_interior_kind1_decals_skinning_chase_and_no_cutout_colour():
     """End-to-end Path C-1 (#507 PR C): kind 1 routes alpha-tested cutouts (cabin badge,
     steering_wheel badge, outside emblem) to FORZA_Decal_LOD1 (clip(a - 0.5), stride 32,
