@@ -1345,6 +1345,33 @@ class _RearArt:
         return 0.0
 
 
+def _backed_window_mask(
+    dm: DepthMap,
+    rows: slice,
+    cols: slice,
+    y: float,
+    size: tuple[float, float],
+    ok: np.ndarray,
+    tilt: float,
+    bend: float,
+    nearest: float,
+) -> np.ndarray:
+    """Cells in `ok` not over an inside-plate opening (> OPENING behind the rested plane, #1297)."""
+    pr, pc = _plate_cells(dm, (0.0, y), size)
+    r0, r1 = max(rows.start, pr.start), min(rows.stop, pr.stop)
+    c0, c1 = max(cols.start, pc.start), min(cols.stop, pc.stop)
+    if r1 <= r0 or c1 <= c0:
+        return ok
+    sub_r, sub_c = slice(r0, r1), slice(c0, c1)
+    p_win = dm.depth[sub_r, sub_c]
+    ii, jj = np.mgrid[sub_r, sub_c]
+    plane = (nearest - PROUD) + tilt * (dm.y_of(ii) - y) + bend * np.abs(dm.s_of(jj))
+    p_open = ~np.isfinite(p_win) | (p_win - plane > OPENING)
+    backed = ok.copy()
+    backed[r0 - rows.start : r1 - rows.start, c0 - cols.start : c1 - cols.start] &= ~p_open
+    return backed
+
+
 def fallback_height(
     dm: DepthMap, prior_y: float, base: tuple[float, float], ground: float | None = None
 ) -> tuple[float, tuple, str]:
@@ -1398,11 +1425,14 @@ def fallback_height(
                 # including protruding non-mount wing struts or exhausts in the window so a
                 # candidate cannot hide behind them only to be pushed out by lod_depths.
                 rest_mask = ok | (np.isfinite(dm.depth[r, c_]) & non_mount[r, c_])
-                gap = float(rest(dm, r, c_, (0.0, y), rest_mask)[3].mean())
+                tilt, bend, nearest, gaps = rest(dm, r, c_, (0.0, y), rest_mask)
+                gap = float(gaps.mean())
                 # Section and material boundaries (bonnet shut line, bumper to body, the
-                # edge of a grille): the plate on one surface.
-                sc_ok = sec_cls[r, c_][ok]
-                mixed = 1.0 - int(np.bincount(sc_ok).max()) / float(ok.sum())
+                # edge of a grille), excluding unbacked inside-plate air (> OPENING behind
+                # the rested plane, #1297): the plate on one backed surface.
+                ok_backed = _backed_window_mask(dm, r, c_, y, size, ok, tilt, bend, nearest)
+                sc_ok = sec_cls[r, c_][ok_backed]
+                mixed = 1.0 - int(np.bincount(sc_ok).max()) / float(ok.sum()) if sc_ok.size else 1.0
                 if dm.art is not None and mixed == 0.0 and cover == 1.0:
                     mixed = dm.art.mixed(dm, r, c_)
             hide = float(hidden[r, c_].mean())
