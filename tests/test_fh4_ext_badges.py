@@ -184,6 +184,23 @@ class BadgePixels(unittest.TestCase):
         self.assertFalse(tile.is_cutout)
         self.assertEqual(tuple(tile.rgba[0, 0]), (*_ink((0.007, 0.25, 0.9), 0.04), 255))
 
+    def test_zero_bias_and_active_paths(self):
+        mat = clc_badge()
+        default_tile = b.bake_badge(mat, _load)
+        zero_tile = b.bake_badge(mat, _load, bias=0.0)
+        self.assertEqual(
+            tuple(zero_tile.rgba[0, 0, :3]),
+            tuple(round(255 * paint.linear_to_srgb(c)) for c in (0.55, 0.56, 0.55)),
+        )
+        self.assertEqual(tuple(default_tile.rgba[0, 0, :3]), _ink(0, (0.55, 0.56, 0.55)))
+        np.testing.assert_array_equal(zero_tile.rgba[..., 3], default_tile.rgba[..., 3])
+        self.assertEqual(
+            set(b.active_paths(mat)),
+            {mat.params.parameters[em.CLC_MASK].path, mat.params.parameters[em.BADGE_NORMAL_MAP].path},
+        )
+        mat.params.parameters[em.CLC_OPACITY].value = False
+        self.assertEqual(b.active_paths(mat), (mat.params.parameters[em.CLC_MASK].path,))
+
 
 def _draw(mat, uv=((0, 1), (1, 1), (0, 0))):
     model = Obj(uvs=[np.asarray(uv, dtype=float)])

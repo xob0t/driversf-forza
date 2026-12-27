@@ -1,5 +1,6 @@
 """FH4 opening-panel detail must never enter the driving views."""
 
+import struct
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,7 +8,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from dsfforza.convert import fh4, fh4_aero, fh4_emblems, fh4_needles, fh4_paint, forza2dsf
+from dsfforza.convert import fh4, fh4_aero, fh4_badge_bake, fh4_emblems, fh4_needles, fh4_paint, forza2dsf
 from dsfforza.convert import fh4_forzavista as vista
 from dsfforza.convert.damage.core import Box
 from dsfforza.convert.damage.mesh_fields import DECAL_CLEAN_UV1
@@ -16,6 +17,7 @@ from dsfforza.convert.dsf_common import PAINT, Placement
 from dsfforza.convert.dsf_materials import PAINT_TEXEL_UV
 from dsfforza.convert.forza2dsf.builder import Builder
 from dsfforza.convert.forza2dsf.car import ForzaCar, SceneInputs
+from dsfforza.formats import dds
 
 
 def _model(name, *, bone="root", groups=5, mask=1, mesh_mask=1, render_pass=17, skin=0):
@@ -510,16 +512,24 @@ def test_local_indices_fit_and_split_without_losing_faces():
 def _art_material(shader, values, paths):
     fields = {k: SimpleNamespace(value=v, type=0) for k, v in values.items()}
     for key, path in paths.items():
-        fields[key] = SimpleNamespace(path=f"Game:/Media/cars/test/textures/{path}/swatches/art.swatchbin")
+        fields[key] = SimpleNamespace(path=f"Game:/Media/cars/test/textures/{path}/swatches/{key}_art.swatchbin")
     params = SimpleNamespace(shader_name=shader, parameters=fields)
     return SimpleNamespace(name="unrelated_slot_name", params=params)
 
 
-def test_symbol_alpha_and_linear_clamp_without_light_controller():
+def _rgba_dds(pixels):
+    arr = np.asarray(pixels, np.uint8)
+    h, w = arr.shape[:2]
+    header = dds.dds_header(w, h, 1, fourcc=b"DX10") + struct.pack("<5I", fh4_emblems.RGBA8_UNORM, 3, 0, 1, 0)
+    return header + arr.tobytes()
+
+
+def test_symbol_alpha_and_linear_clamp_including_static_unlit_branch():
     em = fh4_emblems
     values = {
         vista._SYMBOL_COLOUR: False,
         vista._SYMBOL_LIGHT: False,
+        3877557170: (0.9, 0.1, 0.0, 1.0),
         em.MULTIPLIER: (0, 0.5, 0, 1),
         em.BADGE_DIFFUSE_TILING: (2, 1),
     }
@@ -531,10 +541,20 @@ def test_symbol_alpha_and_linear_clamp_without_light_controller():
         assert scale == (2, 1)
         assert tuple(rgba[0, 1, :3]) == vista.reflectance((0.02, 0.5, 0.75), (0, 0.5, 0))
         np.testing.assert_array_equal(rgba[:, :, 3], mask)
-        for key in (vista._SYMBOL_LIGHT, vista._SYMBOL_COLOUR):
-            mat.params.parameters[key].value = True
-            assert vista.artwork({}, mat, {}) is None
-            mat.params.parameters[key].value = False
+        # T1B: [6].z light switch at controller=0 leaves static colour unchanged.
+        mat.params.parameters[vista._SYMBOL_LIGHT].value = True
+        rgba_lit, _ = vista.artwork({}, mat, {})
+        np.testing.assert_array_equal(rgba_lit, rgba)
+        # T1B: [6].x colour override substitutes [0].rgb unclamped while keeping t16.a.
+        mat.params.parameters[vista._SYMBOL_COLOUR].value = True
+        rgba_col, _ = vista.artwork({}, mat, {})
+        assert tuple(rgba_col[0, 1, :3]) == vista.reflectance((0.9, 0.1, 0.0), (0, 0.5, 0))
+        np.testing.assert_array_equal(rgba_col[:, :, 3], mask)
+        # Non-art library remains rejected.
+        mat.params.parameters[
+            em.BADGE_DIFFUSE_MAP
+        ].path = "Game:/Media/cars/_library/textures/screws/swatches/x.swatchbin"
+        assert vista.artwork({}, mat, {}) is None
 
 
 def test_sticker_coverage_requires_the_active_shader_binding():
@@ -571,11 +591,13 @@ def test_normal_alpha_badge_and_separate_red_mask():
         em.MULTIPLIER: (0.5, 1, 0, 1),
     }
     mat = _art_material("badge_simplemetal", values, {em.BADGE_NORMAL_MAP: "mfr"})
+    nrml = np.zeros((4, 4, 4), np.uint8)
+    nrml[:, :2, 3] = 255
+    with patch.object(vista.cal, "_load_dds_bytes", return_value=_rgba_dds(nrml)):
+        rgba, _ = vista.artwork({}, mat, {})
+        np.testing.assert_array_equal(rgba[0, [0, 2]], [[188, 188, 0, 255], [188, 188, 0, 0]])
     mask = np.array([[255, 0]], np.uint8)
     with patch.object(vista.cal, "_decode_mask_channel", return_value=mask) as read:
-        rgba, _ = vista.artwork({}, mat, {})
-        assert read.call_args.kwargs["channel"] == 3
-        np.testing.assert_array_equal(rgba[0], [[188, 188, 0, 255], [188, 188, 0, 0]])
         values.update({vista._NDO_DIFFUSE: False, em.TILING: (1, 1), 1559741323: (1, 1, 1), 2395847380: (0, 0, 1)})
         mat = _art_material("int_ch1_normdiffuseopacity", values, {em.OPACITY: "symbols"})
         rgba, _ = vista.artwork({}, mat, {})
@@ -602,32 +624,45 @@ def test_badge_coverage_is_independent_of_the_diffuse_alpha_f0_weight():
         em.FIRST: (0, 0, 0, 1),
     }
     mat = _art_material("badge_ch1difnormglossao", values, {em.BADGE_NORMAL_MAP: "mfr", em.BADGE_DIFFUSE_MAP: "mfr"})
-    mat.params.parameters[em.COLOUR].type = 1
-    colour = np.full((1, 2, 3), 0.5)
-    with (
-        patch.object(vista.cal, "_decode_diffuse_lin", return_value=(colour, np.array([[0, 255]], np.uint8))),
-        patch.object(vista.cal, "_decode_mask_channel", return_value=np.array([[147, 67]], np.uint8)),
-    ):
+    diff = np.full((4, 4, 4), 128, np.uint8)
+    diff[:, :2, 3] = 0
+    diff[:, 2:, 3] = 255
+    nrml = np.zeros((4, 4, 4), np.uint8)
+    nrml[:, :2, 3] = 147
+    nrml[:, 2:, 3] = 67
+    blobs = {
+        mat.params.parameters[em.BADGE_DIFFUSE_MAP].path: _rgba_dds(diff),
+        mat.params.parameters[em.BADGE_NORMAL_MAP].path: _rgba_dds(nrml),
+    }
+    with patch.object(vista.cal, "_load_dds_bytes", side_effect=lambda _ns, p, _c: blobs[p]):
         rgba, _ = vista.artwork({}, mat, {})
-        np.testing.assert_array_equal(rgba[0], [[188, 188, 188, 147], [255, 255, 255, 67]])
+        np.testing.assert_array_equal(rgba[0, [0, 2]], [[188, 188, 188, 147], [255, 255, 255, 67]])
         mat.params.parameters[em.BADGE_NORMAL_TILING].value = (2, 1)
         assert vista.artwork({}, mat, {}) is None
 
 
-def test_art_does_not_displace_geometry_or_attach_to_a_different_model():
-    art = _model("engine", render_pass=0x38)
+def test_art_attaches_across_split_modelbins_of_same_assembly_only():
+    art_same = _model("engine", render_pass=0x38)
+    art_other = _model("trunkbay", render_pass=0x38)
     opaque = _model("engine")
     opaque[1].materials = [SimpleNamespace(name="frame")]
+    for part in (art_same, art_other):
+        part[1].materials = [SimpleNamespace(name="badge", params=SimpleNamespace(shader_name="int_symbols"))]
+        part[1].uvs = [[(0, 0), (1, 0), (1, 1)]]
     xyz = np.eye(3)
+    tile = np.full((32, 32, 4), 255, np.uint8)
     with (
         patch.object(fh4, "decode", return_value=(xyz, xyz, 0, np.arange(3))),
         patch.object(vista, "swatch", return_value=(1, 2, 3)),
-        patch.object(vista, "artwork") as decode,
+        patch.object(vista, "artwork", return_value=(tile, (1, 1))) as decode,
     ):
         draws = []
-        vista.collect(SimpleNamespace(ns={}), [opaque, art], draws)
-        decode.assert_not_called()
-        assert len(draws) == 1 and draws[0].tile is None
+        vista.collect(SimpleNamespace(ns={}), [opaque, art_same, art_other], draws)
+        # T1A: sibling modelbin of "engine" attaches; "trunkbay" has no opaque draw and is rejected.
+        assert decode.call_count == 1
+        assert len(draws) == 2
+        assert draws[0].assembly == "engine" and draws[0].tile is None
+        assert draws[1].assembly == "engine" and draws[1].uv is not None
 
 
 def test_only_fully_clipped_draws_are_discarded():
@@ -655,7 +690,7 @@ def test_only_fully_clipped_draws_are_discarded():
         assert len(draws) == 2 and draws[1].uv is not None
 
 
-def test_dual_surface_uses_diffuse_alpha_and_gloss_red_independently():
+def test_dual_surface_uses_diffuse_alpha_gloss_red_and_tint_map():
     em = fh4_emblems
     values = {
         em.USE_OPACITY: True,
@@ -664,12 +699,14 @@ def test_dual_surface_uses_diffuse_alpha_and_gloss_red_independently():
         em.LERP: True,
         em.BADGE_DIFFUSE_TILING: (1, 1),
         1711498804: (1, 1),
+        fh4_badge_bake.TINT_SCALE: (1, 1),
         1525282501: (0, 0, 0),
+        1472405926: (0, 0, 0),
         em.COLOUR: (1, 1, 1),
         1535809763: (0, 0, 1),
         1141578547: (1, 0, 0),
     }
-    paths = {em.BADGE_DIFFUSE_MAP: "symbols", em.GLOSS: "screws"}
+    paths = {em.BADGE_DIFFUSE_MAP: "symbols", em.GLOSS: "screws", fh4_badge_bake.TINT: "mfr"}
     mat = _art_material("int_ch1_dualsurface_diffuse", values, paths)
     with (
         patch.object(vista.cal, "_decode_diffuse_lin", return_value=(np.full((1, 2, 3), 0.5), np.array([[243, 1]]))),
@@ -677,6 +714,10 @@ def test_dual_surface_uses_diffuse_alpha_and_gloss_red_independently():
     ):
         rgba, _ = vista.artwork({}, mat, {})
         np.testing.assert_array_equal(rgba[0], [[0, 0, 255, 243], [255, 188, 188, 1]])
+        # T2A: tint map [9].z multiplies [3] before F0 lerp.
+        mat.params.parameters[em.DIFFUSE_MAP].value = True
+        rgba_t, _ = vista.artwork({}, mat, {})
+        np.testing.assert_array_equal(rgba_t[0, 0], [0, 0, 188, 243])
         mat.params.parameters[em.BASE_MAP].value = False
         assert vista.artwork({}, mat, {}) is None
 
@@ -684,30 +725,36 @@ def test_dual_surface_uses_diffuse_alpha_and_gloss_red_independently():
 def test_layered_badge_diffuse_alpha_is_weight_not_coverage():
     em = fh4_emblems
     values = {
-        3417561480: True,
-        145932671: True,
-        vista._NDO_DIFFUSE: True,
+        em.CLC_OPACITY: True,
+        em.CLC_LERP: True,
+        em.CLC_DIFFUSE_MAP: True,
         em.MULTIPLIER: (0.5, 0, 0),
         em.FIRST: (0, 0.5, 0),
         em.BADGE_NORMAL_TILING: (1, 1),
     }
-    mat = _art_material(vista._CLC, values, {em.BADGE_NORMAL_MAP: "mfr", em.BADGE_DIFFUSE_MAP: "mfr"})
-    alpha = np.array([[0, 127, 128, 255]], np.uint8)
-    mix = np.array([[0, 0, 255, 255]], np.uint8)
-    rgb = np.ones((1, 4, 3))
-    with (
-        patch.object(vista.cal, "_decode_mask_channel", return_value=alpha) as read,
-        patch.object(vista.cal, "_decode_diffuse_lin", return_value=(rgb, mix)),
-    ):
+    mat = _art_material(em.CLC, values, {em.BADGE_NORMAL_MAP: "mfr", em.BADGE_DIFFUSE_MAP: "mfr"})
+    nrml = np.zeros((4, 4, 4), np.uint8)
+    nrml[:, :, 3] = [0, 127, 128, 255]
+    diff = np.full((4, 4, 4), 255, np.uint8)
+    diff[:, :2, 3] = 0
+    blobs = {
+        mat.params.parameters[em.BADGE_NORMAL_MAP].path: _rgba_dds(nrml),
+        mat.params.parameters[em.BADGE_DIFFUSE_MAP].path: _rgba_dds(diff),
+    }
+    with patch.object(vista.cal, "_load_dds_bytes", side_effect=lambda _ns, p, _c: blobs[p]):
         tile, scale = vista.artwork({}, mat, {})
-        assert scale == (1, 1) and read.call_args.kwargs["channel"] == 3
+        assert scale == (1, 1)
         np.testing.assert_array_equal(tile[0, :, 3], [0, 126, 129, 255])
         assert tuple(tile[0, 0, :3]) == (188, 0, 0)
         assert tuple(tile[0, 3, :3]) == vista.reflectance((0.75,) * 3, (0, 0.5, 0))
-        for key in (3417561480, 145932671):
-            mat.params.parameters[key].value = False
-            assert vista.artwork({}, mat, {}) is None
-            mat.params.parameters[key].value = True
+        # T1C: CLC_LERP=False is also valid on bake_badge; CLC_OPACITY=False is rejected on pass 0x38.
+        mat.params.parameters[em.CLC_LERP].value = False
+        tile_unlerped, _ = vista.artwork({}, mat, {})
+        assert tuple(tile_unlerped[0, 0, :3]) == vista.reflectance((0.75,) * 3, (0, 0.5, 0))
+        mat.params.parameters[em.CLC_LERP].value = True
+        mat.params.parameters[em.CLC_OPACITY].value = False
+        assert vista.artwork({}, mat, {}) is None
+        mat.params.parameters[em.CLC_OPACITY].value = True
         mat.params.parameters[em.BADGE_NORMAL_TILING].value = (2, 1)
         assert vista.artwork({}, mat, {}) is None
 
@@ -715,25 +762,33 @@ def test_layered_badge_diffuse_alpha_is_weight_not_coverage():
 def test_two_metal_badge_nests_the_two_red_masks():
     em = fh4_emblems
     mat = _art_material(
-        vista._TWO_METALS,
+        fh4_badge_bake.TWO,
         {
-            3417561480: True,
-            vista._NDO_DIFFUSE: False,
-            1661209993: (0, 0, 0.5),
-            2764571043: (1, 0, 0),
+            em.CLC_OPACITY: True,
+            em.CLC_DIFFUSE_MAP: False,
+            em.CLC_COLOUR: (0, 0, 0.5),
+            fh4_badge_bake.METAL: (1, 0, 0),
             em.MULTIPLIER: (0, 1, 0),
             em.FIRST: (0, 0, 0),
             em.BADGE_NORMAL_TILING: (1, 1),
-            734603102: (1, 1),
-            4223801439: (1, 1),
+            em.CLC_MASK_TILING: (1, 1),
+            fh4_badge_bake.SECOND_SCALE: (1, 1),
         },
-        {em.BADGE_NORMAL_MAP: "mfr", 70589296: "mfr", 1944199385: "mfr"},
+        {em.BADGE_NORMAL_MAP: "mfr", em.CLC_MASK: "mfr", fh4_badge_bake.SECOND: "mfr"},
     )
-    masks = np.array([[[255, 255, 255]], [[255, 0, 255]], [[0, 255, 255]]], np.uint8)
-    with patch.object(vista.cal, "_decode_mask_channel", side_effect=masks) as read:
+    nrml = np.full((4, 4, 4), 255, np.uint8)
+    m1 = np.zeros((4, 4, 4), np.uint8)
+    m1[:, :, 0] = [255, 0, 255, 255]
+    m2 = np.zeros((4, 4, 4), np.uint8)
+    m2[:, :, 0] = [0, 255, 255, 255]
+    blobs = {
+        mat.params.parameters[em.BADGE_NORMAL_MAP].path: _rgba_dds(nrml),
+        mat.params.parameters[em.CLC_MASK].path: _rgba_dds(m1),
+        mat.params.parameters[fh4_badge_bake.SECOND].path: _rgba_dds(m2),
+    }
+    with patch.object(vista.cal, "_load_dds_bytes", side_effect=lambda _ns, p, _c: blobs[p]):
         tile, _ = vista.artwork({}, mat, {})
-        assert [c.kwargs["channel"] for c in read.call_args_list] == [3, 0, 0]
-        np.testing.assert_array_equal(tile[0], [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 188, 255]])
+        np.testing.assert_array_equal(tile[0, :3], [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 188, 255]])
 
 
 def test_rtint_dnu_and_metal_badges_have_different_endpoints():
@@ -748,18 +803,28 @@ def test_rtint_dnu_and_metal_badges_have_different_endpoints():
         em.MULTIPLIER: (0, 1, 0),
         em.COLOUR: (0.5, 0.5, 0.5),
         em.BADGE_NORMAL_TILING: (2, 1),
-        1711498804: (2, 1),
+        em.BADGE_GLOSS_TILING: (2, 1),
     }
+    nrml = np.zeros((4, 4, 4), np.uint8)
+    nrml[:, :2, 3] = 55
+    nrml[:, 2:, 3] = 255
+    gloss = np.zeros((4, 4, 4), np.uint8)
+    gloss[:, 2:, 0] = 255
     for shader, expected in [
-        (vista._RTINT, [[188, 0, 0, 55], [0, 255, 255, 255]]),
-        (vista._DNU, [[255, 0, 255, 55], [0, 188, 255, 255]]),
-        (vista._LOCAL_AO, [[255, 0, 0, 55], [0, 188, 0, 255]]),
+        (fh4_badge_bake.RTINT, [[188, 0, 0, 55], [0, 255, 255, 255]]),
+        (fh4_badge_bake.DNU, [[255, 0, 255, 55], [0, 188, 255, 255]]),
+        (fh4_badge_bake.LOCAL, [[255, 0, 0, 55], [0, 188, 0, 255]]),
     ]:
         mat = _art_material(shader, values, {em.BADGE_NORMAL_MAP: "mfr", em.GLOSS: "mfr"})
-        with patch.object(vista.cal, "_decode_mask_channel", side_effect=np.array([[[55, 255]], [[0, 255]]], np.uint8)):
+        blobs = {
+            mat.params.parameters[em.BADGE_NORMAL_MAP].path: _rgba_dds(nrml),
+            mat.params.parameters[em.GLOSS].path: _rgba_dds(gloss),
+        }
+        with patch.object(vista.cal, "_load_dds_bytes", side_effect=lambda _ns, p, _c, b=blobs: b[p]):
             tile, scale = vista.artwork({}, mat, {})
             assert scale == (2, 1)
-            np.testing.assert_array_equal(tile[0], expected)
+            np.testing.assert_array_equal(tile[0, [0, 2]], expected)
+        # Missing TINT parameter when DIFFUSE_MAP=True still fails closed.
         mat.params.parameters[em.DIFFUSE_MAP].value = True
         assert vista.artwork({}, mat, {}) is None
 
@@ -1085,3 +1150,210 @@ def test_normal_opacity_uses_alpha_and_constant_specular_product():
         assert scale == (1, 2) and tuple(tile[0, 0]) == (188, 0, 255, 123)
         del mat.params.parameters[2475239088]
         assert vista.artwork({}, mat, {}) is None
+
+
+def test_art_path_admits_sponsorlogos_amw_badges_and_mfr_fabric():
+    for folder in ("mfr_sponsorlogos", "amw_badges", "mfr_fabric"):
+        assert vista._art_path(f"Game:/Media/cars/_library/textures/{folder}/swatches/logo.swatchbin")
+    for folder in ("stitches", "geometricpatterns", "screws"):
+        assert not vista._art_path(f"Game:/Media/cars/_library/textures/{folder}/swatches/pattern.swatchbin")
+
+
+def test_badge_bake_cutout_art_gate_and_opaque_pass_0x11():
+    em = fh4_emblems
+    # T1C pass 0x38: constant-diffuse badge_ch1difnormglossao with LERP=True admitted for mfr_trimlevel,
+    # while stitches/diamonds are rejected by _art_path.
+    values = {
+        em.USE_OPACITY: True,
+        em.BASE_MAP: False,
+        em.DIFFUSE_MAP: False,
+        em.LERP: True,
+        em.BASE_COLOUR: (0, 0, 0.5),
+        em.FIRST: (0, 0, 0),
+        em.COLOUR: (1, 1, 1),
+        em.MULTIPLIER: (0.5, 0, 0),
+        em.BADGE_NORMAL_TILING: (1, 1),
+        em.BADGE_GLOSS_TILING: (1, 1),
+    }
+    mat = _art_material(
+        fh4_badge_bake.NORMAL, values, {em.BADGE_NORMAL_MAP: "mfr_trimlevel", em.GLOSS: "mfr_trimlevel"}
+    )
+    nrml = np.full((4, 4, 4), 200, np.uint8)
+    gloss = np.zeros((4, 4, 4), np.uint8)
+    gloss[:, 2:, 0] = 255
+    blobs = {
+        mat.params.parameters[em.BADGE_NORMAL_MAP].path: _rgba_dds(nrml),
+        mat.params.parameters[em.GLOSS].path: _rgba_dds(gloss),
+    }
+    with patch.object(vista.cal, "_load_dds_bytes", side_effect=lambda _ns, p, _c: blobs[p]):
+        rgba, scale = vista.artwork({}, mat, {})
+        assert scale == (1, 1)
+        assert tuple(rgba[0, 0]) == (*vista.reflectance((0, 0, 0.5), (0, 0, 0)), 200)
+        assert tuple(rgba[0, 2]) == (*vista.reflectance((0, 0, 0.5), (0.5, 0, 0)), 200)
+    mat_stitch = _art_material(fh4_badge_bake.NORMAL, values, {em.BADGE_NORMAL_MAP: "stitches", em.GLOSS: "stitches"})
+    assert vista.artwork({}, mat_stitch, {}) is None
+
+    # T1C pass 0x11: opaque CLC badge (CLC_OPACITY=False, CLC_DIFFUSE_MAP=True) emits alpha=255 in collect().
+    clc_mat = _art_material(
+        em.CLC,
+        {
+            em.CLC_OPACITY: False,
+            em.CLC_LERP: False,
+            em.CLC_DIFFUSE_MAP: True,
+            em.FIRST: (0, 0, 0),
+        },
+        {em.BADGE_DIFFUSE_MAP: "mfr_trimlevel"},
+    )
+    part = _model("engine")
+    part[1].materials = [clc_mat]
+    part[1].uvs = [[(0.1, 0.1), (0.5, 0.1), (0.1, 0.5)]]
+    diff = np.zeros((32, 32, 4), np.uint8)
+    diff[:, :, 0] = 128
+    xyz = np.eye(3)
+    with (
+        patch.object(fh4, "decode", return_value=(xyz, xyz, 0, np.arange(3))),
+        patch.object(vista.cal, "_load_dds_bytes", return_value=_rgba_dds(diff)),
+    ):
+        draws = []
+        vista.collect(SimpleNamespace(ns={}), [part], draws)
+        assert len(draws) == 1 and draws[0].uv is not None
+        assert np.all(draws[0].tile[:, :, 3] == 255)
+
+
+def test_t2a_metal_ch1_tint_map_and_lerp_on_pass_0x38():
+    em = fh4_emblems
+    for shader in vista._METAL_CH1:
+        values = {
+            em.USE_OPACITY: True,
+            em.EMISSION: False,
+            em.DIFFUSE_MAP: True,
+            em.LERP: True,
+            em.TILING: (1, 1),
+            fh4_badge_bake.TINT_SCALE: (1, 1),
+            em.BADGE_GLOSS_TILING: (1, 1),
+            em.FIRST: (0, 0, 0.25),
+            em.MULTIPLIER: (0.5, 1, 1),
+        }
+        if shader == "m_ch1normglossalphaemissive":
+            values[em.OVERLAY] = False
+        mat = _art_material(shader, values, {em.OPACITY: "symbols", fh4_badge_bake.TINT: "mfr", em.GLOSS: "mfr"})
+        opac = np.array([[200, 200]], np.uint8)
+        gloss = np.array([[0, 255]], np.uint8)
+        tint = np.array([[[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
+        with (
+            patch.object(vista.cal, "_decode_mask_channel", side_effect=[opac, gloss]),
+            patch.object(vista.cal, "_decode_diffuse_lin", return_value=(tint, np.full((1, 2), 255, np.uint8))),
+        ):
+            rgba, scale = vista.artwork({}, mat, {})
+            assert scale == (1, 1)
+            assert tuple(rgba[0, 0]) == (*vista.reflectance((0, 0, 0), (0, 0, 0.25)), 200)
+            assert tuple(rgba[0, 1]) == (*vista.reflectance((0, 0, 0), (0.5, 0, 0)), 200)
+        mat.params.parameters[em.EMISSION].value = True
+        assert vista.artwork({}, mat, {}) is None
+
+
+def test_t2a_diff_ch1_base_map_clamp_order_and_lerp():
+    em = fh4_emblems
+    for shader, expected_r in (
+        ("ch1diffnormglossalphaemissive", 0.375),  # clamp(1.0, 0.02, 0.75) * 0.5
+        ("int_ch1diffnormglossalpha", 0.5),  # clamp(1.0 * 0.5, 0.02, 0.75)
+    ):
+        values = {
+            em.USE_OPACITY: True,
+            em.BASE_MAP: True,
+            em.DIFFUSE_MAP: False,
+            em.LERP: True,
+            em.TILING: (1, 1),
+            em.BADGE_DIFFUSE_TILING: (1, 1),
+            em.BADGE_GLOSS_TILING: (1, 1),
+            524203945: (0.5, 0.5, 0.5),
+            em.FIRST: (0, 0, 0),
+            em.COLOUR: (1, 1, 1),
+            em.MULTIPLIER: (0, 0.5, 0),
+        }
+        paths = {em.OPACITY: "symbols", em.BADGE_DIFFUSE_MAP: "symbols", em.GLOSS: "symbols"}
+        if shader == "ch1diffnormglossalphaemissive":
+            values[em.OVERLAY] = False
+            paths[em.EMISSION_MAP] = "globaltextures"
+        mat = _art_material(shader, values, paths)
+        if shader == "ch1diffnormglossalphaemissive":
+            mat.params.parameters[
+                em.EMISSION_MAP
+            ].path = "globaltextures/swatches/flatcolor_maskonechnblack_x.swatchbin"
+        opac = np.array([[180, 180]], np.uint8)
+        gloss = np.array([[0, 255]], np.uint8)
+        diff = np.array([[[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
+        with (
+            patch.object(vista.cal, "_decode_mask_channel", side_effect=[opac, gloss]),
+            patch.object(vista.cal, "_decode_diffuse_lin", return_value=(diff, np.full((1, 2), 255, np.uint8))),
+        ):
+            rgba, _ = vista.artwork({}, mat, {})
+            assert tuple(rgba[0, 0]) == (
+                *vista.reflectance(
+                    (
+                        expected_r,
+                        0.01 if shader.startswith("ch1") else 0.02,
+                        0.01 if shader.startswith("ch1") else 0.02,
+                    ),
+                    (0, 0, 0),
+                ),
+                180,
+            )
+            assert tuple(rgba[0, 1]) == (
+                *vista.reflectance(
+                    (
+                        expected_r,
+                        0.01 if shader.startswith("ch1") else 0.02,
+                        0.01 if shader.startswith("ch1") else 0.02,
+                    ),
+                    (0, 0.5, 0),
+                ),
+                180,
+            )
+
+
+def test_t2b_pass_0x11_opaque_ndo_and_diff_ch1_emit_alpha_255():
+    em = fh4_emblems
+    ndo = _art_material(
+        "int_ch1_normdiffuseopacity",
+        {
+            vista._NDO_DIFFUSE: True,
+            em.USE_OPACITY: False,
+            em.BADGE_METAL_SWITCH: False,
+            vista._NDO_TILING: (1, 1),
+            707099360: (0, 0, 0),
+        },
+        {em.PAINT_DIFFUSE: "symbols"},
+    )
+    diff_mat = _art_material(
+        "int_ch1diffnormglossalpha",
+        {
+            em.USE_OPACITY: False,
+            em.BASE_MAP: True,
+            em.DIFFUSE_MAP: False,
+            em.LERP: False,
+            em.BADGE_DIFFUSE_TILING: (1, 1),
+            524203945: (1, 1, 1),
+            em.COLOUR: (1, 1, 1),
+            em.MULTIPLIER: (0, 0, 0),
+        },
+        {em.BADGE_DIFFUSE_MAP: "symbols"},
+    )
+    rgb = np.full((32, 32, 3), 0.5)
+    alpha_zero = np.zeros((32, 32), np.uint8)
+    xyz = np.eye(3)
+    for mat in (ndo, diff_mat):
+        part = _model("enginebay")
+        part[1].materials = [mat]
+        part[1].uvs = [[(0.1, 0.1), (0.5, 0.1), (0.1, 0.5)]]
+        with (
+            patch.object(fh4, "decode", return_value=(xyz, xyz, 0, np.arange(3))),
+            patch.object(vista.cal, "_decode_diffuse_lin", return_value=(rgb, alpha_zero)),
+        ):
+            draws = []
+            vista.collect(SimpleNamespace(ns={}), [part], draws)
+            assert len(draws) == 1 and draws[0].uv is not None
+            assert np.all(draws[0].tile[:, :, 3] == 255)
+    # Non-art pass 0x11 texture falls back to solid swatch, not textured artwork.
+    ndo.params.parameters[em.PAINT_DIFFUSE].path = "Game:/Media/cars/_library/textures/screws/swatches/x.swatchbin"
+    assert vista._opaque_art({}, ndo, {}) is None
