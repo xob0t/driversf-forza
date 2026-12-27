@@ -613,8 +613,15 @@ class Palette(unittest.TestCase):
         palette = chunk("SPSS", template)
         full = chunk("VEHC", chunk("NONR", chunk("SPSR", palette)))
         colours = [paint.ForzaColour(i, (i, 0, 0), False, "Red") for i in range(1, 21)]
+        colours[0].ordinal = 1397
+        colours[0].base_texture = "nodamage_darkgrey.tga"
+        colours[0].has_race_livery = True
         report = paint.install(None, full, colours)
         self.assertEqual(len(palette.children), 16)
+        default = report["colours"][0]
+        self.assertEqual((default["ordinal"], default["sequence"]), (1397, 1))
+        self.assertEqual(default["base_texture"], "nodamage_darkgrey.tga")
+        self.assertTrue(default["atlas_matches"] and default["has_race_livery"])
         smaller = paint.install(None, full, colours, nonr_limit=report["nonr"] - 1)
         self.assertEqual([c["sequence"] for c in smaller["colours"]], list(range(1, 16)))
 
@@ -648,8 +655,11 @@ class Palette(unittest.TestCase):
                 """)
             db.close()
             colours = paint.forza_colours(path, "car", Path(tmp))
+            self.assertEqual([c.sequence for c in colours], [1, 2, 3, 4])
+            self.assertEqual(colours[3].source_stripe, (255, 0, 0))
+            self.assertIsNone(colours[3].stripe)
             self.assertEqual(
-                [(c.sequence, c.stripe) for c in colours],
+                [(c.sequence, c.stripe) for c in paint.pick_colours(colours)],
                 [
                     (1, None),
                     (2, (0, 0, 0)),
@@ -657,16 +667,66 @@ class Palette(unittest.TestCase):
                 ],
             )
             Path(tmp, "source.json").write_text('{"variants":{"nodamage.xds":"nodamage_b.xds"}}', encoding="utf-8")
-            variant = paint.forza_colours(path, "car", Path(tmp))
+            variant = paint.pick_colours(paint.forza_colours(path, "car", Path(tmp)))
             self.assertEqual([(c.sequence, c.stripe) for c in variant], [(4, (255, 0, 0))])
             Path(tmp, "source.json").write_text("{", encoding="utf-8")
-            self.assertEqual([c.stripe for c in paint.forza_colours(path, "car", Path(tmp))], [None])
+            broken = paint.forza_colours(path, "car", Path(tmp))
+            self.assertEqual([c.stripe for c in paint.pick_colours(broken)], [None])
             Path(tmp, "source.json").unlink()
 
             with sqlite3.connect(path) as db:
                 db.execute("UPDATE Data_Car SET HasRaceLivery=1")
             db.close()
-            self.assertEqual([c.stripe for c in paint.forza_colours(path, "car", Path(tmp))], [None])
+            stock = paint.forza_colours(path, "car", Path(tmp))
+            self.assertEqual([c.sequence for c in stock], [1, 4])
+            self.assertTrue(all(c.has_race_livery and c.stripe is None for c in stock))
+            self.assertEqual([c.stripe for c in paint.pick_colours(stock)], [None])
+
+    def test_factory_artwork_and_finish_are_keyed_by_ordinal_and_sequence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder / "game.slt"
+            self._make_combo_db(path, [(i, 0x112233, 1) for i in (5, 3, 1, 4, 2)])
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                db.executescript("""
+                    ALTER TABLE Data_Car ADD COLUMN HasRaceLivery DEFAULT 0;
+                    INSERT INTO Data_Car VALUES(2, 'other', 1);
+                    ALTER TABLE Combo_Colors ADD COLUMN BaseTexture DEFAULT 'NoDamage.tga';
+                    UPDATE Combo_Colors SET BaseTexture='NoDamage_DarkGrey.tga' WHERE Sequence IN (1, 4);
+                    INSERT INTO Combo_Colors VALUES(2, 1, 0xFFFFFF, 0, NULL, 'other.tga');
+                    CREATE TABLE StripeColors(Ordinal, Sequence, ColorStripe);
+                    INSERT INTO StripeColors VALUES (2, 1, 0xFF0000), (1, 1, 0), (1, 4, 0), (1, 5, 0xFFFF00);
+                """)
+            (folder / "source.json").write_text('{"variants":{"nodamage.xds":"nodamage_darkgrey.xds"}}')
+            (folder / "ColorShaderSettings3.xml").write_text('<body><FresnelScalar value="0"/></body>')
+            colours = paint.forza_colours(path, "CAR", folder)
+            self.assertEqual([c.sequence for c in colours], [1, 2, 3, 5])
+            self.assertTrue(all(c.ordinal == 1 and not c.has_race_livery for c in colours))
+            self.assertEqual(colours[0].base_texture, "nodamage_darkgrey.tga")
+            self.assertEqual(colours[0].stripe, (0, 0, 0))
+            self.assertEqual(colours[1].base_texture, "nodamage.tga")
+            self.assertEqual(colours[2].body, {"FresnelScalar": 0.0})
+            self.assertEqual(colours[3].source_stripe, (255, 255, 0))
+            self.assertIsNone(colours[3].stripe)
+            self.assertEqual([c.sequence for c in paint.pick_colours(colours)], [1, 3])
+
+    def test_race_livery_variants_survive_without_stripe_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "game.slt")
+            self._make_combo_db(path, [(7, 0x123456, 0), (1, 0x123456, 0), (2, 0x654321, 1)])
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                db.executescript("""
+                    ALTER TABLE Data_Car ADD COLUMN HasRaceLivery DEFAULT 1;
+                    ALTER TABLE Combo_Colors ADD COLUMN BaseTexture DEFAULT 'NoDamage.tga';
+                    UPDATE Combo_Colors SET BaseTexture='NoDamage_DarkGrey.tga' WHERE Sequence=1;
+                """)
+            Path(tmp, "source.json").write_text('{"variants":{"nodamage.xds":"NODAMAGE_DARKGREY.xds"}}')
+            finishes = paint.forza_colours(path, "car", Path(tmp))
+            self.assertEqual([c.sequence for c in finishes], [1, 2, 7])
+            self.assertTrue(all(c.has_race_livery for c in finishes))
+            self.assertEqual([c.atlas_matches for c in finishes], [True, False, False])
+            self.assertEqual([c.sequence for c in paint.pick_colours(finishes)], [1, 2])
+            self.assertEqual(paint.forza_colours(path, "car"), finishes)
 
     def test_stripe_palette_roundtrip_including_black_and_legacy_entries(self):
         for stripe in (None, (0, 0, 0), (200, 159, 80)):

@@ -15,6 +15,74 @@ from tests.test_dlc import _live
 from dsfforza.build import fm4_dlc, forza_roster, port_car
 
 
+def test_default_base_refreshes_both_sheets_and_preserves_legacy_cache_only():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path = "media/cars/car.zip"
+        files = {
+            "car.carbin": b"main",
+            "NoDamage.xds": b"plain",
+            "nodamage_LOD0.xds": b"plain cockpit",
+            "nodamage_darkGrey.xds": b"grey",
+            "NoDamage_darkGrey_LOD0.XDS": b"grey cockpit",
+            "nodamage_silvertrim.xds": b"silver",
+        }
+        iso = _disc(root / "test.iso", FH1, files={path: _zip(files)})
+        src = forza_roster.Source("FH1", "FH1", path, 0, len(files), "car", iso=str(iso))
+        db = root / "game.slt"
+        con = sqlite3.connect(db)
+        con.executescript("""
+            CREATE TABLE Data_Car(Id, MediaName);
+            INSERT INTO Data_Car VALUES(5, 'CAR'), (6, 'other');
+            CREATE TABLE Combo_Colors(Ordinal, Sequence, BaseTexture);
+            INSERT INTO Combo_Colors VALUES(6, 1, 'nodamage.tga'), (5, 7, 'nodamage.tga'),
+                (5, 1, 'NODAMAGE_DARKGREY.TGA');
+        """)
+        con.close()
+        folder = port_car.extract_car(src, "car", root)
+        stamp = folder / "source.json"
+        old = json.loads(stamp.read_text())
+        old.pop("default_base")
+        stamp.write_text(json.dumps(old))
+        main = folder / "NoDamage.xds"
+        cockpit = folder / "nodamage_LOD0.xds"
+        with mock.patch.object(port_car, "open_car_zip", side_effect=AssertionError):
+            assert port_car.extract_car(src, "car", root, cache_only=True, gamedb=db) == folder
+        assert json.loads(stamp.read_text()) == old
+        assert (main.read_bytes(), cockpit.read_bytes()) == (b"plain", b"plain cockpit")
+
+        port_car.extract_car(src, "car", root, gamedb=db)
+        assert (main.read_bytes(), cockpit.read_bytes()) == (b"grey", b"grey cockpit")
+        assert json.loads(stamp.read_text())["variants"] == {
+            "nodamage.xds": "nodamage_darkgrey.xds",
+            "nodamage_lod0.xds": "nodamage_darkgrey_lod0.xds",
+        }
+        assert len([p for p in folder.iterdir() if p.suffix.lower() == ".xds"]) == 2
+        with mock.patch.object(port_car, "open_car_zip", side_effect=AssertionError):
+            assert port_car.extract_car(src, "car", root, gamedb=db) == folder
+
+        # The RAV4 silvertrim sheet has no matching LOD0. Replacing a complete
+        # pair must restore plain LOD0 and remove the old variant provenance.
+        for base, expected in [("nodamage_silvertrim.tga", b"silver"), ("absent.tga", b"plain"), ("", b"plain")]:
+            con = sqlite3.connect(db)
+            con.execute("UPDATE Combo_Colors SET BaseTexture=? WHERE Ordinal=5 AND Sequence=1", (base,))
+            con.commit()
+            con.close()
+            port_car.extract_car(src, "car", root, gamedb=db)
+            assert (main.read_bytes(), cockpit.read_bytes()) == (expected, b"plain cockpit")
+            variants = json.loads(stamp.read_text())["variants"]
+            assert variants == ({"nodamage.xds": "nodamage_silvertrim.xds"} if expected == b"silver" else {})
+
+
+def test_default_base_beats_sorted_variant_without_plain():
+    names = {"nodamagegreen.xds", "nodamagegreen_lod0.xds", "nodamageredb.xds", "nodamageredb_lod0.xds"}
+    assert port_car.colour_variants(names, set(), "nodamageredb") == {
+        "nodamage.xds": "nodamageredb.xds",
+        "nodamage_lod0.xds": "nodamageredb_lod0.xds",
+    }
+    assert port_car.colour_variants(names, set(), "absent")["nodamage.xds"] == "nodamagegreen.xds"
+
+
 def _wheel_db(
     cars: list[tuple[str, int | None]],
     wheels: list[tuple[int, str | None]],
