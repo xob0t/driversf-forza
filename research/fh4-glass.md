@@ -714,6 +714,98 @@ absolute RGB change is 0.014–0.037 on a 0–255 scale. Clean exterior
 and full masks 8 and 16 match pixel for pixel from behind. See
 `audit.log`, `packed.log`, `extra.log`, `full.jpg` and `interior.jpg`.
 
+## Shift patterns (#1192, confirmed static)
+
+The rear heater shader above also has a textured branch. In the PC
+`int_ch1_normdiffuseopacityCarLightScenario` disassembly, VSO line 357
+expands TEXCOORD0 by the mesh transform. The reader has already applied
+that transform and flipped V. PSO lines 112–127 select the source of
+both diffuse RGB and coverage together. With CB0[0][7].x set, lines
+115–116 read
+
+```
+mul r4.xy, v0.xyxx, CB0[0][4].xyxx
+sample r4.xyzw, r4.xyxx, T6[17].xyzw, S1[1]
+```
+
+`int_ch1_normdiffuseopacity.shaderbin` maps 142355561 at CBMP 0x7A6
+to byte 64 (the xy scale), and 3165326196 at TXMP 0x8B0 to t17.
+On the seven stock shift labels the pass is 0x38, the scale is (1, 1),
+94634471 is true, 2560295535 is false (keep diffuse) and 2797540840
+is true (keep sampled alpha at lines 178–185). Thus
+`r4 = t17.sample(u, 1 - stored_v)` and line 1652 writes
+`o0.w = r4.w * CB3[4][28].w`. Lines 118–120, which sample t16 red
+and take constant RGB from 4111874494, are inactive. That constant
+gave six bright green swatches and one grey one (Corsa).
+
+Select the BC7_UNORM_SRGB binding under the shared car texture library's
+`shiftpatterns/swatches/`. The Skyline mesh starts with `handBrake_label`.
+Keep encoded RGB and linear alpha at native texel density. The 850CSi,
+E36 and Skyline UV bounds extend past a tile edge, including a small
+float overshoot on the E36. Use `joint_gauge_window` to repeat the
+texels over the padded transformed domain of the selected meshes per
+binding. Keep vertex interpolation continuous across seams. After all
+existing ART reservations, the smallest free fitting symbol cell is
+`int_symbolscustom_001` (256 square) for the two 128-square maps and
+`symbols_embossed` (512 square) for the five 256-square maps. No ART
+owner moved. Without a supported binding and a fitting window the draw
+keeps its previous route.
+
+Use the existing DSF `cockpit_badge` route for both views, retaining
+the section, positions, normals and winding. The cockpit's
+`FORZA_Decal_LOD1` uses `clip(a - 0.5)`. This is DSF's coverage rule.
+Exterior LOD1 cuts geometry with `cut_alpha_tested`. The RX-3 has
+alpha 254–255 throughout, predicting zero cuts despite its red R,
+white diagram and black background.
+
+### Stock survey and packed views
+
+At f21a09ac, scan `selected_meshes` across 759 player scenes for this
+shader and pass. Of the 76 diffuse-enabled draws falling through to
+`interior` on 46 cars, exactly seven (151 triangles) match. The other
+69 on 39 cars remain flat (#1223). All seven are CenterConsole draws
+in the cockpit and exterior LOD1. `out/survey.jsonl`, `out/audit.log`
+and paired `fh4 fleet --host-free --jobs 1` builds in `out/before`
+and `out/after` record selection, allocation and the packed result.
+
+| Car | Source tris | Window (texels) | Extra cut → made | Net cutout Δ | Packed exterior Δ |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FOR_Capri_74 | 2 | 260 × 260 | 2 → 224 | +222 | +222 |
+| FOR_Capri_HE_74 | 2 | 260 × 260 | 2 → 224 | +222 | +222 |
+| BMW_850CSi_96 | 12 | 244 × 276 | 12 → 517 | +505 | +505 |
+| BMW_E36M3_97 | 8 | 148 × 144 | 8 → 347 | +339 | +335 |
+| MAZ_RX3_73 | 60 | 260 × 264 | 0 → 0 | 0 | 0 |
+| NIS_SkylineGTRVSpec_95 | 57 | 272 × 240 | 35 → 723 | +688 | +664 |
+| VAU_CorsaVXR_09 | 10 | 88 × 140 | 9 → 361 | +352 | +349 |
+
+The cutout columns subtract the baseline `interior/cockpit_badge`
+report. There were no new fallbacks. The last column counts triangles
+in the packed clean exterior alone, excluding the cockpit copy.
+Packed cockpit totals stayed equal except on the Skyline (52,923 to
+52,908). The import retained all 57 source triangles. The existing
+decal and visibility passes select a subset for the packed view.
+All 16 archives passed lint. The MAZ_MX5_16 control's chunk and all
+six package members matched byte for byte.
+
+The draw digests changed on just the seven labels' cars. The reference
+region matcher needs a disc extraction cache unavailable for these FH4
+inputs. Direct day and dark cockpit comparisons and five standard
+exterior views at 800 × 450 used the packed chunks on ocean
+(`out/shift-1192/out/views.log`). All standard exterior frames matched.
+Centre-console close-ups of each packed cockpit and LOD1 showed each
+source diagram, including the BMW stripes and the Skyline's dark ink.
+
+### DriverEye check (confirmed runtime)
+
+In diagnostic copies of FOR_Capri_74, put the eye on the
+centreline and aim 25 degrees down via VO3D p430 and p434. Verify
+that restoring those fields recovers the original VO3D bytes. At
+1920 × 1080 on Wine + DXVK, spool 304 in `ocean-20261227-065453`
+frame 26 has the green rectangle in front of the low clock.
+`ocean-20261227-070222` frames 39–47 show the white H with 1 and 3
+above and R, 2 and 4 below. No green fill or visible depth flicker
+in those frames. The shipped camera and label depth are unchanged.
+
 ## Interior windscreen liveries (confirmed static)
 
 In 759 stock scenes, 23 cars have one active InteriorWindows draw using
