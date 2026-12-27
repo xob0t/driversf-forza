@@ -1386,6 +1386,19 @@ def _apply_layer_fades(curves, slots, chosen, slot0_sounds, slot0_min, counts):
         counts["ht_handoffs"] += _apply_ht_handoffs(slots, chosen, curves)
 
 
+def _rpm_volume(rt):
+    return rt["rtpc"] == RPM and rt["param"] == 0 and rt["scaling"] == 2
+
+
+def _resize_layer_points(obj, resized):
+    # Driver.exe 0x00c8b48d..b4d6 reads u16 RTPC counts, unlike the u32
+    # association counts. Both precede 12-byte points. Apply all edits from
+    # the end of the object so neither array invalidates the other's offsets.
+    for at, old_count, fmt, pts in sorted(resized, reverse=True):
+        data = struct.pack(fmt, len(pts)) + b"".join(struct.pack("<ffI", *p) for p in pts)
+        obj.body = obj.body[: at - struct.calcsize(fmt)] + data + obj.body[at + 12 * old_count :]
+
+
 def retune(
     bank: wb.Bank,
     vsvh: bytes,
@@ -1398,6 +1411,7 @@ def retune(
     selected: dict[str, list[ForzaLoop]] | None = None,
     *,
     hybrid: bool = False,
+    volumes: dict[str, list] | None = None,
 ) -> dict:
     """Every vehicle_rpm curve and layer crossfade but the loops' pitch warped from the
     template's rpm points to the new ones (a loop set's from its loops' recording rpms, the
@@ -1451,7 +1465,7 @@ def retune(
                 if len(wpts) == len(points):
                     bank.set_points(o, at, wpts)
                 else:
-                    resized.append((at, len(points), wpts))
+                    resized.append((at, len(points), "<I", wpts))
                 counts["xfade"] += 1
                 if child in sound_media:
                     a, b = support(wpts)
@@ -1460,20 +1474,17 @@ def retune(
                     group[child] = (a, max(b, new_rpm[sound_media[child]]))
             groups.append(group)
             for rt in (rt for rt in layer["rtpcs"] if rt["rtpc"] == RPM):
-                if rt["param"] == 0:
-                    # Neutralize template's RPM volume curve (scaling=2, dB_96_3): Forza's
-                    # per-slot gain is carried by Sound.volume so the template's curve must not
-                    # double-attenuate or boost it (research/engine-sound.md, "Volume mixing").
+                if volumes and name in volumes and _rpm_volume(rt):
+                    resized.append((rt["at"], len(rt["points"]), "<H", volumes[name]))
+                    counts["layer_vol_dynamic"] = counts.get("layer_vol_dynamic", 0) + 1
+                elif rt["param"] == 0:
+                    # Motor layers and FH4 still carry all gain in Sound.volume.
                     bank.set_points(o, rt["at"], [(warp(m, x), 0.0, i) for x, _y, i in rt["points"]])
                     counts["layer_vol_zeroed"] += 1
                 else:
                     bank.set_points(o, rt["at"], warped(m, rt["points"]))
                     counts["warped"] += 1
-        # v48 layer associations are u32 count + count * (float x, float y,
-        # u32 interpolation). Grow them last, backwards, so old offsets stay valid.
-        for at, old_count, pts in reversed(resized):
-            data = struct.pack("<I", len(pts)) + b"".join(struct.pack("<ffI", *p) for p in pts)
-            o.body = o.body[: at - 4] + data + o.body[at + 12 * old_count :]
+        _resize_layer_points(o, resized)
     sizes = {o.id: len(rt["points"]) for o, rt in pitch}
     grid = {}
     for g in _pitch_groups(groups, pitch, owner):
@@ -1783,7 +1794,8 @@ def write_wav(path: Path, x: np.ndarray, rate: int = RATE) -> None:
 
 def same_structure(host: wb.Bank, new: wb.Bank, mapping: dict[int, int], old_bank: int) -> list[str]:
     """The new bank must be the template's hierarchy under the ID mapping: same objects
-    in the same order and sizes apart from layer crossfade points, same parsed fields; only curve points, Sound initial
+    in the same order and sizes apart from layer crossfade and RPM volume points,
+    same parsed fields; only curve points, Sound initial
     volume, media offsets/sizes and IDs may differ."""
     m = dict(mapping)
     m[old_bank] = new.bank_id
@@ -1802,9 +1814,12 @@ def same_structure(host: wb.Bank, new: wb.Bank, mapping: dict[int, int], old_ban
         return v
 
     def fixed_size(obj):
-        return len(obj.body) - 12 * sum(
-            len(pts) for layer in obj.info.get("layers", []) for _, pts, _ in layer["assoc"]
-        )
+        size = len(obj.body)
+        for layer in obj.info.get("layers", []):
+            size -= 12 * sum(len(pts) for _, pts, _ in layer["assoc"])
+            if layer["xfade_rtpc"] == RPM:
+                size -= 12 * sum(len(rt["points"]) for rt in layer["rtpcs"] if _rpm_volume(rt))
+        return size
 
     problems = []
     if len(host.objects) != len(new.objects):
@@ -1876,6 +1891,73 @@ def _hybrid_anchor(anchor_db, recordings, petrol, decoded_rms):
     return min(anchor_db, limit)
 
 
+def _volume_knots(curve, idle, redline):
+    """Project ThreePointCurve's x = c_rpm * r + c_thr at full load (0x82bad588)."""
+    if not curve.c_rpm:
+        return
+    for x in (curve.x0, curve.x1, curve.x2):
+        r = (x - curve.c_thr) / curve.c_rpm
+        if not 0 <= r <= 1:
+            continue
+        rpm = idle + r * (redline - idle)
+        # Repeated x can step. Eval holds y0 through x0 and takes y2 at x2.
+        # Bracket the jump with adjacent Driver float inputs, leaving no
+        # representable RPM on a fictitious ramp (FIA_595_68, LOT_Eleven_56).
+        if x == curve.x0 == curve.x1 or x == curve.x1 == curve.x2:
+            rounded = np.float32(rpm)
+            right = float(rounded) < rpm
+            if float(rounded) == rpm:
+                right = (x == curve.x0) == (curve.c_rpm > 0)
+            adjacent = float(np.nextafter(rounded, np.float32(math.inf if right else -math.inf)))
+            if idle <= adjacent <= redline:
+                yield adjacent
+            rpm = float(rounded)
+        yield rpm
+
+
+def _rpm_volume_curve(dsp, gcv, idle, redline):
+    """Peak and scaling-2 Layer points for the continuous full-load gain."""
+
+    def factors(rpm):
+        r = (rpm - idle) / (redline - idle)
+        return dsp.eval(r, 1.0), gcv.eval(r, 1.0)
+
+    samples = []
+
+    def segment(lo, hi):
+        d, g = factors(lo)
+        end_d, end_g = factors(hi)
+        dd, dg = end_d - d, end_g - g
+        a = dd * dg  # G(t) = (d + dd*t)(g + dg*t), t in [0, 1].
+        left, right = d * g, end_d * end_g
+        if a and np.nextafter(np.float32(lo), np.float32(math.inf)) < np.float32(hi):
+            vertex = -(dd * g + dg * d) / (2 * a)
+            # For chord C, G/C - 1 = -a*t*(1-t)/C. Its maximum magnitude
+            # is |a|/(sqrt(left)+sqrt(right))². Require <= half a Sound
+            # step (0x00c7aa30, tenths of a dB), in the error's direction.
+            limit = abs(10 ** (math.copysign(0.05, -a) / 20) - 1)
+            split = lo + (hi - lo) * vertex
+            if not (0 < vertex < 1 and np.float32(lo) < np.float32(split) < np.float32(hi)):
+                split = (lo + hi) / 2 if abs(a) > limit * (math.sqrt(left) + math.sqrt(right)) ** 2 else None
+            if split is not None:
+                segment(lo, split)
+                segment(split, hi)
+                return
+        samples.append((lo, left))
+
+    # Projected knots can coincide at float precision (e.g. r = 0.3 / 0.3
+    # versus (1 - 0.7) / 0.3). Preserve exact source positions for evaluation.
+    projected = (*_volume_knots(dsp, idle, redline), *_volume_knots(gcv, idle, redline), idle, redline)
+    knots = {np.float32(x): x for x in projected}
+    for lo, hi in itertools.pairwise(sorted(knots.values())):
+        segment(lo, hi)
+    samples.append((redline, math.prod(factors(redline))))
+    peak = max(gain for _, gain in samples)
+    # 0x00c85800 negative branch in reverse. Type 4 linearly interpolates y,
+    # hence linear amplitude. For a silent set Sound already carries the floor.
+    return peak, [(x, wb.DB963_MAX * (gain / peak - 1) if peak else 0.0, 4) for x, gain in samples]
+
+
 def _apply_volume_mix(
     bank: wb.Bank,
     sets: dict[str, list[Slot]],
@@ -1884,18 +1966,23 @@ def _apply_volume_mix(
     tpl_mix: dict[str, list[tuple[float, float]]],
     forza: dict,
     recordings,
-) -> tuple[float, dict[str, list[dict]]]:
-    """Compute Forza's per-slot target effective dB (A2_thr0 joint A+B upper-half anchor),
-    write Sound.volume onto every Sound of each slot, and return (anchor_db, per-set metrics)."""
+) -> tuple[float, dict[str, list[dict]], dict[str, list]]:
+    """Keep the joint upper-half anchor at recording RPMs, then split each
+    target between static Sound volume and the set's Layer RPM curve."""
     from dsfforza.formats import forza_audio as fa
 
     idle, redline = forza["idle"], forza["redline"]
     gcv_curve = forza.get("global_volume") or fa.IDENTITY_VOLUME_CURVE
+    volumes, peaks = {}, {}
     forza_slot: dict[str, list[tuple[float, float, float]]] = {}
     tpl_upper, forza_upper = 0.0, 0.0
     for name, slots in sets.items():
         emission, _loops, chosen, raw_rms, _pcms = picked[name]
         dsp_curve = forza["emissions"][emission].get("dsp_volume") or fa.IDENTITY_VOLUME_CURVE
+        # FH4 direct instruments have no ET volume fields. Hybrid motor
+        # voices share the petrol layers and must not inherit their gain.
+        if not forza.get("motor") and "global_volume" in forza:
+            peaks[name], volumes[name] = _rpm_volume_curve(dsp_curve, gcv_curve, idle, redline)
         rows = []
         for loop, r_rms in zip(chosen, raw_rms):
             rpm_norm = max(0.0, min(1.0, (loop.rpm - idle) / (redline - idle))) if redline > idle else 0.0
@@ -1920,23 +2007,32 @@ def _apply_volume_mix(
     metrics: dict[str, list[dict]] = {}
     for name, slots in sets.items():
         set_rows = []
+        _, _, chosen, raw_rms, _ = picked[name]
+        layer_db = (
+            _volume_curve({"scaling": 2, "points": volumes[name]}, np.array([loop.rpm for loop in chosen]))
+            if name in volumes
+            else np.zeros(len(slots))
+        )
         for k, slot in enumerate(slots):
             anc_vol_ext = tpl_mix[name][k][0]
             eff, dsp_g, gcv_g = forza_slot[name][k]
             w_rms = decoded_rms[name][k]
             wav_db = 20.0 * math.log10(w_rms) if w_rms > 0 else VOLUME_MIN_DB
-            if eff > 0:
-                target_eff = 20.0 * math.log10(eff) + anchor_db
-                v_total = min(0.0, target_eff - wav_db)
-                v_sound = max(VOLUME_MIN_DB, round((v_total - anc_vol_ext) * 10.0) / 10.0)
-            else:
-                target_eff = VOLUME_MIN_DB
-                v_sound = VOLUME_MIN_DB
+            target_eff = 20.0 * math.log10(eff) + anchor_db if eff > 0 else VOLUME_MIN_DB
+            static = raw_rms[k] * chosen[k].volume * peaks[name] if name in volumes else eff
+            v_sound = VOLUME_MIN_DB
+            if static > 0:
+                # 0x00c8bb51 adds Layer before 0x00c7593f caps the voice.
+                # Positive demand at peak can cancel attenuation elsewhere.
+                demand = 20.0 * math.log10(static) + anchor_db - wav_db
+                if name not in volumes:
+                    demand = min(0.0, demand)
+                v_sound = max(VOLUME_MIN_DB, round((demand - anc_vol_ext) * 10.0) / 10.0)
             if v_sound == 0.0:
                 v_sound = 0.0
             for sid in slot.sounds:
                 bank.set_volume(objs[sid], v_sound)
-            actual_eff = wav_db + min(0.0, v_sound + anc_vol_ext)
+            actual_eff = wav_db + min(0.0, v_sound + anc_vol_ext + float(layer_db[k]))
             set_rows.append(
                 {
                     "sound_volume_db": round(v_sound, 1),
@@ -1948,7 +2044,7 @@ def _apply_volume_mix(
                 }
             )
         metrics[name] = set_rows
-    return anchor_db, metrics
+    return anchor_db, metrics, volumes
 
 
 def _combustion(bank, vsvh, sets, forza, emissions, report, span, decoded, recordings):
@@ -2004,7 +2100,7 @@ def _combustion(bank, vsvh, sets, forza, emissions, report, span, decoded, recor
         decoded_rms[name] = dec_rms
         loop_rows[name] = rows
 
-    anchor_db, vol_metrics = _apply_volume_mix(bank, sets, picked, decoded_rms, tpl_mix, forza, recordings)
+    anchor_db, vol_metrics, volumes = _apply_volume_mix(bank, sets, picked, decoded_rms, tpl_mix, forza, recordings)
     report["anchor_db"] = round(anchor_db, 2)
     anchor_gain = round(10.0 ** (anchor_db / 20.0), 3)
     for name in sets:
@@ -2043,6 +2139,7 @@ def _combustion(bank, vsvh, sets, forza, emissions, report, span, decoded, recor
         slot0_min=slot0_min or None,
         selected={name: chosen for name, (_, _, chosen, *_) in picked.items()},
         hybrid=bool(forza.get("motor")),
+        volumes=volumes,
     )
     return anchor_db
 
