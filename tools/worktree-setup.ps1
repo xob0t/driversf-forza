@@ -165,9 +165,9 @@ function Get-AccelSourcesDigest([string]$AccelRoot) {
 }
 
 function Get-ExpectedAccelAbi([string]$RepoRoot) {
-    $accelPy = Join-Path $RepoRoot 'src\dsfforza\_accel.py'
-    if (-not (Test-Path -LiteralPath $accelPy -PathType Leaf)) { return $null }
-    $m = [regex]::Match([IO.File]::ReadAllText($accelPy), '(?m)^ABI_VERSION\s*=\s*(\d+)')
+    $abiPy = Join-Path $RepoRoot 'src\dsfforza\_accel\abi.py'
+    if (-not (Test-Path -LiteralPath $abiPy -PathType Leaf)) { return $null }
+    $m = [regex]::Match([IO.File]::ReadAllText($abiPy), '(?m)^ABI_VERSION\s*=\s*(\d+)')
     if ($m.Success) { return [int]$m.Groups[1].Value }
     return $null
 }
@@ -212,7 +212,7 @@ if (Test-Path -LiteralPath $hereAccel) {
         } elseif (($mainStamp.sha256 -isnot [string]) -or -not $mainStamp.sha256 -or $mainStamp.sha256.ToUpperInvariant() -cne $actualHash) {
             $skipReason = 'main dsff_accel.dll SHA-256 does not match stamp'
         } elseif ($null -eq $expectedAbi -or $null -eq $mainStamp.abi -or ($mainStamp.abi -isnot [int] -and $mainStamp.abi -isnot [long]) -or [long]$mainStamp.abi -ne [long]$expectedAbi) {
-            $skipReason = 'main dsff_accel.dll ABI does not match _accel.py'
+            $skipReason = 'main dsff_accel.dll ABI does not match _accel\abi.py'
         }
     }
     if ($null -eq $skipReason) {
