@@ -1007,8 +1007,14 @@ shaft wider on the 458, 458 Spider, FF and Aventador.
   needle material's diffuse map to a kind-1 BC3 texture, preserving the
   host DDS flags. A moving image keeps its source resolution. For the
   four-level decal mip chain a final-level bilinear neighbour spans eight
-  base texels. Leave that margin transparent, box-filter in premultiplied
-  form, then extend edge RGB into zero-alpha neighbours. Align rows and
+  base texels. Leave that margin transparent, sum RGB times alpha and
+  alpha separately in 32-bit integers and divide once per box. Extend
+  weighted RGB into zero-alpha bilinear neighbours and use each touched
+  block's weighted mean for any remaining empty texels. BC3's colour
+  endpoints (`dds._colour_blocks_chunk`) include all 16 texels regardless
+  of alpha. With black padding even a pure red one-pixel shaft decodes
+  to red 239 from the endpoint inset. With colour extension it stays
+  255 across all four mips. Align rows and
   solid companion cells to a full BC3 block at the last level (32 base
   texels) so different colours never share endpoints.
 

@@ -67,17 +67,6 @@ def local_material_kind(info: dict) -> str | None:
     return "interior" if "_interior" in base else None
 
 
-def alpha_tested_needle(info: dict) -> bool:
-    """_Dials tests alpha at 0.5. The Volt's _Digital_Dials declares the same
-    parameter but its shader does not test it (research/cockpit.md, Digital displays)."""
-    path = info.get("path", "").lower()
-    return (
-        path.endswith("_dials.matxml")
-        and not path.endswith("_digital_dials.matxml")
-        and "g_hAlphaTestRefValue" in info.get("params", ())
-    )
-
-
 def host_interior(stream, interior, known: dict | None = None) -> InteriorMaterials:
     """Read the host interior's materials, strides and MODL flags. known: the
     conversion's material layouts (forza2dsf.Builder.layout; default
@@ -516,12 +505,39 @@ def _needle_colour(atlases, section, sub) -> tuple[int, int, int, int]:
     return (r, g, b, 255)
 
 
+def _needle_mip(weighted, side):
+    """Box-filter sums of (RGB * alpha, alpha), keeping precision down to alpha 1."""
+    import numpy as np
+
+    h, w = weighted.shape[:2]
+    h, w = h // side, w // side
+    sums = weighted.reshape(h, side, w, side, 4).sum(axis=(1, 3), dtype=np.uint32)
+    mip = np.empty((h, w, 4), np.uint8)
+    mip[..., 3] = (sums[..., 3] + side * side // 2) // (side * side)
+
+    # A bilinear tap can reach the eight surrounding texels. Extend the
+    # alpha-weighted colour into empty neighbours without adding coverage.
+    padded = np.pad(sums, ((1, 1), (1, 1), (0, 0)))
+    rows = padded[:-2] + padded[1:-1] + padded[2:]
+    near = rows[:, :-2] + rows[:, 1:-1] + rows[:, 2:]
+    np.copyto(sums, near, where=sums[..., 3:] == 0)
+
+    # BC3 fits colour endpoints to *all* 16 texels, regardless of alpha.
+    # Fill the rest of each touched block (including neighbour-only blocks)
+    # with its weighted colour so transparent black cannot pull endpoints in.
+    blocks = sums.reshape(h // 4, 4, w // 4, 4, 4)
+    totals = blocks.sum(axis=(1, 3), keepdims=True, dtype=np.uint32)
+    np.copyto(blocks, totals, where=blocks[..., 3:] == 0)
+    weight = np.maximum(sums[..., 3:], 1)
+    mip[..., :3] = (sums[..., :3] + weight // 2) // weight
+    return mip
+
+
 def _needle_atlas(images: dict, solids: dict, template: bytes) -> tuple[bytes, dict]:
     """One BC3 texture for the host's _Dials, including any analogue companion.
     Keep the dash crops at source resolution. The usual cockpit DXT1 encoding
     discards alpha, and its deep mip chain would mix in unrelated cabin trim."""
     import numpy as np
-    from PIL import Image, ImageFilter
 
     from dsfforza.formats import dds
 
@@ -545,20 +561,16 @@ def _needle_atlas(images: dict, solids: dict, template: bytes) -> tuple[bytes, d
         rects[key] = (i * block + block // 2, block // 2, 0, 0)
     uvs = {key: (x / width, y / height, w / width, h / height) for key, (x, y, w, h) in rects.items()}
 
-    # Pillow box-filters RGBA in premultiplied form. Extend only RGB into
-    # transparent neighbours for bilinear sampling, never the coverage.
-    source = Image.fromarray(pixels)
+    weighted = pixels.astype(np.uint32)
+    weighted[..., :3] *= weighted[..., 3:]
     data = bytearray(dds.dds_header(width, height, dds.DEFAULT_MIPS, template))
     for level in range(dds.DEFAULT_MIPS):
-        mip = source.resize((width >> level, height >> level), Image.Resampling.BOX)
-        edge = mip.convert("RGBa").filter(ImageFilter.BoxBlur(1)).convert("RGBA")
-        edge.putalpha(0)
-        mip.paste(edge, mask=mip.getchannel("A").point(lambda a: 0 if a else 255))
+        mip = _needle_mip(weighted, 1 << level)
         # Add flat cells last so the RGB extension never picks up their colour.
         side = block >> level
         for i, colour in enumerate(solids.values()):
-            mip.paste(colour, (i * side, 0, (i + 1) * side, side))
-        data.extend(dds.encode_dxt5(mip.tobytes(), *mip.size))
+            mip[:side, i * side : (i + 1) * side] = colour
+        data.extend(dds.encode_dxt5(mip.tobytes(), width >> level, height >> level))
     return bytes(data), uvs
 
 

@@ -154,7 +154,9 @@ def test_scene_needle_keeps_crop_edges_hub_and_orientation():
 
 def test_needle_alpha_test_does_not_cut_out_the_volt_display():
     from types import SimpleNamespace
+    from unittest.mock import patch
 
+    from dsfforza.convert import dsf_materials as dm
     from dsfforza.convert.cockpit import previews
     from dsfforza.game import car_render
 
@@ -167,14 +169,19 @@ def test_needle_alpha_test_does_not_cut_out_the_volt_display():
         car_render._configure_vehicle_material(mat, b"id", info, name.lower(), None, None, physical=False)
         assert mat.alpha_test == cutout
         for alpha in (127, 128):
-            tex = previews._preview_texture({b"atlas": (1, 1, bytes((*red, alpha)))}, info)
+            tex = dm.preview_texture({b"atlas": (1, 1, bytes((*red, alpha)))}, info)
             tris = [
                 ([(-1, -1, 1), (1, -1, 1), (0, 1, 1)], [(0, 0)] * 3, tex, None),
                 ([(-1, -1, 2), (1, -1, 2), (0, 1, 2)], None, None, green),
             ]
             pixels, _ = previews.render_eye_view(tris, (0, 0, 0), None, 8, 8, pitch_deg=0, unshaded=True)
             centre = (4 * 8 + 4) * 3
-            assert tuple(pixels[centre : centre + 3]) == (green if cutout and alpha == 127 else red)
+            expected = green if cutout and alpha == 127 else red
+            assert tuple(pixels[centre : centre + 3]) == expected
+            with patch("dsfforza.formats.vehicle_mesh.write_png") as write:
+                dm._render(tris, None, 8, [dm.VIEWS["front"]])
+            rgb = write.call_args.args[-1][centre : centre + 3]
+            assert tuple(c > 0 for c in rgb) == tuple(c > 0 for c in expected)
 
 
 def test_needle_texture_keeps_alpha_and_separates_mips():
@@ -197,15 +204,94 @@ def test_needle_texture_keeps_alpha_and_separates_mips():
         for key, colour in [(1, (255, 0, 0, 255)), (2, (0, 255, 0, 255)), (3, blue)]:
             u, v, du, dv = uv[key]
             x, y = int(u * width), int(v * height)
-            # BC3 insets nonconstant RGB endpoints. The adjacent cell's
-            # channels must stay absent, even at the coarsest level.
-            assert np.array_equal(a[y, x] > 0, np.asarray(colour) > 0)
-            assert a[y, x, 3] == 255
+            assert tuple(a[y, x]) == colour
             if du:
                 assert not a[y - 1, x, 3] and not a[y, x - 1, 3]
                 assert not a[int((v + dv) * height), x, 3]
         offset, width, height = end, width // 2, height // 2
     assert offset == len(blob)
+
+
+def test_thin_needle_keeps_rgb_in_faint_edges_and_partial_bc3_blocks():
+    from dsfforza.convert.cockpit.interior import _needle_atlas, _needle_mip
+    from dsfforza.formats import dds, xds
+
+    # A single covered column touches both a partial BC3 block and a
+    # fully transparent neighbouring block. Neither may pull in black.
+    image = np.full((32, 1, 4), (255, 0, 0, 255), np.uint8)
+    blob, uv = _needle_atlas({1: image}, {}, b"")
+    width, height, _ = dds.decode_dds(blob)
+    offset = dds.DDS_HEADER_SIZE
+    for level in range(dds.DEFAULT_MIPS):
+        end = offset + width * height
+        raw = xds.decode_rgba(blob[offset:end], width, height, b"DXT5")
+        a = np.frombuffer(raw, np.uint8).reshape(height, width, 4)
+        u, v, _, _ = uv[1]
+        x, y = int(u * width), int(v * height)
+        assert np.all(a[y, x - 1 : x + 2, :3] == (255, 0, 0))
+        assert list(a[y, x - 1 : x + 2, 3]) == [0, round(255 / (1 << level)), 0]
+        offset, width, height = end, width // 2, height // 2
+    for alpha in range(1, 9):
+        sums = np.zeros((4, 4, 4), np.uint32)
+        sums[0, 0] = np.array([23, 191, 77, 1]) * alpha
+        mip = _needle_mip(sums, 1)
+        assert np.all(mip[..., :3] == (23, 191, 77))
+        assert np.array_equal(mip[..., 3], sums[..., 3])
+
+
+def test_needle_material_retargets_only_for_sprites_and_keeps_rotated_companion():
+    import struct
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from dsfforza.convert import dsf_materials as dm
+    from dsfforza.convert import forza2dsf
+    from dsfforza.convert.cockpit import displays, interior
+    from dsfforza.formats.chnk import Entry, child
+
+    def entry(tag, data=b"", children=None):
+        return Entry(tag, 0, len(data), 0, 0, None, children=children, payload=data)
+
+    mats = SimpleNamespace(needles=b"my_dials", texture=b"my_atlas")
+    param = struct.pack("<32s16sI", b"g_texDiffuseMap", mats.texture, 9)
+    maco = entry(
+        "MACO",
+        children=[
+            entry("MAHE", mats.needles),
+            entry("MATX", b"Host_Dials.matxml"),
+            entry("MARC", children=[entry("MARP", param)]),
+        ],
+    )
+    texc = entry("TEXC", children=[entry("DXTC", b"old"), entry("UIDC", mats.texture)])
+    children = [texc, maco]
+    builder = forza2dsf.Builder(b"test")
+    normal = (0, 0, 1)
+    quad = ([(1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 0)], normal)
+    rest = displays._dial_section("tach_min", 3, {"plastic": [quad]})
+    native = SimpleNamespace(rest=rest, normal=normal, pivot=(0, 0, 0))
+    gauges = {"tach": native}
+    colour = (0, 0, 255, 255)
+    args = (None, children, texc, b"", mats, builder, gauges, None)
+    with patch.object(interior, "_needle_colour", return_value=colour):
+        assert interior._prepare_needles(*args) == ({("needle", *colour): colour}, {})
+        assert builder.counter == 0 and children == [texc, maco]
+        sprite = displays._dial_section("speed_min", 3, {"dsf_needle": [quad]})
+        sprite.subsections[0].needle_image = np.full((8, 8, 4), 255, np.uint8)
+        gauges["speed"] = SimpleNamespace(rest=sprite)
+        solids, uvs = interior._prepare_needles(*args)
+    assert not solids and builder.counter == 1 and len(children) == 3
+    uid = child(children[2], "UIDC").payload
+    assert dm.material_info(None, children[1])["textures"] == {uid}
+    assert dm.material_info(None, maco)["textures"] == {mats.texture}
+    assert child(texc, "DXTC").payload == b"old"
+    assert forza2dsf.Builder(builder.uid_prefix, counter=builder.counter).new_uid() != uid
+    place = SimpleNamespace(point=tuple, normal=tuple)
+    cal = SimpleNamespace(rest_deg=90)
+    verts, _ = interior._needle_mesh("tach", native, cal, place, 20, None, None, uvs)
+    assert struct.unpack_from("<3h", verts[0]) == (0, forza2dsf.POSITION_SCALE, 0)
+    u, v, du, dv = uvs[id(rest.subsections[0])]
+    assert du == dv == 0
+    assert {struct.unpack_from("<4e", vert, 8) for vert in verts} == {(u, v, 1, 0)}
 
 
 def test_preview_draws_the_cells_the_engine_picks():
