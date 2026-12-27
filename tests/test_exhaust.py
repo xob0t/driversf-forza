@@ -290,17 +290,24 @@ def test_rear_pair_with_one_pipe_flush_at_the_side():
     assert [t.centre[2] for t in tips] == [-2.03, -2.06]
 
 
-def test_twin_opening_takes_both_host_markers():
-    # One piece with two openings side by side (the Focus ST's trapezoid): two markers at its halves.
+def test_disjoint_bores_on_one_band_get_separate_markers_and_sources():
+    # An outer bridge joins two pipes into a single end band.
     twin = _tube((0.07, 0.15), 0.035, 1.9, 2.1) + _tube((-0.07, 0.15), 0.035, 1.9, 2.1)
     bridge = [((-0.035, 0.15, 2.1), (0.035, 0.15, 2.1), (0.0, 0.15, 2.09))]  # joins the two rims
     bridge += [((0.035, 0.15, 2.1), (0.035, 0.15, 2.099), (0.0, 0.15, 2.09))]
     bridge += [((-0.035, 0.15, 2.1), (-0.035, 0.15, 2.099), (0.0, 0.15, 2.09))]
-    tips = exhaust.find_tips([_body(), _section("exhausta", twin + bridge)], Placement(0.0, 0.0))
-    assert len(tips) == 1 and abs(tips[0].size[0] - 0.21) < 1e-3, tips
+    body = [_body(), _section("exhausta", twin + bridge)]
+    place = Placement(0, 0)
+    tips = exhaust.find_tips(body, place)
+    np.testing.assert_allclose([t.centre[0] for t in tips], [-0.07, 0.07])
+    bands = list(exhaust_mounts._bands(body, place))
+    assert [entry for entry, _ in bands] == [exhaust_mounts._entry(t) for t in tips]
+    for i, (_, sources) in enumerate(bands):
+        tube = {k for _, _, k in sources if k < len(twin)}
+        assert tube and {k // (len(twin) // 2) for k in tube} == {i}
     out, report = exhaust.patch_upvh(_host(TWIN_HOST), tips)
     ms = sorted(exhaust.host_markers(out), key=lambda m: m.position[0])
-    assert [round(m.position[0], 4) for m in ms] == [-0.0525, 0.0525] and "count" not in report
+    assert [round(m.position[0], 4) for m in ms] == [-0.07, 0.07] and "count" not in report
     assert all(m.quaternion == (0.0, 0.0, 0.0, 1.0) for m in ms)
 
 
@@ -518,11 +525,12 @@ def test_direct_mouth_requires_a_unique_clear_end_rim():
     (piece,) = exhaust._pieces(vid)
     loops = exhaust._rim_loops(tris, vid, piece)
     d = np.asarray(exhaust.BACK)
-    ends = vid[tris @ d == (tris @ d).max()]
-    rim = exhaust._downturned_mouth(loops, d, ends)
+    end = float((tris @ d).max())
+    rim = exhaust._downturned_mouth(loops, d, end)
     assert rim is not None
-    assert exhaust._downturned_mouth([rim], d, np.append(ends, vid.max() + 1)) is None
-    assert exhaust._downturned_mouth([rim, replace(rim, centre=-rim.centre)], d, ends) is None
+    assert exhaust._downturned_mouth([rim], d, end + 0.001) is rim
+    assert exhaust._downturned_mouth([rim], d, end + exhaust.DEPTH + 0.001) is None
+    assert exhaust._downturned_mouth([rim, replace(rim, centre=-rim.centre)], d, end) is None
     for rejected in (
         replace(rim, blocked=True),
         replace(rim, depth=0.0),
@@ -530,7 +538,7 @@ def test_direct_mouth_requires_a_unique_clear_end_rim():
         replace(rim, normal=d),
         replace(rim, planarity=1.0),
     ):
-        assert exhaust._downturned_mouth([rejected], d, ends) is None
+        assert exhaust._downturned_mouth([rejected], d, end) is None
 
 
 def test_direct_mouth_retains_only_incident_source_triangles():
@@ -635,3 +643,152 @@ def test_body_profile_ignores_upper_wing_overhang():
     pipe = _section("exhausta", _tube((0.45, 0.2), 0.04, 1.8, 2.12))
     (tip,) = exhaust.find_tips([_body(), wing, pipe], Placement(0.0, 0.0))
     assert abs(tip.centre[2] + 2.12) < 1e-3 and tip.gap < 0.01
+
+
+def _bore(x=0.0, y=0.0, end=2.0, radius=0.04):
+    centre = np.array([x, y, -end])
+    pts = centre + radius * np.array([(1, 0, 0), (0, 1, 0), (-1, 0, 0), (0, -1, 0)])
+    return exhaust._RimLoop(
+        "cavity",
+        frozenset(range(4)),
+        pts,
+        centre,
+        np.array(exhaust.BACK),
+        2 * radius**2,
+        0.0,
+        (2 * radius, 2 * radius),
+        0.05,
+        False,
+    )
+
+
+def _band(rim, gap=0.0):
+    return exhaust._Opening(
+        exhaust.BACK, gap, rim.pts.min(0), rim.pts.max(0), -rim.centre[2], np.array([0, 1]), [rim], [rim]
+    )
+
+
+def test_projected_rims_disjoint_despite_overlapping_box_corners():
+    a, b = _band(_bore()), _band(_bore(0.05, 0.05))
+    assert (a.hi[:2] > b.lo[:2]).all()
+    assert not a.overlaps(b) and not b.overlaps(a)
+    assert a.overlaps(_band(_bore(0.03, 0.03)))
+    assert not a.overlaps(replace(b, direction=(1.0, 0.0, 0.0)))
+
+
+def test_barrels_use_mouth_plane_and_transitive_overlap():
+    a = _bore()
+    small = _bore(radius=0.03)
+    b, c = _bore(0.06), _bore(0.12)
+    assert len(exhaust._barrels([a, small, c, b])) == 1
+    # A pair of vertical barrels has identical x/y projections.
+    down = replace(a, normal=np.array([0.0, -1.0, 0.0]), pts=a.pts[:, [0, 2, 1]])
+    assert len(exhaust._barrels([down, replace(down, pts=down.pts + [0, 0, 0.1])])) == 2
+
+
+def test_nearby_cavity_can_replace_only_an_empty_shroud():
+    outer = _band(_bore(radius=0.12))
+    empty = replace(outer, fitting=[], chosen=[])
+    left, right = (_band(_bore(x, end=1.95), 0.05) for x in (-0.05, 0.05))
+    kept, replaced = exhaust._outermost([left, right, empty])
+    assert kept == [left, right] and replaced[empty] == {left, right}
+    for front in (outer, replace(outer, chosen=[])):
+        assert exhaust._outermost([left, front])[0] == [front]
+    for back in (replace(left, gap=exhaust.REACH + 0.01), _band(replace(_bore(end=1.95), kind="open"))):
+        assert exhaust._outermost([back, empty])[0] == [empty]
+
+
+def test_fittings_need_planar_evidence_and_preserve_mirrors_and_broken_rims():
+    left = _band(_bore(-0.5))
+    right = replace(_band(_bore(0.5)), fitting=[], chosen=[])
+    fitting = replace(_band(_bore(0.2)), fitting=[], chosen=[])
+    broken = replace(_band(replace(_bore(-0.3), planarity=0.5)), chosen=[])
+    assert exhaust._reject_fittings([broken, fitting]) == [broken, fitting]
+    assert exhaust._reject_fittings([left, right, broken, fitting]) == [left, right, broken]
+
+
+def test_opposing_open_ends_require_unanimous_cavity_normals():
+    up = np.array([0.0, 1.0, 0.0])
+    cavity = _band(replace(_bore(), normal=up))
+    parallel = _band(replace(_bore(), kind="open", normal=up))
+    opposite = _band(replace(_bore(), kind="open", normal=-up))
+    assert exhaust._reject_fittings([cavity, parallel, opposite]) == [cavity, parallel]
+    both = [cavity, _band(replace(_bore(), normal=-up)), opposite]
+    assert exhaust._reject_fittings(both) == both
+
+
+def test_named_only_fallback_accepts_top_exits_and_tracks_source():
+    # Rotate a real cavity so its outward normal points straight up. The
+    # rear box is also more than MAX_GAP inside the body.
+    pipe = _bent_downturned_pipe(0.0, pitch_deg=0.0)[-16:]
+    stack = [[(x, z - 1.0, -y) for x, y, z in tri] for tri in pipe]
+    body = [_body(), _section("exhausta", stack)]
+    place = Placement(0, 0)
+    tris = exhaust._triangles(body[1:], place)
+    others = exhaust._triangles(body[:1], place)
+    assert not exhaust._tip_parts(tris, others, named=False)
+    (tip,) = exhaust.find_tips(body, place)
+    np.testing.assert_allclose(tip.direction, [0, 1, 0], atol=1e-9)
+    ((entry, source),) = exhaust_mounts._bands(body, place)
+    assert entry == exhaust_mounts._entry(tip) and source
+
+
+def test_fallback_reach_precedes_cavity_preference_and_concentric_culling():
+    rim = _bore()
+    outer = _bore(radius=0.05)
+    tube = replace(_bore(0.2), kind="open")
+    tris = np.array([rim.pts[:3], rim.pts[1:]])
+    vid = np.array([[0, 1, 2], [1, 2, 3]])
+
+    def exits(*pairs):
+        pieces = [(np.array([0, 1]), [(exhaust.BACK, gap)], [lp]) for gap, lp in pairs]
+        return exhaust._physical_exits(tris, vid, pieces)
+
+    assert len(exits((2, rim), (2, outer), (2, tube))) == 1
+    (nearest,) = exits((2.5, rim), (2, tube))
+    assert nearest.chosen[0] is tube
+    for bad in (
+        replace(rim, planarity=1),
+        replace(rim, blocked=True),
+        replace(rim, depth=0.0),
+        replace(rim, normal=np.array([0.0, 0.0, 1.0])),
+        replace(rim, span=(0.001, 0.04)),
+        replace(rim, span=(0.04, 0.6)),
+        replace(tube, pts=tube.pts + [0, 0, 0.1]),
+    ):
+        assert not exits((2, bad))
+
+
+def test_side_tube_inlets_are_not_the_exterior_ends():
+    # As on the Sagaris, each open boundary points in at the muffler.
+    pieces = []
+    tris = []
+    for side in (-1, 1):
+        tube = np.asarray(_tube((0, 0.2, -1.5), 0.05, 0.3, 0.8, axis=0))
+        tube[:, :, 0] *= side
+        offset = len(tris)
+        tris.extend(tube)
+        ring = tube[:, :, 0] == side * 0.3
+        pts = tube[ring]
+        rim = replace(_bore(), kind="open", normal=np.array([-side, 0.0, 0.0]), centre=pts.mean(0), pts=pts)
+        pieces.append((np.arange(offset, len(tris)), [(exhaust.BACK, 0.2)], [rim]))
+    tris = np.asarray(tris)
+    vid = exhaust._welded(tris)
+    ends = exhaust._physical_exits(tris, vid, pieces)
+    assert sorted(o.tip.centre[0] for o in ends) == [-0.8, 0.8]
+    for o in ends:
+        assert o.tip.centre[0] * o.tip.direction[0] > 0
+        assert np.all((abs(tris[o.part, :, 0]) == 0.8).any(axis=1))
+
+
+def test_oversized_sill_cut_cannot_be_refined_into_a_pipe():
+    band = replace(_band(_bore()), hi=np.ones(3), fitting=[], chosen=[])
+    assert not band.fits()
+    assert exhaust._refine(band, band.part, np.array([[0, 1, 2], [1, 2, 3]]), [_bore()]) == [band]
+
+
+def test_nonplanar_sibling_keeps_box_and_evidence():
+    a = _bore()
+    broken = replace(_bore(0.1), planarity=0.5)
+    assert not exhaust._choose_rims([a, broken], a.normal, 2.0)
+    assert exhaust._choose_rims([a, replace(broken, area=0.0)], a.normal, 2.0) == [a]

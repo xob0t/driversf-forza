@@ -50,7 +50,7 @@ def _bands(body, place):
     if not found:
         sources.clear()
         tris = exhaust.find_pipes(others, place, sources=sources, body_tris=other_tris)
-        found = exhaust._tip_parts(tris, other_tris)
+        found = exhaust._tip_parts(tris, other_tris, named=False)
     for tip, part in found:
         yield _entry(tip), [sources[i] for i in part]
 

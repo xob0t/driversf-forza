@@ -29,19 +29,14 @@ variant the body uses) and moves the host's markers onto them:
    cavity whose lip forms the end of the piece supplies the opening directly.
    For other pieces the triangles
    reaching into the outermost DEPTH along the flow are the opening, split
-   where they don't connect (a twin tip modelled as one piece stays one wide
-   opening). Of openings overlapping across the flow (rim, inner tube, the
-   black disc at the bottom, a bracket behind two tips) the outermost stays.
-   Openings much deeper inside the body than the outermost one (REACH), rear
-   ones well ahead of the rearmost (REAR_REACH: pipe ends at the bumper's
-   corners), flat ones and ones too big for a pipe don't count. When both rear
-   and side flows survive, recheck the side pieces from behind (sill pipes
-   feeding the rear tips). Each surviving opening is then refined onto its
-   piece's physical open rim loop (the closed boundary of a concave inner cavity
-   or of an uncapped tube, with ray-clear outward air along its Stokes normal),
-   setting the tip centre to the rim's area centroid, its direction to the
-   outward rim normal, and its size in the rim plane (#684). Openings without a
-   clean planar rim loop keep the box centre and nominal cardinal flow.
+   where they don't connect. Match physical rims to each pipe-sized band
+   before testing occlusion. Disjoint bores get separate tips even in a
+   single housing. The outermost overlapping projection stays unless it
+   is a mouthless shroud over a nearby cavity. Filter by body inset and
+   rear stagger, recutting mixed flows from behind to check for sill pipes.
+   With planar rims present, discard unrelated fittings and opposing open
+   ends. Ambiguous rims retain their box and nominal flow. If no band
+   survives, check the named mesh for physical exits on other axes.
    A car whose exhaust sections give no opening (or that has none: the F40,
    the 360, the Corvette 60 model their pipes in the bumper or body) takes
    the openings of its pipes elsewhere (find_pipes: tubes round the flow at
@@ -76,7 +71,8 @@ import re
 import struct
 import sys
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
@@ -332,7 +328,7 @@ def _outward(pts: np.ndarray, t_lo: np.ndarray, t_hi: np.ndarray) -> list[tuple[
     return [(BACK, rear_gap)]
 
 
-@dataclass
+@dataclass(eq=False)
 class _Opening:
     direction: tuple[float, float, float]
     gap: float
@@ -340,28 +336,60 @@ class _Opening:
     hi: np.ndarray
     end: float
     part: np.ndarray  # source triangles for exhaust_mounts
-    loops: list[_RimLoop]
-    rim: _RimLoop | None = None
+    fitting: list[_RimLoop]  # includes ambiguous and non-planar rims
+    chosen: list[_RimLoop]  # one barrel, possibly several concentric rims
 
     def fits(self) -> bool:
         # A direct mouth already passed the size test in its own plane.
-        return self.rim is not None or _fits(self.hi - self.lo, self.direction)
+        return bool(self.chosen) or _fits(self.hi - self.lo, self.direction)
+
+    @property
+    def cavity(self) -> bool:
+        return bool(self.chosen) and self.chosen[0].kind == "cavity"
+
+    @cached_property
+    def projection(self) -> np.ndarray:
+        k = _across_axes(self.direction)
+        # A non-planar sibling can veto refinement without erasing the
+        # physical outline of the fitting rims (Zonda Cinque).
+        rims = self.chosen or self.fitting
+        if rims:
+            hull = _hull(np.concatenate([lp.pts[:, k] for lp in rims]))
+            # A broken patch that misses the box's own axis cannot define
+            # that box's footprint. Keep the rectangle for such partial rims.
+            if self.chosen or _contains(hull, (self.lo[k] + self.hi[k]) / 2):
+                return hull
+        (x, y), (u, v) = self.lo[k], self.hi[k]
+        return np.array([(x, y), (u, y), (u, v), (x, v)])
 
     def overlaps(self, other: _Opening) -> bool:
-        k = _across_axes(self.direction)
-        return (
-            self.direction == other.direction and (self.lo[k] < other.hi[k]).all() and (other.lo[k] < self.hi[k]).all()
-        )
+        if self.direction != other.direction:
+            return False
+        # Siblings from one cut have already separated in the true mouth
+        # plane, even if a tilted pair overlaps in the nominal projection.
+        if self.fitting and self.fitting is other.fitting:
+            return False
+        # A broken loop can touch several disjoint bands. Its vertices
+        # outside either cut cannot join them (Divo, RX-7 Spirit R).
+        axes = _across_axes(self.direction)
+        if not ((self.lo[axes] < other.hi[axes]).all() and (other.lo[axes] < self.hi[axes]).all()):
+            return False
+        return _overlap(self.projection, other.projection)
 
-    def tip(self, vid: np.ndarray) -> Tip:
-        if self.rim is not None:
-            return _rim_tip(self.direction, self.gap, [self.rim])
+    @cached_property
+    def tip(self) -> Tip:
+        if self.chosen:
+            return _rim_tip(self.direction, self.gap, self.chosen)
         centre = (self.lo + self.hi) / 2
         a = int(np.argmax(np.abs(self.direction)))
         centre[a] = self.end * self.direction[a]
         size = (self.hi - self.lo)[_across_axes(self.direction)]
-        box = Tip(tuple(float(c) for c in centre), self.direction, (float(size[0]), float(size[1])), self.gap)
-        return _refine_tip(box, self.loops, set(vid[self.part].ravel().tolist()), self.end)
+        return Tip(tuple(float(c) for c in centre), self.direction, (float(size[0]), float(size[1])), self.gap)
+
+
+def _incident(piece, vid, rims):
+    vertices = set().union(*(lp.vids for lp in rims))
+    return piece[np.isin(vid[piece], list(vertices)).any(axis=1)]
 
 
 def _openings(tris: np.ndarray, vid: np.ndarray, piece: np.ndarray, flow, loops: list[_RimLoop]) -> list[_Opening]:
@@ -372,18 +400,18 @@ def _openings(tris: np.ndarray, vid: np.ndarray, piece: np.ndarray, flow, loops:
     d = np.asarray(direction)
     out = tris[piece] @ d  # (n, 3): how far out each corner is along the flow
     end = out.max()
-    rim = _downturned_mouth(loops, d, vid[piece][out == end])
+    rim = _downturned_mouth(loops, d, float(end))
     if rim is not None:
         # Use the actual lip for overlap, and only its incident triangles for
         # damage ownership. The end-on projection can have zero height.
-        part = piece[np.isin(vid[piece], list(rim.vids)).any(axis=1)]
-        return [_Opening(direction, gap, rim.pts.min(axis=0), rim.pts.max(axis=0), float(end), part, loops, rim)]
+        part = _incident(piece, vid, [rim])
+        return [_Opening(direction, gap, rim.pts.min(axis=0), rim.pts.max(axis=0), float(end), part, [rim], [rim])]
     band = piece[out.max(axis=1) >= end - DEPTH]
     found = []
     for part in _pieces_of(vid, band):
         q = tris[part].reshape(-1, 3)
         q = q[q @ d >= end - BOX_DEPTH]
-        found.append(_Opening(direction, gap, q.min(axis=0), q.max(axis=0), float((q @ d).max()), part, loops))
+        found.append(_Opening(direction, gap, q.min(axis=0), q.max(axis=0), float((q @ d).max()), part, [], []))
     return found
 
 
@@ -408,7 +436,7 @@ def find_tips(body, place) -> list[Tip]:
     if tips:
         return tips
     pipes = find_pipes(others, place, body_tris=other_tris)
-    return _tips(pipes, other_tris) if len(pipes) else []
+    return _tips(pipes, other_tris, named=False) if len(pipes) else []
 
 
 def _section_triangles(section, sub, place) -> np.ndarray:
@@ -778,12 +806,16 @@ def _rim_loops(tris: np.ndarray, vid: np.ndarray, piece: np.ndarray) -> list[_Ri
 
 def _is_mouth(lp: _RimLoop, d: np.ndarray) -> bool:
     """Physical tests common to direct detection and box refinement."""
-    if lp.blocked:
-        return False
     dot_flow = float(lp.normal @ d)
-    if dot_flow < RIM_DOT_FLOOR or lp.normal[2] > RIM_FORWARD:
+    if dot_flow < RIM_DOT_FLOOR:
         return False
     if max(dot_flow, -float(lp.normal[1])) < RIM_OUTWARD:
+        return False
+    return _physical_mouth(lp)
+
+
+def _physical_mouth(lp: _RimLoop) -> bool:
+    if lp.blocked or lp.normal[2] > RIM_FORWARD:
         return False
     span_max, span_min = max(lp.span), min(lp.span)
     if span_min < MIN_THICK or not (MIN_SIZE <= span_max <= MAX_SIZE):
@@ -791,12 +823,12 @@ def _is_mouth(lp: _RimLoop, d: np.ndarray) -> bool:
     return lp.depth >= max(MIN_THICK, RIM_DEPTH_RATIO * span_max)
 
 
-def _downturned_mouth(loops: list[_RimLoop], d: np.ndarray, ends: np.ndarray) -> _RimLoop | None:
+def _downturned_mouth(loops: list[_RimLoop], d: np.ndarray, end: float) -> _RimLoop | None:
     """A single downward-facing bore terminating the piece along nominal flow.
 
     A rear or side projection can measure the bend instead of the aperture when the
-    closest cardinal direction to the rim normal is down. Require the rim to
-    own every vertex at the extreme, and leave ambiguous housings to the cut.
+    closest cardinal direction to the rim normal is down. Allow the outer bevel to protrude
+    within the same end band as in _loop_fits_opening.
     """
     mouths = [lp for lp in loops if _is_mouth(lp, d)]
     if len(mouths) != 1:
@@ -805,7 +837,7 @@ def _downturned_mouth(loops: list[_RimLoop], d: np.ndarray, ends: np.ndarray) ->
     if rim.kind != "cavity" or rim.planarity > RIM_PLANARITY:
         return None
     x, y, z = rim.normal
-    if -y <= max(abs(x), abs(z)) or not rim.vids.issuperset(ends):
+    if -y <= max(abs(x), abs(z)) or end - float((rim.pts @ d).max()) > DEPTH:
         return None
     return rim
 
@@ -819,18 +851,13 @@ def _loop_fits_opening(lp: _RimLoop, part_vids: set[int], d: np.ndarray, end: fl
     return outer_behind <= DEPTH and centre_behind <= BOX_DEPTH
 
 
-def _refine_tip(tip: Tip, loops: list[_RimLoop], part_vids: set[int], end: float) -> Tip:
-    """Refine a box-derived Tip onto the physical open rim plane when clean planar rim loop(s)
-    match its opening band."""
-    d = np.asarray(tip.direction, dtype=float)
-    fitting = [lp for lp in loops if _loop_fits_opening(lp, part_vids, d, end)]
-    if not fitting:
-        return tip
+def _choose_rims(fitting: list[_RimLoop], d: np.ndarray, end: float) -> list[_RimLoop]:
+    """Prefer cavities and keep the box for ambiguous Siamese housings."""
     cavs = [lp for lp in fitting if lp.kind == "cavity"]
     pool = cavs if cavs else fitting
     planar = [lp for lp in pool if lp.planarity <= RIM_PLANARITY]
     if not planar:
-        return tip
+        return []
     max_area = max(lp.area for lp in planar)
     major = [lp for lp in planar if lp.area >= RIM_TWIN_SHARE * max_area]
     primary = min(major, key=lambda lp: end - float(lp.centre @ d))
@@ -842,9 +869,59 @@ def _refine_tip(tip: Tip, loops: list[_RimLoop], part_vids: set[int], end: float
         and float(lp.normal @ primary.normal) >= RIM_BROKEN_SIBLING_COS
         for lp in pool
     ):
-        return tip
-    chosen = [lp for lp in major if float(lp.normal @ primary.normal) >= RIM_SIBLING_COS]
-    return _rim_tip(tip.direction, tip.gap, chosen)
+        return []
+    return [lp for lp in major if float(lp.normal @ primary.normal) >= RIM_SIBLING_COS]
+
+
+def _hull(points):
+    from dsfforza.convert.damage.tree import _convex_hull_2d
+
+    return _convex_hull_2d(points)
+
+
+def _contains(hull: np.ndarray, point: np.ndarray) -> bool:
+    """Inside every directed edge of a counterclockwise convex hull."""
+    x, y = (hull - point).T
+    return bool((x * np.roll(y, -1) >= y * np.roll(x, -1)).all())
+
+
+def _overlap(a: np.ndarray, b: np.ndarray) -> bool:
+    """Convex polygons overlap iff no edge normal separates their interiors."""
+    if not ((a.min(0) < b.max(0)).all() and (b.min(0) < a.max(0)).all()):
+        return False
+    edges = np.concatenate([np.roll(p, 1, axis=0) - p for p in (a, b)])
+    axes = np.stack((-edges[:, 1], edges[:, 0]))
+    u, v = a @ axes, b @ axes
+    return bool((u.min(0) < v.max(0)).all() and (v.min(0) < u.max(0)).all())
+
+
+def _barrels(chosen: list[_RimLoop]) -> list[list[_RimLoop]]:
+    """Connected components of rim hulls in the mean mouth plane (#1257)."""
+    if len(chosen) < 2:
+        return [chosen] if chosen else []
+    n = sum(lp.area * lp.normal for lp in chosen)
+    u = np.cross(n, np.eye(3)[np.argmin(abs(n))])
+    plane = np.column_stack((u, np.cross(n, u)))
+    hulls = [_hull(lp.pts @ plane) for lp in chosen]
+    groups: list[list[int]] = []
+    for i, hull in enumerate(hulls):
+        joined = [g for g in groups if any(_overlap(hull, hulls[j]) for j in g)]
+        groups = [g for g in groups if g not in joined]
+        groups.append([j for g in joined for j in g] + [i])
+    return [[chosen[i] for i in group] for group in groups]
+
+
+def _refine(o: _Opening, piece: np.ndarray, vid: np.ndarray, loops: list[_RimLoop]) -> list[_Opening]:
+    if o.chosen or not o.fits():
+        return [o]
+    vertices = set(vid[o.part].ravel().tolist())
+    d = np.asarray(o.direction)
+    fitting = [lp for lp in loops if _loop_fits_opening(lp, vertices, d, o.end)]
+    chosen = _choose_rims(fitting, d, o.end)
+    groups = _barrels(chosen)
+    if len(groups) <= 1:
+        return [replace(o, fitting=fitting, chosen=chosen)]
+    return [replace(o, fitting=fitting, chosen=g, part=_incident(piece, vid, g)) for g in groups]
 
 
 def _rim_tip(nominal: tuple[float, float, float], gap: float, chosen: list[_RimLoop]) -> Tip:
@@ -879,13 +956,13 @@ def _rim_tip(nominal: tuple[float, float, float], gap: float, chosen: list[_RimL
     )
 
 
-def _tips(tris: np.ndarray, others: np.ndarray) -> list[Tip]:
+def _tips(tris: np.ndarray, others: np.ndarray, *, named: bool = True) -> list[Tip]:
     """The openings of exhaust mesh `tris` against the rest of the body (`others`,
     triangles or points), in x order."""
-    return [tip for tip, _ in _tip_parts(tris, others)]
+    return [tip for tip, _ in _tip_parts(tris, others, named=named)]
 
 
-def _tip_parts(tris: np.ndarray, others: np.ndarray) -> list[tuple[Tip, np.ndarray]]:
+def _tip_parts(tris: np.ndarray, others: np.ndarray, *, named: bool = True) -> list[tuple[Tip, np.ndarray]]:
     """Retain the opening band of source triangles through rim refinement and sorting."""
     if not len(tris):
         return []
@@ -902,7 +979,9 @@ def _tip_parts(tris: np.ndarray, others: np.ndarray) -> list[tuple[Tip, np.ndarr
     rear = sum(o.direction == BACK for o in selected)
     if 0 < rear < len(selected):
         selected = _select_tips(tris, vid, [(p, tries[-1:], loops) for p, tries, loops in pieces]) or selected
-    refined = [(o.tip(vid), o.part) for o in selected]
+    if not selected and named:
+        selected = _physical_exits(tris, vid, pieces)
+    refined = [(o.tip, o.part) for o in selected]
     return sorted(refined, key=lambda item: item[0].centre[0])
 
 
@@ -912,21 +991,125 @@ def _select_tips(tris: np.ndarray, vid: np.ndarray, pieces) -> list[_Opening]:
         for k, flow in enumerate(tries):
             found = _openings(tris, vid, piece, flow, loops)
             if k == len(tries) - 1 or any(o.fits() for o in found):
-                cands.extend(found)
+                cands.extend(c for o in found for c in _refine(o, piece, vid, loops))
                 break
-    # What lies behind an opening (the inner tube, the disc at its bottom, a
-    # bracket or heat shield behind two tips) is not another opening.
-    kept: list[_Opening] = []
-    for opening in sorted(cands, key=lambda o: -o.end):
-        if not any(opening.overlaps(o) for o in kept):
-            kept.append(opening)
+    kept, replacements = _outermost(cands)
     if not kept:
         return []
-    nearest = min(o.gap for o in kept)
-    selected = [o for o in kept if o.gap <= min(nearest + REACH, MAX_GAP) and o.fits()]
+    limit = min(min(o.gap for o in kept) + REACH, MAX_GAP)
+    selected = [o for o in kept if o.gap <= limit and o.fits()]
     # Rear flow is -z, so the largest projected end is the rearmost.
     rearmost = max((o.end for o in selected if o.direction == BACK), default=0.0)
-    return [o for o in selected if o.direction != BACK or o.end >= rearmost - REAR_REACH]
+    selected = [o for o in selected if o.direction != BACK or o.end >= rearmost - REAR_REACH]
+    # Don't lose the exterior box if all its replacements failed stagger (Cayenne).
+    for box, bores in replacements.items():
+        if box.direction == BACK and box.end < rearmost - REAR_REACH:
+            continue
+        if box.fits() and box.gap <= limit and bores.isdisjoint(selected):
+            selected.append(box)
+    return _reject_fittings(selected)
+
+
+def _outermost(cands: list[_Opening]):
+    """A recessed bore can displace a nearby empty shroud, never another mouth."""
+    kept = []
+    replacements = defaultdict(set)
+    for o in sorted(cands, key=lambda o: -o.end):
+        hits = [k for k in kept if o.overlaps(k)]
+        if any(not o.cavity or k.fitting or o.gap > k.gap + REACH for k in hits):
+            continue
+        for k in hits:
+            replacements[k].add(o)
+        kept.append(o)
+    return [o for o in kept if o not in replacements], replacements
+
+
+def _mirrored(o: _Opening, rimmed: _Opening) -> bool:
+    # As in _outward, a centre-spanning part has no distinct L/R side.
+    if not (o.hi[0] < 0 < rimmed.lo[0] or rimmed.hi[0] < 0 < o.lo[0]):
+        return False
+    x, y, z = o.tip.centre
+    return math.dist((-x, y, z), rimmed.tip.centre) <= max(rimmed.tip.size)
+
+
+def _reject_fittings(selected: list[_Opening]) -> list[_Opening]:
+    rimmed = [o for o in selected if o.chosen]
+    if not rimmed:
+        return selected
+    mirrors = [o for o in selected if o.fitting]
+    cavities = [o.tip.direction for o in rimmed if o.cavity]
+    kept = []
+    for o in selected:
+        if not o.fitting and not any(_mirrored(o, r) for r in mirrors):
+            continue
+        if o.chosen and not o.cavity and cavities and all(np.dot(o.tip.direction, n) < 0 for n in cavities):
+            continue
+        kept.append(o)
+    return kept
+
+
+def _physical_exits(tris, vid, pieces) -> list[_Opening]:
+    """Named mesh only. A top or inset outlet need not face a nominal flow."""
+    candidates = []
+    owners = {}
+    for piece, tries, loops in pieces:
+        direction, gap = tries[0]
+        for lp in loops:
+            if lp.planarity > RIM_PLANARITY or not _physical_mouth(lp):
+                continue
+            end = float((lp.pts @ lp.normal).max())
+            if lp.kind == "open" and (tris[piece] @ lp.normal).max() - end > DEPTH:
+                continue
+            part = _incident(piece, vid, [lp])
+            o = _Opening(direction, gap, lp.pts.min(0), lp.pts.max(0), end, part, [lp], [lp])
+            candidates.append(o)
+            owners[o] = piece, loops
+    if not candidates:
+        return []
+    # Apply relative reach first. A remote manifold cavity must not suppress
+    # the pair of clear open outlets at the end of the run (Pro2 truck).
+    nearest = min(o.gap for o in candidates)
+    nearby = [o for o in candidates if o.gap <= nearest + REACH]
+    cavities = [o for o in nearby if o.cavity]
+    if not cavities:
+        nearby = _outward_ends(nearby, tris, vid, owners)
+    kept = []
+    for o in sorted(cavities or nearby, key=lambda o: -o.end):
+        if not any(_same_bore(o, k) for k in kept):
+            kept.append(o)
+    return kept
+
+
+def _same_bore(a: _Opening, b: _Opening) -> bool:
+    if not a.chosen or not b.chosen:
+        return a.overlaps(b)
+    r, s = a.chosen[0], b.chosen[0]
+    return float(r.normal @ s.normal) >= RIM_SIBLING_COS and len(_barrels([r, s])) == 1
+
+
+def _outward_ends(nearby, tris, vid, owners):
+    """An open transverse tube can have its sole boundary at the muffler.
+
+    On the Sagaris the two inlet loops point at one another. Cut the
+    pipe-sized run at its exterior end, keeping that end's triangles.
+    """
+    out = []
+    for o in nearby:
+        rim = o.chosen[0]
+        x, y, z = rim.normal
+        inward = abs(x) > max(abs(y), abs(z)) and x * rim.centre[0] < 0
+        if not inward or not any(_mirrored(o, other) for other in nearby):
+            out.append(o)
+            continue
+        piece, loops = owners[o]
+        pts = tris[piece].reshape(-1, 3)
+        side = (float(np.sign(rim.centre[0])), 0.0, 0.0)
+        if (pts @ side).min() <= 0 or not _fits(np.ptp(pts, axis=0), side):
+            out.append(o)
+            continue
+        bands = _openings(tris, vid, piece, (side, o.gap), loops)
+        out.extend(k for k in bands if k.fits())
+    return out
 
 
 # --- markers ----------------------------------------------------------------------
