@@ -424,14 +424,18 @@ games' `gamedb.slt` also have `Data_CarBody` (`ModelWheelbase`,
 `ModelFrontTrackOuter`, `BottomCenterWheelbasePosZ`, pristine bounding box),
 keyed by `Data_Car.Id * 1000`: 503 rows in FM4's, 176 in FH1's. Both have
 the 370Z (row 1103000, wheelbase 2.5516) and the Leaf (2.690).
-Since #406 `car_dims` takes the wheelbase and its midpoint from the gamedb's
-`Data_CarBody` (the body's arches centre there on the 35 cars where the two
-differ; research/wheels.md, "Body height and wheelbase"), track and ride height
-from `maxdata.xml` (the gamedb's tracks are off some bodies by up to 0.32 m), and
-everything from the gamedb for the Leaf. `CarPartPositions`
-rows 5 to 8 sit near the hubs (the 370Z's are 2.5516 apart, its wheelbase),
-but what the part IDs mean isn't known. Tyre radius and width are measured
-on the car's own `wheel` section.
+For FH1 and FM4, `car_dims` uses the gamedb's `Data_CarBody` for wheelbase
+and midpoint when available (#406). Its hubs line up with the arches on
+the 35 cars where the sources disagree. Track and ride height start
+from MAXData. When track or ride height differs by more than 0.5 mm,
+the default arch check compares each source's complete wheel pose. It can
+then select the gamedb's track and ride height together. The Leaf uses
+the gamedb throughout. See [Body height and wheelbase](wheels.md#body-height-and-wheelbase)
+for the measurements.
+
+The wheel positions in `CarPartPositions` (rows 5 to 8) sit near the hubs.
+On the 370Z the front and rear positions are 2.5516 m apart, matching its
+wheelbase. Tyre radius and width come from the car's own `wheel` section.
 
 **Forza y = 0 is not the ground (confirmed-static, 2026-10-22).** It is the
 bottom of the body at the wheelbase centre (`BottomCenterWheelbasePos` y = 0);
@@ -452,22 +456,20 @@ below it.
 body sat 0.14 to 0.23 m too low on its wheels (eye and roof with it);
 `CarDims.ride_height` now lifts it.
 
-**`BottomCenterWheelbasePos` z counts towards the front (confirmed-static,
-2026-10-22).** The model's front is at -z, so the wheelbase midpoint sits at
-model z = -BottomCenterWheelbasePos.z (gamedb `BottomCenterWheelbasePosZ`
-is that model z itself: MAXData's value negated, on 558 of the 573 roster cars). Evidence: the body's wheel-arch cut-outs
+**Wheelbase midpoint (confirmed-static, 2026-10-22).** The model faces −z.
+`BottomCenterWheelbasePos.z` counts towards the front, so `car_dims`
+subtracts it from the model centre's z coordinate. The gamedb's
+`BottomCenterWheelbasePosZ` already uses model coordinates and equals
+the negated XML value on 558 of the 573 roster cars. The wheel-arch cut-outs
 (lowest outer body vertices per 10 cm of z) centre on -z within a few cm on
 the Cuda (-0.23 against z = +0.203), Mustang Boss 429 (-0.20 / +0.213),
 Veyron (-0.12 / +0.122), Charger 69, 300SL, Range Rover, 250 GTO, Fiat 500
 (+0.10 / -0.107); 25 of 29 cached cars with |z| > 0.06 fit -z, the other
 four are arch-detection misses (side intakes, mid-engine cars;
 `out/fixes/cache_check.py`). Overhangs agree: the Cuda comes out 0.92 m
-front, 1.00 m rear, against 1.33 / 0.60 with +z. `forza2dsf.car_dims` used +z
-until 2026-10-22, which put every car's wheels 2|z| off its arches (Cuda
-0.41 m, Mustang 0.43, Veyron 0.24; cars with z near 0, like the 370Z and M5
-tested in game, were unaffected); `CarDims.mid_z` is now the model-space
-midpoint. Render with the wheels at the hubs: `damage.py render ... --wheels`
-(`img/fix-cuda-veyron-wheels.png`, before and after).
+front and 1.00 m rear. Adding the XML offset instead gives 1.33 m and
+0.60 m, shifting the wheels by twice the offset (0.41 m on the Cuda,
+0.43 m on the Mustang and 0.24 m on the Veyron).
 
 ## Commands
 

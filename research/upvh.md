@@ -235,19 +235,24 @@ probably right.
 | 0x42 | i16 | wheel index | confirmed-static |
 | 0x44 | u32[3] | `+0x44` is overwritten in place at load time on wheel records (`+0x42 >= 0`) with the `00494390(uid)` part handle (`008907D5..008907F5`), never read before overwrite; `+0x48` and `+0x4C` have **zero readers** in `Driver.exe` 1.04 (exporter leftovers `(1, 4, ptr)` on 148/150 cars) | confirmed-static |
 
-Marker roles seen (type 3 records): 47 steering-wheel hub (`cockpit.md`);
-**10 driver seat and 11 passenger seat** (Desanne (±0.425, -0.306, 0.067);
-role 10's x is within 2 cm of the steering marker's in all 147 vanilla cars with one, so it is
-the driver's side; the eye from VO3D 430..432 sits (0, 0.737, -0.080) above
-it, fleet median, y 0.64 to 0.84; `out/glassdbg/seat_survey.txt`). The game
-seats the driver model there (confirmed-static by the fleet relation;
-in-game: converted cars kept the Desanne's seat and the driver's head stuck
-out of their lower roofs, `img/skyline-chase-v1.png`). Role 92 sits on the
-centre line near the roof (Desanne y 0.759), 63/64 front and rear on the
-centre line with tilted quaternions, 86 four roof/mirror corners; not
-decoded. Records of type 1 role 8 are glass panels (Desanne record 29
-windscreen, 61 rear window), which the glass vertices bind to through
-semantic 9 (`vehicle-model.md`).
+Type 3 markers include the steering-wheel hub (47, see `cockpit.md`) and
+the **driver and passenger seats (10 and 11)**. The Desanne's seats are at
+(±0.425, -0.306, 0.067). In all 147 vanilla cars with a steering marker,
+role 10 sits within 2 cm of its x coordinate. The median offset from role
+10 to the eye (VO3D 430..432) is (0, 0.737, -0.080), with y ranging from
+0.64 to 0.84 m (`out/glassdbg/seat_survey.txt`, confirmed-static).
+Early conversions that kept the Desanne's seat placed the driver's head
+above the roof on lower cars.
+
+The [marker audit](marker-roles.md) identifies the seat readers at
+`005606D0` and `005606F6`. Roles 63 and 64 supply front and rear glass
+positions for shattering and camera distance calculations. Role 86 is a
+trail attachment. The audit found no static reader for the roof marker
+(92) in Driver.exe 1.04.
+
+Glass vertices bind through semantic 9 to type 1 role 8 panel records
+(Desanne record 29 for the windscreen and 61 for the rear window,
+see `vehicle-model.md`).
 
 Saloon 15 has 77 records: root, chassis (MODL part 0), 26 parts, 4 wheels
 (all pointing at MODL part 31), 28 markers, 15 lights, 2 seats. MODL parts 7,
@@ -412,27 +417,21 @@ the vanilla exterior meshes of ids 153, 154, 146, 238 and 266 shows every marker
 sitting at the centre of the open rim plane and pointing along its outward
 normal.
 
-**Why ports were wrong.** The converter left the host's markers alone, so
-smoke and backfire came out where the host's pipes were. The Focus ST
-(host 127, Giulietta) kept two markers at x ±0.49, 15 cm inside the bumper;
-its only outlet is the twin-tip trapezoid in the middle of the diffuser
-(`img/exhaust-focusst-before-after.jpg`).
+**Original exhaust placement.** Keeping the host's markers
+put smoke and backfire at the host's pipe positions. The Focus ST inherited
+two Giulietta markers (host 127, x ±0.49 m) 15 cm inside the bumper,
+although its twin outlet sits in the centre of the diffuser.
 
-**Original fix** (`src/dsfforza/convert/exhaust.py`, last UPVH edit in
-`forza2dsf.convert`): the Forza `exhaust*` sections of the vanilla variant
-give the openings: each connected piece's outermost 4 cm along its flow
-(straight back, or out of the side when the piece ends within 8 cm of the
-body's side: GT1, V8 Supercar and DTM side exits), split where the
-triangles don't connect; inner tubes, discs and brackets behind an opening
-are dropped; ends far inside the body or 15 cm ahead of the rearmost tip
-(silencers, pipe ends at the bumper corners) don't count. The host's
-markers become one per opening, up to 4: copies of the host's own marker
-records are inserted next to them (same parent, so the effect still follows
-the exhaust part's body), extras are removed (innermost first; ancestors'
-subtree sizes, the record count and later marker indices follow). A twin tip
-modelled as one piece (the Focus) takes two markers at its halves when the
-host has two. No tip: the host's markers move with the host-body-to-Forza-body
-box map of the damage plan.
+The first version of `exhaust.py` looked for openings in the outermost
+4 cm of connected `exhaust*` pieces. The later roster measurements
+(#529 and #684 below) explain how the converter now selects outlets and
+refines their rim planes.
+
+The original fix copied or removed host markers under the same parent
+to match the number of openings, up to four.
+The Focus's single twin tip took two markers, one per half. When no
+opening was found, the damage plan mapped the host's markers between the
+two body boxes.
 
 **Survey** over the 573 cars of `out/final` (`dsff exhaust survey`,
 `out/exh/survey5.json`), per car the worst marker's distance to the nearest
@@ -457,36 +456,21 @@ without exhaust markers (Classic 10, Bus 01, Saloon 13, Mini Car 06) stay
 without exhaust effects, as their hosts are (issue #64; the 37 tipless cars:
 #65).
 
-**In game** (VM, `out/exh/before` built with `--no-exhaust` against
-`out/exh/after`, IDs 1-6: Focus ST, Corsa VXR, M3 E92, 370Z, GT-R GT1,
-MX-5 Miata; `run-series.ps1 -Vm -Views exhaust`, the new fixed probe view
-low behind the tailpipes, `wheels` for the GT-R's side exits): the idle smoke
-now comes out of the Forza tips: the Focus's twin trapezoid and the Corsa's
-centre triangle instead of the bumper corners, all four M3 tips (two marker
-records added), the Miata's single right-hand pipe instead of nothing (host
-126's marker is a left side exit), the GT-R's side pipes behind the front
-wheels instead of under its diffuser (two of four records dropped). No crash
-from the changed record counts. Runs `vm-20261025-080435`/`-080641`,
-`vm-20261025-090734`, `vm-20261026-115910`/`-120124`, `-121526`, `-125136`
-(`img/exhaust-focusst-before-after.jpg`, `img/exhaust-ingame-before-after.jpg`;
-offline markers per car: `img/exhaust-offline-markers.png`).
+**In-game check (confirmed-runtime).** The six-car VM comparison
+(`out/exh/before` and `out/exh/after`) showed idle smoke at the centre
+outlets on the Focus ST and Corsa VXR, all four M3 E92 tips, the Miata's
+single right pipe and the GT-R GT1's side exits. Adding two records on
+the M3 and removing two on the GT-R caused no crash. Runs
+`vm-20261025-080435`, `-080641`, `vm-20261025-090734`,
+`vm-20261026-115910`, `-120124`, `-121526` and `-125136`.
 
-**Pipes outside the exhaust sections (issue #65).** 29 cars model their
-pipes in the bumper or body (no `exhaust*` section), 8 have exhaust sections
-with no opening the rules accept. Seen on the F40 in game: the box-mapped
-host markers put the smoke either side of the plate, the car's three pipes
-sit together low in the centre. Those pipes are three chrome tubes of
-`bumperRa` (x -0.08, 0, +0.08; 10 x 5 and 6 x 6 cm; 3.7 cm long), each its
-own connected piece whose walls face every way round z. `exhaust.find_pipes`
-takes such pieces when the exhaust sections give no tip: a trim or chrome
-subsection's connected piece (finest LOD) whose wall triangles (|n . axis|
-< 0.5, 30% of its area or more) cover at least 10 of 12 directions round the
-flow axis (back, or x for a side exit), 2 to 25 cm across, 1.5 cm long or
-more, in the lower 45% of the body (side exits the lower 25%), ending within
-0.3 m of the body's rear nearby or within 8 cm of its side, with no lamp or
-glass triangle inside its cross-section (a lamp's bezel); not
-`undercarriage` (springs and dampers are tubes too) or `weatherstrip`.
-The pieces then go through the same opening rules as exhaust sections.
+**Pipes outside the exhaust sections (#65).** Of the 37 cars missed in
+the original survey, 29 had no `exhaust*` section and eight had no
+accepted opening. The F40's three outlets are chrome tubes in `bumperRa`
+at x −0.08, 0 and +0.08 m. The box map put smoke on either side of the
+plate. This led to the fallback search in `exhaust.find_pipes`, which
+checks connected trim and chrome pieces for tube walls and rejects lamp
+bezels. The angular tests and body profile are documented under #529 below.
 
 Survey (`dsff exhaust survey` of `out/build/work`, master against this
 change): tipless cars 37 to 17, every other car's tips as before. The 20 cars

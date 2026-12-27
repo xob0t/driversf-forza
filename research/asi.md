@@ -536,34 +536,17 @@ emblem patch sits in the car list, which runs later. A guard-only build
 the first 40 makers (up to HONDA; the other 9 groups were unreachable).
 The final build grows the lists.
 
-**In game with the fix (confirmed-runtime), out/testdrive3 + emblem data,
-shipped ini (`max_groups=120`) plus `crash_log=1`:**
+**Maker list and save capacity (confirmed-runtime).** With `max_groups=120`,
+all four menu lists grew from 40 to 120 entries. All 49 makers in
+`out/testdrive3` were reachable, including TOYOTA and its two added cars
+(`host-20261023-103212`).
 
-- Run `host-20261023-103212`: "menu list ManufacturerDataList ... grown from
-  40 to 120 entries" (all four lists); the maker menu scrolls through all 49
-  makers to TOYOTA; Enter on TOYOTA shows its two added cars with the Forza
-  emblem (`img/garage-49-makers-run-103212.png`). No fault logged.
-- Runs `host-20261023-104805` and `-105532` (one host series, so the second
-  session loads what the first saved): test bootstrap with `savetest.lua`
-  (`out/garagefix/cfg_full.lua`: 600 fake entries 360..959 in 60 makers "DSFT
-  nn", every second one unlocked and owned, plus flags for 305, 320, 500, 650,
-  999). 109 maker groups (60 DSFT, the vanilla makers, the new ones), header
-  "480/780 OWNED"; the menu scrolls to the 109th group (TOYOTA), its car
-  browser opens with Forza emblems, leaving and re-entering VEHICLES refills
-  the menu (`img/garage-109-makers-run-104805.png`, `img/garage-run-105532.png`).
-  Save: "saved 303 added-car entries to ...\savegames\dsfcars-garage.dat";
-  the second session logs "loaded 303 added-car entries", and every flag of
-  305..999 reads back true (take-a-ride count 5). `savecheck.py` on
-  `-105532\save`: `autosave.dat` 19704 bytes, version OK, no ID ≥ 304 in the
-  vanilla block (180 of 304 slots); the side file holds 303 entries with flags,
-  bits and owned-list entries. No crash, no fault in either run.
-
-Inputs of these runs: `-Override` `Install\gui.sp=out\testdrive3\gui\gui.sp`, `media\Fonts.fchunk=out\emblem\td3\Fonts.fchunk`, `Locale\English\global.fchunk=out\testdrive3\gui\Locale\English\global.fchunk`; `-LuaFiles` with
-`out/emblem/garagetest_on.lua`, `out/emblem/td3/hud.lua`,
-`out/testdrive3/dngvehicles.lua` (and for `-104805`/`-105532` the test
-bootstrap, `savetest.lua` and `out/garagefix/cfg_full.lua`), `-MenuKeys`
-Enter, Down × 110, Enter, Right, Esc, Esc, Enter, Up × 3, Esc
-(`out/garagefix/keys-full.txt`).
+Adding 600 test cars in 60 more groups brought the menu to 109 makers.
+The last group opened and the menu repopulated after leaving VEHICLES.
+Across sessions `host-20261023-104805` and `-105532`, the side file saved
+and reloaded 303 entries. All flags survived for IDs 305, 320, 500, 650
+and 999. `savecheck` found 180 of 304 slots in use in the 19,704-byte
+`autosave.dat`, with no ID ≥ 304 in the vanilla block.
 
 **Save round trip through an unmodded session (confirmed-runtime, headless VM,
 issue #197).** `run-series.ps1 -Vm` accepts `-SaveIn` and `-SaveOut` to carry
@@ -603,53 +586,25 @@ The fourth test, `garage` (a ported car at 304+ picked in the garage and driven
 out), was run with the card window: run `vm-20261024-222016`, model 393
 ("Maker groups past 20 cars" below).
 
-**Maker groups past 20 cars (confirmed-runtime, headless VM; the VM's
-dsf_enhanced at a 350 m traffic radius without full-detail traffic, which
-made world loads crash less).** Test Lua: `tools/asi/test/lua/cfg_biggroup.lua`
-(savetest.lua `merge`: Ford and Dodge filed under Chevrolet, 39 vanilla cars in
-one group) and, for the full roster (out/final-gui of the full-roster branch,
-573 cars, `menu_debug=1`), savetest `set` with every ported ID so the garage
-lists them.
+**Maker groups past 20 cars (confirmed-runtime, headless VM).** The
+19-card window leaves `Header_Sprite_20` free for the Forza emblem.
+Three checks cover navigation, selection and the 20-car boundary.
 
-- Vanilla archive, CHEVROLET with 39 cars (runs `vm-20261024-203120`,
-  `-212010`): the row scrolls through all 39 to the last card (Ford RS200;
-  the right arrow goes away), the highlighted card, the side panel and the
-  "39/39 OWNED" total agree throughout, the cards ahead stay full; Left goes
-  back the same way. Card 24 (Mustang Mach 1, model 192) selected, the garage
-  left: the player drives model 192.
-- Full roster with the plugin (runs `vm-20261024-214939`, `-220940`): FORD
-  holds all 49 cars ("49/49 OWNED"), the row reaches the 49th (Sierra
-  Cosworth RS500); added cars wear the Forza emblem (the 19-card window keeps
-  `Header_Sprite_20` free); the maker list has no "<maker> 2" groups and ends
-  at WIESMANN (`img/garage-ford-last-card-before-after.png`,
-  `img/garage-maker-list-end-before-after.png`,
-  `img/garage-window-mid-group.png`). FORD's car 31 (Ford Explorer 2010, ported,
-  model 393) selected and the garage left: the player drives it (run
-  `vm-20261024-222016`, `img/garage-ford-car31-driven.jpg`). The same build with master's plugin and
-  register.lua (run `vm-20261024-220008`): FORD 20/20, SF discs on every card
-  (a 20-card group needs card 20), NISSAN 2 ... TOYOTA 2 at the end of the list.
-- Makers of 20 or fewer cars look as before: the maker-list screenshots of
-  the two full-roster runs (menu-02..13) differ in under 0.1 % of the pixels,
-  except AUDI (36 cars, 1.2 %) and DODGE (31, 0.7 %), whose preview stacks
-  changed.
-- Pictures of the full-roster build don't show in either run: a lock icon on
-  every card, vanilla cars included. Not caused by this change: a full-roster
-  gui.sp holds 1,494 SPOL items, past the vanilla 1100 (run
-  `vm-20261024-224733`), which `[archive] spool_lists` lifted afterwards
-  (#43; "Spool item lists" above).
-- A maker of exactly 20 (issue #66; out/final-gui2 with the GUI step rebuilt
-  for #50, `menu_debug=1`, `emblem_debug=1`). Before (plugin at 976abf6, run
-  `vm2-20261026-142149`): ASTON MARTIN on 20 cards, all 1460 card decisions
-  SF, its 15 ported cars included. After (window from 20 listed cars, run
-  `vm1-20261026-144501`): 19 cards; Right to car 20 and past the end, Left
-  back past the start, the window moves at card 11 and card 3 as for a
-  longer group, "20/20 OWNED" throughout, the right arrow goes at car 20.
-  `dsff emblem_check`: 71 shots, 0 discs differ, no decision differs from
-  hud.lua. dsf_enhanced's Down (AUDI) and Up in the card row bring ASTON
-  MARTIN back at car 0. Car 20 (One-77, model 65) selected, garage left: the
-  player drives model 65, as with the vanilla 20 cards before.
-  `img/garage-20-group-emblem-before-after.jpg`. CHEVROLET (46) and GMC (8),
-  run `vm2-20261026-144633`: 68 shots, 0 differ.
+- With `cfg_biggroup.lua`, the highlight, side panel and owned count
+  agreed across all 39 CHEVROLET cars in both directions. Selecting card
+  24 put the player in model 192 (`vm-20261024-203120`, `-212010`).
+- On the 573-car build, the old FORD row stopped at 20 cars
+  (`vm-20261024-220008`). The window reached car 49, the Sierra Cosworth
+  RS500, in one group (`vm-20261024-214939`, `-220940`).
+  Selecting car 31 put the player in the Explorer, model 393
+  (`vm-20261024-222016`). The missing card pictures in both builds came
+  from the separate spool list limit (#43).
+- At exactly 20 cars (#66), all 15 added ASTON MARTIN cars showed the SF
+  disc with the old 20-card layout (`vm2-20261026-142149`). With the
+  window, `dsff emblem_check` found no mismatches in 71 shots, and
+  selecting car 20 put the player in the One-77, model 65
+  (`vm1-20261026-144501`). CHEVROLET (46 cars) and GMC (8) also passed
+  all 68 shots (`vm2-20261026-144633`).
 
 ### Open
 

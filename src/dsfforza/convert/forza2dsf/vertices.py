@@ -1156,11 +1156,8 @@ def body_skies(sections, lods, *, occluders=None, occluder_lod: int | None = Non
 # "interior glass"): a smear surface (states 0-2; the windscreen only along
 # its top and pillars), crack-line slivers on the red block (states 1-2) and
 # rim shards on the black blocks (state 3). The pixel shader discards texels
-# with blue < 0.01, so each layer shows only in its states. Converted cockpits
-# first spread Forza's UVs over the smear (broad white streaks, M5,
-# img/fix3-m5-cockpit.png), then sat in the black block (no glass in states
-# 0-2, stretched shard streaks in 3), then in a 10 x 10 texel smear patch
-# (uniform in states 0-2, gone in 3: no cracks ever showed from the cockpit).
+# with blue < 0.01, so each layer shows only in its states. A single smear
+# patch would disappear in state 3 and never show the crack lines.
 # With glass_rect=INTERIOR_GLASS_RECT add_geometry rebuilds each window in
 # the vanilla layout (glass.InteriorGlass). With glass_rect=GLASS_RECT
 # add_geometry maps each window by its shape onto its panel slot (windscreen,

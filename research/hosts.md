@@ -218,13 +218,10 @@ trucks get none (their glass and doors don't follow a car's). Without a
 carbin, or when it can't tell, the body class decides (sedan, SUV, wagon 4;
 coupes 2; hatch, pickup, van not scored).
 
-The handle is what tells a rear door from a 3-door's rear quarter split at
-the wheel arch (the Golf GTI VR6's and Civic Mugen's carry none); the
-Spark's and 2010 Leon Cupra R's rear handles hide in the C-pillar, so they
-get no answer. `img/hosts-doors-components.png` shows the pieces (one
-colour each, glass outlined, red lines at the axles and the midpoint) on
-the 2004 WRX STi, the Range Rover, the 308 GTi (4 doors), the GTI VR6 (no
-answer) and the Clio 197 (2 doors).
+A handle distinguishes a rear door from a rear quarter panel split at the
+wheel arch. The Golf GTI VR6 and Civic Mugen have no handle on that panel.
+The Spark and 2010 Leon Cupra R hide the rear handles in the C-pillar, so
+the geometry test gives no answer for them.
 
 The first rule (2026-10-28) merged panes that touch from the front into the
 front door glass and said 2 doors past 0.4 m, 4 by 0.2 m. Over the whole
@@ -242,8 +239,8 @@ first rule -> this one): 43 cars change their door count. All 55 saloons and
 Versa, ix20, SX4 ...; before 4 hatches had 4, three of them 3-doors: Fiesta,
 Corsa VXR, Colt Ralliart), 49 get 2, all real 2- and 3-doors (40 before),
 19 none (47 before; the Prius, a 5-door, had 2). Coupe, supercar, race,
-convertible and muscle bodies keep 2. Picks that change: "The whole
-roster".
+convertible and muscle bodies keep 2. The original 573-car survey below
+lists the 11 host changes.
 
 DSF side, same pass: buses (category 0x0A) and trucks (0x07, including the
 GMC C5500 that VEHC names "Van 07") are classes of their own; the 2009
@@ -313,20 +310,13 @@ has the old hosts on those 11.
 | SEA_LeonSupercup_07 | none -> 4 | 274 Scirocco -> 127 Giulietta | 5-door Leon body on a 5-door hatch |
 | KIA_Ceed_11, NIS_Versa_09, SUZ_Liana_02 | none -> 4 | 128 MiTo -> 179 Neon | four doors on four doors (the host's rear door records take the Forza rear doors), and an unblown I4 of 98 kW for 78 to 92 kW; flagged: a hatch on a saloon, the Ceed 0.1 point ahead of the 5-door Giulietta |
 
-In game (headless VM, the 11 cars built on their new hosts with `port_batch`
-defaults, `out/s208/after` in the worktree; `-Views nose -DriveSeconds 5`):
-run `vm2-20261029-133011`, IDs 1 to 10 spawned, drove (43 to 71 mph during
-the cockpit view) and showed chase, nose and cockpit views without a crash;
-the session's 11th mission car didn't spool (the harness limit of about 10,
-`batch.md`), so the Leon Supercup ran alone in `vm1-20261029-133822` (spawned,
-drove, nose, cockpit and chase views, no crash).
-On the 4-door hosts the Forza rear doors now land on rear door records:
-they swing as Forza parts on 8 of the 9 four- and five-door cars
-(`shut_line_parts`; the ix20's are held: on its -x side only 0.09 of the
-0.54 m2 voted for the rear door are whole Forza components, and a door
-swings only with its partner), where the 2-door hosts had no rear
-door records. `img/hosts-doors-ingame.jpg`: the 2004 WRX
-STi and S204 on 136 and the Carlton on 196.
+All 11 cars spawned and drove on the new hosts in VM runs
+`vm2-20261029-133011` and `vm1-20261029-133822` (`out/s208/after`).
+The four-door hosts supplied the rear door records the previous two-door
+hosts lacked. The rear doors swung on eight of the nine four- and
+five-door cars. On the ix20, whole Forza components accounted for only
+0.09 of the 0.54 m² assigned to the rear door on the −x side.
+`shut_line_parts` kept both doors fixed because they move as a pair.
 
 The Range Rovers, the 2005 WRX STi, the 2005 Legacy B4 and the Rapide keep
 their hosts (4-door already, or the door count didn't decide); the C1 (4 ->
