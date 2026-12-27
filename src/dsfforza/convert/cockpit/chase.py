@@ -323,10 +323,11 @@ def _in_cabin(panel, error, cabin):
             other = points[tris[inside[tris].all(axis=1)]]
             if not len(other):
                 continue
-            # Matching triangles have matching centroids. Sweep X first.
-            x = other[:, :, 0].mean(axis=1)
+            # Minimum X is invariant to corner order even on unquantised
+            # meshes, where a one-ULP rounding difference would miss a face.
+            x = other[:, :, 0].min(axis=1)
             order = x.argsort()
-            cx = panel[:, :, 0].mean(axis=1)
+            cx = panel[:, :, 0].min(axis=1)
             lo_idx = np.searchsorted(x[order], cx - eps)
             hi_idx = np.searchsorted(x[order], cx + eps, side="right")
             for k in np.flatnonzero(lo_idx < hi_idx):
@@ -350,7 +351,7 @@ def _fine_triangles(section, subs):
         tri = sub.tri_array()
         matches = []
         for other in section.subsections:
-            if other.lod != 1 or other.material != sub.material:
+            if other.lod != 1 or other.material != sub.material or other.uv_transform != sub.uv_transform:
                 continue
             ref = other.tri_array()
             if ref.shape != tri.shape or not all(np.array_equal(a[tri], a[ref]) for a in uv):

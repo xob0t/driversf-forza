@@ -1684,6 +1684,15 @@ def test_chase_keeps_side_window_inserts_unless_the_cockpit_already_supplies_the
     assert chase.exterior_sections([pane, vent], 1, cabin=[cockpit]) == [pane]
 
 
+def test_chase_exact_cockpit_overlap_is_independent_of_corner_order():
+    from dsfforza.convert.cockpit import chase
+
+    cockpit = _quad_section("interior", [(1, 0, 0), (-1, 0, 0), (2**-55, 1, 0), (1, 1, 0)])
+    points = carbin.pool_arrays(cockpit.lod0_vertices)[0]
+    # The two orders sum to different values, despite having identical vertices.
+    assert chase._in_cabin(points[[[0, 2, 1]]], 0, [cockpit])
+
+
 def test_chase_uses_only_unambiguous_finer_inserts_for_cockpit_overlap():
     from dsfforza.convert.cockpit import chase
 
@@ -1698,6 +1707,8 @@ def test_chase_uses_only_unambiguous_finer_inserts_for_cockpit_overlap():
     for a, b in ((left, right), (right, left)):
         panel.subsections = [coarse, a, b]
         assert chase._fine_triangles(panel, [coarse]).tolist() == coarse.tri_array().tolist()
+    right.uv_transform = (1.0, *right.uv_transform[1:])
+    assert chase._fine_triangles(panel, [coarse]).tolist() == left.tri_array().tolist()
 
 
 def test_chase_exterior_keeps_only_bound_livery_badges():
@@ -1708,6 +1719,23 @@ def test_chase_exterior_keeps_only_bound_livery_badges():
     assert chase.exterior_sections([panel], 1) == []
     (kept,) = chase.exterior_sections([panel], 1, decals={id(badge): object()})
     assert len(kept.subsections) == 1 and kept.subsections[0] is badge
+
+
+def test_chase_lazy_culling_reuses_selected_faces_without_floating_badges():
+    from dsfforza.convert.cockpit import chase
+    from dsfforza.convert.dsf_common import Placement
+
+    panel = _screen_quad("interior", 1, "body", "liveryBadge")
+    body, badge = panel.subsections
+    selected = chase.occlusion_sections([panel], {id(body): {1}})
+    # A fresh selection without glass would discard this panel.
+    cabin = chase.ChaseCabin(Placement(0, 0), [panel], 1, exterior=selected)
+    (occluder,) = chase._chase_occluders(cabin)
+    (face,) = occluder.subsections
+    assert face.material == "body" and face.triangles() == body.triangles()[1:]
+    assert panel.subsections == [body, badge] and len(body.triangles()) == 2
+    cabin.exterior = []
+    assert chase._chase_occluders(cabin) == []
 
 
 def test_chase_panel_rejects_a_diagonal_through_uv_split_glass_and_lamp_covers():

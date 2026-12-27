@@ -2665,22 +2665,24 @@ Intersect the damage panel assignments before collecting seam users.
 
 Reject a component already present in the replacement cockpit. All five
 Commodore VE race cars (#1, #8, #11, #33 and #88) have two 68-face side
-ducts at LOD 1. Of those
-faces, 19 and 28 respectively match the cockpit's `metal` triangles.
+ducts at LOD 1. Of those faces, 19 and 28 respectively match the
+cockpit's `metal` triangles.
 The attached 12 `misc` faces all match `solid`. On #1, LOD 2 shifts the
 `matte_colors` vertices by 4.985–5.776 mm while retaining identical
-renumbered triangle indices and both UV pairs at every corner. Use the
-finer draw for overlap only when exactly one LOD 1 draw of that material
-matches those data. Repeated untextured inserts can be ambiguous.
+renumbered triangle indices and both UV pairs at every corner. On all
+five cars, both UV transforms also match exactly. Use the finer draw
+for overlap only when exactly one LOD 1 draw of that material matches
+those data. Repeated untextured inserts can be ambiguous.
 A shared corner or edge alone does not identify a duplicate.
 
 The 721-car survey (722 cached sources) found 17 affected LOD 1 cars.
 The centre-spanning strips alone account for 733 faces on 13 cars.
 The full perimeter adds rear frit on the #91 Viper (28), two Viper CC
 intakes (299 each), and both side-window inserts on two Fairlady Zs
-(64 each). Including both McLaren backs gives 1,551 faces. The seven
-LOD 1 cabin badge draws (194 triangles) require native routes to be
-active. Their bindings are independent of the supporting panels.
+(64 each). Including both McLaren backs gives 1,551 faces. Seven cars
+have bound LOD 1 cabin badge draws (194 triangles, #1213). Only the
+Corvette C5-R also has a panel, giving 23 cars in total. The bindings
+are independent of the supporting panels.
 
 **Confirmed-runtime (#1205).** On each of the four F430GTs the clean
 exterior went from 0 to 48 matching strip triangles, 24 per winding.
