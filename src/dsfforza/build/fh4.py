@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import gc
 import hashlib
 import io
 import json
@@ -12,6 +13,7 @@ import sqlite3
 import struct
 import zipfile
 from dataclasses import asdict, dataclass
+from functools import cached_property, lru_cache
 from pathlib import Path
 
 from PIL import Image
@@ -33,7 +35,7 @@ from dsfforza.convert import fh4_sound
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.fh4 import SIZE, member, palette, read_car, reader, scene_file
 from dsfforza.formats import fh4_db
-from dsfforza.formats.chnk import read_chunk, write_chunk
+from dsfforza.formats.chnk import read_chunk, read_root, write_chunk
 from dsfforza.game import fh4_badges, game_paths
 from dsfforza.game import gui_assets as gui
 
@@ -122,7 +124,75 @@ def _host_free_info(spec, database, car, dims):
     return info
 
 
-def run(cars, out, spec, database=None, *, previews=True):
+class _PackageInputs:
+    """One fleet worker's read-only inputs. Load each inside its normal jobpool scope."""
+
+    def __init__(self, cars):
+        self.cars = cars
+        self.root = None
+
+    @cached_property
+    def backdrop(self):
+        return gui.vanilla_backdrop_with_coverage(jobs=1, cache_dir=REPO / "out" / "fh4-gui-cache", fill_unknown=True)[
+            0
+        ]
+
+    @cached_property
+    def game_emblem(self):
+        return emblem(self.cars)
+
+    def vanilla(self, stream, args):
+        # read_root checks path, size and mtime. All FH4 jobs use --vehicle-buffer
+        # and the default MDXN limit, independent of the donor or host-free mode.
+        root = read_root(stream)
+        if self.root is not root:
+            self.limits = port_car.build_limits(stream, root.entries, args)
+            self.root = root
+        return root, self.limits
+
+
+@lru_cache(maxsize=1)
+def _package_inputs(cars):
+    return _PackageInputs(cars)
+
+
+def _lint_chunk(out, chunk, dsf, spec, report):
+    # As in port_batch, register on a fresh shallow view. register_clones also
+    # edits nested SSIC entries, so a copy of the cached root list isn't enough.
+    car = {
+        "media": spec.media,
+        "host": spec.host,
+        "chunk": str(chunk),
+        "chunk_id": SPOOL,
+        "spool_id": SPOOL,
+        "vsct": report.get("vsct"),
+    }
+    plan = port_batch.write_plan(out / "lint.json", dsf, [car])
+    car["cockpit"] = report.get("cockpit")  # plain_glass uses the conversion report
+    try:
+        port_batch._lint_in_process(plan, dsf, [car], print)
+    finally:
+        plan.unlink()
+    if car["lint"] != "ok":
+        print(car["lint"])
+        raise ValueError("Archive lint failed")
+    print("0 problem(s)")
+
+
+def _write_archive(stream, entries, clones, spec, report, dest, dsf):
+    vsct = port_car.vsct_spec_from_dict(report.get("vsct"))
+    port_car.clone_vehicle.register_clones(stream, entries, clones, spec.host, SPOOL, vsct=vsct)
+    memo = {}
+    version = port_car.vehicle_spool.output_version(entries, memo, merged=True)
+    with dest.open("wb") as handle:
+        write_chunk(handle, stream, entries, version, memo)
+    ok, text = port_car.run_lint(dest, SPOOL, dsf, spec.host, plain_glass=port_batch.plain_glass(report))
+    print(text)
+    if not ok:
+        raise ValueError("Archive lint failed")
+
+
+def run(cars, out, spec, database=None, *, previews=True, merged_archive: bool = True):
     out.mkdir(parents=True, exist_ok=False)
     work = out / "work"
     work.mkdir()
@@ -141,9 +211,12 @@ def run(cars, out, spec, database=None, *, previews=True):
         args.forza_sound_dir = out / "sound" if previews else None
     chunk = work / (spec.media + ".chnk")
     with dsf.open("rb") as stream:
-        root = read_chunk(stream, 0)
-        entries = root.entries
-        limits = port_car.build_limits(stream, entries, args)
+        if merged_archive:
+            root = read_chunk(stream, 0)
+            limits = port_car.build_limits(stream, root.entries, args)
+        else:
+            root, limits = _package_inputs(cars).vanilla(stream, args)
+        entries = root.entries.copy()
         info = _host_free_info(spec, database, car, dims) if effective_host_free else None
         plan, reason = (
             fh4_sound.plan(stream, entries, dsf, cars, database, spec.media, physics.redline)
@@ -202,17 +275,11 @@ def run(cars, out, spec, database=None, *, previews=True):
             raise ValueError("No manufacturer palette installed")
         with chunk.open("wb") as handle:
             write_chunk(handle, stream, clones, root.version)
-        vsct = port_car.vsct_spec_from_dict(report.get("vsct"))
-        port_car.clone_vehicle.register_clones(stream, entries, clones, spec.host, SPOOL, vsct=vsct)
-        memo = {}
-        version = port_car.vehicle_spool.output_version(entries, memo, merged=True)
-        with dest.open("wb") as handle:
-            write_chunk(handle, stream, entries, version, memo)
-    ok, text = port_car.run_lint(dest, SPOOL, dsf, spec.host, plain_glass=port_batch.plain_glass(report))
-    print(text)
-    if not ok:
-        raise ValueError("Archive lint failed")
-    _write_lua(out, spec, report)
+        if merged_archive:
+            _write_archive(stream, entries, clones, spec, report, dest, dsf)
+            _write_lua(out, spec, report)
+        else:
+            _lint_chunk(out, chunk, dsf, spec, report)
     return chunk, dsf, report.get("handling", {}).get("bars", {})
 
 
@@ -353,7 +420,7 @@ def stage(base, packages, out, *, roster_state=None):
     print(f"{len(rows)} packages staged in {out}, including {len(additions)} supplied FH4 cars")
 
 
-def images(out, backdrop, spec, game_emblem, *, fonts=None, logo=None):
+def images(out, backdrop, spec, game_emblem, *, fonts=None, logo=None, archive=None):
     from dsfforza.game import plate_fonts
 
     badge = gui.badge_glyph(logo or gui.maker_badge(gui.dsf_make(spec.make, spec.model)))
@@ -361,7 +428,7 @@ def images(out, backdrop, spec, game_emblem, *, fonts=None, logo=None):
     images[dsfcar.EMBLEM] = game_emblem
     plate = gui.nameplate(spec.model, face=plate_fonts.fh4_face(fonts) if fonts else None)
     plate.kind = "plate"  # Match the HUD cell offset in the garage, including offline fallback.
-    scene = gui.render_car(out / "dngvehicles.sp", SPOOL)
+    scene = gui.render_car(archive or out / "dngvehicles.sp", SPOOL)
     images[dsfcar.PICTURE] = gui.finish_picture(scene, badge, plate, backdrop, template(), out / "garage.png")
     images[dsfcar.PLATE] = dsfcar._png_bytes(plate)
     return images
@@ -381,6 +448,7 @@ def package(
     vehicle_stats=None,
     fonts=None,
     logo=None,
+    merged_archive=False,
 ):
     model_id, raw = car_package.make_bytes(chunk, None, spec.host, dsf, vsct_override=vsct)
     # build_package() already holds an outer jobpool slot; nested parallel compression would
@@ -407,7 +475,9 @@ def package(
     if garage:
         manifest["garage"] = garage
     path = out / "packages" / (key + ".dsfcar")
-    dsfcar.write(path, manifest, raw, images(out, backdrop, spec, game_emblem, fonts=fonts, logo=logo))
+    archive = None if merged_archive else (dsf, chunk)
+    assets = images(out, backdrop, spec, game_emblem, fonts=fonts, logo=logo, archive=archive)
+    dsfcar.write(path, manifest, raw, assets)
     errors = dsfcar.validate(path)
     if errors:
         raise ValueError(errors)
@@ -744,11 +814,13 @@ def _fleet_worker(task):
         try:
             build_package(cars, folder, spec, database, previews=False, compression=compression)
             (path,) = (folder / "packages").glob("*.dsfcar")
-            (folder / "dngvehicles.sp").unlink()
             path.replace(out / "packages" / path.name)
         except (Exception, SystemExit) as exc:  # noqa: BLE001 - port_car reports conversion errors via SystemExit
             traceback.print_exc()
             return spec.media, f"{type(exc).__name__}: {exc}"
+        finally:
+            port_batch._clear_car_caches()
+            gc.collect()
     return spec.media, None
 
 
@@ -760,10 +832,10 @@ def fleet(cars, out, specs, jobs, database=None, *, prepared=False, compression=
     if not prepared:
         out.mkdir(parents=True, exist_ok=False)
     (out / "packages").mkdir()
-    # Native mesh and image buffers can outlive a conversion. Reclaim them
-    # before acquiring another pool slot, including after a failed archive.
+    # Amortize imports and vanilla parsing, but bound the lifetime of native
+    # mesh/image allocations that survive per-car cache cleanup.
     results = {}
-    with multiprocessing.get_context("spawn").Pool(min(jobs, len(specs)), maxtasksperchild=1) as pool:
+    with multiprocessing.get_context("spawn").Pool(min(jobs, len(specs)), maxtasksperchild=16) as pool:
         for name, failure in pool.imap_unordered(
             _fleet_worker, ((cars, out, spec, database, compression) for spec in specs)
         ):
@@ -796,15 +868,15 @@ def _install_manifest(out, specs):
         raise ValueError(str(error)) from error
 
 
-def build_package(cars, out, spec, database=None, *, previews=True, compression="off"):
-    backdrop, _ = gui.vanilla_backdrop_with_coverage(
-        jobs=1, cache_dir=REPO / "out" / "fh4-gui-cache", fill_unknown=True
-    )
+def build_package(cars, out, spec, database=None, *, previews=True, compression="off", merged_archive=False):
+    inputs = _PackageInputs(cars) if merged_archive else _package_inputs(cars)
+    # A cold backdrop recovery takes its own jobpool slot.
+    backdrop = inputs.backdrop
     # Peak private memory during the FH4 fleet trial exceeded the disc
     # worker allowance (1.1 GiB observed on the Lancer Evolution IX).
     with jobpool.acquire("FH4 " + spec.media, 1400 << 20):
-        game_emblem = emblem(cars)
-        chunk, dsf, bars = run(cars, out, spec, database, previews=previews)
+        game_emblem = inputs.game_emblem
+        chunk, dsf, bars = run(cars, out, spec, database, previews=previews, merged_archive=merged_archive)
         report = json.loads((out / "report.json").read_text(encoding="utf-8"))
         vsct = port_car.vsct_spec_from_dict(report.get("vsct"))
         icons = ()
@@ -824,6 +896,7 @@ def build_package(cars, out, spec, database=None, *, previews=True, compression=
             vehicle_stats=report.get("vehicle_stats"),
             fonts=cars.parent / "ui/Fonts.zip",
             logo=fh4_badges.maker_logo(cars, icons),
+            merged_archive=merged_archive,
         )
 
 
@@ -967,6 +1040,6 @@ def main(argv=None):
             return
         with jobpool.acquire("FH4 metadata"):
             spec = specification(args)
-        build_package(args.cars, args.out, spec, args.db)
+        build_package(args.cars, args.out, spec, args.db, merged_archive=True)
     except (OSError, ValueError, KeyError, sqlite3.Error, zipfile.BadZipFile, struct.error) as exc:
         p.error(str(exc))

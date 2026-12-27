@@ -5,7 +5,9 @@ import struct
 import subprocess
 import wave
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial
 
 import numpy as np
 
@@ -64,10 +66,15 @@ def recordings(audio, media, redline):
     vgm = forza_audio.vgmstream_path(None)
     for family in sorted(selected):
         event, layers = groups[family]
+        unique = _unique_layers(event, layers)
+        # Each vgmstream process reads the bank and writes only to its own
+        # stdout. map yields results (and errors) in reference RPM order.
+        with ThreadPoolExecutor(max_workers=min(4, len(unique))) as pool:
+            loops = list(pool.map(partial(decode, executable=vgm), unique))
         data["emissions"][family] = {
             "bank": layers[0].bank.name,
             "ht": event,
-            "loops": [decode(layer, vgm) for layer in _unique_layers(event, layers)],
+            "loops": loops,
         }
     # VSVH uses a lower and upper playback reference, normally the first
     # and last recordings (research/engine-sound.md). At the exclusive
