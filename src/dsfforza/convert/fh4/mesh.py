@@ -52,19 +52,50 @@ def _transform(values, matrix, *, point):
     return result
 
 
-def _geometry(fields, mesh, local, bone, shift):
+def _normalize(nrm):
+    x, y, z = nrm.T
+    with np.errstate(invalid="raise", divide="raise"):
+        nrm /= np.sqrt(x * x + y * y + z * z)[:, None]
+
+
+def _morph(model, mesh, start, xyz, nrm):
+    buf = model.morph_data_buffers[mesh.morph_data_buffer_id]
+    first = (start + mesh.base_vertex_location) * buf.stride
+    end = first + len(xyz) * buf.stride
+    if buf.format != 10 or not 0 <= first < end <= len(buf.stream) or not model.scale_x:
+        raise ValueError(mesh.name)
+    # Modelbin.process_mesh uses stride only for the slice. It never seeks by
+    # morph_data.advance: each vertex consumes count position then count normal half4s.
+    count = mesh.morph_weights_count
+    records = np.ndarray((len(xyz), 2, count, 4), "<f2", memoryview(buf.stream)[first:end]).astype(float)
+    weights = np.asarray(model.weights, dtype=float)
+    ids = records[..., 3]
+    if not ((ids >= 0) & (ids < len(weights))).all():
+        raise ValueError(mesh.name)
+    # Vectorize across vertices only. Keep each binary64 multiply and addition
+    # separate and in stream order, including the initial unweighted value.
+    factors = weights[ids.astype(np.intp)]
+    for channel, values in enumerate((xyz, nrm)):
+        for i in range(count):
+            values += records[:, channel, i, :3] * factors[:, channel, i, None]
+    _normalize(nrm)
+    xyz[:, 0] *= model.scale_x
+    nrm[:, 0] /= model.scale_x
+
+
+def _geometry(fields, mesh, model, start, local, bone, shift):
     xyz, nrm = fields["POSITION0"], fields["NORMAL0"]
     if xyz.shape[1] == 4:
         xyz /= 32767
         if nrm.shape[1] == 2:
             nrm = np.column_stack((xyz[:, 3], nrm / 32767))
         xyz = xyz[:, :3] * mesh.scale[:3] + mesh.translate[:3]
+    if mesh.morph_weights_count > 0 and model.weights:
+        _morph(model, mesh, start, xyz, nrm)
     for matrix in (local, bone):
         xyz = _transform(xyz, matrix, point=True)
         nrm = _transform(nrm, matrix, point=False)
-    x, y, z = nrm.T
-    with np.errstate(invalid="raise", divide="raise"):
-        nrm /= np.sqrt(x * x + y * y + z * z)[:, None]
+    _normalize(nrm)
     # Reader (-x,-z,y) then DSF (-X,Z,Y), research/fh4-native.md, Geometry.
     xyz[:, 2] *= -1
     nrm[:, 2] *= -1
@@ -94,10 +125,12 @@ def _decode_buffers(model, mesh, shift, local, bone):
         buf.stream, {2: "<u2", 4: "<u4"}[buf.stride], mesh.index_count, mesh.start_index_location * buf.stride
     )
     start, end = int(raw.min()), int(raw.max()) + 1
+    if end > next(iter(model.vertex_buffers.values())).length:
+        raise ValueError(mesh.name)
     indices = raw.reshape(-1, 3)[:, [0, 2, 1]].astype(np.int64).ravel()
     indices -= start
     fields = _elements(model, mesh, start, end - start)
-    xyz, nrm = _geometry(fields, mesh, local, bone, shift)
+    xyz, nrm = _geometry(fields, mesh, model, start, local, bone, shift)
     if not np.isfinite(xyz).all() or not np.isfinite(nrm).all():
         raise ValueError(mesh.name)
     uvs, colors = _channels(fields, mesh)
@@ -122,17 +155,15 @@ def _channel(values, start, length, width, default):
 
 def decode(model, mesh, shift=0):
     # scene.reader creates a fresh Modelbin class for each namespace.
-    # scale_x is only applied inside the reader's weighted morph branch.
     if type(model).__name__ != "Modelbin" or not hasattr(mesh, "morph_weights_count"):
-        return _reference_decode(model, mesh, shift)
-    if mesh.morph_weights_count > 0 and getattr(model, "weights", True):
         return _reference_decode(model, mesh, shift)
     try:
         local = np.asarray(model.transform, dtype=float)
         bone = np.asarray(model.skeleton.bones[mesh.bone_index].transform, dtype=float)
-        # Mesh metadata and buffers are fixed after deserialization. The local
-        # transform and bone pose can change in place between draws.
-        key = mesh, shift, local.tobytes(), bone.tobytes()
+        # Mesh metadata and buffers are fixed after deserialization. Poses and
+        # wheel/tyre weights and width can change between draws.
+        weights = np.asarray(model.weights or (), dtype=float).tobytes()
+        key = mesh, shift, local.tobytes(), bone.tobytes(), weights, float(model.scale_x)
         length = next(iter(model.vertex_buffers.values())).length
         cache = vars(model).setdefault("_dsff_decoded", {})
         if key not in cache:

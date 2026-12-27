@@ -71,11 +71,15 @@ def _exact(actual, expected):
     assert np.asarray(actual).tobytes() == np.asarray(expected).tobytes()
 
 
-def test_pinned_reader_parity():
+def _pinned_model():
     try:
-        model_type = reader()["Modelbin"]
+        return reader()["Modelbin"]
     except FileNotFoundError as exc:
         raise unittest.SkipTest("optional pinned FH4 reader unavailable") from exc
+
+
+def test_pinned_reader_parity():
+    model_type = _pinned_model()
     for pos, nrm, stride in [(13, 37, 2), (6, 10, 4), (13, 10, 4)]:
         model, draw = _model(pos, nrm, stride, model_type), Draw()
         _, faces, xyz, normals, start, _ = model.process_mesh(draw)
@@ -90,6 +94,56 @@ def test_pinned_reader_parity():
         _exact(indices, np.asarray(faces, dtype=np.int64).ravel())
         _exact(model.uvs, uvs)
         _exact(model.colors, colors)
+
+
+def _morph(count, model_type=Modelbin, *, padding=0, layout=(13, 37, 2)):
+    model, draw = _model(*layout, model_type), Draw()
+    draw.morph_weights_count = count
+    draw.morph_data_buffer_id = 9
+    model.weights = [0.7, -1 / 3, 1.2]
+    stride = 2 * count * 8 + padding
+    # The draw covers IDs 1..4, starting at buffer vertex 3 after the base offset.
+    # Even with a larger stride the reader consumes consecutive half4s from there.
+    stream = bytearray(7 * stride)
+    for i in range(4 * 2 * count):
+        struct.pack_into("<4e", stream, 3 * stride + 8 * i, (i + 1) / 11, -i / 7, (3 - i) / 5, (i + 1) % 3)
+    model.morph_data_buffers = {9: Obj(format=10, stride=stride, stream=memoryview(stream))}
+    return model, draw
+
+
+def test_pinned_reader_weighted_morph_parity():
+    model_type = _pinned_model()
+    for count in (1, 2, 3):
+        for scale in (0.275, -2.5):
+            for padding, layout in [(0, (13, 37, 2)), (8, (6, 10, 4))]:
+                model, draw = _morph(count, model_type, padding=padding, layout=layout)
+                model.scale_x = scale
+                model.weights[1] = scale / count
+                expected = mesh._reference_decode(model, draw, -0.3)
+                uvs, colors = model.uvs, model.colors
+                model.process_mesh = Mock(side_effect=AssertionError("weighted draw fell back"))
+                for actual, reference in zip(mesh.decode(model, draw, -0.3), expected, strict=True):
+                    _exact(actual, reference)
+                _exact(model.uvs, uvs)
+                _exact(model.colors, colors)
+
+
+def test_morph_cache_tracks_mutable_weights_and_scale():
+    model, draw = _morph(3)
+    original = mesh.decode(model, draw)
+    assert mesh.decode(model, draw) is original
+    model.weights[0] += 1
+    reweighted = mesh.decode(model, draw)
+    model.scale_x *= -1
+    mirrored = mesh.decode(model, draw)
+    for i in (0, 1):
+        assert not np.array_equal(original[i], reweighted[i])
+        assert not np.array_equal(reweighted[i], mirrored[i])
+    model.weights = []
+    unweighted = mesh.decode(model, draw)
+    plain = mesh.decode(model, Draw())
+    for i in (0, 1):
+        _exact(unweighted[i], plain[i])
 
 
 def test_cache_restores_channels_and_distinguishes_poses():
@@ -117,7 +171,53 @@ def test_cache_restores_channels_and_distinguishes_poses():
     assert mesh.decode(_model(13, 37, 2), draw)[0] is not points
 
 
-def test_fallback_for_morphs_unsupported_inputs_and_mutable_mocks():
+def _assert_fallback(model, draw):
+    model.process_mesh = Mock(return_value=("ref", [(0, 1, 2)], [(1, 2, 3)] * 3, [(0, 0, 1)] * 3, 0, False))
+    for _ in range(2):
+        assert mesh.decode(model, draw)[0][0].tolist() == [-1, 3, 2]
+    assert model.process_mesh.call_count == 2
+
+
+def test_invalid_morph_fallback():
+    model, draw = _morph(1)
+    model.morph_data_buffers[9].format = 13
+    _assert_fallback(model, draw)
+    model, draw = _morph(2)
+    buf = model.morph_data_buffers[9]
+    buf.stream = buf.stream[:-1]
+    _assert_fallback(model, draw)
+    # The backing buffer is long enough, but the reader's selected slice is not.
+    model, draw = _morph(2)
+    model.morph_data_buffers[9].stride -= 1
+    _assert_fallback(model, draw)
+    model, draw = _morph(1)
+    model.scale_x = 0
+    _assert_fallback(model, draw)
+    for index in (-1, 3):
+        model, draw = _morph(3)
+        struct.pack_into("<e", model.morph_data_buffers[9].stream, -2, index)
+        _assert_fallback(model, draw)
+    model, draw = _morph(1, layout=(6, 10, 4))
+    model.weights[0] = 1
+    buf = model.morph_data_buffers[9]
+    # Cancel the first vertex's half-precision normal exactly.
+    struct.pack_into("<4e", buf.stream, 3 * buf.stride + 8, -0.25, -3 / 7, 0.9, 0)
+    _assert_fallback(model, draw)
+
+
+def test_fallback_for_vertex_ids_beyond_declared_length():
+    model = _model(13, 37, 2)
+    model.vertex_buffers[7].length = 4
+    # With no optional channels, _channel only broadcasts defaults and never
+    # writes the oversized slice that would otherwise expose the bad ID.
+    elements = model.vertex_layouts[0].elements
+    del elements["COLOR0"]
+    for i in range(5):
+        del elements[f"TEXCOORD{i}"]
+    _assert_fallback(model, Draw())
+
+
+def test_fallback_for_missing_buffers_unsupported_inputs_and_mutable_mocks():
     morph, unexpected, missing = (_model(6, 10, 4) for _ in range(3))
     morph.weights = (0.5,)
     weighted = Draw()
@@ -125,10 +225,7 @@ def test_fallback_for_morphs_unsupported_inputs_and_mutable_mocks():
     unexpected.vertex_layouts[0].elements["TEXCOORD2"].format = 28
     del missing.vertex_layouts[0].elements["NORMAL0"]
     for model, draw in [(morph, weighted), (unexpected, Draw()), (missing, Draw()), (Obj(), Obj())]:
-        model.process_mesh = Mock(return_value=("ref", [(0, 1, 2)], [(1, 2, 3)] * 3, [(0, 0, 1)] * 3, 0, False))
-        for _ in range(2):
-            assert mesh.decode(model, draw)[0][0].tolist() == [-1, 3, 2]
-        assert model.process_mesh.call_count == 2
+        _assert_fallback(model, draw)
 
 
 def test_pitch_sections_matches_scalar_for_both_pools_and_shared_sections():
