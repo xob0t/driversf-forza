@@ -855,3 +855,108 @@ translation. Binary16 UVs depart from that translation by up to half
 a texel. Local records in `out/p3` include `baseline.jsonl`, `final.jsonl`,
 `why.log`, `diag.log`, `diag2.log`, `diff.json`, `diff2.json`, `probe.log`,
 `cut.log`, `lamps.log` and `corvette.log`.
+
+## Part 4B — legacy overflow and engine-running screens (#986, confirmed-static)
+
+### Keeping both printed faces at native resolution
+
+A single opaque 1024² `int_gauges` primary with a `gauges_diff` name
+already owns the 2048 × 1024 `gayge_001` slot. The legacy mapping
+stretches it across the slot and cannot supply periodic padding.
+The existing private DDS installer needs the `interior` role for its
+trace, whereas these faces use `gauge_emissive`. It would also add
+2,091,944 bytes of DDS data per car. Use the same
+`PrivateGauge.from_overflow` eligibility check, then try to fit that
+face alongside the uncovered auxiliary before changing either mapping.
+Keep the existing private DDS route for a vacant slot.
+
+Read the indexed triangles with the geometry decoder. In unwrapped
+source texels, each triangle samples a continuous interval from the
+minimum to the maximum of its three V coordinates. Apply the same
+`1 + PAD` expansion, extra `ALIGN - 1` on the high side and outward
+block alignment as the full window. Sort by the low ends and subtract
+the running maximum high end from each next low end. A positive gap
+contains no samples or padding. Omit the largest such gap from the
+periodic copy and subtract its height from every V below it. No
+triangle straddles the cut. The translation preserves all derivatives
+and DXT block alignment. Decline if the two padded rectangles still
+cannot share the slot or if any previously covered material would drop.
+
+| Primary | Full window | Rows omitted relative to origin | Packed primary | Auxiliary at right |
+| --- | --- | --- | --- | --- |
+| BEN_ContinentalSS_17 | 1028 × 1032 | [360, 512) | 1028 × 880 | CenterStack Breitling clock, 320 × 320, 28 triangles |
+| CHE_CorvetteZR1_95 | 1112 × 1036 | [316, 328) | 1112 × 1024 | Doors LF and RF striped markings, shared 76 × 76, 4 and 3 triangles |
+
+### EngineStart base colour
+
+Disassemble the PC `int_gaugesCarLightScenario.pc.pso` from
+`media/_library/Shaders.zip` with `tools/re/gpch.py`. After the t16
+sample and its max/min shown under Binding and base colour, the PS
+executes the following instructions.
+
+```text
+sample r3.xyzw, r3.zwzz, T6[17].xyzw, S1[1]
+ushr r1.w, CB0[0][3].x, l(2)
+and r2.w, l(3), CB0[0][3].x
+dp4 r1.w, CB3[4][r1.w + 0].xyzw, icb[r2.w + 0].xyzw
+mul r1.w, r1.w, r3.w
+add r5.xyz, -r4.xyzx, r3.xyzx
+mad r4.xyz, r1.wwww, r5.xyzx, r4.xyzx
+```
+
+Controller 12 reads `CB3[4][3].x` (`Offset_EngineStart`, enum table
+at 0x145501640, see fh4-emitters.md). In
+`media/cars/_library/DefaultLightControllers.xml` lines 101–106
+this controller has zero slew and moves `Engine` to its output.
+With Engine = 1 and a decoded all-black BC4_UNORM t16, linear base
+RGB is `0.001 + t17.a * (t17.rgb - 0.001)`. The max/min only apply
+to t16. Decode sRGB inputs before the blend and encode once for DSF.
+Keep the independent t16 and t17 tiling checks at (1, 1) and require
+an opaque native BC1/BC7 t17 with a fitting padded UV window. The
+minimum alpha of the six stock screens is 253/255. Keep those last
+two alpha steps in the blend. As with the printed faces this is a
+per-texel bake before filtering. DSF supplies the lighting. There is
+no new emissive pass or live engine transition.
+
+All six sources are DXGI 99. `MCL_720S_18` and `MCL_720S_RETAIL_18`
+each add 14 triangles. `MCL_Wellington_18`, `MCL_WellingtonAE3_18` and
+`MCL_WellingtonSE3_18` each add six. These use inset 512² maps.
+`MER_G63AMG6x6_14` adds two triangles in a 272 × 172 window beside
+the 1016 × 1024 cluster. The 512 × 2048 map on `MCL_570S_16` needs
+284 × 1844 even after cropping and remains excluded.
+
+### Paired checks against 4de051b2
+
+Repeat Part 3's stock survey. Of 759 plans, 751 matched by role,
+private and printed assignments, indexed UV digest, sheet counts and
+image bytes. Coverage rose from 658 to 667 of 695 draws and 599 to
+604 of 616 cars. No coverage was lost. Across the eight changed plans,
+all 1,908 indexed corners of planned faces had an integer translation
+constant within each triangle. All copied RGB texels matched an
+independent linear blend or diffuse clamp at the corresponding
+periodic source coordinates.
+
+Run paired `fh4 fleet --host-free` builds in the order Bentley SS,
+Corvette, 720S, Wellington, 6x6, 570S, Bentley GTS 2013. The 6x6
+automatically uses the six-wheel donor. All 14 archive lints returned
+zero problems. All 21 MDXN sizes and seven CHNK lengths matched.
+Both control chunks matched byte for byte. With merge plans at IDs
+1–7, `render_compare diff` found five changed and two unchanged
+digests. None of the five has an FH1/FM4 reference cache, so compare
+the two packed builds directly with the same physical renderer,
+five exterior views and cockpit camera. Turn from DriverEye toward
+the affected surfaces for the close-ups.
+
+At 800 × 450 the five forward cockpit views changed 1,104, 213,
+10,897, 13,022 and 8,200 cabin pixels respectively above ΔE 6 in
+daylight. The door labels are outside the forward frame. Exterior
+differences include small areas behind glass, one Bentley chassis
+pixel and lit optics (up to 344 pixels on the Corvette rear).
+Positions, normals, AO, material indices and lamp indices matched.
+Across the lit optics differences all 378 textured triangle boxes
+including bilinear taps matched after whole-block translation.
+Packed binary16 UVs differ from that translation by up to one texel.
+These are offline checks. Local records in `out/p4b` include
+`before.jsonl`, `final.jsonl`, `proof.log`, `compare.log`, `views.log`,
+`diag.log` and the paired images under `out/`. Bucket D2 alpha-cutout
+overlays remain for Part 4A.
