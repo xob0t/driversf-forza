@@ -3574,3 +3574,118 @@ def test_off_patch_rejects_mesh_origin_z_crossing_with_offset_vertices():
     assert "METER_TACH" not in layers.meters and not layers.wipes
     plan = dd.build_plan(dash, [patch], 7760.0)
     assert plan is not None and plan.report["rpm_pixels"] == 4000
+
+
+def test_off_patch_keeps_partially_excluded_pivot_rotation_for_sibling_hub():
+    import struct
+
+    from dsfforza.convert import dash_tracks as dt
+
+    # Turning Pivot (rot.z: 0 -> 1.9*pi) with extracted Needle (horizontal 100x8, aspect ~12.5)
+    # and unextracted sibling Hub (10x10 square, aspect 1.0, at (+100, -173.2), radius 200).
+    # At t=0 both lie inside view=(636, 745, 356, 564) so combined aspect < 4 while Needle >= 4.
+    # Hub crosses the 8x8 shown window (648..656, 556..564) strictly between coarse steps
+    # k=15/16 (x=602..612) and k=16/16 (x=676..686), landing dead-on at t=975 ms (step 40/40 for
+    # redline=7800, TACH_MAX=8000). Both without and with its own track on Hub, _confirm_off_patch
+    # must retain Pivot's rotation.z and fail closed so fallback preserves Hub's 64 pixels.
+    def _rect_patch(x0, x1, y0, y1):
+        pts = [(0.0, 0.0, -0.7), (0.05, 0.0, -0.7), (0.05, 0.05, -0.7), (0.0, 0.05, -0.7)]
+        uv = [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)]
+        tris = [(0, 1, 2), (0, 2, 3)]
+        t = (x0 / 1280.0, (x1 - x0) / 1280.0, y0 / 720.0, (y1 - y0) / 720.0)
+        return dd.DisplayPatch(
+            "interior", 0, t, [[pts[i] for i in tr] for tr in tris], [[uv[i] for i in tr] for tr in tris], (0, 0, 1)
+        )
+
+    patches = [_rect_patch(636, 745, 356, 364), _rect_patch(648, 656, 556, 564)]
+    view = (636, 745, 356, 564)
+    shown = dd.coverage(patches, view, view[1] - view[0], view[3] - view[2])
+
+    for hub_has_track in (False, True):
+        elems = [
+            anark.Elem(0, 0, 0, -1, 0, 7, 0),
+            anark.Elem(1, 0, 0, 0, 1, 7, 0),  # METER_TACH
+            anark.Elem(2, 0, 0, 1, 2, 1, 0),  # Pivot (Group)
+            anark.Elem(3, 0, 0, 2, 3, 1, 0),  # Needle (Model)
+            anark.Elem(4, 0, 0, 3, 4, 5, 0),
+            anark.Elem(5, 0, 0, 2, 5, 1, 0),  # Hub (Model, unextracted sibling)
+            anark.Elem(6, 0, 0, 5, 6, 5, 0),
+            anark.Elem(7, 0, 0, 1, 7, 1, 0),  # Off-patch moving dummy (forces wipe path when hub has no track)
+            anark.Elem(8, 0, 0, 7, 8, 5, 0),
+        ]
+        objs = {
+            0: anark.Obj(0, 0, "Scene", 0, {}),
+            1: anark.Obj(0, 1, "TACH", 0, {}),
+            2: anark.Obj(0, 2, "Pivot", 0, {}),
+            3: anark.Obj(4, 3, "Needle", 0, {"mesh": 0}),
+            4: anark.Obj(5, 4, "MN", 0, {"ambient": [1.0, 1.0, 1.0, 1.0]}),
+            5: anark.Obj(4, 5, "Hub", 0, {"mesh": 0}),
+            6: anark.Obj(5, 6, "MH", 0, {"ambient": [1.0, 0.2, 0.0, 1.0]}),
+            7: anark.Obj(4, 7, "Dummy", 0, {"mesh": 0}),
+            8: anark.Obj(5, 8, "MD", 0, {"ambient": [0.0, 1.0, 0.0, 1.0]}),
+        }
+        sweep = 1.9 * math.pi
+        tracks = [
+            {
+                "elem": 2,
+                "prop": ds.P["rotation.z"],
+                "keys": [(0, 0.0, 0, sweep / 3, 0, 2 * sweep / 3), (1000, sweep, 0, -1.0, 0, -1.0)],
+            },
+            {
+                "elem": 7,
+                "prop": ds.P["position.x"],
+                "keys": [(0, -1000.0, 0, -950.0, 0, -900.0), (1000, -850.0, 0, -1.0, 0, -1.0)],
+            },
+            {
+                "elem": 5,
+                "prop": ds.P["scale.x"],
+                "keys": [(0, 0.1, 0, 0.1, 0, 0.1), (1000, 0.1, 0, -1.0, 0, -1.0)],
+            },
+        ]
+        entries = [
+            {"elem": 2, "active": 1, "props": [], "tracks": [(1, 0)]},
+            {
+                "elem": 3,
+                "active": 1,
+                "props": [
+                    _pack_prop("scale.x", 1.0),
+                    _pack_prop("scale.y", 0.08),
+                    _pack_prop("pivot.x", -50.0),
+                ],
+                "tracks": [],
+            },
+            {
+                "elem": 5,
+                "active": 1,
+                "props": [
+                    _pack_prop("position.x", 100.0),
+                    _pack_prop("position.y", -173.205),
+                    _pack_prop("scale.x", 0.1),
+                    _pack_prop("scale.y", 0.1),
+                ],
+                "tracks": [(1, 2)] if hub_has_track else [],
+            },
+        ]
+        if not hub_has_track:
+            entries.append({"elem": 7, "active": 1, "props": [], "tracks": [(1, 1)]})
+        slides = {
+            1: [
+                {"name": "Master Slide", "comp": 1, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+                {"name": "PROGRESS", "comp": 1, "mode": 9, "start": 0, "dur": 1000, "entries": entries},
+            ]
+        }
+        dash = _synthetic_dash(
+            elems,
+            objs,
+            tracks,
+            slides,
+            {"METER_TACH": "parent.TACH", "TACH_MAX": (0x98, struct.pack(">f", 8000.0))},
+            {1: "PROGRESS_BAR"},
+        )
+        found, excl = dd._needles(dash, view, patches, 8000.0, 7800.0)
+        assert len(found) == 1 and found[0]["family"] == "tach"
+        assert 2 in excl and 3 in excl and 5 not in excl
+        layers = dt.collect(dash, view, 8000.0, shown, exclude=excl)
+        assert "METER_TACH" not in layers.meters and not layers.wipes
+        plan = dd.build_plan(dash, patches, 7800.0)
+        assert plan is not None and plan.report["rpm_pixels"] >= 64 and plan.report["bar_pieces"] >= 1

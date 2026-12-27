@@ -1915,6 +1915,18 @@ def _mesh_local_aabb(dash, model: int):
     )
 
 
+def _is_fully_excluded(dash, elem: int, comp: int, exclude: set[int]) -> bool:
+    """True iff `elem` or an ancestor up to `comp` is fully excluded (not a partially excluded group)."""
+    if not exclude:
+        return False
+    cur = elem
+    while cur >= 0 and cur != comp:
+        if cur in exclude and not _is_partially_excluded_group(dash, cur, exclude):
+            return True
+        cur = dash.E[cur].parent
+    return False
+
+
 def _collect_prog_anim_state(dash, comp: int, prog: dict, exclude_set: set[int], extracted: set[int]):
     """Collect active track dict, merged knots, and animated element set on `prog`, or `None` if unknown."""
     dur = float(prog["dur"])
@@ -1927,7 +1939,7 @@ def _collect_prog_anim_state(dash, comp: int, prog: dict, exclude_set: set[int],
             tr = dash.bgf["tracks"][index]
             el = tr["elem"]
             pname = ds.HP.get(tr["prop"] & 0xFFFFFF)
-            if el in extracted or _is_excluded_track(dash, el, pname, comp, exclude_set):
+            if el in extracted or _is_fully_excluded(dash, el, comp, exclude_set):
                 continue
             if pname not in _OFF_PATCH_PROPS:
                 return None

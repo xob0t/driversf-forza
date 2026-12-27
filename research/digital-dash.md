@@ -27,14 +27,18 @@ reconstructions `< 1 EDRAM LSB`):
   16 coarse `PROGRESS` frames (excluding already-extracted DSF needles and
   opacity/colour layers), `_has_shown_change` checks whether any pixel on
   `shown` differs from `base_u8` (`crop_u8 != base_u8`). When every shown pixel
-  is identical to rest across the entire sweep, `_wipe_layers` marks
-  `"METER_TACH"` in `layers.meters` and returns cleanly. This skips the 40-step
-  no-op fallback on `fm4/AUD_3_R18TDI_11`, `fm4/MCL_59_MP412C_11` (all 15
-  `TEXTURE_ON` LEDs already extracted; remaining `Flashing` shutter has `0%`
-  opacity at `t = 0`), `fm4/CHE_55_FLM09_10`, `fm4/CHE_89_FLM09_10`,
-  `fm4/CHE_99_FLM09_10`, and `fm4/POR_17_962C_87`. Non-monotonic passing bars
-  where `base == full` on `shown` but intermediate frames differ (`ever`
-  non-empty) remain rejected, and `GEARED_RPM_PROGRESS_BAR` scenes
+  is identical to rest across the coarse sweep, `_confirm_off_patch` proves via
+  per-segment de Casteljau cubic-Bezier convex-hull enclosure and interval
+  transform arithmetic (bounding transformed origin Z against exact static
+  occluder sets and preserving `rotation.*` on partially excluded turning
+  groups) that no animated model can intersect unoccluded `shown` pixels at any
+  real timestamp `t in [0, dur]` before marking `"METER_TACH"` in
+  `layers.meters`. This skips the 40-step no-op fallback on
+  `fm4/AUD_3_R18TDI_11`, `fm4/MCL_59_MP412C_11` (all 15 `TEXTURE_ON` LEDs
+  already extracted; remaining `Flashing` shutter has `0%` opacity at `t = 0`),
+  `fm4/CHE_55_FLM09_10`, `fm4/CHE_89_FLM09_10`, `fm4/CHE_99_FLM09_10`, and
+  `fm4/POR_17_962C_87`. Non-monotonic passing bars, narrow Bezier dips, and
+  Z-crossing drawables remain rejected, and `GEARED_RPM_PROGRESS_BAR` scenes
   (`LAM_Reventon_08`, `LAM_ReventonRoadster_09`) return before the sweep and
   remain in fallback.
 
