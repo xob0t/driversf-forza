@@ -560,6 +560,7 @@ def split_exposed(
     *,
     native_bay=(),
     shared_trim_ids=frozenset(),
+    native_floor=(),
 ) -> tuple[list, dict]:
     """Split the trim subsections of `body` that a missing bonnet, boot lid or
     bumper exposes into their own subsections, one per EXPOSED_MAP tag (inner
@@ -670,7 +671,9 @@ def split_exposed(
             if any(tags):
                 tagged[(si, ui)] = (tris, tags)
     if visible and tagged:
-        _apply_seen_filter(body, tagged, zones, maps, place, report, native_bay=native_bay_set)
+        _apply_seen_filter(
+            body, tagged, zones, maps, place, report, native_bay=native_bay_set, native_floor=native_floor
+        )
     out = []
     for si, section in enumerate(body):
         if not any(key[0] == si and any(tagged[key][1]) for key in tagged):
@@ -795,7 +798,7 @@ def _ray_view_step(
     best_miss: np.ndarray,
     best_panel: np.ndarray,
 ) -> None:
-    """Exact 2D-grid-accelerated ray-triangle occlusion along one upper-hemisphere direction `d`."""
+    """Exact 2D-grid-accelerated ray-triangle occlusion along one direction `d`."""
     dots = nrms @ d
     p_ids = np.flatnonzero((dots > 1e-3)[tri_idx])
     if not len(p_ids):
@@ -859,9 +862,11 @@ def _ray_view_step(
             np.maximum.at(best_panel, (pt, pz), dots[pt])
 
 
-def _ray_panel_visibility(body, lod: int, tris: np.ndarray, zones) -> tuple[np.ndarray, np.ndarray]:
+def _ray_panel_visibility(body, lod: int, tris: np.ndarray, zones, *, directions=None) -> tuple[np.ndarray, np.ndarray]:
     """Per triangle in `tris` (Forza space): (best_miss_dot, best_panel_dot[zone]) over
-    front-facing upper-hemisphere rays from 7 interior probes."""
+    front-facing rays from 7 interior probes."""
+    if directions is None:
+        directions = _ray_directions()
     n = len(tris)
     best_miss = np.zeros(n, dtype=np.float64)
     best_panel = np.zeros((n, len(zones)), dtype=np.float64)
@@ -874,7 +879,7 @@ def _ray_panel_visibility(body, lod: int, tris: np.ndarray, zones) -> tuple[np.n
     from dsfforza import _accel
 
     fast = _accel.exposed_ray_visibility(
-        tris, occ_tris, occ_zid, _ray_directions(), len(zones), ray_eps=RAY_EPS, ray_cell=RAY_CELL
+        tris, occ_tris, occ_zid, directions, len(zones), ray_eps=RAY_EPS, ray_cell=RAY_CELL
     )
     if fast is not None:
         return fast
@@ -883,7 +888,7 @@ def _ray_panel_visibility(body, lod: int, tris: np.ndarray, zones) -> tuple[np.n
     nrms = cr / np.maximum(np.linalg.norm(cr, axis=1, keepdims=True), 1e-12)
     origins = _ray_probes(tris).reshape(-1, 3)
     tri_idx = np.repeat(np.arange(n, dtype=np.int64), 7)
-    for d in _ray_directions():
+    for d in directions:
         _ray_view_step(origins, tri_idx, nrms, d, occ_verts, occ_zid, best_miss, best_panel)
     return best_miss, best_panel
 
@@ -933,9 +938,13 @@ def _retag_or_drop_by_rays(
         out[key].add(k)
 
 
-def _apply_seen_filter(body, tagged: dict, zones, maps: dict, place, report: Counter, *, native_bay=()) -> None:
+def _apply_seen_filter(
+    body, tagged: dict, zones, maps: dict, place, report: Counter, *, native_bay=(), native_floor=()
+) -> None:
     """Apply _seen_zone_triangles in place on `tagged` and record dropped counts in `report`."""
-    seen_map, retagged = _seen_zone_triangles(body, tagged, zones=zones, maps=maps, place=place, native_bay=native_bay)
+    seen_map, retagged = _seen_zone_triangles(
+        body, tagged, zones=zones, maps=maps, place=place, native_bay=native_bay, native_floor=native_floor
+    )
     for key, updates in retagged.items():
         tags = tagged[key][1]
         for k, new_tag in updates.items():
@@ -949,7 +958,7 @@ def _apply_seen_filter(body, tagged: dict, zones, maps: dict, place, report: Cou
 
 
 def _seen_zone_triangles(
-    body, tagged: dict, zones=EXPOSED_ZONES, maps=None, place=None, *, native_bay=()
+    body, tagged: dict, zones=EXPOSED_ZONES, maps=None, place=None, *, native_bay=(), native_floor=()
 ) -> tuple[dict, dict]:
     """(seen, retagged) for the zone-tagged (not "inner") triangles in `tagged`, LOD by LOD.
     First runs trim_art.seen_from_outside (reusing its cached depth buffers), then exact
@@ -984,6 +993,19 @@ def _seen_zone_triangles(
         candidates = np.array([c for _, _, c, _ in items], dtype=np.float64).reshape(-1, 3, 3)
         static_occ, dyn_occ = trim_art.lod_triangles_split(body, lod)
         seen = trim_art.seen_from_outside(static_occ, candidates, extra_occluders=dyn_occ)
+        # Look straight up at downward projection faces, opposite the
+        # top view. A clear -Y ray proves an intact exterior face even
+        # if a removable panel occludes it from above.
+        floor = [
+            i
+            for i, ((si, ui), _, _, tag) in enumerate(items)
+            if not seen[i] and tag.endswith("-y") and body[si].subsections[ui].material.lower() in native_floor
+        ]
+        if floor:
+            miss, _ = _ray_panel_visibility(
+                body, lod, candidates[floor], zones, directions=(np.array([0.0, -1.0, 0.0]),)
+            )
+            seen[floor] = miss > 0
         rem_idx = []
         for idx, ((key, k, _, tag), is_seen) in enumerate(zip(items, seen.tolist(), strict=True)):
             if is_seen:

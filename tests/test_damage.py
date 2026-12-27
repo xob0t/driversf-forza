@@ -517,6 +517,22 @@ class ExposedVisible(unittest.TestCase):
         original.uv_transform = (float("nan"), 1.0, 0.0, 1.0)
         self.assertFalse(decals.shared_trim_ids([hood], {1}, native))
 
+    def test_intact_floor_keeps_black_but_a_covered_face_keeps_projection(self):
+        # Same downward-facing trim below a bonnet with and without a lower skin.
+        def face(y):
+            return [(-0.5, y, -0.5), (0.5, y, -0.5), (0.5, y, 0.5), (-0.5, y, 0.5)]
+
+        walls = self.body[1]
+        walls.subsections = walls.subsections[:-1]  # retain all five walls, remove the internal frame
+        body = [*self.body, _quad_section("body", [("black", face(0.3))])]
+        before, _ = damage.split_exposed(body, self.place)
+        self.assertEqual(self.tags(before)["black"], "bay-y")
+        visible, _ = damage.split_exposed(body, self.place, native_floor={"black"})
+        self.assertIsNone(self.tags(visible)["black"])
+        body.append(_quad_section("floor", [("body", face(0.0))]))
+        hidden, _ = damage.split_exposed(body, self.place, native_floor={"black"})
+        self.assertEqual(self.tags(hidden)["black"], "bay-y")
+
     def test_bumper_and_exhaust_excluded_from_bay(self):
         body = [
             _quad_section("hooda", [("body", [(-1, 1, -1), (1, 1, -1), (1, 1, 1), (-1, 1, 1)])]),
