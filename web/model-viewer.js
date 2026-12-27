@@ -190,8 +190,9 @@ export async function openModel(title, load) {
   }, { once: true });
   dialog.showModal();
   try {
-    const { bytes, title: packageTitle } = await load(signal);
+    const packet = await load(signal);
     if (signal.aborted || !dialog.open) return;
+    const { bytes, title: packageTitle } = packet;
     if (packageTitle) setTitle(packageTitle);
     const renderer = createRenderer(canvas, bytes);
     canvas.addEventListener("webglcontextlost", () => {

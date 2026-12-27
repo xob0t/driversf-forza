@@ -52,7 +52,7 @@ export function packageCarTitle(bytes) {
       const title = carTitle({ make, model, year: Number.isInteger(year) ? year : null });
       if (title) return title;
     }
-    return typeof display === "string" ? display : null;
+    return typeof display === "string" && display ? display : null;
   } catch {
     return null;
   }

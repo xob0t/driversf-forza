@@ -180,6 +180,8 @@ const named = buildStoredZipBlob([{path:"car.sp", data:"car!"}, {path:"car.json"
 assert.deepEqual(await previewModel(runtime, {vanilla, car:named, packaged:true}), {...packet, title});
 const broken = buildStoredZipBlob([{path:"car.json", data:"{"}]);
 assert.equal(packageCarTitle(await broken.arrayBuffer()), null);
+const blank = buildStoredZipBlob([{path:"car.json",data:JSON.stringify({names:{display:""}})}]);
+assert.equal(packageCarTitle(await blank.arrayBuffer()), null);
 fail = true;
 await assert.rejects(previewModel(runtime, {vanilla, car}), /conversion failed/);
 assert.equal(mounted, null);
