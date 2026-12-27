@@ -145,8 +145,12 @@ class _GlossMixin:
         pts[:, :, 1] = (raw[:, :, 1] * y_scale + y_off) * h
         ys, xs, _ = trim_art.triangles_cells(image.shape, pts)
         texels = image[ys, xs]
-        if m.family != fm.WHEEL:  # paint-through filler is drawn as the plain texel
-            opaque = texels[texels[:, 3] >= trim_art.ALPHA_OPAQUE]
+        # Trim pictures already contain the shader RGB on an opaque sheet.
+        # Keep the existing alpha test for other nodamage materials (badges, cockpit).
+        if m.family != fm.WHEEL and not m.technique.startswith("dsf_trim_"):
+            from dsfforza.convert import cutout
+
+            opaque = texels[texels[:, 3] >= cutout.ALPHA_PASS]
             texels = opaque if len(opaque) else texels
         return texels
 
