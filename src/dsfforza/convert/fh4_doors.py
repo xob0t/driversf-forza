@@ -1,4 +1,4 @@
-"""FH4 rigid front-door bone ownership and single-axis hinge derivation. See research/fh4-doors.md."""
+"""FH4 door ownership and single-axis front hinges. See research/fh4-doors.md and fh4-glass.md."""
 
 from __future__ import annotations
 
@@ -14,7 +14,10 @@ from dsfforza.formats import fh4_skeleton
 
 # UPVH front-door roles: 31 is +x (LF in DSF), 32 is -x (RF in DSF).
 DOOR_ROLES = (("boneDoorLF", 31), ("boneDoorRF", 32))
-DOOR_PARTS = (("LF", "doorlf"), ("RF", "doorrf"))
+# Rear doors on vanilla 266 (UPVH records 70 and 66). Only their inward
+# glazing needs provenance here. Leave exterior assignment and hinges alone.
+REAR_GLASS_ROLES = {"boneDoorLR": 54, "boneDoorRR": 55}
+DOOR_PARTS = (("LF", "doorlf"), ("RF", "doorrf"), ("LR", "doorlr"), ("RR", "doorrr"))
 
 # Pure 1-DOF hinge kinematic gates across all 759 FH4 stock cars / 1,518 sides
 # (research/fh4-doors.md, "759-car kinematics"):
@@ -40,7 +43,7 @@ class DoorHinge:
 
 
 def door_bindings(parts, panes, archive, *, known=None):
-    """Prove rigid front-door bone transforms directly from stock Doors meshes and clips."""
+    """Prove rigid door bone transforms directly from stock Doors meshes and clips."""
     from dsfforza.convert import fh4
 
     groups = defaultdict(list)
@@ -80,13 +83,15 @@ def _rigid_bone_transforms(bone_name, rows):
 
 
 def door_origin(bindings, kind, model, mesh, part, mat):
-    """Tag any direct rigid companion on a proved front-door bone (not child bones)."""
+    """Tag direct front-door companions and rear inward panes, excluding child bones."""
     if not bindings or mesh.skinning_elements_count:
         return None
     bones = model.skeleton.bones
     if not 0 <= mesh.bone_index < len(bones):
         return None
     bone = bones[mesh.bone_index]
+    if bone.name in REAR_GLASS_ROLES and kind != "InteriorWindows":
+        return None
     transform = bindings.get(bone.name)
     if transform is None or tuple(map(tuple, bone.transform)) != transform:
         return None
@@ -216,10 +221,10 @@ def door_hinges(archive, door_bones):
     return hinges
 
 
-def swinging_doors(damage, door_bones):
-    """Map proved front-door bone names to active swinging UPVH (slot, model) pairs."""
+def swinging_doors(damage, door_bones, *, roles=DOOR_ROLES):
+    """Map proved door bones to active UPVH (slot, model) pairs. Exterior uses fronts only."""
     result = {}
-    for bone, role in DOOR_ROLES:
+    for bone, role in roles:
         if bone not in door_bones:
             continue
         panels = damage.panels_with((role,))
@@ -229,6 +234,44 @@ def swinging_doors(damage, door_bones):
         if panel.pair in damage.swinging and panel.pair[0] and panel.part and panel.record.hinge >= 0:
             result[bone] = panel.pair
     return result
+
+
+def cabin_door_glass(damage, car, skin):
+    """Fill gaps left by exterior panes grouped into body (#937)."""
+    # glassLFSmall/RFSmall become glassLF/RF only in the cockpit. Require
+    # the actual exterior alias on the same rigid door as the inward draw.
+    small = {
+        sub.origin.bone
+        for section in car.body
+        for sub in section.subsections
+        if isinstance(sub, fh4_glass.DoorSection)
+        and sub.origin.kind == "Windows"
+        and sub.origin.part in ("glasslfsmall", "glassrfsmall")
+        and sub.origin.shader == "car_window"
+    }
+    pairs = swinging_doors(damage, small)
+    pairs.update(swinging_doors(damage, car.scene.door_bones, roles=REAR_GLASS_ROLES.items()))
+    if not pairs:
+        return
+    for section in car.scene.cockpit:
+        # driver_binding keeps nonstandard aliases such as glassRMSmallInt
+        # under window_glass*. Never infer the door side from that spelling.
+        if section.name in skin or not section.name.startswith(
+            ("glassLF", "glassRF", "glassLM", "glassRM", "glassLR", "glassRR", "window_glass")
+        ):
+            continue
+        # Skin applies to a whole section, including the crack and shard
+        # overlays. Don't move a fixed quarter alongside a moving pane.
+        owners = {
+            sub.origin.bone
+            if isinstance(sub, fh4_glass.DoorSection)
+            and sub.origin.kind == "InteriorWindows"
+            and sub.material == "window"
+            else None
+            for sub in section.subsections
+        }
+        if len(owners) == 1 and (pair := pairs.get(owners.pop())):
+            skin[section.name] = bytes((*pair, 0, 1))
 
 
 def span_from_centroids(chunks):
