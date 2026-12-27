@@ -17,13 +17,15 @@ function controls(canvas, dialog, renderer, signal, load) {
   let scene = renderer, cockpit, exteriorView;
   let entering = false, loading = false;
   const inside = () => scene !== renderer;
-  const view = { wire: false, unlit: false, colour: 0 };
+  const view = { wire: false, even: false, unlit: false, colour: 0 };
   let frame = 0;
   const pointers = new Map();
   const toggles = {
     wire: dialog.querySelector("[data-camera=wire]"),
+    even: dialog.querySelector("[data-camera=even]"),
     unlit: dialog.querySelector("[data-camera=unlit]"),
   };
+  const lightingModes = ["even", "unlit"];
   for (const button of Object.values(toggles)) button.setAttribute("aria-pressed", "false");
   function redraw() {
     if (frame) return;
@@ -140,6 +142,13 @@ function controls(canvas, dialog, renderer, signal, load) {
     if (Object.hasOwn(toggles, name)) {
       view[name] = !view[name];
       toggles[name].setAttribute("aria-pressed", String(view[name]));
+      if (view[name] && lightingModes.includes(name)) {
+        for (const other of lightingModes) {
+          if (other === name) continue;
+          view[other] = false;
+          toggles[other].setAttribute("aria-pressed", "false");
+        }
+      }
     } else {
       entering = false;
       if (name === "reset" && inside()) return setView(cockpit, cockpit.driverEye);
@@ -154,10 +163,11 @@ function controls(canvas, dialog, renderer, signal, load) {
     // Some layouts type brackets using AltGr or Option.
     const bracket = event.key === "[" || event.key === "]";
     if (event.metaKey || ((event.ctrlKey || event.altKey) && !(bracket && event.altKey))) return;
+    const shortcuts = { e: "even", u: "unlit", c: "cockpit" };
     const shortcut = event.key.toLowerCase();
-    if (shortcut === "u" || shortcut === "c") {
+    if (Object.hasOwn(shortcuts, shortcut)) {
       event.preventDefault();
-      if (!event.repeat) action(shortcut === "c" ? "cockpit" : "unlit");
+      if (!event.repeat) action(shortcuts[shortcut]);
       return;
     }
     const step = Math.PI / 12;
