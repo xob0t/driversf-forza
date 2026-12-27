@@ -1737,13 +1737,15 @@ def build_car(
             retry_cache=retry_cache,
             occupant_rig=host_rig,
             host_free_hierarchy=host_free_hierarchy,
-            pod_camera_db=gamedb if host_free and not args.no_handling and args.handling == "dsf" else None,
+            pod_camera_db=gamedb
+            if host_free and not getattr(args, "no_handling", False) and getattr(args, "handling", "dsf") == "dsf"
+            else None,
             backing_camera_vo3d=_backing_camera_vo3d(
                 car,
                 gamedb,
                 host_free=host_free,
-                handling_mode=args.handling,
-                no_handling=args.no_handling,
+                handling_mode=getattr(args, "handling", "dsf"),
+                no_handling=getattr(args, "no_handling", False),
                 retry_cache=retry_cache,
             ),
         )

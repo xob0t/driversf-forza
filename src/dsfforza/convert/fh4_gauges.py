@@ -5358,6 +5358,8 @@ def _tri_backing_slab(
     if cos_view <= _F32_EPS:
         return None
     front_eyes = [ek for ek in (eye, *extra_eyes) if float(np.dot(dn, ek - d0)) > _BACKING_F32_TOL]
+    if not front_eyes:
+        return None
     cos_max = max(_tri_max_cos_view(d0, d1, d2, dn, ek) for ek in front_eyes)
     # Exact normal-plane depth guaranteeing quantized ray depth >= SHEET_SAFE_DEPTH from every
     # eye in `front_eyes` under worst-case opposing int16 rounding (_DSF_QUANT_PAIR along `dn`
@@ -5391,17 +5393,41 @@ def _tri_backing_slab(
     o_back = d0 - z_n_req * dn
     origins = np.array((*side_origins, *bevel_origins, o_front, o_back), dtype=np.float64)
     normals = np.array((*side_normals, *bevel_normals, -dn, dn), dtype=np.float64)
-    box_pts = [d0, d1, d2]
-    for ek in front_eyes:
-        for dv in (d0, d1, d2):
-            ray = dv - ek
-            rl = float(np.linalg.norm(ray))
-            if rl > _BACKING_F32_TOL:
-                cos_ek = max(float(np.dot(dn, ek - dv)) / rl, _F32_EPS)
-                box_pts.append(dv + (z_n_req / (cos_ek * rl)) * ray)
-    all_pts = np.array(box_pts, dtype=np.float64)
-    aabb_pad = max_pad + _DSF_QUANT_PAIR
-    return _BackingSlab(origins, normals, all_pts.min(axis=0) - aabb_pad, all_pts.max(axis=0) + aabb_pad, quad_normal)
+    bmin, bmax = _slab_exact_aabb(origins, normals, (d0, d1, d2), max_pad + _DSF_QUANT_PAIR)
+    return _BackingSlab(origins, normals, bmin, bmax, quad_normal)
+
+
+def _slab_exact_aabb(
+    origins: np.ndarray,
+    normals: np.ndarray,
+    fallback_pts: tuple[np.ndarray, ...],
+    fallback_pad: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact conservative AABB of the expanded slab polyhedron
+    {x : normals @ (x - origins) >= -_BACKING_F32_TOL} via exact 3-plane vertex intersections
+    on the front and back planes (<= 30 3x3 Cramer solves; exact at any steep tilt angle)."""
+    m = len(normals)
+    n_side = m - 2
+    rhs = (origins * normals).sum(axis=1) - _BACKING_F32_TOL
+    verts: list[np.ndarray] = []
+    for fb in (m - 2, m - 1):
+        n2, r2 = normals[fb], float(rhs[fb])
+        for i in range(n_side):
+            n0, r0 = normals[i], float(rhs[i])
+            for j in range(i + 1, n_side):
+                n1, r1 = normals[j], float(rhs[j])
+                c12 = np.cross(n1, n2)
+                det = float(np.dot(n0, c12))
+                if abs(det) <= _BACKING_MIN_AREA_M2:
+                    continue
+                x = (r0 * c12 + r1 * np.cross(n2, n0) + r2 * np.cross(n0, n1)) / det
+                if np.all(normals @ x >= rhs - _BACKING_F32_TOL):
+                    verts.append(x)
+    if verts:
+        arr = np.asarray(verts, dtype=np.float64)
+        return arr.min(axis=0) - _BACKING_F32_TOL, arr.max(axis=0) + _BACKING_F32_TOL
+    fb_arr = np.asarray(fallback_pts, dtype=np.float64)
+    return fb_arr.min(axis=0) - fallback_pad, fb_arr.max(axis=0) + fallback_pad
 
 
 def _quad_backing_slabs(quads: list, eye: np.ndarray, extra_eyes: tuple[np.ndarray, ...] = ()) -> list[_BackingSlab]:

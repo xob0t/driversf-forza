@@ -4193,3 +4193,86 @@ class TestBackingSubtraction(unittest.TestCase):
         self.assertEqual(len(extras), 2)
         np.testing.assert_allclose(extras[0], [0.0, 0.8, 0.4 - 0.275], atol=1e-6)
         np.testing.assert_allclose(extras[1], [0.0, 0.8, 0.4 - 0.210], atol=1e-6)
+
+    def test_nearly_edge_on_display_skips_safely_without_empty_front_eyes_crash(self):
+        # Display plane lying within _BACKING_F32_TOL of eye (x = 0.0449995 vs eye x = 0.045):
+        # front_eyes is empty and _tri_backing_slab must return None cleanly rather than raising ValueError.
+        eye = np.array([0.045, 0.295, 0.745], dtype=np.float64)
+        x = 0.0449995
+        quad = digital_dash.Quad(
+            [(x, 0.29, 0.0), (x, 0.30, 0.0), (x, 0.30, 0.01), (x, 0.29, 0.01)],
+            [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            digital_dash.GEAR,
+            [[0, 1, 2], [0, 2, 3]],
+            single_sided=True,
+        )
+        self.assertEqual(gauges._quad_backing_slabs([quad], eye), [])
+
+    def test_steep_81_5_deg_tilted_coplanar_display_aabb_and_quantized_clearance(self):
+        # Exact 81.52-deg tilted coplanar display counterexample: slab AABB must cover all
+        # expanded side/bevel/back-plane vertices so deep_vertex and _backing_sub_changes never
+        # reject steep-angle cut vertices, leaving 0.0000 mm^2 overlap across rest, p542, and p583.
+        from dsfforza.build.handling import VO3D
+        from dsfforza.convert.forza2dsf.materials import POSITION_SCALE
+
+        eye = np.array([0.045, 0.295, 0.745], dtype=np.float64)
+        vo3d = VO3D(1, {542: 0.150, 583: 0.175}).build()
+        u = np.array([2.0, 9.0, 0.0], dtype=np.float64)
+        v = np.array([-1.0, 1.0, 8.0], dtype=np.float64)
+        corners = 0.00012 + np.array([-u - v, u - v, u + v, -u + v], dtype=np.float64) / 4096.0
+        quad = digital_dash.Quad(
+            [tuple(c) for c in corners],
+            [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            digital_dash.GEAR,
+            [[0, 1, 2], [0, 2, 3]],
+            single_sided=True,
+        )
+        dn = np.cross(u, v)
+        dn /= float(np.linalg.norm(dn))
+        if float(np.dot(dn, eye - corners.mean(axis=0))) < 0.0:
+            dn = -dn
+        u_hat = u / float(np.linalg.norm(u))
+        v_hat = np.cross(dn, u_hat)
+        c0 = corners.mean(axis=0)
+        b_pts = [c0 + s * 0.03 * u_hat + t * 0.03 * v_hat for s, t in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+        sec = carbin.Section("interior", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        sec.lod0_vertices = [carbin.Vertex(tuple(p), (0.0, 0.0), (), tuple(dn)) for p in b_pts]
+        sec.subsections = [carbin.SubSection("gauge_emissive", 0, 4, (), [0, 1, 2, 0, 2, 3])]
+        sections = [sec]
+        gauges._clip_backing_faces(sections, [quad], eye, vo3d_data=vo3d)
+
+        q_dig = np.rint(corners * POSITION_SCALE) / POSITION_SCALE
+        q_pos = np.rint(gauges._pool_positions(sections[0].lod0_vertices) * POSITION_SCALE) / POSITION_SCALE
+        tris = sections[0].subsections[0].tri_array()
+        tri_pts = q_pos[tris]
+        cross = np.cross(tri_pts[:, 1] - tri_pts[:, 0], tri_pts[:, 2] - tri_pts[:, 0])
+        areas = 0.5 * np.linalg.norm(cross, axis=1)
+        self.assertTrue(np.all(areas > 0.0))
+        c_n = cross / (2.0 * areas[:, None])
+        unit_tri = [np.array((1.0, 0.0, 0.0)), np.array((0.0, 1.0, 0.0)), np.array((0.0, 0.0, 1.0))]
+        for e_test in (eye, eye + np.array([0.0, 0.0, -0.150]), eye + np.array([0.0, 0.0, -0.175])):
+            for ti, tj, tk in quad.triangles():
+                d0, d1, d2 = q_dig[ti], q_dig[tj], q_dig[tk]
+                qdn = np.cross(d1 - d0, d2 - d0)
+                qdn /= float(np.linalg.norm(qdn))
+                to_e = e_test - (d0 + d1 + d2) / 3.0
+                cv = float(np.dot(qdn, to_e / np.linalg.norm(to_e)))
+                if cv < 0.0:
+                    qdn, cv, d1, d2 = -qdn, -cv, d2, d1
+                sn_list = []
+                for va, vb, opp in ((d0, d1, d2), (d1, d2, d0), (d2, d0, d1)):
+                    sn = np.cross(vb - e_test, va - e_test)
+                    if float(np.dot(sn, opp - e_test)) < 0.0:
+                        sn = -sn
+                    sn_list.append(sn / float(np.linalg.norm(sn)))
+                origins = np.array(
+                    (*((e_test,) * 3), d0 + 1e-6 * cv * qdn, d0 - digital_dash.SHEET_SAFE_DEPTH * cv * qdn)
+                )
+                normals = np.array((*sn_list, -qdn, qdn))
+                par = np.abs(c_n @ qdn) >= math.sqrt(0.5)
+                dists = np.einsum("kvc,pc->kvp", tri_pts[par], normals) - (origins * normals).sum(axis=1)
+                for li in np.flatnonzero((dists.max(axis=1) >= 0.0).all(axis=1)):
+                    _, in_p = gauges._split_bary_poly(unit_tri, dists[li].T)
+                    if in_p is not None:
+                        ov = gauges._bary_poly_area(in_p, float(areas[par][li]))
+                        self.assertLess(ov, 1e-10, f"81.52-deg overlap {ov * 1e6:.4f} mm2 at eye {e_test}")
