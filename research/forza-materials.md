@@ -1,6 +1,6 @@
 # Forza materials and textures, and their DSF counterparts
 
-Updated: 2026-12-16
+Updated: 2026-12-27
 
 Code: `src/dsfforza/convert/forza_materials.py` (Forza side), `src/dsfforza/convert/dsf_materials.py`
 (DSF side, atlas, preview), `src/dsfforza/convert/trim_art.py`, `src/dsfforza/convert/cutout.py`,
@@ -18,12 +18,8 @@ per-car atlases (`damageSampler` and `DamageLightsSampler` take the damaged vari
 | `nodamage.xds` 1024² DXT5 | `nodamage_LOD0` 2048² | `damage.xds` | interior, badges, emblems, colour swatches; body paint-through has alpha 0 |
 | `Lights.xds` 512² DXT5 | `lights_LOD0` 1024² | `damagelights.xds` | lamps, lamp glass, reflectors; alpha = glow mask |
 
-- **Colour/stripe variants:** Many cars ship variants (`nodamage_nostripe`, `nodamageblack`…).
-  Two FM4 1950–2000 pack cars (`CHE_CamaroZ28_79`, `PON_TransAm_73`) ship only variants;
-  `port_car.extract_car` (`colour_variants`) caches the first sorted variant + `_LOD0` under the
-  plain names. For the 21 FH1 cars with per-colour `BaseTexture` in gamedb `Combo_Colors` (e.g.
-  F-150 Raptor `nodamagestripe.tga` + `Combo_Colors_Exceptions` `HasStripe`/`ColorStripe`), DSF
-  has one chassis texture per car, so the converter bakes `nodamage.xds`.
+- **Colour/stripe variants:** The first factory finish selects the main and cockpit sheets.
+  See “Factory artwork and palette order” below for the ZIP lookup and the one-sheet limit.
 - **Wheels:** The main carbin's `wheel` section samples `wheel.xds` (256² on 36/40 testdrive cars)
   from `media/wheels/<car>.zip` or `media/wheels/<car>/` (`wheels.md`).
 - **Cockpits:** Cabin sections (`interior`, `seatL/R`, `steering_wheel`, needles) use
@@ -48,6 +44,72 @@ per-car atlases (`damageSampler` and `DamageLightsSampler` take the damaged vari
   values or values > 115 (some FM4 sections store constant 0/255) fall back to 0.8. Feeds DSF's
   sky term (`vehicle-model.md`, `forza2dsf.vertex_sky`). Bytes 1–3 appear to be packed tangent.
 - **Glass UVs:** Converted glass uses DSF's shared glass materials (`v 0..0.25`, `vehicle-model.md`).
+
+## Factory artwork and palette order (#1209 phases 1 and 2, confirmed-static)
+
+The ordered factory query in [paint-re.md §7](paint-re.md) gives palette index zero.
+Join `Data_Car.Id = Combo_Colors.Ordinal` in the source game's database (merged for
+FM4 DLC), order by `Sequence` ascending and take the first row. All 721 first sequences
+are 1. Replace the extension of its `BaseTexture` with `.xds` and `_LOD0.xds` for the
+two ZIP members, matching case-insensitively. Without a usable database, name or main
+member, take plain, then the first sorted main variant. A missing matching LOD0 falls
+back to plain LOD0. Only `TOY_RAV4Sport_04` lacks a counterpart, for
+`nodamage_silvertrim.tga` on sequences 10–18. Its first finish is plain.
+
+`port_car.extract_car` keeps the canonical filenames. The `source.json` stamp records
+the requested stem in `default_base` and the actual substitutions in `variants`.
+With a live source a changed request refreshes both files. Cache-only conversion
+uses the existing files and stamp, including legacy plain caches. A cache alone
+cannot recover a missing sheet.
+
+### Roster check against 33bfe4a5
+
+Compared the retail ZIP directories and CRCs to the old and new picks for 573 disc
+and 148 DLC cars, including the 153 per-sequence shader XMLs. Of 53 cars with
+multiple bases (21 FH1, 32 FM4), 154 distinct main names have 153 LOD0 counterparts
+counted per car. Both members change on these 16 cars, neither on the other 705.
+
+| Game | Changed main and LOD0 |
+| --- | --- |
+| FH1 | `DOD_ChallengerSRT8392_12`, `FER_599XX_10`, `FER_FXX_05`, `FOR_SVTRaptor_12`, `FOR_ShelbyGT500_13`, `KOE_Agera_11`, `SSC_UltimateAero_10` |
+| FM4 | `AH_3000_65`, `CHE_BelAir_57`, `JEE_Wrangler_12`, `MIN_Clubman_11`, `MIN_JohnCooperWorks_09`, `PON_TransAmGTA_87`, `PON_TransAm_73`, `SMA_ForTwo_12`, `VW_KarmannGhia_67` |
+
+Fifteen previously picked plain. Of the two cars without plain, `PON_TransAm_73`
+changes from sorted `nodamagegreen` to `nodamageredb`, while `CHE_CamaroZ28_79`
+already picked `nodamage_blue`.
+
+### Source finishes and the playable palette
+
+`paint.forza_colours` takes the stripe from `StripeColors` on **both** Ordinal and
+Sequence, and the body override from that car's `ColorShaderSettings<Sequence>.xml`.
+Two rows with equal swatch and metallic flag can still differ in base, stripe, or
+resolved body parameters. The race program ignores stripe overrides
+([forza-decal-re.md §10](forza-decal-re.md), FM4 0x82407bbc and FH1 0x82543894).
+Of 4,526 rows, 4,522 distinct finishes survive, up from 4,304 on the old path.
+All 218 additional finishes are on 35 multi-base cars. The four repeats are on
+`FIA_ShowCase500AbarthSS_10`. All 668 single-base cars retain their finishes.
+
+`pick_colours` prefers equivalent finishes on the bound sheet, keeping other body
+finishes without applying foreign stripe colours. It restores sequence order before
+the 16-entry SPSR limit. The 4,228 playable choices keep the same ordered RGB and
+metallic values on every car. Twenty choices gain stripe overrides across
+`FER_599XX_10`, `AH_3000_65`, `CHE_BelAir_57`, `JEE_Wrangler_12` and
+`VW_KarmannGhia_67`. Three more cars change representative sequence only
+(`CHE_CORVETTEGSC_10`, `CHE_CorvetteGS_10`, `FOR_ShelbyGT500_13`).
+
+FH1 ordinal 1397 (`KOE_Agera_11`) has seven bases and `HasRaceLivery=1`. Its first
+row predicts `nodamage_darkGrey` and `PaintScale=0.75`. Re-extraction changed the
+main SHA-256 prefix from `e805d39980477e5e` to `0c27facad3291625` and selected
+`fe943b8c405e95c6` for LOD0. Both sheets have blue accents. The paired front
+three-quarter renders show a small change along the hood stripes, below the region
+reporting threshold. The Challenger gains black stripes, the Mini a white roof,
+and the Raptor its bed graphic. The Raptor rear plate also moves up 0.221 m (#1306).
+BMW M3 E30 and Mazda RX-7 control vehicle chunks were byte-identical.
+
+Phase 3 remains open under #1209. DSF 1.04's live MARP override at
+0x899450–0x89945b accepts types 1 and 3, skipping type 9 texture UIDs. Non-default
+choices still share the first sheet. The Agera keeps live body paint because
+using stock texture RGB for every choice would bake one colour into all seven.
 
 ## Technique mapping (`forza_materials.TECHNIQUES`)
 

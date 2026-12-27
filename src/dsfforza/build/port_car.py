@@ -469,23 +469,43 @@ def open_car_zip(source: Source) -> tuple[XIso | BinaryIO, ForzaZip, str]:
     return _open_car_zip_raw(source)
 
 
-def colour_variants(names: set[str], written: set[str]) -> dict[str, str]:
-    """{canonical name: variant file} for a car whose zip has no nodamage.xds, only
-    colour variants of it (CHE_CamaroZ28_79: nodamage_blue/_gold/...; PON_TransAm_73:
-    nodamagegreen/red/white...). The variant that sorts first is taken, its _lod0
-    with it. `names`: the car folder's files, lower case; `written`: those extracted."""
-    if "nodamage.xds" in written:
+def _default_base(gamedb: Path | None, media: str) -> str | None:
+    """XDS stem for palette index zero (Combo_Colors order, paint-re.md §7)."""
+    if gamedb is None:
+        return None
+    try:
+        with contextlib.closing(sqlite3.connect(gamedb.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            row = db.execute(
+                "SELECT c.BaseTexture FROM Data_Car d JOIN Combo_Colors c ON c.Ordinal = d.Id "
+                "WHERE d.MediaName = ? COLLATE NOCASE ORDER BY c.Sequence LIMIT 1",
+                (media,),
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    return Path(row[0].strip()).stem.lower() if row and row[0] else None
+
+
+def colour_variants(names: set[str], written: set[str], preferred: str | None = None) -> dict[str, str]:
+    """Map canonical files to the first finish's zip members (lower case).
+
+    Without a matching main sheet keep plain, then the first sorted variant.
+    Keep plain LOD0 only when the chosen sheet has no cockpit counterpart.
+    """
+    if preferred and f"{preferred}.xds" in names:
+        stem = preferred
+    elif "nodamage.xds" in written:
         return {}
-    stems = sorted(
-        n[: -len(".xds")]
-        for n in names
-        if n.startswith("nodamage") and n.endswith(".xds") and "/" not in n and not n.endswith("_lod0.xds")
-    )
-    if not stems:
+    else:
+        variants = (
+            n.removesuffix(".xds")
+            for n in names
+            if n.startswith("nodamage") and n.endswith(".xds") and "/" not in n and not n.endswith("_lod0.xds")
+        )
+        stem = min(variants, default=None)
+    if not stem or stem == "nodamage":
         return {}
-    stem = stems[0]
     out = {"nodamage.xds": f"{stem}.xds"}
-    if "nodamage_lod0.xds" not in written and f"{stem}_lod0.xds" in names:
+    if f"{stem}_lod0.xds" in names:
         out["nodamage_lod0.xds"] = f"{stem}_lod0.xds"
     return out
 
@@ -495,23 +515,12 @@ def car_folder(cache: Path, game: str, media: str) -> Path:
     return cache / game.lower() / media
 
 
-def extract_car(source: Source, media: str, cache: Path, log=print, *, cache_only: bool = False) -> Path:
+def extract_car(
+    source: Source, media: str, cache: Path, log=print, *, cache_only: bool = False, gamedb: Path | None = None
+) -> Path:
     """Extract the files the conversion needs into cache/<game>/<media>/."""
     folder = car_folder(cache, source.game, media)
     stamp = folder / "source.json"
-    try:
-        old = json.loads(stamp.read_text())
-    except (OSError, ValueError):  # none yet, or cut short: extract again
-        old = {}
-    # Re-extract when WANTED grew since the cache was made (e.g. the cockpit files),
-    # and once for a cache made before colour variants were taken (no nodamage.xds).
-    if (
-        old.get("path") == source.path
-        and old.get("wanted") == list(WANTED)
-        and ("variants" in old or "nodamage.xds" in {f.lower() for f in old.get("files", [])})
-        and (not cache_only or _cached_main_carbin(folder, media) is not None)
-    ):
-        return folder
     if cache_only:
         if _cached_main_carbin(folder, media) is not None:
             return folder
@@ -519,6 +528,18 @@ def extract_car(source: Source, media: str, cache: Path, log=print, *, cache_onl
             f"{media}: missing cached carbin ({folder / f'{media}.carbin'}) in cache-only mode; "
             "extract from Forza disc images (assets/*.iso or --iso)"
         )
+    old = _fs.read_json(stamp, {})
+    preferred = _default_base(gamedb, media) or "nodamage"
+    # Old stamps used plain or sorted fallback. Record the request separately
+    # from the actual members so an unavailable variant doesn't force a retry.
+    if (
+        isinstance(old, dict)
+        and old.get("path") == source.path
+        and old.get("wanted") == list(WANTED)
+        and old.get("default_base", "nodamage") == preferred
+        and ("variants" in old or "nodamage.xds" in {f.lower() for f in old.get("files", [])})
+    ):
+        return folder
     try:
         image, archive, prefix = open_car_zip(source)
     except FileNotFoundError:
@@ -530,28 +551,26 @@ def extract_car(source: Source, media: str, cache: Path, log=print, *, cache_onl
         ) from None
     try:
         wanted = {w.format(name=media).lower() for w in WANTED}
-        written, infos = [], {}
+        infos = {}
         for info in archive.entries():
             name = info.filename.replace("\\", "/")
-            if info.is_dir() or not name.lower().startswith(prefix):
-                continue
-            relative = name[len(prefix) :]
-            infos[relative.lower()] = info
-            if relative.lower() not in wanted:
-                continue
-            target = folder / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            write_atomic(target, archive.read(info))
+            if not info.is_dir() and name.lower().startswith(prefix):
+                infos[name[len(prefix) :].lower()] = info
+        variants = colour_variants(set(infos), wanted & infos.keys(), preferred)
+        written = []
+        for key in sorted((wanted & infos.keys()) | variants.keys()):
+            # Keep the plain member's spelling on case-sensitive caches (e.g.
+            # nodamage_LOD0.xds). Read and replace each target exactly once.
+            relative = infos[key].filename.replace("\\", "/")[len(prefix) :] if key in infos else key
+            data = archive.read(infos[variants.get(key, key)])
+            # Do not stamp a new selection if a locked old sheet couldn't be replaced.
+            _fs.write_atomic(folder / relative, data, keep_if_locked=key not in ("nodamage.xds", "nodamage_lod0.xds"))
             written.append(relative)
-        variants = colour_variants(set(infos), {w.lower() for w in written})
-        for canonical, variant in variants.items():
-            write_atomic(folder / canonical, archive.read(infos[variant]))
-            written.append(canonical)
     finally:
         image.close()
     if f"{media}.carbin".lower() not in {w.lower() for w in written}:
         raise SystemExit(f"{media}: no main carbin in {source.path}")
-    write_atomic(
+    _fs.write_atomic(
         stamp,
         json.dumps(
             {
@@ -562,6 +581,7 @@ def extract_car(source: Source, media: str, cache: Path, log=print, *, cache_onl
                 "path": source.path,
                 "files": sorted(written),
                 "wanted": list(WANTED),
+                "default_base": preferred,
                 "variants": variants,
             },
             indent=1,
@@ -569,7 +589,7 @@ def extract_car(source: Source, media: str, cache: Path, log=print, *, cache_onl
     )
     log(f"{media}: extracted {len(written)} files from {source.where} to {folder}")
     for canonical, variant in variants.items():
-        log(f"{media}: no {canonical}; using the colour variant {variant}")
+        log(f"{media}: using {variant} for {canonical}")
     return folder
 
 
@@ -2515,7 +2535,7 @@ def prepare_car(args, source: Source, media: str, isos, log=print) -> PreparedCa
     co_kw = {"cache_only": True} if cache_only else {}
     zip_ctx = contextlib.nullcontext() if cache_only else _shared_car_zip(source)
     with zip_ctx:
-        folder = extract_car(source, media, args.cache, log, **co_kw)
+        folder = extract_car(source, media, args.cache, log, gamedb=gamedb, **co_kw)
         animation = extract_animation(source, folder, log, **co_kw) if args.damage else None
         # rim textures (forza_materials.WHEEL), and the wheel for cars whose main carbin has none
         extract_wheel(source, media, args.cache, log, gamedb=gamedb, **co_kw)

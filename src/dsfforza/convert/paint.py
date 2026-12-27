@@ -69,7 +69,12 @@ class ForzaColour:
     metallic: bool
     colour_class: str
     body: dict = field(default_factory=dict)  # the colour's own `body` settings (colour_settings)
-    stripe: tuple[int, int, int] | None = None  # StripeColors.ColorStripe, sRGB bytes
+    stripe: tuple[int, int, int] | None = None  # active override on the bound atlas
+    ordinal: int | None = None
+    base_texture: str | None = None  # Combo_Colors.BaseTexture, case folded
+    has_race_livery: bool = False
+    source_stripe: tuple[int, int, int] | None = None  # StripeColors.ColorStripe, sRGB bytes
+    atlas_matches: bool = True
 
 
 def srgb_to_linear(c: float) -> float:
@@ -146,30 +151,38 @@ def _add_distinct_finish(colour: ForzaColour, group: list[tuple[ForzaColour, tup
     return True
 
 
-def _stripe_colours(db: sqlite3.Connection, ordinal: int, folder: Path | None) -> dict[int, int | None]:
-    """Sequences using the shipped atlas and any overrides (paint-re.md, #1202)."""
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='StripeColors'").fetchone():
-        return {}
-    # The stock race program (b134) always uses texture RGB, even with a StripeColors row.
-    if db.execute("SELECT 1 FROM Data_Car WHERE Id=? AND HasRaceLivery=1", (ordinal,)).fetchone():
-        return {}
-    variants = {}
-    if folder and (source := folder / "source.json").is_file():
+def _bound_atlas(folder: Path) -> str | None:
+    """The sheet actually extracted, including legacy caches. Fail closed on broken stamps."""
+    if not (source := folder / "source.json").is_file():
+        return "nodamage.tga"
+    try:
         stamp = json.loads(source.read_text(encoding="utf-8"))
-        if not isinstance(stamp, dict) or not isinstance(stamp.get("variants", {}), dict):
-            return {}
-        variants = stamp.get("variants", {})
+    except (OSError, ValueError):
+        return None
+    if not isinstance(stamp, dict) or not isinstance(variants := stamp.get("variants", {}), dict):
+        return None
     filename = variants.get("nodamage.xds", "nodamage.xds")
-    if not isinstance(filename, str):
-        return {}
-    atlas = Path(filename).with_suffix(".tga").name
-    return dict(
-        db.execute(
-            "SELECT c.Sequence, s.ColorStripe FROM Combo_Colors c LEFT JOIN StripeColors s USING(Ordinal, Sequence) "
-            "WHERE c.Ordinal = ? AND c.BaseTexture = ? COLLATE NOCASE",
-            (ordinal, atlas),
-        )
-    )
+    return Path(filename).stem.lower() + ".tga" if isinstance(filename, str) else None
+
+
+def _factory_rows(db: sqlite3.Connection, media: str) -> list[sqlite3.Row]:
+    """Allow older/reduced databases without artwork fields or the optional stripe table."""
+    car_fields = {r[1].lower() for r in db.execute("PRAGMA table_info(Data_Car)")}
+    combo_fields = {r[1].lower() for r in db.execute("PRAGMA table_info(Combo_Colors)")}
+    race = "d.HasRaceLivery" if "hasracelivery" in car_fields else "NULL"
+    base = "lower(trim(c.BaseTexture))" if "basetexture" in combo_fields else "NULL"
+    stripe_fields = {r[1].lower() for r in db.execute("PRAGMA table_info(StripeColors)")}
+    stripes = {"ordinal", "sequence", "colorstripe"} <= stripe_fields
+    stripe = "s.ColorStripe" if stripes else "NULL"
+    join = "LEFT JOIN StripeColors s ON s.Ordinal=c.Ordinal AND s.Sequence=c.Sequence " if stripes else ""
+    db.row_factory = sqlite3.Row
+    return db.execute(
+        f"SELECT d.Id, c.Sequence, c.RGB, c.Metallic, coalesce(k.ColorClass, ''), {race}, {base} AS base, {stripe} "
+        "FROM Data_Car d JOIN Combo_Colors c ON c.Ordinal = d.Id "
+        "LEFT JOIN List_ColorClass k ON k.ColorClassId = c.ColorClassId "
+        f"{join}WHERE d.MediaName = ? COLLATE NOCASE ORDER BY c.Sequence",
+        (media,),
+    ).fetchall()
 
 
 def _rgb_bytes(rgb: int) -> tuple[int, int, int]:
@@ -177,65 +190,71 @@ def _rgb_bytes(rgb: int) -> tuple[int, int, int]:
 
 
 def forza_colours(gamedb: Path, media: str, folder: Path | None = None) -> list[ForzaColour]:
-    """The car's factory colours, in the game's order (Combo_Colors.Sequence), each with its
-    own `body` settings from the car folder (colour_settings).
+    """Distinct factory finishes in Sequence order, including artwork DSF cannot yet switch.
 
-    Repeats are dropped: some cars list each colour once per livery texture
-    (BaseTexture: stripes), e.g. the FH1 Challenger SRT8 392's 26 rows are 7
-    colours, the 500 Abarth's 13 are 5. Rows that share (RGB, metallic) but resolve
-    to distinct stripe colours or finishes via per-sequence ColorShaderSettings<Sequence>.xml are
-    kept in Sequence order."""
-    db = sqlite3.connect(f"file:{Path(gamedb).as_posix()}?mode=ro", uri=True)
+    ColorShaderSettings<N>.xml belongs to sequence N in this ordinal's car zip.
+    Only the bound sheet can use a stripe override. The race program (b134)
+    always samples texture RGB, even when StripeColors has a row (paint-re.md).
+    """
     try:
-        row = db.execute("SELECT Id FROM Data_Car WHERE lower(MediaName) = lower(?)", (media,)).fetchone()
-        if row is None:
-            return []
-        rows = db.execute(
-            "SELECT c.Sequence, c.RGB, c.Metallic, coalesce(k.ColorClass, '') FROM Combo_Colors c "
-            "LEFT JOIN List_ColorClass k ON k.ColorClassId = c.ColorClassId "
-            "WHERE c.Ordinal = ? ORDER BY c.Sequence",
-            (row[0],),
-        ).fetchall()
-        try:
-            stripes = _stripe_colours(db, row[0], folder)
-        except (sqlite3.Error, OSError, ValueError):
-            # An incomplete cache stamp or reduced database must not lose the base colours.
-            stripes = {}
+        with contextlib.closing(sqlite3.connect(Path(gamedb).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            rows = _factory_rows(db, media)
     except sqlite3.Error:
         return []
-    finally:
-        db.close()
-    out: list[ForzaColour] = []
+    if not rows:
+        return []
+    # A DB-only query predicts a fresh extraction. A cache may still be
+    # bound to the old plain sheet, even when the DB names a variant.
+    atlas = _bound_atlas(folder) if folder is not None else rows[0]["base"]
+    out = []
     seen: dict[tuple, list[tuple[ForzaColour, tuple | None]]] = {}
-    # Don't create a second choice for a different sheet we can't bind (#1209).
-    # Keep its body finish if it has no equivalent on the available sheet.
-    available: dict[tuple, list[tuple[ForzaColour, tuple | None]]] = {}
-    if any(value is not None for value in stripes.values()):
-        rows.sort(key=lambda row: row[0] not in stripes)
-    else:
-        stripes = {}
-    for seq, rgb, metallic, cls in rows:
-        value = stripes.get(seq)
+    for ordinal, seq, rgb, metallic, cls, race, base, value in rows:
+        matches = bool(base and base == atlas)
         stripe = _rgb_bytes(value) if value is not None else None
-        swatch = _rgb_bytes(rgb)
-        base = (swatch, bool(metallic), stripe)
-        colour = ForzaColour(seq, swatch, bool(metallic), cls, colour_settings(folder, seq), stripe)
-        if seq in stripes:
-            available.setdefault(base[:2], []).append((colour, None))
-        elif (matches := available.get(base[:2])) and not _add_distinct_finish(colour, matches):
+        colour = ForzaColour(
+            seq,
+            _rgb_bytes(rgb),
+            bool(metallic),
+            cls,
+            colour_settings(folder, seq),
+            stripe=stripe if matches and race == 0 else None,
+            ordinal=ordinal,
+            base_texture=base,
+            has_race_livery=race == 1,
+            source_stripe=stripe,
+            atlas_matches=matches,
+        )
+        key = (colour.rgb, colour.metallic, base, stripe if race != 1 else None)
+        if key not in seen:
+            seen[key] = [(colour, None)]
+        elif not _add_distinct_finish(colour, seen[key]):
             continue
-        group = seen.get(base)
-        if group is None:
-            seen[base] = [(colour, None)]
-            out.append(colour)
-        elif _add_distinct_finish(colour, group):
-            out.append(colour)
-    return sorted(out, key=lambda colour: colour.sequence)
+        out.append(colour)
+    return out
+
+
+def _single_atlas_palette(colours: list[ForzaColour]) -> list[ForzaColour]:
+    """Project source finishes onto one TEXC before applying the 16-slot limit (#1209).
+
+    A different sheet cannot add a paint choice by itself. Keep its body
+    finish only if no equivalent is available on the bound sheet.
+    """
+    available: dict[tuple, list[tuple[ForzaColour, tuple | None]]] = {}
+    out = []
+    for colour in sorted(colours, key=lambda c: not c.atlas_matches):
+        group = available.setdefault((colour.rgb, colour.metallic), [])
+        if colour.atlas_matches or not group:
+            group.append((colour, None))
+        elif not _add_distinct_finish(colour, group):
+            continue
+        out.append(colour)
+    return sorted(out, key=lambda c: c.sequence)
 
 
 def pick_colours(colours: list[ForzaColour], limit: int = MAX_COLOURS) -> list[ForzaColour]:
-    """Take the first distinct finishes in Combo_Colors.Sequence order (forza_colours).
-    Forza's ordered query and the SPSR reader are in paint-re.md section 7."""
+    """Take distinct playable finishes in factory order (paint-re.md section 7)."""
+    if any(not c.atlas_matches for c in colours):
+        colours = _single_atlas_palette(colours)
     return colours[: max(0, min(limit, MAX_COLOURS))]
 
 
@@ -1151,6 +1170,16 @@ def install(stream, full: Entry, colours: list[ForzaColour], nonr_limit: int | N
             "colours": [
                 {
                     "sequence": c.sequence,
+                    **(
+                        {
+                            "ordinal": c.ordinal,
+                            "base_texture": c.base_texture,
+                            "atlas_matches": c.atlas_matches,
+                            "has_race_livery": c.has_race_livery,
+                        }
+                        if c.ordinal is not None
+                        else {}
+                    ),
                     "rgb": "#{:02x}{:02x}{:02x}".format(*c.rgb),
                     "metallic": c.metallic,
                     **({"stripe": "#{:02x}{:02x}{:02x}".format(*c.stripe)} if c.stripe else {}),
