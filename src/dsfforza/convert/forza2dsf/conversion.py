@@ -891,7 +891,7 @@ def convert(
                 engine=engine,
                 lods=set(exp_lods),
                 native_bay=trims.RGB & native,
-                shared_trim_ids=decals.shared_trim_ids(stowed_now, exp_lods, native),
+                shared_trim_ids=decals.shared_trim_ids(stowed_now, exp_lods, native) if native else frozenset(),
             )
             car = dataclasses.replace(car, body=[*stowed_now, *up_tail])
             exposed_rep = exposed

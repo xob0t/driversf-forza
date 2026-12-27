@@ -673,6 +673,29 @@ class TestHostFreeRealAssets(unittest.TestCase):
             self.assertEqual(len(f350_vsct.name), 16)
             self.assertEqual(f350_vsct.occupant_rig, occupant.RIG_SALOON)
 
+    def test_damage_without_textures_keeps_projection(self) -> None:
+        car_dir = REPO / "out" / "cache" / "fh1" / "NIS_370Z_10"
+        if not VANILLA.exists() or not car_dir.is_dir():
+            self.skipTest("vanilla archive or cached NIS_370Z_10 not present")
+
+        car = load_car(car_dir, car_dir.name)
+        with VANILLA.open("rb") as stream:
+            root = read_chunk(stream, 0)
+            full, interior, exterior = clone_vehicle.make_clones(stream, root.entries, 266, 304, car.name)
+            opts = ConvertOptions(damage=True, textures=None, host_free_hierarchy=True)
+            report = convert(
+                stream,
+                full,
+                exterior,
+                car,
+                car_dims(car, fit_arches=False),
+                opts,
+                log=lambda *_: None,
+                interior=interior,
+            )
+        self.assertTrue(report["exposed"])
+        self.assertNotIn("decals", report)
+
     def test_host_free_convert_zero_donor_plates_s12_uv1_and_zero_shatter_leak(self) -> None:
         car_dir = REPO / "out" / "cache" / "fh1" / "NIS_370Z_10"
         if not VANILLA.exists() or not car_dir.is_dir():
