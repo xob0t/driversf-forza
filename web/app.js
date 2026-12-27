@@ -1214,16 +1214,19 @@ async function previewCar(title, key, file = null, packaged = false) {
   const gs = state.gameSource;
   if (!gs || state.building) return;
   const { openModel } = await import("./model-viewer.js");
-  await openModel(title, async signal => {
-    const [vanilla, car] = await Promise.all([
+  // Keep both camera requests on the same file snapshots for this opening.
+  let files;
+  await openModel(title, async (signal, cockpit) => {
+    files ??= Promise.all([
       gs.getFile("Install/dngvehicles.sp"),
       file || gs.getFile(`dsfcars/cars/${key}/car.sp`),
     ]);
+    const [vanilla, car] = await files;
     if (!vanilla) throw new Error("Select a game folder with Install/dngvehicles.sp.");
     if (!car) throw new Error("Missing car.sp. Rescan the game folder.");
     const worker = await getDiscoveryWorker();
     if (signal.aborted) return;
-    return worker.call("previewModel", { vanilla, car, packaged });
+    return worker.call("previewModel", { vanilla, car, packaged, cockpit });
   });
 }
 

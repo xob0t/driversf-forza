@@ -102,7 +102,7 @@ def _case(name, mat):
                     "swatch": [0, 0, 0],
                 }
             )
-    with patch.object(model_preview, "_load", return_value=(scene, palette)):
+    with patch.object(model_preview, "_load", return_value=(scene, palette, None)):
         packet = model_preview.pack(Path("vanilla.sp"), Path("car.sp"))
     return name, base64.b64encode(packet).decode(), pixel.tolist()
 
