@@ -28,6 +28,14 @@ export function unpackModel(bytes) {
       }
     }
   }
+  if (driverEye) {
+    // Reject a corrupt FOV before allocating buffers or switching views.
+    // No look direction can see past the most distant corner of the box.
+    const far = Math.hypot(...driverEye.position.map((x, i) =>
+      Math.max(Math.abs(bounds[0][i] - x), Math.abs(bounds[1][i] - x))));
+    if (!(driverEye.near > 0 && far > driverEye.near)) throw new Error("Invalid cockpit clipping range.");
+    driverEye.far = far;
+  }
   return { bounds, vertexCount, materials, palette, driverEye, vertices: payload.subarray(0, vertexBytes), payload };
 }
 
@@ -48,9 +56,8 @@ export function camera([lo, hi], aspect, { yaw, pitch, zoom, lengths }, driverEy
   const eye = [s * h, v, c * h], right = [c, 0, -s], up = [-s * v, h, -c * v];
   if (driverEye) {
     // Driver.exe 005ABA3E: the parked horizontal angle stays fixed on resize.
-    // Rotate around the head, with the far plane beyond the farthest corner.
-    const { position, hfov, near } = driverEye;
-    const far = radius + Math.hypot(...centre.map((x, i) => x - position[i]));
+    // Rotate around the head, with the far plane at the farthest corner.
+    const { position, hfov, near, far } = driverEye;
     const focal = zoom / Math.tan(hfov / 2);
     return { centre: position, eye, right, up, distance: 0, projection: [
       focal, aspect * focal, (far + near) / (far - near), -2 * near * far / (far - near),

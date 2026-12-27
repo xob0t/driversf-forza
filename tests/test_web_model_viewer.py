@@ -61,7 +61,7 @@ import "./web/model-viewer.js";
 const bounds = [[-1,-1,-2],[1,1,2]];
 const near = 0.160428;
 for (const x of [-0.35,0.35]) for (const aspect of [0.6,4/3,16/9,2.4]) {
-  const driver = {position:[x,0.75,-0.2], hfov:70*Math.PI/180, near};
+  const driver = {position:[x,0.75,-0.2], hfov:70*Math.PI/180, near, far:3};
   const view = {yaw:-Math.PI,pitch:0,zoom:1};
   const cam = camera(bounds,aspect,view,driver);
   assert.deepEqual(cam.centre,driver.position);
@@ -248,7 +248,9 @@ const renderer=createRenderer({width:800,height:450,getContext:()=>gl},pack(3));
 const view={...garageView,zoom:1,pan:[0,0],unlit:true};
 renderer.render(view);
 assert.throws(()=>renderer.loadCockpit(pack(6)),/driver camera/);
+assert.throws(()=>renderer.loadCockpit(pack(6,{...driverEye,near:8})),/clipping range/);
 const cockpit=renderer.loadCockpit(pack(6,driverEye));
+assert.ok(Math.abs(cockpit.driverEye.far - Math.hypot(1.3,1.6,2))<1e-10);
 cockpit.render({...view,...cockpit.driverEye});
 renderer.render(view);
 assert.deepEqual(draws,[[1,[0,0,0],3],[2,driverEye.position,6],[1,[0,0,0],3]]);

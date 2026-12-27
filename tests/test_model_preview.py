@@ -204,7 +204,9 @@ def test_driver_eye_uses_absolute_target_height_and_parked_fov():
     with mock.patch("dsfforza.convert.cockpit.hierarchy.head_camera", return_value=((-0.4, 0.75, -0.1), None)):
         camera = model_preview._driver_eye(b"", v)
     assert camera["position"] == (-0.4, 0.75, -0.1)
-    assert math.isclose(camera["yaw"], math.atan2(-0.25, -2))
+    # A positive p433 looks toward model -X (screen right).
+    assert math.isclose(camera["yaw"], math.atan2(0.25, -2))
+    assert -math.sin(camera["yaw"]) < 0
     assert math.isclose(camera["pitch"], math.atan2(0.25, math.hypot(0.25, 2)))
     assert math.isclose(camera["hfov"], math.radians(70))
     assert math.isclose(camera["near"], 0.160428, abs_tol=1e-6)

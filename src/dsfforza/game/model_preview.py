@@ -59,9 +59,10 @@ def _driver_eye(upvh: bytes, vo3d: bytes) -> dict:
 
     eye, _ = head_camera(upvh, vo3d)
     v = VO3D.parse(vo3d)
-    # Driver.exe 005B6324 and 005B7971. The target Y is absolute, Z is
-    # negated in model space. The renderer stores the backward direction.
-    x, y, z = -v.get(433), eye[1] - v.get(434), v.get(435)
+    # Driver.exe 005B6324 and 005B7971. The target Y is absolute. Rotating
+    # the camera frame 180 degrees about Y negates both X and Z, then
+    # negating the forward vector gives the renderer's backward direction.
+    x, y, z = v.get(433), eye[1] - v.get(434), v.get(435)
     hfov = math.radians(v.get(436))
     if not 0 < hfov < math.pi or not math.hypot(x, y, z):
         raise ValueError("Invalid cockpit camera.")
