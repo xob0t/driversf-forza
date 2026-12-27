@@ -143,6 +143,8 @@ const kinds = ["paint","trim_alpha","optics_mul","optics_refl","glass"];
 const materials = kinds.map((kind,i) => ({kind,first:i*3,count:3,colour:[1,1,1],shading:{},optics:{}}));
 const header = new TextEncoder().encode(JSON.stringify({
   bounds:[[-1,0,-2],[1,1,2]],vertexCount:15,materials,
+  palette:[{swatch:[255,0,0],stripe:[0,0,0],paint:{metallic:true}},
+           {swatch:[255,0,0],stripe:null,paint:{metallic:false}}],
 }));
 const bytes = new Uint8Array(4 + header.length + 15*36);
 new DataView(bytes.buffer).setUint32(0,header.length,true);
@@ -159,6 +161,10 @@ const gl = new Proxy({
   drawArrays(_,first) { frames.at(-1).push(active===2 ? "display" : kinds[first/3]); },
 }, {get:(o,k) => o[k] ?? (()=>{})});
 const renderer = createRenderer({width:900,height:480,getContext:()=>gl},bytes);
+assert.deepEqual(renderer.swatches,[
+  {rgb:[255,0,0],stripe:[0,0,0],metallic:true},
+  {rgb:[255,0,0],stripe:null,metallic:false},
+]);
 for (const unlit of [false,true,false]) renderer.render({...garageView,zoom:1,pan:[0,0],unlit});
 const lit = [false,...kinds,"glass","display"]; // RGB transmission, then additive reflection
 assert.deepEqual(frames,[lit,[true,"paint","trim_alpha","optics_mul","glass"],lit]);
