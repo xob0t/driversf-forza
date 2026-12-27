@@ -12,6 +12,7 @@ from PIL import Image
 from dsfforza.convert import fh4, fh4_glass, glass
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.damage.host import section_rule
+from dsfforza.convert.fh4.materials import _mesh_role
 from dsfforza.convert.forza2dsf.vertices import glass_link, interior_glass_skin
 
 
@@ -593,6 +594,32 @@ class DriverDraws(unittest.TestCase):
         unchanged()
         del params[fh4.GLASS_TINT]
         unchanged()
+
+    def test_hood_gauge_uses_passive_lens_and_its_own_driver_glass(self):
+        mat = material("gls", "int_simpleglass")
+        params = mat.params.parameters = {k: SimpleNamespace(value=v) for k, v in fh4.CLEAR_GAUGE_GLASS.items()}
+        mesh = SimpleNamespace(render_pass=0x1C)
+        part = "glasstachcluster"
+
+        def route(kind="Hood", token=part):
+            tech, lods, deferred = _mesh_role(kind, token, mesh, mat, [1], True, {}, None)
+            self.assertEqual((lods, deferred), ([1], False))
+            return tech
+
+        tech = route()
+        self.assertEqual(tech, "detail_glass_fh4")
+        name, draw = fh4.driver_binding("Hood", part, mat, "body", tech, render_pass=mesh.render_pass)
+        self.assertEqual((name, draw), ("glass_glasstachcluster_fh4", "glass"))
+        self.assertEqual(glass_link({"front": b"wind"}, name, [(1, 0, 1)], [(0, 0, 1)], b"lid"), b"lid")
+        self.assertEqual(route("Trunk"), "dsf_trim_art")
+        self.assertEqual(route(token="damageglass"), "dsf_trim_art")
+        mesh.render_pass = 0x3C
+        self.assertEqual(route(), "dsf_trim_art")
+        mesh.render_pass = 0x1C
+        with patch.dict(params, {3255745165: SimpleNamespace(value=0.5)}):
+            self.assertEqual(route(), "dsf_trim_art")
+        mat.name = "gls_clear"
+        self.assertIsNone(route())
 
     def test_passive_cockpit_covers_cannot_consume_a_windscreen_record(self):
         for src in ("headlightL", "headlightR", "taillight", "body"):
