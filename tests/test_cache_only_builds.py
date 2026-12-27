@@ -479,7 +479,7 @@ def test_port_batch_common_cache_only_fallback_explicit_and_iso_mode():
         with (
             mock.patch.dict(os.environ, {}, clear=False),
             mock.patch.object(forza_roster, "default_images", return_value=[]),
-            mock.patch.object(port_batch, "lower_priority"),
+            mock.patch.object(port_batch.selection, "lower_priority"),
         ):
             _assert_system_exit(
                 lambda: port_batch.common(args_empty),
@@ -492,7 +492,7 @@ def test_port_batch_common_cache_only_fallback_explicit_and_iso_mode():
             mock.patch.dict(os.environ, {}, clear=False),
             mock.patch.object(forza_roster, "default_images", return_value=[]),
             mock.patch.object(forza_roster, "identify_all", side_effect=AssertionError("must not identify ISOs")),
-            mock.patch.object(port_batch, "lower_priority"),
+            mock.patch.object(port_batch.selection, "lower_priority"),
             mock.patch("dsfforza.game.game_data.prepare") as mock_prepare,
         ):
             got_dsf, got_isos, got_cars, got_dbs = port_batch.common(args_auto)
@@ -511,7 +511,7 @@ def test_port_batch_common_cache_only_fallback_explicit_and_iso_mode():
             mock.patch.dict(os.environ, {}, clear=False),
             mock.patch.object(forza_roster, "default_images", return_value=[fake_iso]),
             mock.patch.object(forza_roster, "identify_all", side_effect=AssertionError("must not identify ISOs")),
-            mock.patch.object(port_batch, "lower_priority"),
+            mock.patch.object(port_batch.selection, "lower_priority"),
             mock.patch("dsfforza.game.game_data.prepare"),
         ):
             _, got_isos2, got_cars2, got_dbs2 = port_batch.common(args_explicit)
@@ -526,9 +526,9 @@ def test_port_batch_common_cache_only_fallback_explicit_and_iso_mode():
         args_iso = SimpleNamespace(dsf=dsf, iso=[fake_iso], cache=cache, no_fm4_dlc=True, cache_only=False)
         with (
             mock.patch.dict(os.environ, {}, clear=False),
-            mock.patch.object(port_batch, "lower_priority"),
+            mock.patch.object(port_batch.selection, "lower_priority"),
             mock.patch("dsfforza.game.game_data.prepare"),
-            mock.patch.object(port_batch, "string_tables") as mock_strings,
+            mock.patch.object(port_batch.selection, "string_tables") as mock_strings,
             mock.patch.object(forza_roster, "scan_cache", side_effect=AssertionError("must not scan_cache")),
         ):
             _, got_isos3, got_cars3, _ = port_batch.common(args_iso)
@@ -572,7 +572,7 @@ def test_cli_parsers_and_cmd_build_propagate_cache_only():
             jobs=1,
         )
         with mock.patch.multiple(
-            port_batch,
+            port_batch.build,
             common=lambda *_a: (Path(tmp) / "v.sp", [], {}, {}),
             plan_build=lambda *_a: ([pick], [], 1100),
             warm_caches=lambda *_a: None,

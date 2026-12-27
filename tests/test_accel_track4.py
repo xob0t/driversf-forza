@@ -601,10 +601,10 @@ class TestTrack4DesktopFastPaths(unittest.TestCase):
 
             # 1. When lint_merged raises, packages.new/ is cleaned up and existing packages/ is untouched.
             with (
-                mock.patch.object(port_batch, "write_manifest", return_value=out_dir / "dngvehicles.json"),
-                mock.patch.object(port_batch, "lint_merged", side_effect=RuntimeError("lint boom")),
-                mock.patch.object(port_batch, "build_gui", side_effect=fake_build_gui),
-                mock.patch.object(port_batch, "pack_all", side_effect=fake_pack_all),
+                mock.patch.object(port_batch._finish, "write_manifest", return_value=out_dir / "dngvehicles.json"),
+                mock.patch.object(port_batch._finish, "lint_merged", side_effect=RuntimeError("lint boom")),
+                mock.patch.object(port_batch._finish, "build_gui", side_effect=fake_build_gui),
+                mock.patch.object(port_batch.outputs, "pack_all", side_effect=fake_pack_all),
                 self.assertRaisesRegex(RuntimeError, "lint boom"),
             ):
                 port_batch._run_lint_gui_packages(
@@ -631,11 +631,11 @@ class TestTrack4DesktopFastPaths(unittest.TestCase):
 
             timings_err: dict = {}
             with (
-                mock.patch.object(port_batch, "write_manifest", return_value=out_dir / "dngvehicles.json"),
-                mock.patch.object(port_batch, "lint_merged"),
-                mock.patch.object(port_batch, "report_lint"),
-                mock.patch.object(port_batch, "build_gui", side_effect=fake_build_gui_err),
-                mock.patch.object(port_batch, "pack_all", side_effect=fake_pack_all),
+                mock.patch.object(port_batch._finish, "write_manifest", return_value=out_dir / "dngvehicles.json"),
+                mock.patch.object(port_batch._finish, "lint_merged"),
+                mock.patch.object(port_batch._finish, "report_lint"),
+                mock.patch.object(port_batch._finish, "build_gui", side_effect=fake_build_gui_err),
+                mock.patch.object(port_batch.outputs, "pack_all", side_effect=fake_pack_all),
             ):
                 done = port_batch._run_lint_gui_packages(
                     args,
@@ -660,11 +660,11 @@ class TestTrack4DesktopFastPaths(unittest.TestCase):
             (existing / "keep.dsfcar").write_bytes(b"old-pkg")
             timings_ok: dict = {}
             with (
-                mock.patch.object(port_batch, "write_manifest", return_value=out_dir / "dngvehicles.json"),
-                mock.patch.object(port_batch, "lint_merged"),
-                mock.patch.object(port_batch, "report_lint"),
-                mock.patch.object(port_batch, "build_gui", side_effect=fake_build_gui),
-                mock.patch.object(port_batch, "pack_all", side_effect=fake_pack_all),
+                mock.patch.object(port_batch._finish, "write_manifest", return_value=out_dir / "dngvehicles.json"),
+                mock.patch.object(port_batch._finish, "lint_merged"),
+                mock.patch.object(port_batch._finish, "report_lint"),
+                mock.patch.object(port_batch._finish, "build_gui", side_effect=fake_build_gui),
+                mock.patch.object(port_batch.outputs, "pack_all", side_effect=fake_pack_all),
             ):
                 done = port_batch._run_lint_gui_packages(
                     args,
@@ -719,15 +719,15 @@ class TestTrack4DesktopFastPaths(unittest.TestCase):
                 t_dict["gui_error"] = "RuntimeError: gui boom"
 
             with (
-                mock.patch.object(port_batch, "merge_built", return_value=(cars_out, [])),
-                mock.patch.object(port_batch, "write_manifest", return_value=out_dir / "dngvehicles.json"),
-                mock.patch.object(port_batch, "lint_merged"),
-                mock.patch.object(port_batch, "report_lint"),
-                mock.patch.object(port_batch, "build_gui", side_effect=fake_build_gui_err),
-                mock.patch.object(port_batch, "pack_all", side_effect=fake_pack_all),
-                mock.patch.object(port_batch, "write_report"),
+                mock.patch.object(port_batch._finish, "merge_built", return_value=(cars_out, [])),
+                mock.patch.object(port_batch._finish, "write_manifest", return_value=out_dir / "dngvehicles.json"),
+                mock.patch.object(port_batch._finish, "lint_merged"),
+                mock.patch.object(port_batch._finish, "report_lint"),
+                mock.patch.object(port_batch._finish, "build_gui", side_effect=fake_build_gui_err),
+                mock.patch.object(port_batch.outputs, "pack_all", side_effect=fake_pack_all),
+                mock.patch.object(port_batch._finish, "write_report"),
                 mock.patch.object(
-                    port_batch,
+                    port_batch._finish,
                     "write_packages",
                     side_effect=AssertionError("finish() must not retry write_packages after gui_error"),
                 ),
@@ -796,11 +796,11 @@ class TestTrack4DesktopFastPaths(unittest.TestCase):
                 assert pack_started.wait(timeout=5)
 
             with (
-                mock.patch.object(port_batch, "write_manifest", side_effect=fake_write_manifest),
-                mock.patch.object(port_batch, "lint_merged"),
-                mock.patch.object(port_batch, "report_lint"),
-                mock.patch.object(port_batch, "build_gui", side_effect=fake_build_gui),
-                mock.patch.object(port_batch, "pack_all", side_effect=fake_pack_all),
+                mock.patch.object(port_batch._finish, "write_manifest", side_effect=fake_write_manifest),
+                mock.patch.object(port_batch._finish, "lint_merged"),
+                mock.patch.object(port_batch._finish, "report_lint"),
+                mock.patch.object(port_batch._finish, "build_gui", side_effect=fake_build_gui),
+                mock.patch.object(port_batch.outputs, "pack_all", side_effect=fake_pack_all),
             ):
                 done = port_batch._run_lint_gui_packages(
                     args,
@@ -846,12 +846,12 @@ class TestTrack4DesktopFastPaths(unittest.TestCase):
                 t_dict["gui_error"] = "RuntimeError: gui boom"
 
             with (
-                mock.patch.object(port_batch, "merge_built", return_value=(cars_out, [])),
-                mock.patch.object(port_batch, "write_manifest", return_value=out_dir / "dngvehicles.json"),
-                mock.patch.object(port_batch, "lint_merged"),
-                mock.patch.object(port_batch, "report_lint"),
-                mock.patch.object(port_batch, "build_gui", side_effect=fake_build_gui_err),
-                mock.patch.object(port_batch, "write_report"),
+                mock.patch.object(port_batch._finish, "merge_built", return_value=(cars_out, [])),
+                mock.patch.object(port_batch._finish, "write_manifest", return_value=out_dir / "dngvehicles.json"),
+                mock.patch.object(port_batch._finish, "lint_merged"),
+                mock.patch.object(port_batch._finish, "report_lint"),
+                mock.patch.object(port_batch._finish, "build_gui", side_effect=fake_build_gui_err),
+                mock.patch.object(port_batch._finish, "write_report"),
             ):
                 port_batch.finish(
                     args,

@@ -1178,7 +1178,7 @@ def test_run_workers_closes_idle_workers_when_pool_denies_slot():
             return jobpool.Slot(None, None, label)
 
         with (
-            mock.patch.object(port_batch, "_PoolWorker", FakeWorker),
+            mock.patch.object(port_batch.pool, "_PoolWorker", FakeWorker),
             mock.patch.object(jobpool, "try_acquire", side_effect=fake_try_acquire),
             mock.patch.object(jobpool, "can_reuse", return_value=False),
             mock.patch.object(jobpool, "adopt"),

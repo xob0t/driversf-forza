@@ -319,8 +319,8 @@ def test_verify_mismatch_stops_port_batch_and_rebuilds_for_dsff_install():
             return out
 
         args = argparse.Namespace(reuse=old, verify_reuse=1, verify_seed=5)
-        real = port_batch.run_workers
-        port_batch.run_workers = fake_run_workers
+        real = port_batch.reuse.run_workers
+        port_batch.reuse.run_workers = fake_run_workers
         try:
             reuse = port_batch.Reuse(args, work)
             for job in jobs:
@@ -335,7 +335,7 @@ def test_verify_mismatch_stops_port_batch_and_rebuilds_for_dsff_install():
                 reuse.take(job)
             redo = reuse.verify(jobs, 1, on_mismatch="rebuild")
         finally:
-            port_batch.run_workers = real
+            port_batch.reuse.run_workers = real
         bad = reuse.mismatch["different"]
         assert len(bad) == 1 and sorted(redo + bad) == cars
         assert (work / f"{bad[0]}.chnk").read_bytes() == b"FRESH " + bad[0].encode()

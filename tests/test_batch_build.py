@@ -191,7 +191,7 @@ def test_build_resume_takes_the_earlier_car_and_converts_the_other():
         args = SimpleNamespace(out=out, port="--damage", progress=None, cache=Path("c"), resume=True, jobs=1)
         with (
             mock.patch.multiple(
-                port_batch,
+                port_batch.build,
                 common=lambda *_a: (Path("v.sp"), [], {}, {}),
                 port_car_args=lambda argv: argv,
                 plan_build=lambda *_a: (picks, [], 0),
@@ -228,10 +228,10 @@ def test_convert_cars_warns_when_accel_unavailable():
             stdout, stderr = io.StringIO(), io.StringIO()
             with (
                 mock.patch.object(_accel, "status", return_value=st),
-                mock.patch.object(port_batch, "run_workers", return_value={}),
-                mock.patch.object(port_batch, "remembered_attempts", return_value=None),
-                mock.patch.object(port_batch, "remember_seconds"),
-                mock.patch.object(port_batch, "remember_attempts"),
+                mock.patch.object(port_batch.build, "run_workers", return_value={}),
+                mock.patch.object(port_batch.build, "remembered_attempts", return_value=None),
+                mock.patch.object(port_batch.build, "remember_seconds"),
+                mock.patch.object(port_batch.build, "remember_attempts"),
                 mock.patch("sys.stdout", stdout),
                 mock.patch("sys.stderr", stderr),
             ):
