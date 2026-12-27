@@ -67,6 +67,17 @@ def local_material_kind(info: dict) -> str | None:
     return "interior" if "_interior" in base else None
 
 
+def alpha_tested_needle(info: dict) -> bool:
+    """_Dials tests alpha at 0.5. The Volt's _Digital_Dials declares the same
+    parameter but its shader does not test it (research/cockpit.md, Digital displays)."""
+    path = info.get("path", "").lower()
+    return (
+        path.endswith("_dials.matxml")
+        and not path.endswith("_digital_dials.matxml")
+        and "g_hAlphaTestRefValue" in info.get("params", ())
+    )
+
+
 def host_interior(stream, interior, known: dict | None = None) -> InteriorMaterials:
     """Read the host interior's materials, strides and MODL flags. known: the
     conversion's material layouts (forza2dsf.Builder.layout; default
@@ -498,13 +509,112 @@ def _zero_sky_map(sections, lod: int) -> dict[int, object]:
 
 
 def _needle_colour(atlases, section, sub) -> tuple[int, int, int, int]:
-    if getattr(sub, "needle_rgba", None) is not None:  # a dash scene's needle (dash_needles)
-        return sub.needle_rgba
     m = fm.resolve(section, sub, fm.classify_cockpit)
     if m.family is None:
         raise ValueError(f"{section.name}.{sub.material}: needle technique has no texture family")
     r, g, b, _ = fm.footprint_colour(atlases.get(m.family), m.bounds)
     return (r, g, b, 255)
+
+
+def _needle_atlas(images: dict, solids: dict, template: bytes) -> tuple[bytes, dict]:
+    """One BC3 texture for the host's _Dials, including any analogue companion.
+    Keep the dash crops at source resolution. The usual cockpit DXT1 encoding
+    discards alpha, and its deep mip chain would mix in unrelated cabin trim."""
+    import numpy as np
+    from PIL import Image, ImageFilter
+
+    from dsfforza.formats import dds
+
+    # As for cockpit decals, use the converter's standard BC3 chain. One
+    # transparent bilinear neighbour at its last level, and a whole aligned
+    # BC3 block per flat swatch even there (no shared colour endpoints).
+    pad = 1 << (dds.DEFAULT_MIPS - 1)
+    block = 4 * pad
+    width = max(len(solids) * block, max(a.shape[1] for a in images.values()) + 2 * pad)
+    height = block if solids else 0
+    rects = {}
+    for key, image in images.items():
+        h, w = image.shape[:2]
+        rects[key] = (pad, height + pad, w, h)
+        height += -(-(h + 2 * pad) // block) * block
+    width, height = 1 << (width - 1).bit_length(), 1 << (height - 1).bit_length()
+    pixels = np.zeros((height, width, 4), np.uint8)
+    for key, (x, y, w, h) in rects.items():
+        pixels[y : y + h, x : x + w] = images[key]
+    for i, key in enumerate(solids):
+        rects[key] = (i * block + block // 2, block // 2, 0, 0)
+    uvs = {key: (x / width, y / height, w / width, h / height) for key, (x, y, w, h) in rects.items()}
+
+    # Pillow box-filters RGBA in premultiplied form. Extend only RGB into
+    # transparent neighbours for bilinear sampling, never the coverage.
+    source = Image.fromarray(pixels)
+    data = bytearray(dds.dds_header(width, height, dds.DEFAULT_MIPS, template))
+    for level in range(dds.DEFAULT_MIPS):
+        mip = source.resize((width >> level, height >> level), Image.Resampling.BOX)
+        edge = mip.convert("RGBa").filter(ImageFilter.BoxBlur(1)).convert("RGBA")
+        edge.putalpha(0)
+        mip.paste(edge, mask=mip.getchannel("A").point(lambda a: 0 if a else 255))
+        # Add flat cells last so the RGB extension never picks up their colour.
+        side = block >> level
+        for i, colour in enumerate(solids.values()):
+            mip.paste(colour, (i * side, 0, (i + 1) * side, side))
+        data.extend(dds.encode_dxt5(mip.tobytes(), *mip.size))
+    return bytes(data), uvs
+
+
+def _prepare_needles(stream, children, texc, host_dds, mats, builder, animated, atlases):
+    """Reserve the texture before the size probes and reuse it across ladder attempts."""
+    from dsfforza.convert import dsf_materials as dm
+    from dsfforza.formats.vehicle_mesh import child
+
+    images, solids = {}, {}
+    for g in animated.values():
+        for sub in g.rest.subsections:
+            if getattr(sub, "needle_image", None) is not None:
+                images[id(sub)] = sub.needle_image
+            else:
+                solids[id(sub)] = _needle_colour(atlases, g.rest, sub)
+    if not images:
+        return {("needle",) + c: c for c in solids.values()}, {}
+    data, uvs = _needle_atlas(images, solids, host_dds)
+    uid = builder.new_uid()
+    index = next(
+        i
+        for i, e in enumerate(children)
+        if e.tag == "MACO" and dm.current(stream, child(e, "MAHE"))[:8] == mats.needles
+    )
+    children[index] = dm.retarget_material(stream, children[index], {mats.texture: uid})
+    children.append(dm.texture_entry(texc, data, uid))
+    return {}, uvs
+
+
+def _needle_mesh(family, g, cal, place, stride, texturing, atlases, needle_uvs):
+    """Keep semantic 8's gauge ID independent of the per-vertex texture coordinates."""
+    verts, tris, remap = [], [], {}
+    pool = g.rest.lod0_vertices
+    # The engine draws the rest pose at 0 rpm / 0 mph: turn the min pose there.
+    turn = cal.rest_deg if cal is not None else 0.0
+    for sub in g.rest.subsections:
+        if needle_uvs:
+            u, v0, du, dv = needle_uvs[id(sub)]
+        else:
+            uv = texturing.solid_uv(("needle",) + _needle_colour(atlases, g.rest, sub))
+        for tri in sub.triangles():
+            out = []
+            for i in tri:
+                if needle_uvs:
+                    uv = (u + du * pool[i].uv0[0], v0 + dv * pool[i].uv0[1])
+                if (i, uv) not in remap:
+                    remap[(i, uv)] = len(verts)
+                    v = pool[i]
+                    pos, nrm = v.position, v.normal
+                    if turn:
+                        pos = rotate_about(pos, g.pivot, g.normal, turn)
+                        nrm = rotate_about(nrm, (0.0, 0.0, 0.0), g.normal, turn)
+                    verts.append(_needle_vertex(place.point(pos), uv, GAUGE_IDS[family], place.normal(nrm), stride))
+                out.append(remap[(i, uv)])
+            tris.append(tuple(out))
+    return verts, tris
 
 
 def _restore_unrendered_displays(static: dict, replaced_displays: dict | None, needles) -> dict:
@@ -1616,12 +1726,10 @@ def convert_interior(
         )
 
     atlases = _CockpitAtlasCache(car.folder, lod0=cf.lod0_atlases, read_only=True)
-    needle_colours = {
-        ("needle",) + c: c
-        for g in animated.values()
-        for sub in g.rest.subsections
-        for c in [_needle_colour(atlases, g.rest, sub)]
-    }
+    resources = forza2dsf.Builder(seed[:3] + bytes([seed[3] ^ 0x55]))
+    needle_colours, needle_uvs = _prepare_needles(
+        stream, original_children, texc, host_dds, mats, resources, animated, atlases
+    )
     needle_colours[("display",) + DISPLAY_COLOUR] = DISPLAY_COLOUR
     base_classifier = fm.classify_cockpit
     if not cf.lod0_atlases:
@@ -1790,7 +1898,7 @@ def convert_interior(
             decal_plan=decal_plan_cur,
             decal_materials=decal_mats,
         )
-        builder_cur = forza2dsf.Builder(seed[:3] + bytes([seed[3] ^ 0x55]), layout=pass_layout)
+        builder_cur = forza2dsf.Builder(resources.uid_prefix, counter=resources.counter, layout=pass_layout)
         cabin = forza2dsf.add_geometry(
             builder_cur,
             current_secs,
@@ -1824,29 +1932,9 @@ def convert_interior(
             )
         n_subs = []
         for family, g in animated.items():
-            verts, tris, remap = [], [], {}
-            pool = g.rest.lod0_vertices
-            cal = cf.calibration.get(family)
-            # The engine draws the rest pose at 0 rpm / 0 mph: turn the min pose there.
-            turn = cal.rest_deg if cal is not None else 0.0
-            for sub in g.rest.subsections:
-                uv = t_cur.solid_uv(("needle",) + _needle_colour(atlases, g.rest, sub))
-                for tri in sub.triangles():
-                    out = []
-                    for i in tri:
-                        if (i, uv) not in remap:
-                            remap[(i, uv)] = len(verts)
-                            v = pool[i]
-                            pos, nrm = v.position, v.normal
-                            if turn:
-                                pos = rotate_about(pos, g.pivot, g.normal, turn)
-                                nrm = rotate_about(nrm, (0.0, 0.0, 0.0), g.normal, turn)
-                            stride = pass_layout[mats.needles][0]
-                            verts.append(
-                                _needle_vertex(place.point(pos), uv, GAUGE_IDS[family], place.normal(nrm), stride)
-                            )
-                        out.append(remap[(i, uv)])
-                    tris.append(tuple(out))
+            verts, tris = _needle_mesh(
+                family, g, cf.calibration.get(family), place, pass_layout[mats.needles][0], t_cur, atlases, needle_uvs
+            )
             if tris:
                 n_subs.append(builder_cur.add(mats.needles, verts, tris))
         d_report, d_templates = None, None

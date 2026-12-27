@@ -3200,7 +3200,6 @@ class Fh4AnalogSpeedNeedleTests(unittest.TestCase):
         from PIL import Image
 
         from dsfforza.convert import cockpit
-        from dsfforza.convert import forza_materials as fm
 
         xy = np.array(
             [
@@ -3219,6 +3218,7 @@ class Fh4AnalogSpeedNeedleTests(unittest.TestCase):
         dial_img = np.full((256, 256, 4), (30, 40, 50, 255), dtype=np.uint8)
         dial_img[10:20, :, :3] = (240, 240, 240)
         needle_spr = self._make_needle_sprite()
+        needle_spr[0, 0] = (100, 50, 0, 100)
         sec, sub, uv = self._make_planar_mesh(xy, ix)
         panel = self._find_archive(self._make_ferrari_page(), sub, uv, ix, {"dial": dial_img, "needle": needle_spr})
         self.assertIsNotNone(panel)
@@ -3226,14 +3226,10 @@ class Fh4AnalogSpeedNeedleTests(unittest.TestCase):
         self.assertIsNotNone(panel.speed_needle)
         # Panel.provides() is only for digital {Binding Speed} digits; AnalogSpeed sets fit.calibration["speed"].
         self.assertEqual(panel.provides({"interior": sec}), ())
-        self.assertGreater(len(panel.speed_needle.contour_quads), 5)
-        # Single alpha-weighted linear mean colour over opaque (alpha >= 128) sprite pixels.
-        mask = needle_spr[..., 3] >= gauges._NEEDLE_ALPHA_CUTOFF
-        a = needle_spr[mask, 3:4].astype(float) / 255.0
-        rgb_srgb = np.clip(needle_spr[mask, :3].astype(float) / needle_spr[mask, 3:4].astype(float), 0.0, 1.0)
-        exp_srgb = fm.linear_to_srgb((fm.srgb_to_linear(rgb_srgb) * a).sum(axis=0) / a.sum())
-        exp_rgba = (*tuple(int(round(float(v) * 255.0)) for v in exp_srgb), 255)
-        self.assertEqual(panel.speed_needle.main_colour, exp_rgba)
+        # The whole premultiplied WPF sprite survives as straight RGBA.
+        expected = needle_spr.copy()
+        expected[0, 0] = (255, 128, 0, 100)
+        np.testing.assert_array_equal(panel.speed_needle.needle_rgba, expected)
 
         fit = CockpitFit(None, {}, (0.0, 0.8, 1.5), (), "", {}, {"interior": sec}, {})
         panel.bind_gauges(fit)
@@ -3246,7 +3242,8 @@ class Fh4AnalogSpeedNeedleTests(unittest.TestCase):
         self.assertEqual(cockpit.gauge_params(fit, provides=panel.provides(fit.static)), {605: cal.dial_max, 606: 0.0})
         needle_sec = fit.gauges["speed"].rest
         self.assertEqual(len(needle_sec.subsections), 1)
-        self.assertEqual(needle_sec.subsections[0].needle_rgba, exp_rgba)
+        self.assertIs(needle_sec.subsections[0].needle_image, panel.speed_needle.needle_rgba)
+        self.assertEqual([v.uv0 for v in needle_sec.lod0_vertices], [(0, 0), (1, 0), (1, 1), (0, 1)])
         for v in needle_sec.lod0_vertices:
             self.assertAlmostEqual(v.position[2], 0.5 + digital_dash.NEEDLE_LIFT, places=5)
 

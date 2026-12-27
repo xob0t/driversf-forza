@@ -59,8 +59,6 @@ _MPH_PER_MS = 3.6 / digital_dash.KMH_PER_MPH
 _NEEDLE_LINEAR_TOL_DEG = 1e-3
 # Exact D3D9/WPF half-alpha (0.5) coverage boundary for opaque sprite pixels (128 / 255).
 _NEEDLE_ALPHA_CUTOFF = 128
-# Half-texel pixel-grid quantization bound (0.5 px) for Ramer-Douglas-Peucker contour simplification.
-_NEEDLE_CONTOUR_TOL_PX = 0.5
 _NEEDLE_SOURCE = "FH4 AnalogSpeed 2D needle"
 # Max point-to-plane deviation for planar UV->3D slicing (m): FH4 16-bit cabin
 # vertex quantization is ~0.02-0.03 mm; curved screens and 3D bezels exceed 0.2 mm.
@@ -4386,8 +4384,7 @@ class _SpeedNeedleIsland:
     a1: float
     pivot_canvas: tuple[float, float]
     rt_corners: tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float]]
-    contour_quads: tuple[tuple[tuple[float, float], ...], ...]
-    main_colour: tuple[int, int, int, int]
+    needle_rgba: np.ndarray  # straight-alpha sRGB sprite at native resolution
     target_name: str
 
 
@@ -4468,102 +4465,6 @@ def _parse_analog_speed(page: ET.Element) -> _AnalogSpeedPlan | None:
             if next((v for k, v in e.items() if k.endswith("TargetName")), None) == target_name:
                 return None
     return _AnalogSpeedPlan(sb_key, target_name, max_speed, a0, a1)
-
-
-def _dp_joint_knots(pts_y: list[float], bnds: np.ndarray, i0: int, i1: int) -> list[int]:
-    if i1 <= i0 + 1:
-        return [i0, i1]
-    t = (np.asarray(pts_y[i0 : i1 + 1], dtype=float) - pts_y[i0]) / (pts_y[i1] - pts_y[i0])
-    interp = bnds[i0] + t[:, None] * (bnds[i1] - bnds[i0])
-    err = np.abs(bnds[i0 : i1 + 1] - interp).max(axis=1)
-    k = int(np.argmax(err))
-    if float(err[k]) <= _NEEDLE_CONTOUR_TOL_PX:
-        return [i0, i1]
-    left = _dp_joint_knots(pts_y, bnds, i0, i0 + k)
-    right = _dp_joint_knots(pts_y, bnds, i0 + k, i1)
-    return left[:-1] + right
-
-
-def _row_opaque_runs(mask: np.ndarray) -> list[list[tuple[int, int]]]:
-    """Contiguous [x0, x1) opaque pixel runs per row of a 2D boolean mask."""
-    h, w = mask.shape
-    out: list[list[tuple[int, int]]] = []
-    for y in range(h):
-        r = mask[y]
-        runs: list[tuple[int, int]] = []
-        x = 0
-        while x < w:
-            if not r[x]:
-                x += 1
-                continue
-            x0 = x
-            while x < w and r[x]:
-                x += 1
-            runs.append((x0, x))
-        out.append(runs)
-    return out
-
-
-def _extract_needle_sprite_quads(
-    img: np.ndarray,
-) -> tuple[list[tuple[tuple[float, float], ...]], tuple[int, int, int, int]] | None:
-    """Extract coplanar sprite-space contour quads and alpha-weighted linear mean RGB from an RGBA8 sprite."""
-    mask = img[..., 3] >= _NEEDLE_ALPHA_CUTOFF
-    ys, xs = np.nonzero(mask)
-    if len(xs) == 0:
-        return None
-    a = img[ys, xs, 3:4].astype(float) / 255.0
-    rgb_srgb = np.clip(img[ys, xs, :3].astype(float) / img[ys, xs, 3:4].astype(float), 0.0, 1.0)
-    mean_lin = (fm.srgb_to_linear(rgb_srgb) * a).sum(axis=0) / a.sum()
-    mean_srgb = fm.linear_to_srgb(mean_lin)
-    main_col = (*tuple(int(round(float(v) * 255.0)) for v in mean_srgb), 255)
-    # Scan along the longer opaque axis so both vertical and horizontal sprites simplify cleanly.
-    transpose = int(xs.max() - xs.min()) > int(ys.max() - ys.min())
-    work = mask.T if transpose else mask
-    row_runs = _row_opaque_runs(work)
-    n_rows = work.shape[0]
-    quads: list[tuple[tuple[float, float], ...]] = []
-
-    def _emit(pts: list[tuple[float, float]]) -> None:
-        mapped = tuple((py, px) for px, py in pts) if transpose else tuple(pts)
-        quads.append(mapped)
-
-    y = 0
-    while y < n_rows:
-        runs = row_runs[y]
-        if not runs:
-            y += 1
-            continue
-        if len(runs) != 1:
-            for x0, x1 in runs:
-                _emit(
-                    [(float(x0), float(y)), (float(x1), float(y)), (float(x1), float(y + 1)), (float(x0), float(y + 1))]
-                )
-            y += 1
-            continue
-        y1 = y + 1
-        while y1 < n_rows and len(row_runs[y1]) == 1:
-            y1 += 1
-        pts_y = [float(y), *(ry + 0.5 for ry in range(y, y1)), float(y1)]
-        bnds = np.asarray(
-            [[float(row_runs[ry][0][0]), float(row_runs[ry][0][1])] for ry in (y, *range(y, y1), y1 - 1)],
-            dtype=float,
-        )
-        knots = _dp_joint_knots(pts_y, bnds, 0, len(pts_y) - 1)
-        for ka, kb in itertools.pairwise(knots):
-            ya, yb = pts_y[ka], pts_y[kb]
-            if yb <= ya + 1e-6:
-                continue
-            _emit(
-                [
-                    (float(bnds[ka, 0]), ya),
-                    (float(bnds[ka, 1]), ya),
-                    (float(bnds[kb, 1]), yb),
-                    (float(bnds[kb, 0]), yb),
-                ]
-            )
-        y = y1
-    return (quads, main_col) if quads else None
 
 
 def _needle_canvas_mapper(
@@ -4675,10 +4576,9 @@ def _speed_needle_island_inner(
         if len(st.speed_needle_hits or ()) != 1 or st.gear_blocks or st.speed_blocks:
             continue
         rx, ry, rw, rh, rto_x, rto_y, sx, sy, tx, ty, sprite = st.speed_needle_hits[0]
-        extracted = _extract_needle_sprite_quads(sprite)
-        if extracted is None:
+        ys, xs = np.nonzero(sprite[..., 3] >= _NEEDLE_ALPHA_CUTOFF)
+        if not len(xs):
             continue
-        spr_quads, main_col = extracted
         sh, sw = sprite.shape[:2]
         piv, map_pt = _needle_canvas_mapper(rx, ry, rw, rh, rto_x, rto_y, sx, sy, tx, ty, sw, sh, plan.a0)
         # Pivot must lie inside the island's UV0 triangle union.
@@ -4686,18 +4586,19 @@ def _speed_needle_island_inner(
         px_i, py_i = int(math.floor(piv[0] * scale)) - ox, int(math.floor(piv[1] * scale)) - oy
         if not (0 <= px_i < tw and 0 <= py_i < th and tri_mask[py_i, px_i]):
             continue
-        contour_quads = tuple(tuple(map_pt(u, v) for u, v in q) for q in spr_quads)
-        all_pts = [pt for q in contour_quads for pt in q]
-        radius = max(math.hypot(pt[0] - piv[0], pt[1] - piv[1]) for pt in all_pts)
+        # The WPF rotation preserves radius. Use the farthest corner of
+        # each covered texel after Stretch and Scale, before rotation.
+        dx = np.maximum(abs(xs - sw * rto_x), abs(xs + 1 - sw * rto_x)) * rw * sx / sw
+        dy = np.maximum(abs(ys - sh * rto_y), abs(ys + 1 - sh * rto_y)) * rh * sy / sh
+        radius = float(np.hypot(dx, dy).max())
         if radius <= 1.0 or not _swept_disk_unchanged(st.post_needle_rgb, st.rgb, crop_s, scale, piv, radius):
             continue
-        ys_op, xs_op = np.nonzero(sprite[..., 3] >= _NEEDLE_ALPHA_CUTOFF)
-        rt_corners = (
-            map_pt(float(xs_op.min()), float(ys_op.min())),
-            map_pt(float(xs_op.max()) + 1.0, float(ys_op.min())),
-            map_pt(float(xs_op.max()) + 1.0, float(ys_op.max()) + 1.0),
-            map_pt(float(xs_op.min()), float(ys_op.max()) + 1.0),
-        )
+        # _eval_speed_needle_image validates premultiplied sRGB. Map the
+        # entire image, including sub-threshold edges, through the same WPF
+        # transform. _Dials expects straight RGB and tests alpha itself.
+        rt_corners = (map_pt(0, 0), map_pt(sw, 0), map_pt(sw, sh), map_pt(0, sh))
+        rgba = sprite.copy()
+        rgba[..., :3] = np.rint(sprite[..., :3].astype(float) * 255 / np.maximum(sprite[..., 3:], 1))
         used = np.unique(triangles)
         uv_norm = np.column_stack(
             ((xy[used, 0] * scale - ox + dst[0]) / _SIZE, (xy[used, 1] * scale - oy + dst[1]) / _SIZE)
@@ -4717,8 +4618,7 @@ def _speed_needle_island_inner(
             a1=plan.a1,
             pivot_canvas=piv,
             rt_corners=rt_corners,
-            contour_quads=contour_quads,
-            main_colour=main_col,
+            needle_rgba=rgba,
             target_name=plan.target_name,
         )
     return None
@@ -4812,31 +4712,9 @@ def _speed_needle_plane(
     return coef, pos3.mean(axis=0), n_cross
 
 
-def _needle_contour_section(
-    contour_quads: tuple[tuple[tuple[float, float], ...], ...],
-    colour: tuple[int, int, int, int],
-    map_3d,
-    towards_eye: tuple[float, float, float],
-    version: int,
-) -> carbin.Section:
-    """Build a single-colour contoured double-sided needle carbin.Section for mats.needles."""
-    pool: list[carbin.Vertex] = []
-    idx: list[int] = []
-    for q in contour_quads:
-        base = len(pool)
-        for cx, cy in q:
-            pool.append(carbin.Vertex(map_3d(cx, cy), (0.0, 0.0), (0.0, 0.0), towards_eye, bytes(8)))
-        idx.extend((base, base + 1, base + 2, base, base + 2, base + 3))
-        idx.extend((base, base + 2, base + 1, base, base + 3, base + 2))
-    sub = carbin.SubSection("dsf_needle", 0, 4, (0.0, 1.0, 0.0, 1.0) * 2, idx)
-    sub.needle_rgba = colour
-    zero = (0.0, 0.0, 0.0)
-    return carbin.Section("speed_min", zero, zero, zero, pool, pool, [sub], version)
-
-
 def _build_speed_needle_dict(
     section: carbin.Section, isl: _SpeedNeedleIsland, eye: tuple[float, float, float] | tuple
-) -> tuple[dict, carbin.Section] | None:
+) -> dict | None:
     plane = _speed_needle_plane(section, isl)
     if plane is None:
         return None
@@ -4861,23 +4739,19 @@ def _build_speed_needle_dict(
         return (float(p[0]), float(p[1]), float(p[2]))
 
     lift = digital_dash.NEEDLE_LIFT
-    needle_dict = {
+    return {
         "family": "speed",
         "patch": SimpleNamespace(towards_eye=towards_t),
         "pivot": isl.pivot_canvas,
         "pivot3d": map_3d(*isl.pivot_canvas, 0.0),
         "rt": list(isl.rt_corners),
         "corners": [map_3d(cx, cy, lift) for cx, cy in isl.rt_corners],
-        "colour": isl.main_colour,
+        "rgba": isl.needle_rgba,
         "per_unit": per_unit,
         "rest_deg": 0.0,
         "reverse": reverse,
         "top": top_mph,
     }
-    rest_sec = _needle_contour_section(
-        isl.contour_quads, isl.main_colour, lambda x, y: map_3d(x, y, lift), towards_t, section.version
-    )
-    return needle_dict, rest_sec
 
 
 def _bind_speed_needle_face(
@@ -5059,14 +4933,12 @@ class Panel:
         section = fit.static.get(self.speed_needle.section)
         if section is None:
             return
-        built = _build_speed_needle_dict(section, self.speed_needle, fit.eye)
-        if built is None:
+        needle_dict = _build_speed_needle_dict(section, self.speed_needle, fit.eye)
+        if needle_dict is None:
             return
-        needle_dict, rest_sec = built
         from dsfforza.convert.cockpit.displays import dash_needles
 
         (g, cal) = dash_needles(SimpleNamespace(needles=[needle_dict]), section.version)[0]
-        g = replace(g, rest=rest_sec)
         cal.source = _NEEDLE_SOURCE
         fit.gauges["speed"] = g
         fit.calibration["speed"] = cal
@@ -5138,7 +5010,7 @@ class Panel:
         if needle_tris and active_needle is not None and needle_sec is not None:
             built = _build_speed_needle_dict(needle_sec, active_needle, fit.eye)
             if built is not None:
-                plan_needles.append(built[0])
+                plan_needles.append(built)
         tach_tris, bound_tach_islands, tach_tracks, tach_layers = (
             _bind_tach(sections, self.tach, rgba, quads, removed) if self.tach is not None else (0, 0, [], [])
         )

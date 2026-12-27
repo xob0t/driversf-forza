@@ -1339,7 +1339,7 @@ def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list
 
         keep_tree = _subtree(dash, element)
         nbox, img = ds.render_cropped(
-            dash, RT_W * SCALE, keep=lambda i, ks=keep_tree: i in ks, view=view, threshold=0.3
+            dash, RT_W * SCALE, keep=lambda i, ks=keep_tree: i in ks, view=view, threshold=0.0
         )
         if nbox is None or img is None:
             continue
@@ -1372,10 +1372,13 @@ def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list
         p = next((q for q in patches if q.contains(*pivot)), None)
         if p is None or abs(full) < 1e-3:
             continue
-        # the needle's quad turned to the fitted rest (0 rpm / 0 mph)
+        # PCA above only recognises needles. Keep the complete straight-alpha
+        # render, including the hub and antialiasing. render_cropped returns
+        # half-open pixel bounds: map the four texel *edges* in TL, TR, BR, BL
+        # order, then turn the whole image to the fitted rest (0 rpm / 0 mph).
         c, sn = math.cos(rest), math.sin(rest)
-        ends = [centre + major * a.min() + minor * b.min(), centre + major * a.max() + minor * b.min()]
-        ends += [centre + major * a.max() + minor * b.max(), centre + major * a.min() + minor * b.max()]
+        x0, x1, y0, y1 = nbox
+        ends = [(x / SCALE + view[0], y / SCALE + view[2]) for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
         # render-target y is down: a scene angle r turns (dx, -dy) by r
         ends = [
             np.array(
@@ -1387,7 +1390,6 @@ def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list
             for e in ends
         ]
         corners = [p.point(float(x), float(y), NEEDLE_LIFT) for x, y in ends]
-        colour = tuple(int(c) for c in (img[ys, xs, :3].mean(0)).round()) + (255,)
         # The scene turns counter-clockwise for positive angles (y up); seen on the
         # display the same, so a negative angle is clockwise for the driver.
         found.append(
@@ -1398,7 +1400,7 @@ def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list
                 "pivot3d": p.point(*pivot),
                 "rt": [tuple(float(c) for c in e) for e in ends],
                 "corners": corners,
-                "colour": colour,
+                "rgba": img,
                 "per_unit": float(abs(math.degrees(rate))),  # degrees per rpm or scene speed unit
                 "rest_deg": float(math.degrees(rest)),
                 "reverse": bool(full > 0),  # counter-clockwise as the driver sees it
@@ -3018,6 +3020,28 @@ def _live_rgb(plan, slot, tex, texel, rx, ry, weights, extent, rpm: float = 0.0)
     texel[..., :3] = linear
 
 
+def _preview_needle(out, n, value, x0, y0, scale):
+    from PIL import Image
+
+    h, w = out.shape[:2]
+    deg = n["per_unit"] * value * (1 if n["reverse"] else -1)  # y down: negative is clockwise
+    c, sn = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    px, py = n["pivot"]
+    poly = []
+    for x, y in n["rt"]:
+        dx, dy = x - px, -(y - py)
+        poly.append(((px + dx * c - dy * sn - x0) * scale, (py - (dx * sn + dy * c) - y0) * scale))
+    # Invert the rotated crop's two screen-space axes for Pillow's
+    # output -> input transform. _Dials tests alpha at 0.5.
+    art = Image.fromarray(n["rgba"])
+    origin, right, _, bottom = np.asarray(poly)
+    inv = np.diag(art.size) @ np.linalg.inv(np.column_stack((right - origin, bottom - origin)))
+    transform = np.column_stack((inv, -inv @ origin))
+    layer = np.asarray(art.transform((w, h), Image.Transform.AFFINE, transform.ravel(), Image.Resampling.BILINEAR))
+    visible = layer[..., 3] >= 128
+    out[visible] = layer[visible, :3]
+
+
 def preview(
     plan: DigitalPlan,
     mph: float,
@@ -3088,17 +3112,7 @@ def preview(
             region = out[by0:by1, bx0:bx1]
             region[m] = np.rint(255 * fm.linear_to_srgb(texel[..., :3])).astype(np.uint8)
     for n in plan.needles:  # turned as the engine turns them (clockwise unless reverse)
-        value = min(rpm, redline) if n["family"] == "tach" else mph
-        deg = n["per_unit"] * value * (1 if n["reverse"] else -1)  # y down: negative is clockwise
-        c, sn = math.cos(math.radians(deg)), math.sin(math.radians(deg))
-        px, py = n["pivot"]
-        poly = []
-        for x, y in n["rt"]:
-            dx, dy = x - px, -(y - py)
-            poly.append(((px + dx * c - dy * sn - x0) * scale, (py - (dx * sn + dy * c) - y0) * scale))
-        pil = Image.fromarray(out)
-        ImageDraw.Draw(pil).polygon(poly, fill=n["colour"][:3])
-        out = np.asarray(pil).copy()
+        _preview_needle(out, n, rpm if n["family"] == "tach" else mph, x0, y0, scale)
     img = Image.fromarray(out)
     if label:
         ImageDraw.Draw(img).text((4, 4), f"{mph:.0f} mph {rpm:.0f} rpm gear {gear}", fill=(255, 255, 0))

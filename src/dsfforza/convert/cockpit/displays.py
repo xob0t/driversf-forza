@@ -1045,14 +1045,15 @@ def drop_unturned(cf: CockpitFit, gauge_slots: dict[int, int]) -> list[str]:
 
 def dash_needles(plan, version: int) -> list:
     """The dash scene's needles (digital_dash._needles) as DSF needles: (Gauge,
-    GaugeCalibration) with a flat needle quad in the scene's colour, at its fitted rest
+    GaugeCalibration) with the moving subtree on a textured quad at its fitted rest
     (0 rpm / 0 mph), turned by the engine like a Forza needle."""
     out = []
     for n in plan.needles:
         normal = _scale(n["patch"].towards_eye, -1)  # into the dash
         section = _dial_section(f"{n['family']}_min", version, {"dsf_needle": [(n["corners"], n["patch"].towards_eye)]})
-        for sub in section.subsections:
-            sub.needle_rgba = tuple(n["colour"])
+        section.subsections[0].needle_image = n["rgba"]
+        for vertex, uv in zip(section.lod0_vertices, ((0, 0), (1, 0), (1, 1), (0, 1)), strict=True):
+            vertex.uv0 = uv
         unit = GAUGE_UNITS[n["family"]]
         sweep = max(1, round(n["per_unit"] * unit))
         span = (-1 if n["reverse"] else 1) * n["per_unit"] * n["top"]

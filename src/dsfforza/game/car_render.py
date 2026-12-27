@@ -1594,6 +1594,10 @@ def _build_scene(
 
 
 def _configure_vehicle_material(m, uid, info, name, texture_of, car_paint, *, physical):
+    if name.endswith("_dials.matxml"):
+        from dsfforza.convert.cockpit.interior import alpha_tested_needle
+
+        m.alpha_test = alpha_tested_needle(info)
     if "g_v4TrimMode" in info.get("vec4s", {}):
         from dsfforza.convert import trims
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import struct
 from pathlib import Path
+from typing import NamedTuple
 
 from dsfforza.convert.cockpit.geometry import (
     DASHBOARD_INSTRUMENT,
@@ -23,12 +24,27 @@ from dsfforza.convert.cockpit.geometry import (
     rotate_about,
 )
 from dsfforza.convert.cockpit.hierarchy import gauge_records, head_camera
-from dsfforza.convert.cockpit.interior import local_material_kind
+from dsfforza.convert.cockpit.interior import alpha_tested_needle, local_material_kind
 from dsfforza.convert.cockpit.visibility import CULL_OFFSETS
 
 # --- previews -------------------------------------------------------------------------
 
 GLASS_FLAG = 7  # MODL per-submodel value of glass submodels (vanilla interiors and exteriors)
+
+
+class _DialTexture(NamedTuple):
+    """Same tuple as decode_dds, sampled with _Dials' alpha test."""
+
+    width: int
+    height: int
+    rgba: bytearray
+
+
+def _preview_texture(textures, info):
+    tex = textures.get(next(iter(info["textures"]))) if info and info["textures"] else None
+    if tex and alpha_tested_needle(info):
+        tex = _DialTexture(*tex)
+    return tex
 
 
 def _entry_triangles(
@@ -78,7 +94,7 @@ def _entry_triangles(
         if skip_glass and flags.get(mesh.submodels.index(sub)) == GLASS_FLAG:
             continue
         info = materials.get(sub.material)
-        tex = textures.get(next(iter(info["textures"]))) if info and info["textures"] else None
+        tex = _preview_texture(textures, info)
         colour = flat or dm.FLAT.get(sub.material.hex(), (150, 150, 160))
         needle = instruments is not None and dials_uid is not None and vb_needle(mesh, sub, dials_uid)
         for vb, tri in vm.triangles(mesh, sub):
@@ -385,6 +401,8 @@ def render_eye_view(
                     u = a * uvs[0][0] + b * uvs[1][0] + c * uvs[2][0]
                     v = a * uvs[0][1] + b * uvs[1][1] + c * uvs[2][1]
                     o = (min(th - 1, max(0, int(v * th))) * tw + min(tw - 1, max(0, int(u * tw)))) * 4
+                    if isinstance(tex, _DialTexture) and trgba[o + 3] < 128:  # _Dials alpha reference 0.5
+                        continue
                     col = trgba[o : o + 3]
                     if alpha_test and col[2] < 3:
                         continue

@@ -84,7 +84,7 @@ def test_kmh_scene_needles_count_mph():
         "pivot": (500.0, 400.0),
         "pivot3d": p.point(500, 400),
         "corners": [p.point(x, y, dd.NEEDLE_LIFT) for x, y in ((500, 398), (700, 398), (700, 402), (500, 402))],
-        "colour": (255, 40, 0, 255),
+        "rgba": np.full((8, 400, 4), (255, 40, 0, 255), np.uint8),
         "per_unit": per_mph,
         "rest_deg": 0.0,
         "reverse": False,
@@ -98,6 +98,97 @@ def test_kmh_scene_needles_count_mph():
     # The engine's needle at 100 km/h (62.1 mph) is where the scene's needle is at 100 km/h.
     engine_deg = cal.sweep * (100 / 1.609344) / GAUGE_UNITS["speed"]
     assert abs(engine_deg - per_kmh * 100) < 0.2  # within the gauge table's whole degrees
+
+
+def test_scene_needle_keeps_crop_edges_hub_and_orientation():
+    import struct
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+
+    from dsfforza.convert.cockpit import displays, interior
+
+    # Asymmetric hub at the left, a narrow red shaft, and a faint edge
+    # outside the alpha > 0.3 pixels used to identify a turning needle.
+    image = np.zeros((8, 48, 4), np.uint8)
+    image[:7, :7] = (0, 255, 0, 255)
+    image[3:5, 7:] = (255, 0, 0, 255)
+    image[7, 3] = (0, 255, 0, 40)
+    p = _patch()
+    dash = Mock()
+    dash.number.return_value = 90
+    # Rest turns the right-pointing image up. 90 mph turns it back clockwise.
+    turn = ((500, 400), -math.pi / 180, math.pi / 2, -math.pi / 2)
+    with (
+        patch.object(dd, "_turning", return_value={7: "speed"}),
+        patch.object(dd, "_subtree", return_value={7, 8}),
+        patch.object(dd, "_pose"),
+        patch.object(dd, "_fit_needle_turn", return_value=turn),
+        patch.object(ds, "render_cropped", return_value=((796, 844, 396, 404), image)) as render,
+    ):
+        needles, removed = dd._needles(dash, p.window(), [p], 8000, 8000)
+    assert removed == {7, 8} and render.call_args.kwargs["threshold"] == 0
+    assert needles[0]["rgba"] is image
+    assert np.allclose(needles[0]["rt"], [(498, 402), (498, 378), (502, 378), (502, 402)])
+    plan = dd.DigitalPlan(4, 4, bytearray(64), needles=needles)
+    [(gauge, cal)] = displays.dash_needles(plan, 3)
+    assert gauge.pivot == p.point(500, 400) and cal.rest_deg == 0
+    assert gauge.rest.subsections[0].needle_image is image
+    assert [v.uv0 for v in gauge.rest.lod0_vertices] == [(0, 0), (1, 0), (1, 1), (0, 1)]
+    place = SimpleNamespace(point=tuple, normal=tuple)
+    uv = {id(gauge.rest.subsections[0]): (0.125, 0.25, 0.5, 0.125)}
+    for stride in (16, 20):
+        vertices, triangles = interior._needle_mesh("speed", gauge, cal, place, stride, None, None, uv)
+        assert len(vertices) == len(triangles) == 4
+        assert [struct.unpack_from("<4e", v, 8) for v in vertices] == [
+            (0.125, 0.25, 2, 0),
+            (0.625, 0.25, 2, 0),
+            (0.625, 0.375, 2, 0),
+            (0.125, 0.375, 2, 0),
+        ]
+    for mph, tip in [(0, (48, 8)), (90, (88, 48))]:
+        frame = dd.preview(plan, mph, 0, 1, 8000, (476, 524, 376, 424), scale=2, label=False)
+        assert frame.getpixel(tip) == (255, 0, 0)
+        assert frame.getpixel((48, 48)) == (0, 255, 0)
+        assert frame.getpixel((50, 10)) == (0, 0, 0)
+
+
+def test_needle_alpha_test_does_not_cut_out_the_volt_display():
+    from dsfforza.convert.cockpit.interior import alpha_tested_needle
+
+    params = {"g_hAlphaTestRefValue"}
+    assert alpha_tested_needle({"path": "Desanne_Dials.matxml", "params": params})
+    assert not alpha_tested_needle({"path": "Volt_Digital_Dials.matxml", "params": params})
+
+
+def test_needle_texture_keeps_alpha_and_separates_mips():
+    from dsfforza.convert.cockpit.interior import _needle_atlas
+    from dsfforza.formats import dds, xds
+
+    red = np.zeros((17, 63, 4), np.uint8)
+    red[:8, :] = (255, 0, 0, 255)
+    green = np.full((16, 32, 4), (0, 255, 0, 255), np.uint8)
+    blue = (0, 0, 255, 255)
+    template = dds.dds_header(512, 512, 10, fourcc=b"DXT1")
+    blob, uv = _needle_atlas({1: red, 2: green}, {3: blue}, template)
+    assert blob[84:88] == b"DXT5"
+    width, height, _ = dds.decode_dds(blob)
+    offset = dds.DDS_HEADER_SIZE
+    for _ in range(dds.DEFAULT_MIPS):
+        end = offset + width * height
+        raw = xds.decode_rgba(blob[offset:end], width, height, b"DXT5")
+        a = np.frombuffer(raw, np.uint8).reshape(height, width, 4)
+        for key, colour in [(1, (255, 0, 0, 255)), (2, (0, 255, 0, 255)), (3, blue)]:
+            u, v, du, dv = uv[key]
+            x, y = int(u * width), int(v * height)
+            # BC3 insets nonconstant RGB endpoints. The adjacent cell's
+            # channels must stay absent, even at the coarsest level.
+            assert np.array_equal(a[y, x] > 0, np.asarray(colour) > 0)
+            assert a[y, x, 3] == 255
+            if du:
+                assert not a[y - 1, x, 3] and not a[y, x - 1, 3]
+                assert not a[int((v + dv) * height), x, 3]
+        offset, width, height = end, width // 2, height // 2
+    assert offset == len(blob)
 
 
 def test_preview_draws_the_cells_the_engine_picks():
