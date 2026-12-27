@@ -530,6 +530,45 @@ class NonDsfTextSkipTests(unittest.TestCase):
             _run_find(_page(gear_xml + odo_unqual_self, resources=sb_grow), sub, uv, ix, fonts=self.fonts)
         )
 
+        # 4. Initially transparent Opacity="0" with unqualified Name="Odo" animated 0->1 by a StoryboardController
+        #    must NOT be skipped at _eval_leaf_visibility before _eval_text rejects it.
+        sb_op = """
+        <Storyboard x:Key="OdoFade">
+          <DoubleAnimationUsingKeyFrames Storyboard.TargetName="Odo" Storyboard.TargetProperty="(UIElement.Opacity)">
+            <LinearDoubleKeyFrame KeyTime="0" Value="0"/>
+            <LinearDoubleKeyFrame KeyTime="0:0:1" Value="1"/>
+          </DoubleAnimationUsingKeyFrames>
+        </Storyboard>
+        """
+        odo_fade = (
+            '<f:FastTextBlock Name="Odo" Text="{Binding Odometer}" FontFamily="DG1_Arial" Opacity="0" '
+            'Foreground="White" TextAlignment="Right" Canvas.Left="525" Canvas.Top="370" Width="130" FontSize="18"/>'
+            '<f:StoryboardController SeekPct="{Binding Tach}" Target="{StaticResource OdoFade}"/>'
+        )
+        self.assertIsNone(_run_find(_page(gear_xml + odo_fade, resources=sb_op), sub, uv, ix, fonts=self.fonts))
+
+        # 5. Enclosing Canvas with unqualified Name="Wrap" animated into the gear crop (both Visible and Hidden
+        #    initially so both _eval_node and _subtree_outside_crop paths are exercised) must reject.
+        sb_wrap = """
+        <Storyboard x:Key="WrapSlide">
+          <DoubleAnimationUsingKeyFrames Storyboard.TargetName="Wrap" Storyboard.TargetProperty="(Canvas.Top)">
+            <LinearDoubleKeyFrame KeyTime="0" Value="500"/>
+            <LinearDoubleKeyFrame KeyTime="0:0:1" Value="280"/>
+          </DoubleAnimationUsingKeyFrames>
+        </Storyboard>
+        """
+        for vis in ("Visible", "Hidden"):
+            wrap_xml = (
+                f'<Canvas Name="Wrap" Canvas.Left="525" Canvas.Top="500" Visibility="{vis}">'
+                '<f:FastTextBlock Text="{Binding Odometer}" FontFamily="DG1_Arial" '
+                'Foreground="White" TextAlignment="Right" Canvas.Left="0" Canvas.Top="0" Width="130" FontSize="18"/>'
+                "</Canvas>"
+                '<f:StoryboardController SeekPct="{Binding Tach}" Target="{StaticResource WrapSlide}"/>'
+            )
+            self.assertIsNone(
+                _run_find(_page(gear_xml + wrap_xml, resources=sb_wrap), sub, uv, ix, fonts=self.fonts), vis
+            )
+
     def test_dg2_lcd_fallback_glyph_bounds_and_missing_glyph_fail_closed(self):
         # Build DG2_LCD (only 23 glyphs: lacks °, +, C, F; max_bot = 0.851 - 0.04 = 0.811 em)
         # with fontsettings.xml fallback="Horizon_A" whose 'C' extends down to bot = 0.878 - (-0.052) = 0.930 em

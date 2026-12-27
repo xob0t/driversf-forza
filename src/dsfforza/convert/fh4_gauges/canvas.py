@@ -73,6 +73,11 @@ def _is_centre_origin(value: str | None) -> bool:
     return float(parts[0]) == 0.5 and float(parts[1]) == 0.5
 
 
+def _node_name(node: ET.Element, default: str = "") -> str:
+    """Return a XAML element's `x:Name` or unqualified `Name`, falling back to `default`."""
+    return node.get(_NAME) or node.get("Name") or default
+
+
 def _subtree_has_target(node: ET.Element, targets: set[str] | frozenset[str]) -> bool:
     """True when `node` or any descendant carries an `x:Name` or unqualified `Name` in `targets`."""
     return any(el.get(_NAME) in targets or el.get("Name") in targets for el in node.iter())
@@ -503,7 +508,7 @@ def _rect_or_image_outside(node: ET.Element, tag: str, px: float, py: float, nam
 def _subtree_outside_crop(node: ET.Element, px: float, py: float, st: _GearEvalState) -> bool:
     """True if every drawable element in `node`'s subtree is strictly outside `st.box_n`."""
     tag = node.tag.split("}")[-1]
-    name = node.get(_NAME, tag)
+    name = _node_name(node, tag)
     if tag in {"StoryboardController", "VisualStateManager.VisualStateGroups"}:
         return True
     if tag == "Path":
@@ -928,7 +933,7 @@ def _eval_leaf_visibility(
 
 def _eval_node(node: ET.Element, root: ET.Element, px: float, py: float, st: _GearEvalState) -> bool:
     tag = node.tag.split("}")[-1]
-    name = node.get(_NAME, tag)
+    name = _node_name(node, tag)
     if tag == "StoryboardController":
         return True
     if tag == "VisualStateManager.VisualStateGroups":
