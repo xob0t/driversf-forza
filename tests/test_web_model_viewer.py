@@ -281,6 +281,213 @@ assert.deepEqual(freed, ["shader","program","WEBGL_lose_context"]);
 assert.throws(() => createRenderer({getContext: () => null}, bytes), /WebGL 2/);
 """)
 
+    def test_even_light_uniforms_grade_and_retry(self):
+        self.run_module("""
+import assert from "node:assert/strict";
+import { createRenderer, garageView } from "./web/model-renderer.js";
+const kinds = ["paint","trim_alpha","optics_mul","optics_refl","glass"];
+const materials = kinds.map((kind,i) => ({kind,first:i*3,count:3,colour:[1,1,1],shading:{},optics:{}}));
+const header = new TextEncoder().encode(JSON.stringify({
+  bounds:[[-1,0,-2],[1,1,2]],vertexCount:15,materials,
+}));
+const bytes = new Uint8Array(4 + header.length + 15*36);
+new DataView(bytes.buffer).setUint32(0,header.length,true);
+bytes.set(header,4);
+const names = ["unlit","even"];
+const frames = [];
+let program=0, active, frame;
+const gl = new Proxy({
+  NO_ERROR:0, getError:()=>0, getShaderParameter:()=>true,
+  getProgramParameter:()=>names.length,
+  createProgram:()=>++program, useProgram:p=>active=p,
+  getInternalformatParameter:()=>[4], FRAMEBUFFER_COMPLETE:1, checkFramebufferStatus:()=>1,
+  getActiveUniform:(_,i)=>({name:names[i]}), getUniformLocation:(_,name)=>name,
+  uniform1i(name,value) {
+    if (name==="unlit") { frame = {unlit:value, even:null, neutral:null, draws:[]}; frames.push(frame); }
+    else if (name==="even") frame.even = value;
+    else if (name==="neutral") frame.neutral = value;
+  },
+  drawArrays(_,first) { frame.draws.push(active===2 ? "display" : kinds[first/3]); },
+}, {get:(o,k) => o[k] ?? (()=>{})});
+const renderer = createRenderer({width:900,height:480,getContext:()=>gl},bytes);
+const base = {...garageView,zoom:1,pan:[0,0]};
+renderer.render(base);
+renderer.render({...base,even:true});
+renderer.render({...base,even:true,unlit:true});
+renderer.render({...base,even:false,unlit:false});
+const litDraws = [...kinds,"glass","display"];
+assert.deepEqual(frames, [
+  {unlit:false, even:false, neutral:false, draws:litDraws},
+  {unlit:false, even:true,  neutral:true,  draws:litDraws},
+  {unlit:true,  even:false, neutral:null,  draws:["paint","trim_alpha","optics_mul","glass"]},
+  {unlit:false, even:false, neutral:false, draws:litDraws},
+]);
+
+// Even light shares studioTarget; a failed allocation must recover on retry.
+let bound, checks=0;
+gl.bindFramebuffer=(_,fb)=>{ bound=fb; };
+gl.createFramebuffer=()=>({});
+gl.getInternalformatParameter=()=>null;
+gl.checkFramebufferStatus=()=>++checks===2 ? 0 : 1;
+const retry = createRenderer({width:900,height:480,getContext:()=>gl},bytes);
+assert.throws(()=>retry.render({...base,even:true}), /studio buffers/);
+assert.equal(bound,null);
+retry.render({...base,even:true});
+assert.equal(checks,4);
+assert.equal(bound,null);
+assert.equal(frames.at(-1).even, true);
+assert.equal(frames.at(-1).neutral, true);
+""")
+
+    def test_even_light_controls_and_shortcuts(self):
+        html = (REPO / "web" / "index.html").read_text(encoding="utf-8")
+        dialog = html.split('<dialog id="model-viewer"', 1)[1].split("</dialog>", 1)[0]
+        self.assertIn('data-camera="even"', dialog)
+        self.assertIn('aria-keyshortcuts="E"', dialog)
+        self.assertIn('data-camera="unlit"', dialog)
+        self.run_module("""
+import assert from "node:assert/strict";
+import { openModel } from "./web/model-viewer.js";
+const header = new TextEncoder().encode(JSON.stringify({
+  bounds:[[-1,0,-2],[1,1,2]],vertexCount:3,
+  materials:[{kind:"paint",first:0,count:3,colour:[1,1,1],shading:{}}],
+}));
+const bytes = new Uint8Array(4 + header.length + 3*36);
+new DataView(bytes.buffer).setUint32(0,header.length,true);
+bytes.set(header,4);
+const names = ["unlit","even","wire"];
+const renders = [];
+let current, program=0, disposed=false;
+const gl = new Proxy({
+  NO_ERROR:0, getError:()=>0, getShaderParameter:()=>true,
+  getProgramParameter:()=>names.length,
+  createProgram:()=>++program, useProgram:()=>{},
+  getInternalformatParameter:()=>[4], FRAMEBUFFER_COMPLETE:1, checkFramebufferStatus:()=>1,
+  getActiveUniform:(_,i)=>({name:names[i]}), getUniformLocation:(_,name)=>name,
+  isContextLost:()=>false,
+  getExtension:name=>name==="WEBGL_lose_context" ? {loseContext(){disposed=true;}} : null,
+  uniform1i(name,value) {
+    if (name==="wire") { current = {wire:value, unlit:null, even:null, neutral:null}; renders.push(current); }
+    else if (current && (name==="unlit" || name==="even" || name==="neutral")) current[name] = value;
+  },
+}, {get:(o,k)=>o[k] ?? (()=>{})});
+
+function makeEl(tag, attrs = {}) {
+  const listeners = new Map(), attributes = new Map(Object.entries(attrs));
+  const el = {
+    tag, hidden:false, textContent:"", open:false, dataset:{},
+    clientWidth:800, clientHeight:450, width:800, height:450, children:[],
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = [...nodes]; },
+    remove() {}, focus() {},
+    setAttribute(k,v) { attributes.set(k,String(v)); },
+    getAttribute(k) { return attributes.get(k); },
+    getContext() { return gl; },
+    addEventListener(type, fn, opts = {}) {
+      const list = listeners.get(type) ?? [];
+      list.push({fn, once:Boolean(opts.once)});
+      listeners.set(type, list);
+      opts.signal?.addEventListener("abort", () => {
+        listeners.set(type, (listeners.get(type) ?? []).filter(entry => entry.fn !== fn));
+      }, {once:true});
+    },
+    dispatch(type, event = {}) {
+      const list = [...(listeners.get(type) ?? [])];
+      for (const entry of list) {
+        if (entry.once) listeners.set(type, (listeners.get(type) ?? []).filter(e => e !== entry));
+        entry.fn(event);
+      }
+    },
+  };
+  return el;
+}
+
+const buttons = {};
+for (const name of ["front","side","rear","top","cockpit","even","unlit","wire","out","in","reset"]) {
+  const b = makeEl("button", {"aria-pressed":"false"});
+  b.dataset.camera = name;
+  buttons[name] = b;
+}
+const dialog = makeEl("dialog");
+const stage = makeEl("div"), status = makeEl("p"), toolbar = makeEl("div");
+const stats = makeEl("span"), title = makeEl("h2"), help = makeEl("p");
+const colours = makeEl("section"), swatches = makeEl("div");
+help.textContent = "orbit help";
+colours.querySelector = s => s === ".model-swatches" ? swatches : null;
+dialog.showModal = () => { dialog.open = true; };
+dialog.querySelector = s => ({
+  ".model-stage":stage, "[role=status]":status, ".model-toolbar":toolbar,
+  ".model-stats":stats, "h2":title, "#model-help":help, ".model-colours":colours,
+  "[data-camera=cockpit]":buttons.cockpit, "[data-camera=even]":buttons.even,
+  "[data-camera=unlit]":buttons.unlit, "[data-camera=wire]":buttons.wire,
+})[s] ?? null;
+dialog.querySelectorAll = s => s === "[data-camera]" ? Object.values(buttons) : [];
+
+const queue = [];
+globalThis.document = { getElementById:id => id === "model-viewer" ? dialog : null, createElement:t => makeEl(t) };
+globalThis.window = { devicePixelRatio: 1 };
+globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+globalThis.requestAnimationFrame = fn => { queue.push(fn); return queue.length; };
+globalThis.cancelAnimationFrame = () => { queue.length = 0; };
+const flush = () => { while (queue.length) queue.shift()(); };
+
+await openModel("Test car", async () => ({bytes}));
+flush();
+const canvas = stage.children[0];
+assert.equal(buttons.even.getAttribute("aria-pressed"), "false");
+assert.equal(buttons.unlit.getAttribute("aria-pressed"), "false");
+assert.deepEqual(renders.at(-1), {wire:false, unlit:false, even:false, neutral:false});
+
+buttons.even.dispatch("click");
+flush();
+assert.equal(buttons.even.getAttribute("aria-pressed"), "true");
+assert.equal(buttons.unlit.getAttribute("aria-pressed"), "false");
+assert.deepEqual(renders.at(-1), {wire:false, unlit:false, even:true, neutral:true});
+
+buttons.wire.dispatch("click");
+flush();
+assert.equal(buttons.even.getAttribute("aria-pressed"), "true");
+assert.equal(buttons.wire.getAttribute("aria-pressed"), "true");
+assert.deepEqual(renders.at(-1), {wire:true, unlit:false, even:true, neutral:true});
+
+buttons.unlit.dispatch("click");
+flush();
+assert.equal(buttons.even.getAttribute("aria-pressed"), "false");
+assert.equal(buttons.unlit.getAttribute("aria-pressed"), "true");
+assert.equal(buttons.wire.getAttribute("aria-pressed"), "true");
+assert.deepEqual(renders.at(-1), {wire:true, unlit:true, even:false, neutral:null});
+
+let prevented = 0;
+const key = (k, extra = {}) => ({key:k, repeat:false, preventDefault(){prevented++;}, ...extra});
+canvas.dispatch("keydown", key("e"));
+flush();
+assert.equal(buttons.even.getAttribute("aria-pressed"), "true");
+assert.equal(buttons.unlit.getAttribute("aria-pressed"), "false");
+assert.deepEqual(renders.at(-1), {wire:true, unlit:false, even:true, neutral:true});
+
+// Repeat keydown must not flicker the toggle.
+canvas.dispatch("keydown", key("e", {repeat:true}));
+flush();
+assert.equal(buttons.even.getAttribute("aria-pressed"), "true");
+
+// Pressing E again returns to default Studio lighting.
+canvas.dispatch("keydown", key("E"));
+flush();
+assert.equal(buttons.even.getAttribute("aria-pressed"), "false");
+assert.equal(buttons.unlit.getAttribute("aria-pressed"), "false");
+assert.deepEqual(renders.at(-1), {wire:true, unlit:false, even:false, neutral:false});
+
+canvas.dispatch("keydown", key("u"));
+flush();
+assert.equal(buttons.unlit.getAttribute("aria-pressed"), "true");
+assert.equal(buttons.even.getAttribute("aria-pressed"), "false");
+assert.equal(prevented, 4);
+
+dialog.open = false;
+dialog.dispatch("close");
+assert.ok(disposed);
+""")
+
     def test_worker_preserves_mounts_and_releases_proxy(self):
         self.run_module("""
 import assert from "node:assert/strict";

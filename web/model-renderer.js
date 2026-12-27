@@ -132,11 +132,11 @@ uniform vec2 coat;
 uniform float cubeTint, paintReflection;
 uniform vec4 thread, gloss;
 uniform float reflection, mipBias;
-uniform vec3 right, eye, colour, tint2, tint3, inkTint;
+uniform vec3 right, up, eye, colour, tint2, tint3, inkTint;
 uniform vec4 response; // diffuse, f0, reflection, gloss
 uniform vec2 specular, pigment, decalScale;
 uniform bool textured, chassis, packedMap, chrome, decal, blendPaint, glass, wire;
-uniform bool trimAlpha, tintByAlpha, unlit;
+uniform bool trimAlpha, tintByAlpha, unlit, even;
 uniform int lens;
 uniform vec3 lensScale, lensBias;
 uniform vec4 lensFresnel;
@@ -159,6 +159,7 @@ float materialPower(float x, float exponent) {
   return exponent == 0.0 ? 1.0 : pow(x,exponent);
 }
 vec3 environment(vec3 d) {
+  if (even) return vec3(0.45 + 0.15*d.y);
   vec3 floorLight = mix(vec3(0.015,0.015,0.016),vec3(0.06,0.06,0.065),clamp(1.0+4.0*d.y,0.0,1.0));
   vec3 sky = mix(vec3(0.04,0.0425,0.0475),vec3(0.25),sqrt(max(0.0,d.y)));
   float box = smoothstep(0.86,0.95,dot(d,normalize(vec3(0.45,0.75,-0.5))));
@@ -208,6 +209,7 @@ float ambient(vec3 n, float occ) {
 }
 const float keyScale = 1.15/0.96; // GARAGE_STUDIO.key
 float phong(vec3 reflected, vec3 key, float power) {
+  if (even) return materialPower(max(dot(reflected,key),0.0),power);
   // car_render._sun: unit power, 25 degrees above the far horizon.
   vec3 away = vec3(-eye.x,0,-eye.z);
   float elevation = radians(25.0);
@@ -227,11 +229,14 @@ vec3 physical(vec3 base, vec4 t, vec3 n, vec3 r, vec3 key, float grazing) {
     bump = n*sqrt(max(0.0,1.0-dot(xy,xy))) - fibre*xy.x + bitangent*xy.y;
     bump /= max(length(bump),1e-9);
   }
-  float occ = skyOcclusion(n), exposure = clamp(occ*1.6,0.0,1.0);
-  float diffuse = trim && ambientOnly ? 0.0 : max(dot(bump,key),0.0)*1.15*exposure;
+  float occ = even ? 1.0 : skyOcclusion(n), exposure = even ? 1.0 : clamp(occ*1.6,0.0,1.0);
+  float ndl = max(dot(bump,key),0.0);
+  float diffuse = trim && ambientOnly ? 0.0 : ndl*(even ? 0.45 : 1.15*exposure);
   vec3 highlight = trim ? 25.0*gloss.rgb : vec3(specular.x); // DSF_SPECULAR
   float lobe = phong(reflect(r,bump),key,trim ? gloss.a : specular.y);
-  vec3 lit = base*ambient(n,occ) + albedo*diffuse + highlight*lobe*keyScale*occ;
+  float amb = even ? 0.55 : ambient(n,occ);
+  float specScale = even ? 0.25 : keyScale*occ;
+  vec3 lit = (even && carbon ? albedo : base)*amb + albedo*diffuse + highlight*lobe*specScale;
   // Ambient and reflection keep the unperturbed panel normal.
   vec3 env = clamp(environment(reflect(r,n)),0.0,1.0)*exposure;
   if (physicalInk) lit += env*linearRGB(t.rgb)*cubeTint;
@@ -242,10 +247,10 @@ vec3 physical(vec3 base, vec4 t, vec3 n, vec3 r, vec3 key, float grazing) {
 // _eval_backing_rgb, _shade_optics_glass and _shade_optics_cover with
 // lamps off as in the garage. The square-space blend transmits (1-a)^2.
 vec4 lampSurface(vec4 t, vec3 n, vec3 r, vec3 key, float grazing) {
-  float occ = skyOcclusion(n), exposure = clamp(occ*1.6,0.0,1.0);
+  float occ = even ? 1.0 : skyOcclusion(n), exposure = even ? 1.0 : clamp(occ*1.6,0.0,1.0);
   float hl = clamp(0.5*dot(n,key)+0.5,0.0,1.0);
   hl *= hl;
-  float direct = hl*1.15*exposure;
+  float direct = even ? (0.55 + 0.45*max(dot(n,key),0.0)) : hl*1.15*exposure;
   vec3 reflected = reflect(r,n);
   vec3 env = clamp(environment(reflected),0.0,1.0)*mix(1.0,exposure,envDampner);
   float raw = coat.y*mix(coat.x,1.0,pow(grazing,5.0)), f = clamp(raw,0.0,1.0);
@@ -253,12 +258,12 @@ vec4 lampSurface(vec4 t, vec3 n, vec3 r, vec3 key, float grazing) {
   vec3 col;
   float a;
   if (lens == 5) {
-    float sp = materialPower(clamp(dot(reflected,key),0.0,1.0),lampHighlight.y)*lampHighlight.x*keyScale*occ;
-    vec3 lit = coverTexture ? tex*lampScale*gc*direct : gc*(0.4+0.6*hl)+sp*lampSpec;
+    float sp = materialPower(clamp(dot(reflected,key),0.0,1.0),lampHighlight.y)*lampHighlight.x*(even ? 0.25 : keyScale*occ);
+    vec3 lit = coverTexture ? tex*lampScale*gc*direct : gc*(even ? direct : 0.4+0.6*hl)+sp*lampSpec;
     col = mix(lit,coverTexture ? env*tex : env,f);
     a = clamp(max(coverTexture ? t.a : 0.0,glassColour.a)+sp+raw,0.0,maxOpacity);
   } else {
-    vec3 amb = lampAmbient*ambient(n,occ);
+    vec3 amb = lampAmbient*(even ? 0.3 : ambient(n,occ));
     vec3 dir = gc*lampScale*direct;
     if (lampGlass) col = tex*(gc*amb+mix(dir,env,f));
     else if (fm4) col = amb+tex*(dir+cubeScale*env);
@@ -286,7 +291,7 @@ void main() {
     else if (packedMap) base = texel.rrr;
     else if (!chrome) base = texel;
   }
-  vec3 key = normalize(-0.5*right + vec3(0,0.55,0) + 0.55*eye);
+  vec3 key = even ? normalize(-r + 0.35*up) : normalize(-0.5*right + vec3(0,0.55,0) + 0.55*eye);
   float alpha = trimAlpha ? t.a : 1.0;
   if (lens == 1) {
     vec3 filterRGB = max(linearRGB(t.rgb)*lensScale+lensBias,vec3(0));
@@ -299,7 +304,7 @@ void main() {
     float power = materialPower(1.0-grazing,lensFresnel.y);
     float weight = lensFresnel.x*power + lensFresnel.z;
     vec3 term = clamp(environment(reflect(r,n)),0.0,1.0)*max(mix(lensStrength.y,lensStrength.x,weight),0.0);
-    vec3 add = term*term*clamp(skyOcclusion(n)*1.6,0.0,1.0);
+    vec3 add = term*term*(even ? 1.0 : clamp(skyOcclusion(n)*1.6,0.0,1.0));
     pixel = vec4(add,min(1.0,max(add.r,max(add.g,add.b))));
   } else if (lens >= 3) {
     pixel = lampSurface(t,n,r,key,grazing);
@@ -307,7 +312,7 @@ void main() {
     pixel = vec4(physical(base,t,n,r,key,grazing)*alpha,alpha);
   } else {
     float f = mix(response.y,1.0,pow(grazing,5.0));
-    float spec = 1.6562*specular.x*materialPower(max(dot(n,normalize(key-r)),0.0),specular.y);
+    float spec = (even ? 0.25 : 1.6562)*specular.x*materialPower(max(dot(n,normalize(key-r)),0.0),specular.y);
     float refl = f*response.z;
     vec3 env = environment(normalize(mix(n,reflect(r,n),response.w)));
     if (glass) {
@@ -316,8 +321,9 @@ void main() {
       if (glassFilter) { pixel = vec4(through,1); return; }
       pixel = vec4(env*refl+spec,1.0-dot(through,vec3(1.0/3.0)));
     } else {
-      float occ = clamp(ao,0.0,1.0), direct = 1.0+0.66*(occ-1.0);
-      vec3 diffuse = base*(0.4*(1.0+n.y)*0.5*occ+1.15*max(dot(n,key),0.0)*direct);
+      float occ = even ? 1.0 : clamp(ao,0.0,1.0), direct = even ? 1.0 : 1.0+0.66*(occ-1.0);
+      vec3 diffuse = base*(even ? 0.55+0.45*max(dot(n,key),0.0)
+                                : 0.4*(1.0+n.y)*0.5*occ+1.15*max(dot(n,key),0.0)*direct);
       vec3 light = diffuse*response.x*(1.0-refl)+(env*refl+spec)*direct;
       if (chrome) light = packedMap && textured ? diffuse+(env+spec)*t.g*direct
                                                : diffuse*response.x+env*base*refl*occ+spec*direct;
@@ -377,13 +383,16 @@ function studioTarget(gl) {
     }`, `#version 300 es
     precision highp float;
     uniform highp sampler2D scene;
+    uniform bool neutral;
     out vec4 pixel;
     ${SRGB}
     void main() {
       vec4 c = texelFetch(scene,ivec2(gl_FragCoord.xy),0);
-      vec3 rgb = c.rgb/max(c.a,1e-6)*vec3(1.3175,1,0.68);
-      pixel = vec4(srgb(pow(clamp(rgb,0.0,1.0),vec3(1.25)))*c.a,c.a);
+      vec3 rgb = c.rgb/max(c.a,1e-6);
+      rgb = neutral ? clamp(rgb,0.0,1.0) : pow(clamp(rgb*vec3(1.3175,1,0.68),0.0,1.0),vec3(1.25));
+      pixel = vec4(srgb(rgb)*c.a,c.a);
     }`);
+  const neutralLocation = gl.getUniformLocation(grade, "neutral");
   const format = gl.getExtension("EXT_color_buffer_float") ? gl.RGBA16F : gl.RGBA8;
   const supported = f => gl.getInternalformatParameter(gl.RENDERBUFFER, f, gl.SAMPLES) ?? [];
   const depthSamples = supported(gl.DEPTH_COMPONENT24);
@@ -428,12 +437,13 @@ function studioTarget(gl) {
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, target);
   }
-  function display() {
+  function display(neutral = false) {
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, resolve);
     gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.disable(gl.DEPTH_TEST);
     gl.useProgram(grade);
+    gl.uniform1i(neutralLocation, neutral);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
@@ -629,13 +639,15 @@ function uploadScene({ canvas, gl, program, studio, uniforms }, model) {
   function render(view) {
     const { width, height } = canvas;
     const cam = camera(bounds, width / height, view, driverEye);
+    const unlit = Boolean(view.unlit);
+    const even = !unlit && Boolean(view.even);
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     for (const [index, size, offset] of [[0,3,0],[1,3,3],[2,2,6],[3,1,8]]) {
       gl.enableVertexAttribArray(index);
       gl.vertexAttribPointer(index, size, gl.FLOAT, false, 36, offset * 4);
     }
     gl.useProgram(program);
-    if (view.unlit) gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (unlit) gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     else studio.begin(width, height);
     gl.viewport(0, 0, width, height);
     gl.enable(gl.DEPTH_TEST);
@@ -645,18 +657,19 @@ function uploadScene({ canvas, gl, program, studio, uniforms }, model) {
     gl.uniform4fv(u.projection, cam.projection);
     gl.uniform2fv(u.pan, view.pan);
     gl.uniform1i(u.wire, view.wire);
-    gl.uniform1i(u.unlit, view.unlit);
+    gl.uniform1i(u.unlit, unlit);
+    gl.uniform1i(u.even, even);
     const entry = palette[view.colour];
     for (const m of opaque) draw(m, entry);
     gl.enable(gl.BLEND);
     gl.depthMask(false);
     for (const m of transparent) {
-      if (view.unlit && m.kind === "optics_refl") continue;
+      if (unlit && m.kind === "optics_refl") continue;
       // rasterize culls native optics and alpha trim. Keep the Unlit
       // inspector double-sided so it can still show both sides of a map.
-      if (view.unlit || m.kind === "glass" || m.kind === "lens") gl.disable(gl.CULL_FACE);
+      if (unlit || m.kind === "glass" || m.kind === "lens") gl.disable(gl.CULL_FACE);
       else gl.enable(gl.CULL_FACE);
-      if (m.kind === "optics_mul" || (m.kind === "glass" && !view.unlit)) {
+      if (m.kind === "optics_mul" || (m.kind === "glass" && !unlit)) {
         gl.blendFuncSeparate(gl.DST_COLOR, gl.ZERO, gl.ZERO, gl.ONE);
         gl.uniform1i(u.glassFilter, true);
         draw(m, entry);
@@ -666,7 +679,7 @@ function uploadScene({ canvas, gl, program, studio, uniforms }, model) {
       if (m.kind === "optics_refl") {
         gl.blendEquationSeparate(gl.FUNC_ADD, gl.MAX);
         gl.blendFunc(gl.ONE, gl.ONE);
-      } else if (m.kind === "glass" && !view.unlit) {
+      } else if (m.kind === "glass" && !unlit) {
         gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       } else gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       draw(m, entry);
@@ -675,7 +688,7 @@ function uploadScene({ canvas, gl, program, studio, uniforms }, model) {
     gl.disable(gl.CULL_FACE);
     gl.depthMask(true);
     gl.disable(gl.BLEND);
-    if (!view.unlit) studio.display();
+    if (!unlit) studio.display(even);
   }
   const swatches = palette.map(({ swatch, stripe, paint }) => ({ rgb: swatch, stripe, metallic: paint.metallic }));
   return { render, dispose, triangles: vertexCount / 3, swatches, driverEye };
