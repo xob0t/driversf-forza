@@ -23,7 +23,7 @@ from xml.etree import ElementTree as ET
 
 import numpy as np
 
-from dsfforza.convert import digital_dash
+from dsfforza.convert import dash_tracks, digital_dash
 from dsfforza.convert.damage.parts import part_components_arrays
 from dsfforza.convert.fh4_gauges.backing import (
     _BackingSectionPool,
@@ -973,19 +973,56 @@ def _drop_claimed(unclaimed: list, hit) -> list:
     ]
 
 
+def _island_key(hit) -> tuple[str, int, bytes]:
+    return (hit.section, id(hit.subsection), hit.selected.tobytes())
+
+
 def _tach_coverage(
     group: _TachGroup | None, comp_tach: list[_CompositeIsland] = ()
-) -> dict[tuple[str, int, bytes], int]:
-    cov: dict[tuple[str, int, bytes], int] = {}
-    if group is not None:
-        for isl in group.islands:
-            cov[(isl.section, id(isl.subsection), isl.selected.tobytes())] = isl.last_layer - isl.first_layer + 1
+) -> dict[tuple[str, int, bytes], tuple[tuple[dash_tracks.Track, tuple[int, int, int, int]], ...]]:
+    """Map each live LED island key to its `(track, canvas_box)` layer signatures."""
+    cov: dict[tuple[str, int, bytes], tuple[tuple[dash_tracks.Track, tuple[int, int, int, int]], ...]] = {}
+    if group is None:
+        return cov
+    for isl in group.islands:
+        layers = group.layers[isl.first_layer : isl.last_layer + 1]
+        cov[_island_key(isl)] = tuple((rec.track, rec.box) for rec in layers)
     for comp in comp_tach:
         if comp.tach_range is not None:
-            cov[(comp.section, id(comp.subsection), comp.selected.tobytes())] = (
-                comp.tach_range[1] - comp.tach_range[0] + 1
-            )
+            lo, hi = comp.tach_range
+            layers = group.layers[lo : hi + 1]
+            cov[_island_key(comp)] = tuple((rec.track, rec.box) for rec in layers)
     return cov
+
+
+def _layers_preserve(
+    cand_layers: tuple[tuple[dash_tracks.Track, tuple[int, int, int, int]], ...],
+    base_layers: tuple[tuple[dash_tracks.Track, tuple[int, int, int, int]], ...],
+) -> bool:
+    """True when each base `(track, canvas_box)` matches a distinct candidate layer (same track, overlapping box)."""
+    if len(cand_layers) < len(base_layers):
+        return False
+    adj = [
+        [
+            j
+            for j, (c_trk, (cx0, cx1, cy0, cy1)) in enumerate(cand_layers)
+            if c_trk == b_trk and cx0 < bx1 and cx1 > bx0 and cy0 < by1 and cy1 > by0
+        ]
+        for b_trk, (bx0, bx1, by0, by1) in base_layers
+    ]
+    match_cand: dict[int, int] = {}
+
+    def augment(i: int, seen: set[int]) -> bool:
+        for j in adj[i]:
+            if j in seen:
+                continue
+            seen.add(j)
+            if j not in match_cand or augment(match_cand[j], seen):
+                match_cand[j] = i
+                return True
+        return False
+
+    return all(augment(i, set()) for i in range(len(base_layers)))
 
 
 def _tach_group_preserves(
@@ -994,12 +1031,12 @@ def _tach_group_preserves(
     cand_comps: list[_CompositeIsland] = (),
     base_comps: list[_CompositeIsland] = (),
 ) -> bool:
-    """True when `(cand, cand_comps)` retains every live LED island and layer count in `(base, base_comps)`."""
+    """True when `(cand, cand_comps)` retains every live LED island and distinct `(track, box)` layer in `base`."""
     base_cov = _tach_coverage(base, base_comps)
     if not base_cov:
         return True
     cand_cov = _tach_coverage(cand, cand_comps)
-    return all(cand_cov.get(k, 0) >= n for k, n in base_cov.items())
+    return all(k in cand_cov and _layers_preserve(cand_cov[k], blayers) for k, blayers in base_cov.items())
 
 
 def _find_composite_nontach_islands(
@@ -1642,12 +1679,33 @@ def _result_scales(res: tuple) -> tuple[float, ...]:
     return tuple(scales)
 
 
+def _result_readout_islands(res: tuple) -> dict[str, set[tuple[str, int, bytes]]]:
+    """Map each non-tach live readout family to the physical UV island keys carrying it."""
+    static_hit, gear_hits, speed_hit, speed_needle_hit, tach_needle_hit, _, composites = res
+    by_fam: dict[str, set[tuple[str, int, bytes]]] = {
+        "static": {_island_key(static_hit)} if static_hit is not None else set(),
+        "gear": {_island_key(g) for g in gear_hits},
+        "speed": {_island_key(speed_hit)} if speed_hit is not None else set(),
+        "speed_needle": {_island_key(speed_needle_hit)} if speed_needle_hit is not None else set(),
+        "tach_needle": {_island_key(tach_needle_hit)} if tach_needle_hit is not None else set(),
+    }
+    for comp in composites:
+        ck = _island_key(comp)
+        if comp.gear is not None:
+            by_fam["gear"].add(ck)
+        if comp.speed is not None:
+            by_fam["speed"].add(ck)
+        for needle in comp.needles:
+            by_fam[f"{needle.family}_needle"].add(ck)
+    return by_fam
+
+
 def _result_features(res: tuple) -> tuple[int, int, int, int, int, int, int]:
     static_hit, gear_hits, speed_hit, speed_needle_hit, tach_needle_hit, tach_group, composites = res
     tach_cov = _tach_coverage(tach_group, [c for c in composites if c.tach_range is not None])
     return (
         len(tach_cov),
-        sum(tach_cov.values()),
+        sum(len(layers) for layers in tach_cov.values()),
         len(gear_hits) + sum(1 for c in composites if c.gear is not None),
         int(speed_hit is not None or any(c.speed is not None for c in composites)),
         int(speed_needle_hit is not None),
@@ -1659,6 +1717,9 @@ def _result_features(res: tuple) -> tuple[int, int, int, int, int, int, int]:
 def _result_strictly_better(cand: tuple, best: tuple) -> bool:
     """True when larger-tier `cand` strictly improves features or native resolution over `best` without regressions."""
     if not _tach_group_preserves(cand[5], best[5], cand[6], best[6]):
+        return False
+    cand_ids, best_ids = _result_readout_islands(cand), _result_readout_islands(best)
+    if any(not (best_ids[fam] <= cand_ids[fam]) for fam in best_ids):
         return False
     cf, bf = _result_features(cand), _result_features(best)
     if any(c < b for c, b in zip(cf, bf, strict=True)):

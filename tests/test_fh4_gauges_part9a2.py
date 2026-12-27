@@ -442,6 +442,81 @@ class MultiSizeAtlasPackerTests(unittest.TestCase):
         # Oversized rect fails closed.
         self.assertIsNone(fh4_tach._pack_rects_2d([(0, 1804, 100)], 1800, 2048, obstacles))
 
+    def test_tier_escalation_preserves_existing_readout_physical_island(self):
+        # Two disconnected rectangular speed islands (passenger triangles first, driver second):
+        # 512x512 selects Driver ([False, False, True, True]); 2048x2048 single-tier would pick
+        # Passenger ([True, True, False, False]) first. Escalation must never move an existing
+        # live readout onto a different disconnected physical island.
+        xy = np.array(
+            [
+                [40.0, 40.0],
+                [1240.0, 40.0],
+                [1240.0, 350.0],
+                [40.0, 350.0],
+                [450.0, 400.0],
+                [830.0, 400.0],
+                [830.0, 690.0],
+                [450.0, 690.0],
+            ],
+            dtype=float,
+        )
+        ix = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]], dtype=int)
+        _sec, sub, uv, _ = t_9a1._make_section(xy, ix)
+        xml = (
+            '<Rectangle Canvas.Left="40" Canvas.Top="40" Width="1200" Height="310" Fill="#FF101820"/>'
+            '<f:FastTextBlock x:Name="Text_Speed_Pass" Text="{Binding Speed}" FontFamily="DG1_Arial" '
+            'Foreground="White" TextAlignment="Right" Canvas.Left="100" Canvas.Top="70" Width="400" FontSize="160"/>'
+            '<Rectangle Canvas.Left="450" Canvas.Top="400" Width="380" Height="290" Fill="#FF101820"/>'
+            '<f:FastTextBlock x:Name="Text_Speed_Drv" Text="{Binding Speed}" FontFamily="DG1_Arial" '
+            'Foreground="White" TextAlignment="Right" Canvas.Left="470" Canvas.Top="420" Width="320" FontSize="160"/>'
+        )
+        page = t_9a1._page(xml, use_mph=True)
+        meshes = [("gauges", sub, uv, ix.reshape(-1))]
+        res_512, _ = gauges._find_islands_at(
+            page, lambda _: None, None, self.fonts, self.fonts, meshes, atlas_w=512, atlas_h=512
+        )
+        self.assertIsNotNone(res_512[2])
+        self.assertEqual(res_512[2].selected.tolist(), [False, False, True, True])
+        res_2k, _ = gauges._find_islands_at(
+            page, lambda _: None, None, self.fonts, self.fonts, meshes, atlas_w=2048, atlas_h=2048
+        )
+        speed_2k = [res_2k[2]] if res_2k[2] is not None else [c for c in res_2k[6] if c.speed is not None]
+        self.assertEqual(len(speed_2k), 1)
+        self.assertEqual(speed_2k[0].selected.tolist(), [True, True, False, False])
+        self.assertFalse(gauges._result_strictly_better(res_2k, res_512))
+
+        panel = t_9a1._find(page, sub, uv, ix, fonts=self.fonts)
+        self.assertIsNotNone(panel)
+        self.assertIsNotNone(panel.speed)
+        self.assertEqual(panel.speed.selected.tolist(), [False, False, True, True])
+
+    def test_tach_group_preserves_rejects_duplicated_led_layer(self):
+        sel = np.array([True, True], dtype=bool)
+        sub = object()
+        trk0 = dash_tracks.Track(dash_tracks.Slide(1000, ((0, 0, 0, 0, 0, 0), (750, 100, 0, 0, 0, 0))), None, 8000)
+        trk1 = dash_tracks.Track(dash_tracks.Slide(1000, ((0, 0, 0, 0, 0, 0), (900, 100, 0, 0, 0, 0))), None, 8000)
+        tile = np.zeros((4, 4, 4), dtype=np.uint8)
+        rec0 = fh4_tach._TachLayerRecord((100, 140, 200, 240), trk0, tile, (0, 4, 0, 4))
+        rec1 = fh4_tach._TachLayerRecord((200, 240, 200, 240), trk1, tile, (4, 8, 0, 4))
+        isl = fh4_tach._TachIsland("gauges", sub, sel, np.zeros((4, 4)), 0, 1, 0.5)
+        base = fh4_tach._TachGroup(8000, (), (rec0, rec1), (isl,))
+
+        # Adversarial candidate replacing LED 0 with a duplicate of LED 1 (different tracks).
+        dup_diff = fh4_tach._TachGroup(8000, (), (rec1, rec1), (isl,))
+        self.assertFalse(gauges._tach_group_preserves(dup_diff, base))
+
+        # Adversarial candidate with identical track curves at disjoint LED positions (LED 0 replaced by LED 1).
+        rec0_same = fh4_tach._TachLayerRecord((100, 140, 200, 240), trk1, tile, (0, 4, 0, 4))
+        base_same = fh4_tach._TachGroup(8000, (), (rec0_same, rec1), (isl,))
+        self.assertFalse(gauges._tach_group_preserves(dup_diff, base_same))
+
+        # Legitimate 0.5x -> 1.0x upgrade: BC3-tightened overlapping Canvas boxes with matching tracks pass.
+        rec0_hi = fh4_tach._TachLayerRecord((102, 138, 202, 238), trk0, tile, (0, 8, 0, 8))
+        rec1_hi = fh4_tach._TachLayerRecord((202, 238, 202, 238), trk1, tile, (8, 16, 0, 8))
+        isl_hi = fh4_tach._TachIsland("gauges", sub, sel, np.zeros((4, 4)), 0, 1, 1.0)
+        cand_hi = fh4_tach._TachGroup(8000, (), (rec0_hi, rec1_hi), (isl_hi,))
+        self.assertTrue(gauges._tach_group_preserves(cand_hi, base))
+
 
 if __name__ == "__main__":
     unittest.main()
