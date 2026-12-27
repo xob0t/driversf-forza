@@ -97,10 +97,21 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(packages[0], packages[1])
 
     def test_worker_reuses_vanilla_across_lint_failure(self):
+        from dsfforza.convert import trim_art
+        from dsfforza.convert.forza2dsf import wheels
+
         (self.root / "packages").mkdir()
         self.lint.side_effect = [0, 1, 0]
         names = ["Car_A", "Car_B", "Car_C"]
-        results = [fh4._fleet_worker((self.cars, self.root, replace(SPEC, media=name), None, "off")) for name in names]
+        caches = (wheels._ARCH_BODY_CACHE, wheels._ARCH_TREE_CACHE, trim_art._SPLIT_TRIM_CACHE)
+        for cache in caches:
+            self.enterContext(patch.dict(cache, clear=True))
+        results = []
+        for name in names:
+            for cache in caches:
+                cache[name] = object()
+            results.append(fh4._fleet_worker((self.cars, self.root, replace(SPEC, media=name), None, "off")))
+            self.assertFalse(any(caches))
         self.assertEqual(results, [("Car_A", None), ("Car_B", "ValueError: Archive lint failed"), ("Car_C", None)])
         self.assertEqual(self.slot.call_args_list, [call("FH4 " + name, 1400 << 20) for name in names])
         self.assertEqual(self.slot.return_value.__exit__.call_count, 3)

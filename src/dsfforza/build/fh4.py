@@ -845,10 +845,10 @@ def fleet(cars, out, specs, jobs, database=None, *, prepared=False, compression=
     if not prepared:
         out.mkdir(parents=True, exist_ok=False)
     (out / "packages").mkdir()
-    # Amortize imports and vanilla parsing, but bound the lifetime of native
-    # mesh/image allocations that survive per-car cache cleanup.
+    # The five-car RSS probe peaked at 1370 MiB with cleanup. Recycle at
+    # that measured batch size to bound native buffer retention.
     results = {}
-    with multiprocessing.get_context("spawn").Pool(min(jobs, len(specs)), maxtasksperchild=16) as pool:
+    with multiprocessing.get_context("spawn").Pool(min(jobs, len(specs)), maxtasksperchild=5) as pool:
         for name, failure in pool.imap_unordered(
             _fleet_worker, ((cars, out, spec, database, compression) for spec in specs)
         ):
