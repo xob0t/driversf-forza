@@ -1,17 +1,14 @@
-# What Forza draws for lamp lenses, covers and glass (reverse engineering, round 3)
+# Forza lamp lenses, covers and glass
 
-Updated: 2026-12-17 (section 8: native DSF custom GPCH lamp optics)
+Sections 1–4 and 7 document FH1 and FM4 race shader inputs and
+compositing. Section 8 covers DSF's native effect loader, render states
+and damage passes. Section 13 describes the **current v4 shader set**.
+For slot allocation see [lamp planning](lights.md).
 
-Round 1 (`lights-re.md`) gave the DSF side: a lamp is one opaque Lights texel, its RGB the unlit
-look and its alpha the glow; glass over a lamp keeps 25% of the glow and can't tint it. This
-note gives the target: what Forza Horizon 1 and Forza Motorsport 4 compute for every lamp,
-lens, lamp-glass and glass technique the roster uses, read out of the race shaders on the
-discs, and what that means for the DSF texels. Nothing here changes the converter.
-
-Confidence levels: `confirmed-static` (read in the shader microcode, the data or the game's
-executable, and checked by running that microcode where it is shader code), `confirmed-runtime`
-(seen in a running Forza; nothing here is, as no emulator is on this PC), `inferred` (follows
-from the above, not checked).
+The source results are confirmed-static, using microcode, file fields
+and executable reads. Runtime checks here refer to DSF unless stated
+otherwise. The [vanilla DSF lamp model](lights-re.md) provides the
+baseline for the earlier single-layer comparisons.
 
 **Round 3b (section 7, issue #370), read out of `default.xex`:** the techniques whose passes
 set no blend draw with **`SRCALPHA, INVSRCALPHA`** (the state the lens techniques' `Cleanup`
@@ -335,32 +332,15 @@ R8 0.32 (was 0.25), S60 0.34 (0.29), F50 0.27 (0.23), against Forza's 0.44 / 0.6
 (`forza_cluster.py compare` with and without `--authored`; out/re3b/cl-game, cl-authored). The
 rest is the studio environment, as above.
 
-## 5. Mapping to DSF
+## 5. Original single-layer comparison
 
-DSF's side (`lights-re.md`): `HDR = (amb + dir) t + spec + refl + a C` per Lights texel, `t`
-its linear RGB, `a` its alpha, `C` the lamp colour x 5 x level; window glass keeps `(1 - 0.75)`
-of what is behind and can't tint. Each Forza family's best DSF form, with the error expected
-from what DSF can't do:
+The early converter flattened the lamp stack into opaque `Lights`
+texels. To measure the loss, `out/re3/errors.py` compared the baked
+atlas bytes against Forza with a grey reflector (170), red lamp
+(200, 40, 40) or white bulb (235) behind the lens. Results are median
+and p90 CIE76 delta E. These numbers predate the native shaders.
 
-| Forza family | DSF form | Bake (linear light) | Expected error |
-| --- | --- | --- | --- |
-| opaque lamp, FH1 (`tail_light`, `taillight2S`, `indicator_*`, `hidhead`...) | Lights texel | `t = L x K_t / K_dsf`, `K_t = PaintScale S hl + AmbientColor H + CubeScale E^2` with the car's values; `a` from the texel alpha `A`, scaled from Forza's `colour x state` to DSF's level for the lamp's type | the `CubeScale E^2` term (0.9 to 1 by default, up to 5 on car settings) is a view-dependent sky reflection that DSF's Lights reflection (`tex.g` mask x cube map) only approximates; glow hue is DSF's lamp colour, Forza's is the technique's (the same hue for the standard colours) |
-| opaque lamp, FM4 | Lights texel | `t` as above with FM4's flat ambient; `a` from the **texel colour**: `BrakeColor x L` (its red channel) on `tail_light*`, `ReverseLightColor x L` on `reverse_light*`; none on `head_light` | none beyond the row above; an alpha-based glow mask is a flat plate on FM4 tails (their alpha is 255 on 92% of texels) |
-| lens `detail_glass_*` over a lamp | the lens keeps its triangles, its texels baked from what is behind it | `t' = t_behind x filter`, `filter = L + GlassColor` (clear, amber) or `(D + (Lv - D) L.r, L.g, L.b)` (red), clipped at 1; `a' = a_behind x filter` in the lamp's colour channel (a red lamp under a red lens: x 0.15 / 0.44 / 0.91 over the roster) | the lens's own reflection (`E^2 x 0.1` straight on, up to `x 0.4` grazing) is left to DSF's Lights reflection; a lamp whose colour differs from the filtered glow (a white reverse lamp behind red glass) glows in its own colour unless the lamp plan types it by the drawn colour (`lights.seen_sampler`); 5% of clear-lens texels brighten (filter over 1; 11% with GlassColor as written) |
-| lens over a non-lamp surface (trim, paint, housing) | the same bake | `t' = (that surface's colour) x filter` | none beyond the above: this is the red the Commodore VE's gloss trim takes under its tail glass in Forza (#340) |
-| lamp glass `lights_gls_<lamp>` | Lights texel, its own glow | `t = L x K_gls / K_dsf`, `K_gls = GlassColor (PaintScale S hl (1 - Fr) + AmbientColor H) + Fr E^2`; `a` from `A x colour x state`; with GlassMaxOpacity under 1, `(1 - GlassMaxOpacity)` of what is behind blended in the sqrt space | small; the Fresnel share `Fr` is 0.06 straight on |
-| `lights_gls_noemit` | Lights texel, no glow | as above without glow; opaque at GlassMaxOpacity 1 (26 of its 39 cars) | none: today it is baked as a texel-alpha cover over the lamp |
-| cover `lights_glass` over a lamp | lamp texels baked (**decided**: bake the fraction; neither leave the cover out nor keep it as DSF glass) | `sqrt(t') = alpha sqrt(c_cover) + (1 - alpha) sqrt(t_behind)`, `c_cover = L x GlassColor x PaintScale x (lit)` (GlassColor as uploaded: the shared 0.5 is 0.21), `alpha = min(max(A, GlassColor.w) + FresnelScalar F, GlassMaxOpacity)` (`reflectionScaler` 1); glow `a' = a_behind (1 - alpha)^2` | the blend is `SRCALPHA, INVSRCALPHA` (section 7): covers keep 0.7% / 3.8% / 20% (p10 / p50 / p90) of the lamp's glow over the roster's 96 cover cars, today 100%; DSF window glass (25%, untinted) would be 1.3 to 36 times too bright and can't follow the texel alpha |
-| plain `glass` over a lamp | **decided**: (b) DSF window glass; (c) a veil baked into the lamp texels where the glass can't stay; not (a) left out | (c): `sqrt(t') = alpha sqrt(GlassColor (0.4 + 0.6 hl)) + (1 - alpha) sqrt(t_behind)`, `alpha = GlassColor.w + FresnelScalar F` (`reflectionScaler` 1; 0.49 straight on with the shared values: w 0.3, FresnelIndex 3.55, FresnelScalar 0.6; more toward grazing) | Forza keeps `(1 - alpha)^2` = 0.26 of a lamp's glow under one plain glass layer straight on (less at grazing), DSF window glass 0.25: (b) matches within 1%; (a) is 4 times too bright. The veil colour is GlassColor as uploaded (shared 0.1 -> 0.01, a dark grey), which DSF glass, untinted, matches too |
-| `reflector` | Lights texel | `t = L x K_r / K_dsf`, `K_r = GlassColor (PaintScale S hl + AmbientColor H) + CubeScale E^2` (0.75, 0.5 shared) | opaque unless the car sets GlassColor.w under 1 (none of the 5 cars that set it) |
-| `black_glass` | gloss trim | black with the environment at `Fr` | none |
-| `red_glass` (2 cars) | DSF window glass, or a veil as plain glass | an unlit red `GlassColor` (0.85, 0, 0) at opacity 0.6 or more | DSF glass can't be red |
-
-**Errors of today's bakes against the maths** (`out/re3/errors.py` over the survey's texels:
-today's rule and Forza's result as atlas bytes, CIE76 delta E median / p90, behind each lens a
-grey reflector (170), a red lamp (200, 40, 40) or a white bulb (235)):
-
-| Technique (today's rule) | grey reflector | red lamp | white bulb | glow |
+| Technique (original bake) | grey reflector | red lamp | white bulb | glow |
 | --- | --- | --- | --- | --- |
 | `detail_glass_clear` (`a x lens + (1 - a) x behind`) | 14.9 / 21.8 | 38.8 / 70.8 | 8.0 / 30.7 | Forza passes x 0.14 / 0.41 / 0.81 (p10 / 50 / 90) of a red lamp's light (0.31 / 0.59 / 1.01 with GlassColor as written) |
 | `detail_glass_red` (same) | 26.0 / 62.0 | 19.4 / 31.1 | 30.7 / 83.7 | x 0.15 / 0.44 / 0.91 |
@@ -368,93 +348,26 @@ grey reflector (170), a red lamp (200, 40, 40) or a white bulb (235)):
 | `lights_glass` (blend at `min(max(A, w), cap)` in byte space, the texel's own colour) | 11.0 / 20.9 | 11.2 / 21.3 | 11.1 / 21.5 | today 1; Forza 0.007 / 0.038 / 0.197 |
 | plain `glass` (left out) | 17.6 | 40.3 | 25.9 | today 1; Forza (shared values, straight on) 0.26 |
 
-The delta E columns use the colour parameters as written (round 3); with the game's linearised
-GlassColor the clear and amber lens results are darker still, so the errors against today's
-bakes grow. The glow column is recomputed with the uploaded values (`forza_blend.py predict`).
+The colour columns use authored parameters. The glow column uses
+uploaded values (`forza_blend.py predict`, section 7). With the darker
+linearised GlassColor the clear and amber bake errors grow.
 
-The lens errors are large because today's bake mixes the lens texel's own colour in at its
-alpha: a red lens texel (155, 1, 2) at alpha 190 over a white bulb comes out a pale pink,
-where Forza shows the bulb through a red filter (deep red); a clear lens texel over a red lamp
-greys it, where Forza dims it and keeps it red. The `lights_glass` row compares colour at a
-reference light (the cover lit like the lamp); its glow column is what decides the look.
+## 6. What the comparison established
 
-## 6. Rules in `lenses.py`, `forza_materials.py` and the reference
+- Clear and amber lenses multiply by `L + GlassColor` in linear light.
+  A red lens uses `DarkValues` and `LightValues`. None of these race
+  filters use texel alpha. Alpha blending a (155, 1, 2) red lens at
+  alpha 190 over a white bulb made it pale pink.
+- Only `lights_glass` is a texel-alpha cover. `lights_gls_noemit` is
+  non-emitting lamp glass. The former transmits `(1 - alpha)^2` of
+  the backing contribution before the cross term (section 9).
+- FH1 uses texture alpha for emitting lamps. FM4 brake and reverse
+  shaders use the PWL-decoded colour channel. On FM4 `tail_light`,
+  92% of texels had alpha 255. The uploaded lamp colours matter too,
+  since a written BrakeColor of 2 becomes 4.95 in linear light.
 
-For the lamp rewrite (#300, #340) and the reference (#313). "Confirm": the maths agrees;
-"replace": it says otherwise; "remove": the rule rests on a premise the maths contradicts.
-
-`src/dsfforza/convert/lenses.py`:
-
-- **Replace** the lens composite in `bake` (`out = a x lens + (1 - a) x behind`, `a` the lens
-  texel alpha capped by `GlassMaxOpacity`, the module docstring's "Forza's blend"): a lens
-  multiplies, `t' = t_behind x filter` in linear light, and never reads its alpha or
-  `GlassMaxOpacity`. The baked glow follows the lamp behind times the filter, not the lens
-  texel's `lamp_score`.
-- **Replace** `lens_filter`: for clear and amber lenses the filter is `L + GlassColor`, with
-  GlassColor's RGB as the game uploads it, `srgb_to_linear` of the written value (shared 0.2
-  grey on clear, i.e. 0.033; 0 on amber; car overrides on 84 and 34 cars), which `lens_filter` leaves
-  out, and it may pass more than 1. Its red remap `sqrt(D + (L - D) red^2)` on bytes is the
-  shader's `D + (L - D) PWL(red)` in the sqrt space with the PWL curve taken as a square: it
-  **confirms** above byte 64 (within 2 codes) and reads darker below (Forza's byte 16 passes
-  like byte 32).
-- **Replace** `opacity_rule` for lenses (floor 0, cap the car's `GlassMaxOpacity`): lenses have
-  no opacity. For `lights_glass` it **confirms** `min(max(A, GlassColor.w), GlassMaxOpacity)`,
-  plus a Fresnel term (`FresnelScalar x reflectionScaler x F`, 0.06 straight on at the shared
-  FresnelIndex 1.65).
-- **Replace** `COVERS = ("lights_glass", "lights_gls_noemit")` (and
-  `dsf_materials.TEXTURED_COVERS`): `lights_gls_noemit` is lamp glass, opacity
-  `GlassMaxOpacity`, no glow; only `lights_glass` is a texel-alpha cover.
-- **Replace** the covers' "whole glow of the lamp behind" (#164): a `lights_glass` cover passes
-  `(1 - alpha)^2` of it (blend confirmed, section 7), a median 4% over the roster; bake that
-  fraction into the lamp texels' glow, and the cover's veil (`L x GlassColor x PaintScale`, the
-  GlassColor linearised) into their colour.
-- **Confirm** `GLASS_DEFAULTS` (`lights_glass` (0, 1), `lights_gls_` (1, 1): Normal.xml), lamp
-  glass baked at its cap with its own glow (#164), and that covers have no glow of their own
-  (`emits`).
-- **Remove** the premise of the comment at `GLASS_DEFAULTS` ("a lens colour of texel x
-  GlassColor x PaintScale (a twentieth of the texel) and Forza's reflection ... milky plates"):
-  a race lens has no lit colour; the `PaintScale` and `GlassColor.w` in Normal.xml's lens
-  sections are not read by the race lens shaders (only `GlassColor.rgb` on clear and amber,
-  `DarkValues`/`LightValues` on red, and the p1 reflection's terms).
-- **Remove** the reason for leaving flat and swatch rear lenses out (`_flat`, the swatch path
-  with `_tint_behind`, `SWATCH_TINT`): the filter is what Forza draws over every surface
-  behind, so a lens kept and baked by the multiply gives the same picture over a lamp and the
-  right one over a trim or paint (#340: the Commodore VE's trim under its red tail glass). The
-  scrambled-texel detection (`_scrambled`, #141) stays useful for where each texel's colour
-  comes from.
-- Not affected: the head lamp day glow (`lens_glow`, `day_glow`, `DAYTIME_GLOW`) is DSF's own
-  choice (0x1D lamps lit by day); Forza's head lamp texels glow only on `hidhead`, `oldhead`,
-  `xenonhead` and the `lights_gls_` heads, from `dynamicLights2.x`, which FH1's time of day keeps
-  near 0 by day.
-
-`src/dsfforza/convert/dsf_materials.py`:
-
-- **Replace for FM4** the glow mask from the texel alpha (`LIGHTS_ALPHA` "matched",
-  `lamp_score`): FM4's lamp shaders glow by `BrakeColor x L` / `ReverseLightColor x L`, the
-  texel colour, and FM4's `tail_light` alpha is 255 on 92% of the texels. **Confirm for FH1**:
-  every FH1 lamp glows by its texel alpha.
-- **Replace** `Texturing.clear_cover` (plain `glass` over a lamp left out, #160, #247): one plain
-  glass layer keeps 26% of the lamp straight on (blend and `reflectionScaler` confirmed,
-  section 7), DSF window glass 25%, so keep the glass as DSF window glass (or, where it can't
-  stay, bake the veil); leaving it out draws the lamp 4 times too bright. The veil's colour
-  (shared GlassColor 0.1, uploaded 0.01) is a dark grey, which untinted DSF glass also is.
-- **Replace** the lamp glow levels' Forza side: the shaders get the lamp colours linearised
-  (`BrakeColor` 2 is 4.95, section 2), so a Forza brake lamp is 2.5 times brighter relative to
-  its unlit look than the XML suggests, and indicators and old-style heads more saturated.
-- The unlit look of the lamp texels: Forza's lamp techniques differ in brightness by their
-  `PaintScale`, `CubeScale`, `AmbientColor` (defaults: `tail_light`, `reverse_light`,
-  `head_light`, `textured_reflector` 0.3 / 0.9 / 0.1; `hidhead`, `oldhead`, `indicator_*`,
-  `taillight2S` 1 / 1 / 0.1; `lights_gls_*` 0.7 x GlassColor 1 with AmbientColor 0.7; and the
-  car settings), which the red and white darkening (`red_lamp_curve`, the white cap of
-  #115) don't follow. A per-technique gain `K_t` is the Forza-side input for those curves.
-
-`src/dsfforza/convert/forza_materials.py`: `classify` takes `lights_gls_noemit` as a cover with
-`lights_glass` (via `dsf_materials.TEXTURED_COVERS`); replace as above.
-
-`src/dsfforza/harness/forza_render.py` (render_compare's reference): its lens model (the lens
-picture at `PaintScale x GlassColor` over the lamp, opacity `max(alpha, GlassColor.w)` capped,
-`render-compare.md`) is what draws the Commodore VE's lenses milky and the F50's inner lamps
-silver; the decoded passes are baked into `forza_render.py` (formerly `forza_lens.spec`).
+See [the renderer](render-compare.md) for the independent reference
+and section 13 for the native backing and glass paths.
 
 ## 7. The game's side: blend, `reflectionScaler`, colour upload (round 3b, confirmed-static)
 
@@ -554,16 +467,14 @@ FM4 0x82dfda5c, 0 in the retail image; set from the command line, next to `reboo
 | brake glow colour (`tail_light`) | 2 | 4.95 |
 | head lamp contrast against Forza's thumbnail (R8 / S60 / F50) | 0.25 / 0.29 / 0.23 | 0.32 / 0.34 / 0.27 (Forza 0.44 / 0.61 / 0.45) |
 
-**DSF mapping (section 5).** Covers: bake the fraction `(1 - alpha)^2` of the lamp's glow (a
-median 4%) and the cover's veil into the lamp texels; neither leave them out (100%) nor keep
-them as DSF glass (25%). Plain glass over a lamp: keep it as DSF window glass (25% against
-Forza's 26%); leaving it out is 4 times too bright. Every colour parameter the converter reads
-from ShaderSettings must be linearised as above before it enters these formulas.
+Plain glass transmits 26% in Forza and 25% with DSF window glass.
+Textured covers transmitted a median 4% in this comparison. Linearise
+the ShaderSettings colours before computing transmission. Section 13
+describes the native shaders that replaced the baked approximation.
 
 ## 8. Native DSF custom `GPCH` lamp optics (`Driver.exe` 1.04, confirmed-static & confirmed-runtime)
 
-While sections 5–6 assumed DSF could only draw lamps through its opaque `Lights` shader and
-fixed `GLOBAL_Glass`, static disassembly of stock `Driver.exe` 1.04 plus VM runtime testing
+Static disassembly of stock `Driver.exe` 1.04 and VM testing
 (spike `vm2-20261217-032100`) proved that `Driver.exe` natively loads custom `GPCH` `fx_2_0`
 shaders appended to `SSIC` (`DRSP[0]` + `DRSP[4]/MDID`, zero ASI hooks) and applies arbitrary
 D3D9 blend equations and backface culling via `MARP` type-11 render-state records, restoring
@@ -584,7 +495,7 @@ default state onto `GLOBAL_Glass`.
 
 ### Custom shader set (`src/dsfforza/convert/lamp_shaders.py`)
 
-Five custom `GPCH` effects (compiled with `d3dx9_36.dll` `fx_2_0`, `technique Tech`, 5-element
+The first five custom `GPCH` effects (compiled with `d3dx9_36.dll` `fx_2_0`, `technique Tech`, 5-element
 stride-32 `GPVD` matching `Lights_LOD1` GPCH 173 `0xa7ca67ec` and `Lights` GPCH 130 `0x0c8319be`,
 DSF `g_PanelTransforms` + `g_v4PerPanelData` `s12` crush morph + `s5.zw` normal-delta unpack +
 `g_v4LightColours` broken-lamp shatter via `g_samDecalNormalMap` + linear fog) reproduce Forza's
@@ -627,7 +538,7 @@ multi-layer lamp stack natively on the GPU:
    `(sqrt(B*F) + E²*k)^2 = B*F + 2*E²*k*sqrt(B*F) + (E²*k)^2`; DSF's linear HDR RT produces
    `B*F + (E_ldr*k)^2` (matching both endpoints; the cross term `2*E²*k*sqrt(B*F)` cannot be
    represented by a single fixed-function D3D9 blend on a linear RT).
-3. **`FORZA_LampCover_Full` / `_LOD1` (`0xF024A024` / `0xF024A025`, v3; superseded v2 `0xF024A014` / `0xF024A015`)**: exterior `glass` lamp covers
+3. **`FORZA_LampCover_Full` / `_LOD1`** (v4 UIDs in section 13). Exterior covers
    (`glass[LR][HT]L`, `lexan[LR][HT]L`, lamp-host sections) and non-window `lights_glass` covers —
    premultiplied alpha **`ONE, INVSRCALPHA`** (`rs_srcblend=1`, `rs_destblend=5`), `rs_zwriteenable=0`,
    `rs_cullmode=2`, `SortMode=1`.
@@ -650,10 +561,10 @@ multi-layer lamp stack natively on the GPU:
    - On damaged passes (`g_fDamageEnabled = 1.0`), when `broken > 0.005`, scales `a *= decalA`
      so missing glass (`decalA -> 0`) drops cover opacity to ~0 and exposes the backing `Lights`
      mesh's single `decal.a` darkening without double attenuation;
-   - Premultiplied linear HDR output: `RGB = a^2 * coverRgb + (1 - a)^2 * bExcess + 2*a*(1 - a)*sqrt(coverRgb * bForza)`,
-     `A = a_lin = sat(a*(2 - a)) = 1 - (1 - a)^2` (section 9).
+   - Section 9 derives the premultiplied output. Section 13 explains how
+     the v4 backing provides the HDR term directly.
 
-### Two physics resolutions from static analysis & prototype testing (zero fitting)
+### Light transmission and damage checks
 
 1. **Per-region raw lens/cover texels vs opaque lamp off-state darkening (`lights#raw`):**
    Auditing all 722 cached cars shows **185 cars** have UV overlap between `detail_glass_*` and
@@ -676,19 +587,12 @@ multi-layer lamp stack natively on the GPU:
      non-premultiplied `a*(2-a)*C` gave). The cross term `2*a*(1 - a)*sqrt(B*C)` is a nonlinear
      function of the destination pixel `B` and cannot be expressed in fixed-function D3D9 alpha
      blending on a linear HDR target.
-   - On `MAZ_RX7_97`, `taillight2S` (`A = 255`, `BrakeColor = 1.75` -> 3.63 linear) sits behind
-     dark smoked `detail_glass_red` (`R_med = 76`, `PWL = 0.086`; `R_p90 = 114`, `PWL = 0.196`)
-     and `glassLTL`/`glassRTL` (`a = 0.49`, `(1 - a)^2 = 0.261`). Running `rear_lamp_glow()`
-     unmodified on the backing bulb ranked its alpha down to vanilla's **post-lens** `TAIL_RED_ALPHA`
-     (`p50 = 30/255`), and GPU `FORZA_LensMultiply` then multiplied that by `0.086` (double-attenuating
-     RX-7's brake glow by ~14x relative to Forza's own `0.10..0.21` linear output). Dividing a
-     backing bulb's post-lens target alpha by the mean linear transmission `F` across all visible
-     samples of that backing texel (`alpha_bulb = min(255, alpha_target / F)` for `F > 0`, leaving
-     zero-transmission `F == 0` texels uncompensated with no artificial floor) cancels the double
-     attenuation up to DSF's 8-bit `255` alpha hardware ceiling. Front `0x1D` `day_glow` runs
-     `lamp_glow` with `passed = 1` on the backing headlamp, and front headlamps behind native
-     `FORZA_LensMultiply` lenses keep untinted white `UPVH` `b2` so selective-yellow lenses (e.g.
-     `DOD_126_ViperGTSR_03`) tint the bulb once on the GPU rather than twice.
+   - On the RX-7's `taillight2S`, BrakeColor 1.75 becomes 3.63 linear.
+     The smoked red lens transmits a median 0.086 and the plain cover
+     another 0.261. Ranking the backing as if already seen through the
+     lens attenuated it twice. Native emitters therefore need the source
+     signal **before** filtering. The Viper GTS-R's selective-yellow
+     lens likewise supplies the tint once.
    - **Winding & `rs_cullmode = 2` audit (722 cars, LOD1 stock body):** 0 of 722 cars have an
      inverted whole lens/cover mesh (`mean dot(face_n, vert_n) < 0`). Across all LOD1 `detail_glass_*`,
      `lights_glass`, and lamp-cover `glass` subsections, 12 subsections across 7 cars contain 1–2
@@ -697,18 +601,10 @@ multi-layer lamp stack natively on the GPU:
      `fm4/FOR_TransitSSV_11` L+R, `fm4/SAA_93Aero_02` L+R), while every one of those 12 meshes has
      mean `dot(face_n, vert_n)` between `+0.951` and `+0.989`, confirming `rs_cullmode = 2`
      (`D3DCULL_CW`) matches Forza's own backface culling roster-wide.
-   - **Roster audit (722 cached cars, `load_car().body` stock body, drawn LODs `{1, 3, 4, 5}`,
-     actual `Texturing.plan` + `LampPlan.build` + `drop_native_optics` + rendered atlas sampling):**
-     715 cars use native optics (`649` multiply+reflect, `541` plain `glass` cover, `184`
-     `lights_glass`); `45` cars retain non-native fallback for at least one lamp with no drawn
-     emitting backing (`0` cars left on `fm.LIGHTS_RAW`, `0` cars lose any drawn LOD1
-     HEAD/TAIL/BRAKE/REV/IND function; decoded 1024² DXT5 DDS fallback lamps verified including
-     `fh1/NIS_GTR_12` `1,696/1,700` (mean `20.38`), `fm4/CAD_CTSV_04` `4,997/5,442` (`15.86`),
-     `fm4/NIS_SkylineMinesR32_93` `8,497/8,510` (`59.42`) & `8,500/8,500` (`58.00`),
-     `fm4/MER_CLKGTR_98` `21/113` (`4.74`), `fh1/LEX_LFA_10` `13,738/13,772` (`14.06`),
-     `fh1/CHR_Cuda426_71` `12,628/12,628` (`90.06`) & `9,538/12,672` (`13.64`), and
-     `fh1/CHE_CorvetteGSC_10` `20,103/23,437` (`31.60`)); max transparent submodels per LOD `T = 9`
-     (strictly `< 16` on all 722 cars).
+   - The initial 722-car audit found 715 native optics cars and 45
+     cars with at least one fallback lamp lacking an emitting backing.
+     All retained their drawn LOD 1 functions. The largest transparent
+     count was nine submodels per LOD, below the limit of 16.
    - **XML trailing-block edge case (converter consistency check):**
      `fm4/DOD_126_ViperGTSR_03/ShaderSettings.xml` has an orphan
      `<lights_glass><GlassMaxOpacity value="0.870000"/></lights_glass>` block after the closing
@@ -716,71 +612,14 @@ multi-layer lamp stack natively on the GPU:
      consistent with `forza_materials.parse_shader_settings`, `lenses.glass_settings`, and standard
      XML DOM termination at root close (Forza's XEX XML parser itself was not disassembled for this
      malformed trailing block).
-3. **Dense UV filter pull-sampling & derived pre-lens Forza rear glow (confirmed-static + confirmed-runtime):**
-   - **Bug 1 — Sparse 5 mm grid polka-dots in `_rear_lens_filter_map()` and `_native_mul_mask()`:**
-     Splatting the orthographic `VISIBLE_STEP = 0.005` m hit cells `(rows, cols)` directly onto
-     the `(sh, sw)` Lights atlas covered only 1.4%–8.3% of rear lamp texels (`AUD_R8GT_11` 1.4%,
-     `MAZ_RX7_97` 4.0%, `HOL_1_CommodoreVE_11` 5.3%, `CAD_CTSV_04` 7.8%, `NIS_GTR_12` 8.3%).
-     Dividing backing alpha by `F` only on those scattered hits baked a 5 mm polka-dot grid into
-     `taillight2S`, `indicator_*`, and `reverse_light`, and left ~95% of multiply-covered RGB
-     texels unmasked in `_native_mul_mask()` (double-darkening front amber/clear lenses too).
-     `_pull_filter_to_texels()` now pull-samples `(grid_flt, covered)` across 100% of every opaque
-     backing triangle's UV texels by evaluating each triangle's plane `z` at the grid cell centre
-     (clamped to the triangle's own `z` span, using `_zbuffer`'s exact `|area_grid| >= 1e-9`
-     projected-area criterion and `_native_lens_filter_grid`'s `1e-4` float tolerance), with a
-     strict 8-connected 1-texel UV rim fill around directly visible covered samples (`0` texels
-     beyond a 1-texel neighbourhood on `FER_F50_95` and `MAZ_RX7_97` front). Multiply RGB coverage
-     (`_native_mul_mask(family)`) is computed per atlas family while sharing the full-car depth
-     buffer so RGB overrides never cross between `fm.LIGHTS` and split `fm.LIGHTS_REAR[#N]`
-     rectangles.
-   - **Bug 2 — Pre-optics `lenses.rear_lamp_glow()` cracks & cow-spots on native-optics cars:**
-     `lenses.rear_lamp_glow()` (a pre-optics fitted heuristic for baked single-layer meshes)
-     grouped texels per triangle on the sparse 4% hits and pushed dark texels to 0 with
-     `GLOW_DETAIL_GAMMA = 2.0` / `TAIL_DARK = 0.4`, splitting solid Forza emitting bulbs into
-     uneven cracked pie-slice triangles and dark blotches (`AUD_R8GT_11` 16,304 texels wiped,
-     `MAZ_RX7_97` 3,928, `NIS_GTR_12` 3,270, `BMW_M3E30_91` 2,638). With native GPU optics,
-     outer lenses (`detail_glass_*`) and covers (`glass`/`lights_glass`) already draw on separate
-     non-emitting GPU layers, so `_native_rear_lamp_glow()` directly converts Forza's confirmed-static
-     pre-lens glow equation (§2 & §7) into DSF's `0x18`/`0x02` linear red scale (`DSF_BRAKE_RED_LIN =
-     5.0 * 0.587755`, `DSF_RUN_RED_LIN = 0.2 * 5.0 * 0.587755` for running-only `taillightst`),
-     reading the unmodified `Lights.xds` shader mask snapshotted before `lenses.bake()` runs
-     (preserving `lights_gls_*` raw alpha on cars such as `CHR_Cuda426_71`):
-     - Shared `Normal.xml` defaults (CPU sRGB->linear uploaded) vs compiled `shaders_v16.fxobj`
-       register defaults (absent from `Normal.xml`, already linear: `taillight2s` 1.5, `taillightst`
-       0.4, `fogred` 1.0, `brinl`/`brinr`/`lindtailside`/`rindtailside` 1.5; `lights_gls_taillightst`
-       is 1.0 in shared `Normal.xml`), verified against `tools/re/forza_lens.py`; per-car
-       `ShaderSettings.xml` overrides are linearised via sRGB->linear.
-     - FH1 emitting techniques: `clip((Colour_lin.r / DSF_scale) * (A_raw / 255), 0, 1) * 255`
-     - FM4 emitting techniques: `clip((BrakeColor_lin.r / DSF_scale) * PWLGammaToLinear(R_raw), 0, 1) * 255`
-     - Non-emitting reflectors (`FM4_NO_GLOW` and `lights_gls_noemit`): `0` when the car has an
-       emitting rear lamp (emitting wins on shared texels)
-     - Fallback lenses (`detail_glass_*`): left `NaN` so `matched_lamp_alpha` applies unchanged
-     - Front/rear & emitter-scale UV ownership isolation: rear red-emitting subsections whose UVs
-       collide with front `fm.LIGHTS` lamps, non-red rear lamps, or other rear red emitters with
-       incompatible glow scales (e.g. `LEX_LFA_10` `trunk/tail_light`, `MAZ_RX7_97` `body/tail_light`,
-       `FER_F50_95` `bumperRa/taillight2S` vs `bumperRa/taillightst`) are packed onto separate
-       `fm.LIGHTS_REAR[#N]` virtual families (same DSF `Lights` material, separate atlas rectangles),
-       and front-owned `fm.LIGHTS` UVs are masked out of `fm.LIGHTS` rear overrides so front
-       `day_glow`, incompatible rear scales, and rear pre-lens glow never overwrite each other
-       (`FER_F50_95` `bumperRa/taillight2S` mean `51.31`, `bumperRa/taillightst` mean `116.20`).
-     - Because Forza's backing glow is already pre-lens and DSF's GPU optics apply `F_mul * (1 - a_cover)^2`,
-       these derived pre-lens texels are not divided by `F_red` a second time, while unranked
-       covered post-lens lamps (`indicator_*`, `reverse_light`) are divided densely by `f_eff_unranked`.
-   - **Verification:** Confirmed offline via `render_compare diff` on 6 cars (`NIS_GTR_12` 2.444 -> 1.069,
-     fixing `rear_lamps: colour off (dE 27.5)`; `FER_F50_95` 5.535 -> 5.483; `BMW_M3E30_91` 1.241 -> 1.241;
-     `HOL_1_CommodoreVE_11` 15.389 -> 15.389; `AUD_R8GT_11` 2.575 -> 3.739 and `MAZ_RX7_97` 0.89 -> 1.926
-     each report `rear_lamps: flat glow by day` at 35% and 42% of Forza's spread because Forza's HDR
-     `BrakeColor` 1.75–2.0 / 3.63–4.95 linear saturates DSF's 8-bit `255` alpha ceiling at 2.94 linear),
-     per-lamp full-entry decoded DDS checks on 8 cars (including all 6 PR #717 fallback-sensitive cars:
-     `MAZ_RX7_97` `0x18` tail `44.2 -> 186.3`, `0x02` brake `40.5 -> 168.0`, `0x04/05` rear indicators
-     `48.4 -> 96.2`, front lamps within 0.2; `NIS_GTR_12` `0x0C` rear fallback fog `33.8 -> 33.8`,
-     `0x02` brake `13.3 -> 225.7`, front `0x01` head unchanged to one decimal place (`84.0`); `LEX_LFA_10` front `0x01`
-     headlamps bit-identical `68.9`, front `0x04/05` indicators `18.1 -> 21.6`, front `0x03` pos
-     `22.4 -> 23.1`, rear `0x02` brake `35.4 -> 207.9`; front lamps bit-identical on `MER_CLKGTR_98`,
-     `CHR_Cuda426_71`, `CHE_CORVETTEGSC_10`, and `NIS_SkylineMinesR32_93`, and within 0.0–2.7 on
-     `CAD_CTSV_04`), and earlier-head (`812f9d99` pre-review) paired headless VM `-Lights` captures
-     (`vm1-20261217-120159` before vs `vm1-20261217-121044` after, `crashed=False`).
-
+3. **Why the baked mask failed.** Splatting 5 mm visibility samples
+   onto the atlas hit just 1.4–8.3% of the rear lamp texels in the
+   R8 GT, RX-7, Commodore VE, CTS-V and GT-R checks. Post-lens
+   corrections produced a visible grid and split solid emitters.
+   The intermediate dense UV solution still had to isolate incompatible
+   emitters sharing a texel. Section 13 explains how v4 carries emission
+   per draw instead. The intermediate comparison used
+   `vm1-20261217-120159` and `vm1-20261217-121044`.
 4. **Reflection bloom fix, `s12` crush deformation, and broken-lamp shattering (confirmed-static + confirmed-runtime):**
    - **Reflection energy (`FORZA_LensReflect` & `FORZA_LampCover`):**
      1. In Forza's `shaders_v16.fxobj` microcode (`tools/re/forza_lens.py:390`, verified to 0.0 error
@@ -858,12 +697,6 @@ multi-layer lamp stack natively on the GPU:
        clean-corner exterior optics drop from `1,172 / 3,730` triangles (`436 / 436` on
        `MAZ_RX7_97` `FORZA_LampCover_LOD1_0`) to **`0 / 3,730`** (`0 / 4,096` vertices) with
        **`0 / 102,224`** unlit stride-32 UV1 regressions.
-     - **v2 GPCH UIDs & capability (`archive.lamp_shaders_v2`):** All 5 custom GPCH UIDs are
-       versioned to `0xF024A011..0xF024A015` (v100, distinct from v1 `0xF024A001..0xF024A005`) so
-       `inject_ssic_gpchs` and `ssic_optics` always inject v2 even into archives containing v1.
-       `dsfcars.asi` advertises `archive.lamp_shaders_v2` (dropping stale v1 `archive.lamp_shaders`),
-       and both desktop (`dsfcar.py`) and web-builder (`web/worker_py.py`, `web/runtime-check.js`,
-       `tools/web-builder/bundle.py`) require `archive.lamp_shaders_v2`.
    - **Verification (confirmed-runtime):**
      - `upvh lint` passes (`0 problem(s)`) on all 6 before/after build-check cars (`BMW_M5_12`, `LAN_037Stradale_82`,
        `MAZ_RX7_97`, `HOL_1_CommodoreVE_11`, `FER_F50_95`, `AUD_R8GT_11`), with `0 / 210,273` raw unlit
@@ -942,161 +775,64 @@ multi-layer lamp stack natively on the GPU:
           chromaticity (e.g., DSF reverse white `(1.0, 0.9576, 0.7605)` vs Forza `(1, 1, 1)`) so cover
           emission matches the backing `Lights` colour identically across off/running/braking/reverse/
           indicator states.
-- **Derived implementation (v3 `FORZA_LampCover`, `0xF024A024` / `0xF024A025`, capability `archive.lamp_shaders_v3`):**
-  - `g_v4CoverFlags.y` carries `DynamicEnvLightmapDampner` (`0.0` on `lights_glass`, `0.3` on `glass`,
-    with per-car `ShaderSettings.xml` override support): `envLit = saturate(env) * lerp(1.0, shadowMod, g_v4CoverFlags.y)`.
-  - `FORZA_LampCover` VS passes `o.lightCol = g_v4LightColours[(int)i.s9.z].rgb` (`TEXCOORD3`), so
-    live game lamp state (off / running / braking / reverse / indicator / broken) drives cover emission
-    with zero custom runtime hooks.
-  - **Per-lamp-function car-local rear `(X, Y)` emission isolation (`TEXCOORD4`):** Many Forza cars
-    share `lights.xds` UV0 rectangles across distinct rear lamp functions or unlit pods (e.g.
-    `FH1:ULT_GTR_12`, `FM4:FER_360_99`, `FM4:LOT_EspritTurbo_80`), stack distinct lamp functions
-    along oblique rear projections (`FM4:FOR_CountrySquire_66`, `FM4:AMC_Gremlin_73`), or share UV0s
-    between front and rear `lights_glass` (4 FM4 cars). Indexing `g_texCoverEmitMap` by undeformed
-    rest-pose car-local `(X, Y)` (`p0 = i.pos.xyz * 0.000244140625`, preserved by `damage/plan.py`
-    for both chassis and detachable parts so emission stays pinned when trunks open or panels crush)
-    with rear-half gating `step(p0.z, g_v4CoverEmitParams.y)` AND splitting rear emitting
-    `FORZA_LampCover` by lamp function (`tail`, `brake`, `reverse`, `indicator`, ...) gives each
-    emitting function its own tight-bbox `g_texCoverEmitMap` TEXC + cloned `FORZA_LampCover` MACO
-    (inheriting `optics_order = 2`, routed per triangle in `forza2dsf/geometry.py:add_geometry()`),
-    while unbound or non-emitting cover triangles (`lb == 0`, `LOT_EspritTurbo_80` `indicator`,
-    `ULT_GTR_12` unlit `tail` housing) stay on the unlit base MACO (`M_max = 0.0`, guaranteed `0.000`
-    at every mip level `0..N` and every viewing angle). Across all 722 cached cars: `0` same-function
-    different-`lb` XY overlaps, and max worst-case transparent submodels/LOD is `12` (`ALF_Spider_86`,
-    safely below `upvh lint`'s `< 16` limit).
-  - `Texturing.build_cover_emit_maps()` rasterizes each function's rear opaque `Lights` /
-    `LIGHTS_REAR[#N]` backing emitters (excluding transparent `detail_glass_*` swatch lenses and
-    other lamp functions' `lb`s so stacked pods never occlude each other) and frontmost rear textured
-    `FORZA_LampCover` triangles directly onto a compact power-of-2 `(eh, ew)` grid (`ew ∈ [64, 512]`,
-    `eh ∈ [32, 256]`, 2-texel zero border for `CLAMP`, `cull_sign = 1` backface culling, strict
-    `bak_lb == cov_lb` and `cov_z >= bak_z - 1e-4` guard) into a linear DXT5 `TEXC` (`caps & 0x8000 == 0`):
-    - **Linear-space mip generation:** `_encode_cover_emit_dds()` box-averages linear float64 `(M_emit, M_dsf)`
-      for each mip level *before* applying `R = G = B = round(255 * sqrt(M_emit / M_max))` and
-      `A = round(255 * M_dsf)` + DXT5 encoding, preserving mean linear energy across mip levels.
-  - `FORZA_LampCover` PS gates `emRear = step(0.5, i.emUV.z)` and adds
-    `(1 - a)^2 * max(mEmit - mDsf, 0) * lc * decalA + 2 * a * (1 - a) * sqrt(max(coverRgb, 0) * mEmit * lc)`
-    (mip-safe and branchless; zero when `M_max = 0`, `lc = 0`, or front half `p0.z > mid_z_dsf`).
-  - **Runtime GPCH set & packaging/web guards:** Because no release ever shipped with the
-    superseded v2 `FORZA_LampCover` UIDs (`0xF024A014..0xF024A015`), `dsfcars.asi` ships only the
-    `5` active GPCHs in `lamp_shaders_data.h` (`0xF024A011..0xF024A013` lenses and
-    `0xF024A024..0xF024A025` v3 `FORZA_LampCover`) and advertises `archive.lamp_shaders_v3` only in
-    `DSF_CAPABILITIES` (`patch.h`, `dsfcar.CAPABILITIES`). Both `dsfcar.write()` and
-    `dsfcar.validate()`/`read()` uniformly reject all retired v1 (`0xF024A001..05`) and unreleased
-    v2 cover (`0xF024A014..15`) GPCH UIDs, while active custom lamp GPCHs require
-    `archive.lamp_shaders_v3`. In writable web-builder mode (`web/runtime-check.js`, `web/app.js`,
-    `web/worker_py.py`), `plugins/dsfcars.asi` capabilities (`archive.lamp_shaders_v3`) are checked
-    before starting the build and before any incremental per-car file write.
-- **Production-settings roster survey (all 722 cached cars, 0 errors):**
-  - **Procedure & assumptions:** `forza2dsf.load_car(cdir, name)` (vanilla `car.body`), `lods = {1, 3, 5}`,
-    `Texturing(cdir, size=(512, 512), native_optics=True)`, `lights.texel_sampler(AtlasCache(cdir))` +
-    `lights.seen_sampler(tex.atlases)` (`conversion.py:587`), host `135` UPVH, `build_cover_emit_maps()`.
-    Output ratios evaluate mip-0 decoded DXT5 texels at actual LOD-1 cover triangle centroids under
-    assumed braking-in-shadow lighting (`env = 0.45`, `tex_lin_r = 0.25`, `shadowMod = 0.32`).
-  - `153` cars have rear `lights_glass` in vanilla `car.body` (`62` also have front `lights_glass`);
-    `152` have rear textured `FORZA_LampCover`; **`139` cars** receive `g_texCoverEmitMap` (`238`
-    per-function maps total: `49` cars with 1 map, `81` with 2 maps, `9` with 3 maps; `13` bezel-only /
-    unlit rear covers). Per-car total emit DDS size: `p50 = 42.8 KiB`, `p90 = 72.7 KiB`, `max = 213.5 KiB`.
-  - Unbound cover triangles (`lb == 0`): **`0 / 70`** routed to any emit map; `2,068` non-emitting-function
-    cover triangles stay on the `M_max = 0` base MACO (`0.000` at all mip levels `0..N`).
-  - Review cars (mip-0 decoded DXT5 `M_emit` sum / true uncompressed `M_forza` sum on LOD-1 triangles):
-    - `FH1:ULT_GTR_12`: brake `97.2%`, reverse `95.6%`, unlit tail housing `0 / 198` (`0.0%` at all mips).
-    - `FM4:FER_360_99`: reverse `93.7%` (`n=102`, `max 0.106`), tail `102.4%` (`n=674`).
-    - `FM4:LOT_EspritTurbo_80`: indicator `0 / 478` (`0.0%` at all mips `0..N`), reverse `63.4%`, tail `73.4%`.
-    - `FM4:FOR_CountrySquire_66`: reverse `100.9%` (`n=144`), tail `98.2%` (`n=96`), braking `53.9% -> 99.7%`.
-    - `FM4:AMC_Gremlin_73`: reverse `83.7%` (`n=116`), tail `92.7%` (`n=144`), braking `44.2% -> 91.8%`.
-  - Braking-in-shadow mip-0 decoded DXT5 vs true uncompressed Forza Xenos on `tail`/`brake` LOD-1 cover
-    triangles (`121` cars):
-    - Before (v2): `p10 = 11.1%`, `p50 = 42.6%`, `p90 = 72.7%` (`75 / 121` `< 50%` of Forza;
-      `FER_512TR_91` `1.7%`, `ACU_NSX_05` `22.8%`, `CHE_CorvetteZ06_02` `23.7%`, `MAZ_RX7_90` `45.1%`).
-    - After (v3, decoded DXT5): `min = 88.5%`, `p10 = 96.8%`, **`p50 = 99.6%`**, `p90 = 101.0%`,
-      `max = 142.7%` (`9 / 121` `< 95%` and `2 / 121` `> 105%` from DXT5 4×4 block rounding at narrow
-      bezel transitions; `FER_512TR_91` `98.2%`, `MAZ_RX7_90` `98.2%`, `CHE_CorvetteZ06_02` `96.2%`,
-      `ACU_NSX_05` `96.9%`, `FOR_CountrySquire_66` `99.7%`, `ULT_GTR_12` `99.2%`).
-- **Verification:**
-  - `upvh lint` passes (`0 problem(s)`) on all 12 build-check cars (`MAZ_RX7_90`, `FER_512TR_91`,
-    `ACU_NSX_05`, `CHE_CorvetteZ06_02`, `ULT_GTR_12`, `FER_360_99`, `LOT_EspritTurbo_80`,
-    `FOR_CountrySquire_66`, `AMC_Gremlin_73`, plus controls `MAZ_RX7_97`, `BMW_M5_12`, `AUD_R8GT_11`).
-  - `render_compare diff` (`out/rc/lamp-cover-751`, `origin/master` `6331da5a` vs clean code commit
-    `47adc86f`): `12 changed (7 drawn differently, 5 alike)`:
-    - 7 target/review rear-cover cars change strictly on rear lamps (`CHE_CorvetteZ06_02` 53%/50%,
-      `AMC_Gremlin_73` 41%/29%, `FOR_CountrySquire_66` 40%/37% improving score `7.191 -> 5.94`,
-      `LOT_EspritTurbo_80` 24%/23%, `ACU_NSX_05` 17%/11%, `MAZ_RX7_90` 11%/10%, `FER_512TR_91` 10%/7%).
-    - Deduplicating equivalent front/rear unlit `lights_glass` base MACOs keeps `ULT_GTR_12`
-      kind-2 exterior `VEHC` at `0x27d000` (< `0x280000`, zero cabin-detail fallback) and `0%` drawn differently.
-    - `ULT_GTR_12`, `FER_360_99`, and all 3 controls (`MAZ_RX7_97`, `BMW_M5_12`, `AUD_R8GT_11`) are `0%` drawn differently.
-  - Paired headless VM `-Lights -Palette 0` captures on the final shader bytecode & newly built
-    v3+v2-compat `dsfcars.asi` (`vm1-20261217-235917` before [`6331da5a` v2 covers] vs
-    `vm1-20261218-001053` after [`94816ad1` v3 per-function XY covers], both `stage=finished`,
-    `crashed=False`): confirms both v2-cover and v3-cover archives run cleanly on the v3 ASI, and
-    confirms vivid, crisp taillight/brake/reverse glow on `MAZ_RX7_90` (matching the `detail_glass_red`
-    CHMSL), `FER_512TR_91` (glowing red horizontal bars behind the slats in day & dusk vs dead-black
-    before), `ACU_NSX_05` (matching the spoiler brake light, zero reverse-lamp bleed), and
-    `LOT_EspritTurbo_80` (bright red braking & white reverse with zero bleed into the unlit indicator),
-    while control `MAZ_RX7_97` remains identical.
+**Historical cover comparison (#751).** The v3 experiment used a
+separate rear XY map per function, with the live slot on each triangle.
+The 722-car check found 153 cars with rear `lights_glass`, of which 139
+received emission maps. Over 121 brake and tail cases in shadow, median
+mip-0 brightness relative to the uncompressed Forza reference rose from
+42.6% to 99.6%. The v3 range was 88.5–142.7%. DXT5 rounding at narrow
+bezels left nine cars below 95% and two above 105%.
 
-### 10. Rear `FORZA_LampCover` draw order, straddling-cover slicing, emit-priority binding, and `lights_gls_*` preservation (confirmed-static + confirmed-runtime)
+Paired VM runs `vm1-20261217-235917` and `vm1-20261218-001053` recovered
+the Ferrari 512 TR's brake bars behind its slats. The 1997 RX-7 control
+was unchanged. The remaining multi-chamber problem motivated the draw
+order check below. For the shipped unsplit cover see section 13.
 
-Follow-up investigation on `FM4:LOT_EspritTurbo_80` (where PR #751 noted `reverse 63.4%, tail 73.4%` and in-game shots showed horizontal black zebra stripes plus muddy brown-red outer amber indicators) and `FH1:BMW_M3E30_91` revealed four data-derived root causes across the 722-car roster (zero shader or ASI changes; `archive.lamp_shaders_v3` unchanged):
+### 10. Rear cover depth and separate chambers
+
+On the Lotus Esprit Turbo, horizontal strips of `lights_glass` span
+multiple chambers. Two independent errors affected the result.
 
 1. **Inverted `MODL` transparent draw order when `lights_glass` sits behind `detail_glass_*` (`dsf_materials.py`, `lamp_shaders.py`, `upvh.py`):**
    - Full-roster depth survey (722 cars): `58` `(car, end)` pairs have `>= 10` overlapping 5 mm pixels of `lights_glass` and `detail_glass_*`. On **`51 / 58`** (`50` cars after opaque-occlusion filtering), `detail_glass_*` is strictly outside `lights_glass` (e.g. `LOT_EspritTurbo_80` rear: `+4.01 mm` on `100.0%` of `15,915` 2 mm pixels; `VOL_242Turbo_83` `+1.36 mm`, `MAS_Ghibli_97` `+0.99 mm`, `BMW_M5E39_03` `+1.52 mm`, `FER_360_99` `+1.95 mm`, `FOR_MustangBoss302_13` `+4.85 mm`, `ULT_GTR_12` `+20.95 mm`).
    - Previously `optics_order` fixed `mul=0, refl=1, cover=2`, so inner `lights_glass` (`a = 0.9`, `a_lin = 0.99` on Esprit) drew over outer `detail_glass_*`, wiping out 99% of the outer lens tint and Fresnel clearcoat.
    - `_resolve_cover_behind_lens()` measures mutually visible 3D depth on overlapping 5 mm pixels per end and sets `CoverSpec.behind_lens = True` (`optics_order = -1`, drawing before `mul=0, refl=1`; outer covers remain `2`). Only `2` cars (`ALF_Spider_86`, `BMW_M5_95`) split into 2 textured `CoverSpec`s; max transparent submodels per LOD stays `12 < 16`; `ULT_GTR_12` keeps 1 unlit base spec (`0` VEHC bloat). `upvh._check_optics_modl` accepts `inner cover <= mul <= refl <= outer cover <= glass`.
-2. **Watertight plane-slicing of straddling rear `lights_glass` covers (`lights.py`, `dsf_materials.py`, `conversion.py`):**
-   - On `LOT_EspritTurbo_80`, `taillightL/R / lights_glass` uses horizontal strip triangles (`x_span = 0.451 m`) spanning `indicator | tail | reverse | inner`. Because DSF binds one `s9.byte2` (`light_id + 1`) and one emit MACO per triangle, `46 / 64` emitting cover tris straddled `tail` and `reverse`, alternating `lb` per triangle and producing horizontal black zebra stripes (`tail` `64.2%`, `reverse` `61.4%`).
-   - `_split_straddling_rear_covers()` detects straddling rear `lights_glass` covers via rasterized behind-cover `lb` overlap (`z_cov >= z_bak - 1e-4`) and slices only straddling triangles watertightly (shared-edge vertex cache, zero T-junctions, area conserved to `1e-6 m^2`) along backing-lamp XY boundaries across all drawn LODs, remapping `Texturing` ownership via `remap_split_triangles()`.
-   - Full-roster impact: **`37` cars** sliced (`0` errors on all 722 cars). On `LOT_EspritTurbo_80`, `tail` coverage rises **`64.2% -> 99.1%`** (`8043 / 8114`), `reverse` rises **`61.4% -> 100.0%`** (`1376 / 1376`, DDS shrinks `43.8 KiB -> 22.0 KiB`), and `indicator` stays `0 / N` (`0.0%`).
-3. **Emit-priority rear cover binding (`lights.py`):**
-   - On `16` cars (`FER_360_99`, `TOY_CelicaSSI_03`, `FOR_Mustang_95`, `LAM_MurcielagoLP640_07`, `CHE_Corvair_69`, `MER_C32AMG_04`, `PEU_206RC_04`, etc.), non-emitting `textured_reflector` bezels slightly ahead of `reverse_light` stole rear `lights_glass` triangles in `_inside_xy_batch()`.
-   - `bind_native_optics()` now probes emitting rear backing triangles (`COVER_EMIT_TECHNIQUES`, strictly behind cover `depth > -1e-4`, centroid + 3 vertex-inset points) before falling back to non-emitting reflectors. Roster cover holes (`ok < 99%` or `>= 20 px` missed) drop **`28 -> 13`** (and 2 of those 13, `TOY_Aygo_11` tail `0% -> 52.2%` and `PEU_206RC_04` reverse `0% -> 89.3%`, are newly recovered lamps).
-4. **Explicit FH1 `lights_gls_indicator_*` and `lights_gls_reverse_light` preservation (`lights.py`):**
-   - In Forza FH1, `lights_gls_indicator_left/right` and `lights_gls_reverse_light` are explicit outer lamp-glass shaders emitting only `IndicatorLightColor` / `ReverseLightColor` (US-spec all-red indicators like `VW_Beetle_04` already promote to `BRAKE_IND` via `RED_INDICATOR_SHARE`).
-   - Previously `lights.py`'s per-triangle `r.seen == "red"` rule stripped shadowed-orange lens ribs (`BMW_M3E30_91`: `14 / 93` tris per side at hue `4.1°–9.3°`, `PEU_205T16_84` `32 / 81`, `HON_CRXsi_91` `26 / 80`, `LAM_Countach_88` `12 / 38`, `LAM_MiuraP400_67` `34 / 50`, `LAN_DeltaS4_86` `15 / 38`) and hairline reverse seams (`BMW_M3E30_91`: `2 / 18` tris per side; `NIS_SilviaSpecR_00` `2 / 8`; `FER_355Challenge_95` `2 / 22`) onto `tail`/`brake` across **`18` FH1 cars**, producing bright glowing stripes across unlit amber indicators and dark cuts/brake slits across reverse lenses.
-   - Skipping `lights_gls_indicator_*` and `lights_gls_reverse_light` in the per-triangle red-reassignment loop fixes all `18` FH1 cars while keeping `VW_Beetle_04` as `BRAKE_IND` and all `#103` reflector/bulb cases intact. (A separate daylight yellow/brown blotch + inverted alpha hole on `BMW_M3E30_91`'s amber indicators comes from `dsf_materials.lamp_hue` `r > 1.6 * g` in legacy `matched_lamp_texel` and is tracked in issue #783.)
-- **Verification:**
-  - `render_compare diff` (`out/rc/esprit-taillights`, `08954026` vs `e648bb81`, 10 cars): `8 changed (4 drawn differently, 4 alike), 2 unchanged` — `LOT_EspritTurbo_80` (80%/68% rear_lamps), `MAS_Ghibli_97` (83%/78%), `FOR_MustangBoss302_13` (22%/21%), `BMW_M3E30_91` (2% `rear3q day_lit`); `TOY_CelicaSSI_03`, `VOL_242Turbo_83`, `ULT_GTR_12`, `FER_360_99` drawn alike on `day`/`day_lit` (reverse not lit in `day_lit`); controls `MAZ_RX7_90` and `MAZ_RX7_97` unchanged; `upvh lint` `0 problem(s)` on all 10 cars.
-  - Paired headless VM `-Lights -Palette 0` captures (`vm1-20261219-002140` before [`08954026`] vs `vm1-20261219-003219` after [`e648bb81`], both `stage=finished`, `crashed=False`, 5 cars): confirms `LOT_EspritTurbo_80` zebra stripes completely eliminated on both brake and reverse and outer amber indicator restored; confirms `BMW_M3E30_91` glowing pink indicator stripe and reverse brake slit/cut completely eliminated across day/dusk run, brake, and reverse; confirms `FOR_MustangBoss302_13` and `TOY_CelicaSSI_03` clean; confirms control `MAZ_RX7_90` identical.
 
-### 11. Derived opaque `Lights` RGB (Xenos PWL × ClearDay `paint.knee`) and all-technique emission alpha (confirmed-static + confirmed-runtime, #783)
+2. **Chamber ownership.** The v3 cover stored one emitting slot per
+   triangle. Slicing the covers on 37 cars and preferring emitters to
+   passive backing addressed this limitation. FH1
+   `lights_gls_indicator_*` and `lights_gls_reverse_light` also needed
+   to retain their explicit functions on dark lens ribs. See
+   `out/rc/esprit-taillights` and the paired VM runs
+   `vm1-20261219-002140` and `vm1-20261219-003219`. The v4 implementation
+   removed slicing by using uniform light slots.
 
-Legacy `matched_lamp_texel` / `_convert_lights_batch()` (`dsf_materials.py`) split every opaque `fm.LIGHTS` texel at the fitted hue threshold `is_red = (r > 1.6 * g) & (r > 1.6 * b)` (`hue < 37.5°`): pixels below `37.5°` were darkened by `_LENS_Y_RED * red_lens_scale` (~0.5×) while hotter amber pixels stayed at `1.0×`, and non-tail emitting techniques (`indicator_*`, `lights_gls_indicator_*`, `reverse_light*`, `lights_gls_reverse_light`, `slorange`, `slin*orange`, `drl*`, `fogwhite`) fell through to `LAMP_CURVES["red"]` vs `LAMP_CURVES["amber"]`, cutting an inverted dark alpha hole inside brighter amber centres (e.g. `BMW_M3E30_91` `lights_gls_indicator_left/right`: `raw=(255, 85, 0, 201)` vs hotspot `(255, 165, 0, 201)` split into darkened brown-orange `A ≈ 112` vs bright yellow `A ≈ 52`; `VW_GolfGTi16vMk2_92`: checkerboard noise across both unlit and lit indicators).
+### 11. The 8-bit backing limit (#783)
 
-1. **Derived unlit opaque `Lights` RGB (`dsf_materials.py`: `_clear_day_knee_batch`, `_derived_lamp_rgb_batch`, `derived_lamp_rgb`, confirmed-static):**
-   - For every opaque `fm.LIGHTS` / `fm.LIGHTS_REAR[#N]` texel when `native_optics=True`: decode Forza's `Lights.xds` bytes via Xbox 360 Xenos hardware `PWLGammaToLinear(b)` (section 1), scale linearly by DSF ClearDay's exact unclipped, non-blooming albedo ceiling `paint.knee(L)` (`research/paint-re.md` section 7: ClearDay `2F0359F4` Reinhard `W = 5`, `exposure(La = 0.2) = 1.625`, `LIGHT_SUN = 3.0` grade ceiling and `0CFF7616` bright-pass saturation ceiling `(1 + La + 0.5) / Y601(h) / 3.0`), and encode to D3D9 sRGB (`paint.encode_srgb`).
-   - `albedo = L * paint.knee(L)` is homogeneous of degree 1 along every constant-hue ray, preserves exact linear chromaticity `R:G:B`, is `C^∞`-smooth everywhere on `(0, 1]^3` with zero hue threshold (pure red `cap = 0.2569` -> `sRGB 139`, white `cap = 0.5667` -> `sRGB 198`, smooth transition across amber `0.28..0.38`), and prevents direct-sun bright-pass clipping/bloom on unlit reflectors (`#115`).
-   - Backing texels behind native `FORZA_LensMultiply` (`_apply_lights_overrides` `_native_mul_mask`) decode exact `PWL_TO_SRGB_LUT[texels_in]` so both lens (`LIGHTS_RAW`) and backing share Xenos PWL linear space without double attenuation.
-   - Note: multiplying unlit RGB by Forza's `PaintScale` alone without `CubeScale * E^2` (Open item 5) crushes `tail_light` (`PaintScale = 0.3, CubeScale = 0.9`) and `tail_light2` (`PaintScale = 0.01, CubeScale = 0.6`) to near-black; `PaintScale` + `CubeScale * E^2` remains tracked under Open item 5 and `#166`/`#422`.
-2. **Derived Forza-to-DSF emission alpha across all non-headlamp emitting techniques (`lamp_shaders.py`: `OTHER_LAMP_GLOW_DEFAULTS`, `LAMP_GLOW_DEFAULTS`, `lamp_glow_scale`; `dsf_materials.py`: `_collect_native_lamp_tris`, `_native_rear_lamp_glow`, `_scan_lights_uv_ownership`, confirmed-static):**
-   - Probing all FH1 & FM4 non-headlamp emitting techniques in `shaders_v16.fxobj` + shared `Normal.xml` via `tools/re/forza_lens.py` confirms:
-     - **FH1** emits `Colour_lin * (A_raw / 255.0)` across every emitting technique (`indicator_*` shader default `1.0`, `lights_gls_indicator_*` `Normal.xml` `(1.0, 0.28, 0)` sRGB -> `(1.0, 0.0637, 0)` linear, `reverse_light` `1.0`, `lights_gls_reverse_light` `Normal.xml` `0.6` sRGB -> `0.31855` linear, `slorange`/`slin*orange`/`drl*`/`linred`/`rinred`/`brkreverse` `1.0`, `fogwhite` `0.8`).
-     - **FM4** emits `Colour_lin * PWLGammaToLinear(R_raw)` on `tail_light*` and `reverse_light*` (`A` ignored; `ReverseLightColor = 1.0`).
-   - `set_native_lamp_tris(sections, lamps)` records every finest-LOD opaque `Lights` / `LIGHTS_REAR[#N]` emitting and non-emitting (`lights_gls_noemit`, rear planned `FM4_NO_GLOW`) triangle alongside its finalized `LampPlan.slots` `(dsf_type, dsf_colour)` so `lamp_glow_scale()` divides Forza's linear emission by Driver.exe `0x008A78E0`'s exact live `VEH_COLOUR_BOOST * LAMP_COLOUR[b2].r * level` (automatically matching US-spec red indicators promoted to `0x19`/`0x1A` and shared/fallback slots).
-   - `_scan_lights_uv_ownership` / `_assign_rear_buckets` protect front non-derived lamps (`HEAD` + front reflectors + `lamp_raw`) in `_front_lights_uv` while packing all `LAMP_GLOW_DEFAULTS` emitters (front and rear) into `fm.LIGHTS` or `fm.LIGHTS_REAR[#N]` whenever UV scales conflict (max 5 extra buckets across 722 cars, 0 extra MACOs/submodels).
-- **Verification (723-car offline survey, `render_compare diff`, and paired VM `-Lights`):**
-  - 723-car offline survey: `722` cars (`11,291` subs) updated to derived opaque RGB, `632` cars (`2,158` subs) gain derived emission alpha on indicators/reverse/sidelights/DRLs/fog, `322` amber subs across `108` cars previously split across `r = 1.6 * g`, amber alpha inversions (`> 20` alpha drop on hotter yellow side) drop **`23 -> 0`**. (1 FM4 car, `MAZ_FamiliaMazdaspeed_01`, uses `white_brake` whose exact shader factor stays undecoded and remains on fallback.)
-  - `render_compare diff` (`out/rc/lamp-hue-783`, 8 cars: `BMW_M3E30_91`, `AUD_SportQuattro_83`, `VW_GolfGTi16vMk2_92`, `LAN_DeltaS4_86`, `DEV_GTX_10`, `AUD_TTRS_10`, `LOT_EspritTurbo_80`, `MAZ_RX7_97`; `upvh lint` `0 problem(s)` on all 8): `AUD_TTRS_10` improves `2.318 -> 1.194` (fixing `"front_lamps: flat glow by day"` via derived `drlwhite`), `DEV_GTX_10` improves `2.09 -> 1.955` (rear structure `0.728 -> 0.772`), `LOT_EspritTurbo_80` `4.778 -> 4.763`, `MAZ_RX7_97` `1.876 -> 1.864`, `BMW_M3E30_91` rear structure `0.765 -> 0.921` (`side day`) / `0.751 -> 0.786` (`rear day`), `AUD_SportQuattro_83` front amber structure `0.352 -> 0.646`.
-  - Paired headless VM `-Lights -Palette 0` captures (`vm1-20261219-015636` before [`d0bfcf99`] vs `vm1-20261219-020718` after, both `stage=finished`, `crashed=False`, 5 cars: `BMW_M3E30_91`, `AUD_SportQuattro_83`, `VW_GolfGTi16vMk2_92`, `DEV_GTX_10`, `AUD_TTRS_10`): confirms the jagged bright-yellow blotch on `BMW_M3E30_91`'s outer amber indicators and checkerboard splitting on `VW_GolfGTi16vMk2_92`'s unlit & dusk-lit (`lights-3-16b.png`) amber indicators are completely eliminated, `BMW_M3E30_91` reverse glow drops from nuclear bloom to crisp white (`alpha = 14`), `BMW_M3E30_91` `TEXC` indicator alpha on `lb=4, 7` moves from `[52, 112]` (inverted hole) to uniform `[80, 81]`, `DEV_GTX_10` unlit tail housing lifts cleanly, and `AUD_TTRS_10` stays deep rich red with zero pink washout.
+In the 723-car survey, 722 cars had opaque backing colour affected by
+the PWL conversion. Of the same cars, 632 used derived emission alpha on indicators,
+reverse lamps, sidelights, DRLs or fog lamps. The mapping still clipped
+HDR values and needed separate atlas families for shared UVs.
+The comparison is in `out/rc/lamp-hue-783` and VM runs
+`vm1-20261219-015636` and `vm1-20261219-020718`. Section 13 replaces
+that alpha encoding with native emission.
 
-### 12. Front `FORZA_LampCover` (`lights_glass`) `g_texCoverEmitMap` and coloured-turn-signal `_bare_head_units` exclusion (confirmed-static + confirmed-runtime)
+### 12. Front transmission and turn signals
 
-Investigation of front headlights across `FH1:BMW_M3E30_91`, `FM4:LAN_037Stradale_82`, the full BMW roster, and all 723 cached cars revealed two data-derived front-lamp bugs (zero shader, ASI, `geometry.py`, or `car_render.py` changes; `archive.lamp_shaders_v3` unchanged):
+The front audit found 89 cars with textured `lights_glass`. The original
+rear-only emission maps missed these covers. Extending the v3 path
+added maps on 68 of the 723 surveyed cars. The check included
+`out/rc/headlights-front-cover-v2` and `vm1-20261219-054732` against
+`vm1-20261219-055221`. Two findings still matter.
 
-1. **Front textured `FORZA_LampCover` (`lights_glass`) blocking 89%–99.7% of front headlamp/fog emission (`dsf_materials.py`, `forza2dsf/conversion.py`):**
-   - `Texturing.build_cover_emit_maps()` (section 9) previously processed only rear covers (`z_forza > mid_z_forza`) and left front `lights_glass` covers with `M_max = 0.0`.
-   - Across the 723-car roster, `89` cars have front textured `lights_glass` (`a_0 = 0.70..0.95` -> linear transmission `(1 - a_0)^2 = 0.0025..0.09`), crushing backing front headlamps and fog lamps to 0.3%–11% (e.g. `FM4:BMW_M5_95` `a = 0.89 -> 1.2%`, `FM4:BMW_M635CSi_84` `a = 0.70 -> 9.0%`, `FH1:BMW_M3E30_91` lower bumper `bumperFa/head_light` behind `bumperFa/lights_glass` `a = 0.80 -> 4.0%`, `FH1:TOY_SupraRZ_98` `a = 0.90 -> 1.0%`, `FM4:VOL_850_97` `a = 0.90 -> 1.0%`, `FM4:BMW_850CSi_96`, `FM4:BMW_M1Design_81`, `FH1:RUF_Yellowbird_87`, `FM4:DOD_Dart_68`).
-   - Meanwhile, `FORZA_LampCover` v3 (`lamp_shaders.py`) already gates emission by `emUV.z = step(p0.z, g_v4CoverEmitParams.y)`. Setting `g_v4CoverEmitParams.y = max_z_dsf + 1.0` on cloned front per-function cover MACOs (`front_head`, `front_indicator`, ...) evaluates `step(p0.z, max_z_dsf + 1.0) == 1.0` for all front cover triangles without touching the shader bytecode, while keeping `M_max = 0.0` on unlit front covers (`lb == 0` or unlit bumper reflectors).
-   - **Pre-cover target derivation (zero fitting):**
-     - Front `LAMP_GLOW_DEFAULTS` emitters behind `lights_glass` (FH1 `indicator_*`, `slorange`, `drl*`, `fogwhite`) already have decoded Forza linear pre-cover emission `sc * mask`, identical to rear lamps.
-     - Front post-cover DSF targets (`lenses.day_glow()` headlamps and non-derived front lamps behind `lights_glass`) target DSF's post-cover `m_dsf` (`alpha / 255` of `DSF_HEAD_LIN`). Rasterizing the front cover's exact straight-on Forza transmission `T_cov = (1 - a_0)^2` on the `(eh, ew)` grid and dividing `m_dsf` by each lamp's emission-weighted mean transmitting cover transmission `T_lamp = mean(T_cov[T_cov > 1e-6])` recovers exact average post-cover energy `(1 - a)^2 * (m_dsf / T_lamp)` plus Forza's `sqrt`-RT cross-term `2 * a * (1 - a) * sqrt(coverRgb * m_emit * lc)` while excluding opaque `a_0 == 1.0` stencil borders (preventing per-pixel `1/(1 - a_0)^2` blow-ups on `GlassMaxOpacity = 1.0` cars such as `RUF_Yellowbird_87` [`M_max = 20.14`] and `FER_365GTB4_68` [`M_max = 12.1`]). Intact covers emit cleanly; shattered covers (`decalA -> 0`) reveal unmodified bare `day_glow` backing; lights-off (`lc = 0`) adds `0`.
-     - **Single opaque-cover exception in Forza data:** `FM4:POR_CarreraRS_73` (`glassLHL/RHL/lights_glass`, `140` tris/side) has `Lights.xds` `alpha = 196/255 = 0.7686` with `GlassMaxOpacity = 1.0`, `FresnelIndex = 3.211` (`F0 = 0.2757`), `FresnelScalar = 1.0`, giving `a_0 = min(0.7686 + 0.2757, 1.0) = 1.000` (`T_cov = 0.0` on 100% of headlight pixels — identical to `BUI_GSX_70` rear in section 9). `T_lamp <= 1e-4` cleanly returns `None` with zero division-by-zero or artificial floor.
-2. **Coloured front turn-signal covers and reflectors promoted to white `0x1D` headlights (`lights.py`):**
-   - `lights._bare_head_units()` promotes `textured_reflector` triangles inside front `glass`/`lights_glass` cover boxes to `0x1D` headlights for cars whose headlamps lack `head_light`/`oldhead` (e.g. `FOR_MustangGT_05`, `#158`).
-   - Previously it accepted any front `lights_glass` cover regardless of tint and any reflector regardless of diffuse colour, turning amber corner turn-signal reflectors into bright white `0x1D` headlights on `6` cars (`FM4:BMW_M635CSi_84` `104 -> 0` tris behind orange `lights_glass`, `FM4:BMW_E36M3_97` `150 -> 0` behind clear glass over an amber housing with a silver rim, `FM4:AMC_Pacer_77` `216 -> 0`, `FH1:FOR_FocusRS500_10` `104 -> 0`, `FM4:LEX_GS350_13` `110 -> 0`, `FM4:MAS_GranTurismoMC_10` `36 -> 0`) and trimming stray amber edge triangles on `7` white-headlight cars while preserving all `16` genuine bare-headlight cars (`FOR_MustangGT_05` `236 -> 236`).
-   - `_is_coloured_lamp_cover()` excludes red/amber textured `lights_glass`/`lights_gls_noemit` covers (never excluding untextured plain `glass` whose UVs ignore `Lights.xds`, nor selective-yellow covers), and `_filter_bare_head_reflectors()` drops any candidate reflector subsection whose candidate triangles have red/amber mean diffuse RGB (`texel_class((*mean[:3], 255)) in ("red", "amber")`, handling `alpha == 0` FM4 reflectors and clear-lens corners with chrome trim) as well as individual red/amber triangles in shared white reflectors.
-- **Verification (723-car offline survey, `render_compare diff`, and paired VM front shots):**
-  - **723-car offline survey (`0` errors):** `68` cars gain front `g_texCoverEmitMap` maps (`65` `front_head`, `7` `front_indicator`; `21` front `lights_glass` cars cleanly skipped for unlit bumper reflectors or `POR_CarreraRS_73`'s `a_0 = 1.0`). Max worst-case transparent submodels per LOD across all 723 cars is `13 < 16`. `_bare_head_units` filters `13 / 22` cars (`6` false turn-signal cars drop to `0` tris, `7` white-headlight cars trim amber edge tris, all `16` genuine bare-headlight cars preserved).
-  - **`render_compare diff` (`out/rc/headlights-front-cover-v2`, `4a60ab2a` vs `9edb576b`, 8 cars, `upvh lint` `0 problem(s)` on all 8):** `6 changed (6 drawn differently, 0 alike), 2 unchanged` — controls `FM4:LAN_037Stradale_82` and `FM4:BMW_M5E28_88` unchanged (`0%`); all `6` targets change strictly on `front_lamps day_lit` (`0%` off-state or rear changes): `BMW_M5_95` (`65%/64%`), `VOL_850_97` (`39%/36%`, score `6.522 -> 3.522`, fixing `"front_lamps: no glow day lit"`), `BMW_M635CSi_84` (`30%/22%`), `BMW_M3E30_91` (`19%/14%`, bumper fogs lit with zero bleed onto upper amber reflectors), `BMW_E36M3_97` (`18%/11%`, corner turn signals no longer glow white), `TOY_SupraRZ_98` (`16%/8%`, score `8.757 -> 5.757`, fixing `"front_lamps: no glow day lit"`).
-  - **Paired headless VM `-Palette 0` captures (`vm1-20261219-054732` before [`4a60ab2a`] vs `vm1-20261219-055221` after [`9edb576b`], both `stage=finished`, `crashed=False`, 7 cars: `BMW_M635CSi_84`, `BMW_M5_95`, `BMW_M3E30_91`, `BMW_E36M3_97`, `TOY_SupraRZ_98`, `VOL_850_97`, `LAN_037Stradale_82`):** confirms bright, crisp day and night headlights on `BMW_M635CSi_84` (inner pair lit, outer bowls & amber corners dark), `BMW_M5_95` (all 4 round bowls lit vs dead-dark before), `BMW_M3E30_91` (all 4 main round headlamps unchanged + lower bumper fogs now lit with zero bleed), `BMW_E36M3_97` (white-glowing corner turn signals eliminated), `TOY_SupraRZ_98` (all 6 projectors lit vs dark before), and `VOL_850_97` (crisp headlights vs dark before), while control `LAN_037Stradale_82` stays identical (outer low beams lit, inner high-beam reflectors dark).
+- The FM4 Carrera RS (1973) has completely opaque lamp covers.
+  Alpha 196/255 plus 0.2757 from FresnelIndex 3.211 reaches
+  GlassMaxOpacity 1.0 at normal incidence.
+- For bare headlamps, `_is_coloured_lamp_cover` rejects red or amber
+  textured covers but keeps plain glass and selective yellow.
+  `_filter_bare_head_reflectors` checks the mean diffuse RGB of the
+  candidate triangles even on zero-alpha FM4 reflectors. It also
+  removes individual red or amber triangles on shared white reflectors.
 
 ### 13. Native `FORZA_LampBacking`, `FORZA_LampGlass`, and unsplit uniform-slot `FORZA_LampCover` (v4 GPCH suite, confirmed-static + confirmed-runtime)
 

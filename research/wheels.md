@@ -1035,25 +1035,17 @@ disc swatch, including the rear cap. For example, on the 370Z front the 32-point
 is at 107.70–107.71 mm. The disc gets the 158 `brake` triangles, down from 242 when
 the centroid cut crossed the hub. On the Veyron SS it gets 350 instead of 450.
 
-50 of those 459 axles use `plain_rotor`. Take the disc's axial extent and the hat's
-outboard face from each part's own triangles (the hat cylinder terminates at the disc's
-front face rather than extending behind the disc, differing from the source hub's rear
-extent on 35 of the 50 simplified axles by up to 18.48 mm). The two cylinders meet at
-the outer radius of the shared vertices, preserving the hub's radial extent. Keep
-generated faces with their part, including the disc's inner wall. The old stand-in left
-an open annulus between the hat and disc. On the Ibiza Cupra front (9,410 source
-triangles) both now meet at 77.92 mm, on the 250 GTO front at 74.92 mm. Under `_rotor_joint` alone
-the Ibiza rear (1,040 source triangles) fell outside because the hub extends past the shared joint;
-with the follow-up `_rotor_hub_boundary` rule and engine-limit retry below, its full 1,040-triangle
-mesh is kept and any `plain_rotor` simplification places its hat at `max(r_hub) = 70.88 mm`.
+The initial comparison against `39f887e0` changed the split on 416
+axles (248 cars). The other 43 already matched. Paired face-on plots
+showed no new gaps. The small R18 TDI hubs are in the source (20 shared
+vertices on each axle).
 
-Against `39f887e0`, 416 axle sections on 248 cars change (230 front, 186 rear). 43
-already had the same split. All 962 outside the rule retain identical positions,
-normals and subsection indices. The 50 simplified axles span 32 cars. Totals stay at
-860,840 section vertices and 926,092 triangles. Disc triangles go from 547,687 to
-511,990. These counts precede DSF wheel-part reuse and size retries. Reviewed paired
-face-on material plots of all 416 changed sections. The small R18 TDI hubs are in the
-source (20 shared vertices on each axle). No new gaps or broken boundaries seen.
+The later size retry below supersedes the unconditional simplification
+of 50 of these axles. Where `plain_rotor` is needed, meet the disc and
+hat at the outer shared radius (Ibiza Cupra front 77.92 mm, 250 GTO
+front 74.92 mm). The Ibiza rear hub extends past the joint.
+`_rotor_hub_boundary` uses its outer radius of 70.88 mm on retry.
+The full 1,040-triangle rear mesh fits without simplification.
 
 ### Rotor textures, calipers and limits (#524)
 

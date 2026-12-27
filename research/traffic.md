@@ -463,8 +463,8 @@ and how `dsfcars.asi` raises it (`[archive] vehicle_slots`, `mod_archive.cpp`).
 - The slot index (`model + 0x564`, set at 0x00858864, read at 0x00859162):
   only the scene model reads it, and only for the graphics pool.
 
-**The patch** (`[archive] vehicle_slots`, default 50, 35 = vanilla, at most
-`64 − (kind 1 + 2 + 3 slots)` = 60):
+**The patch** (`[archive] vehicle_slots`, default 35 as in vanilla,
+at most `64 − (kind 1 + 2 + 3 slots)` = 60):
 
 1. From DllMain, before the game builds its pools: graphics pool 9 gets N
    slots at `ceil(vanilla × N / 35)` SYS KiB, nodes and GPU nodes, and N KiB
@@ -501,24 +501,14 @@ and how `dsfcars.asi` raises it (`[archive] vehicle_slots`, `mod_archive.cpp`).
    (`max 35`, only vanilla models in the census) and drove 200 s;
    `vm1-20261108-032859` (the same, raise working) served the copy at 50.
 
-**Why 50, and the hang.** 60 is the most the slot handler arrays hold, and
-every structure section 5 found sized for fewer is handled up to it. 60 loads
-and drives; with a 40-model set (what 60 gives every story chapter) the
-Nov 8 build crashed in 2 of 4 Chapter 7 runs as the player entered the world
-(section 5, split out as #640; fixed by #590, verified in section 9). 50
-(Chapter 7: 36 models) passed every Nov 8 run, so it became the temporary
-default before #587 returned the default to 35. Past 60 the
-arrays (about 90 instructions address them in place) and the set selector's
-40-ID buffer would both have to move, and no set gains from it: the budget
-below reaches the selector's 40 at 59 slots for the largest pot (18). The
-chapter load can still hang if a set leaves the mission pot no room, so the
-car manager writes no set past the budget of 3b. That budget is
-`set ≤ slots − 1 − pot`, and at most 40 from 0x0076FDF0.
-
-The bound is conservative. In run `vm1-20261105-230205`, Chapter 7 with
-+10 at 41 slots (28 models; the formula allows 27) loaded and drove. A pot
-model that is already resident (the player's car, 62 in "All chapters")
-probably costs no request. The plugin doesn't check the AI file itself.
+The slot handler arrays cap the total at 64. The largest mission pot
+(18) already reaches the selector's 40-ID limit at 59 vehicle slots.
+Keep `set ≤ min(40, slots − 1 − pot)` (0x0076FDF0, section 3b) to
+leave room for mission requests. This bound is conservative. In
+`vm1-20261105-230205` Chapter 7 drove with 28 models at 41 slots
+(bound 27), possibly because the player's car was already resident.
+#590 fixed the 60-slot Chapter 7 crashes (section 9). #587 restored
+the vanilla default after the temporary 50-slot workaround.
 
 ## 5. Raising the slots in game (confirmed-runtime)
 

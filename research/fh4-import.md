@@ -569,40 +569,11 @@ Apply it to scene-based PAINT_LOD1 draws only. The cost is additional draws.
 
 ## Verification
 
-| Archive | Paints | Generated lamps | Close triangles with wheels |
-| --- | ---: | ---: | ---: |
-| MAZ_RX7_97 | 5 | 19 | 165302 |
-| MAZ_Miata_94 | 4 | 9 | 191237 |
-| MAZ_RX7_90 | 6 | 7 | 179398 |
-| MAZ_MX5_16 | 5 | 8 | 201555 |
-| HON_CivicR_04 | 3 | 10 | 179798 |
-| SUB_Impreza22b_98 | 1 | 7 | 180793 |
-
-All six passed archive lint and package validation. DSF host 278 supplies
-sound and handling for this experiment (#924). Lamp functions are partial
-(#926), with missing indicators on the 1990 RX-7, MX-5 and Impreza. The
-material fallback report lists 17 to 28 unresolved swatch names per car.
-The wheel finish, masks and trim need more work (#919). See the fleet trial below for wider coverage.
-
-The run folders are out/tilerx, out/finalmi, out/finalfc, out/tilend,
-out/finalho and out/finalsub in table order. The triangle counts come
-from car_render.load_scene on the resulting close exterior with wheels.
-In the 1990 RX-7 the plate filter removes the source plate overlay. The
-seven remaining generated lights include the centre brake and left/right
-head, tail and reverse functions.
-
-The mixed install passed car_manager verify. Of 722 enabled entries, 545
-were FM4, 171 FH1 and six FH4. Five older entries were replaced and the
-MX-5 was new. All 716 unaffected IDs stayed the same. In this install
-glyphs.txt selected the third slot for the FH4 DDS and packages_hud.lua
-selected that slot for IDs 874 through 879. The slot is assigned at install
-time. The live garage was not opened on the host.
-
-The five conventional FH1/FM4 builds in out/controls and out/review-controls
-used identical port_batch selections and --gui --packages --jobs 2.
-render_compare diff in out/rc/review reported five unchanged and zero
-drawn differently (MAZ_RX7_97, MAZ_Miata_94, MAZ_RX7_90, NIS_370Z_10
-and MAZ_RX7SpiritR_02).
+The six pilot cars passed lint and package checks with host 278
+supplying handling and sound. The mixed install kept all 716 other IDs
+and assigned 874–879 to the pilots. The five FH1/FM4 controls in
+`out/controls` and `out/review-controls` drew identically in
+`out/rc/review`. For database-backed builds see Combined verification.
 
 ## Fleet trial
 
@@ -656,54 +627,24 @@ Its InteriorCabin draw is civiliandriver and there is no player cabin.
 Exclude it from the player build. Story, promotional and special editions
 with different archive names count separately, even when they look alike.
 
-The original installation trial predated the FH4 export. Beyond the six
-pilot cars, 268 source identities matched an older readable Data_Car by
-ordinal and media, six used the same media under a different ordinal,
-and the rest used explicit test donors in the local specifications.
-The older data include 128 front/rear size differences on the 274
-matched media. Use the base edition where its HE/PO name identifies
-one. Otherwise the local experiment ranks available donors by the
-sum of squared displacements of the four outer spindle faces after
-aligning axle midpoints. In metres this is the squared wheelbase
-difference plus half the sum of the two squared outer track differences.
-This selects a real donor for a test, with no claim of stock dimensions.
-The CLI requires explicit inputs. No donor table is distributed. The
-test compound is c, and DSF donors supply handling and audio (#924).
-Names come from existing packages, the [community ordinal list](https://github.com/addidotlol/FH4-Car-ID-List)
-or media labels. Archive suffixes and displayed years can differ.
-
 ### Installation check
 
-The trial reached 759 FH4 packages. All 753 new cards were reviewed on
-out/sheets, plus the six original pilot pictures. The Firebird framing
-miss was corrected. Remaining examples include red wheel or trim areas
-on the 2009 DBS and 1990 190E, opaque-looking windscreens on the brick
-911 and F40, and undersized donor tyres on the Track-Tor. These need
-original shader and wheel inputs. Of the 759, 364 specify different
-front and rear tyre sizes. There are 92 DSF hosts. The VM drive in
-vm1-20261222-060501 checked the Chiron, i8, 2016 NSX and both 6x6 trucks.
-Only the pilot cars and these five had driving checks.
+The first trial predated the FH4 database export. Its 759 FH4 packages
+used test donors for missing dimensions, handling and audio. The
+759 garage pictures in `out/sheets` exposed the Firebird framing issue,
+red trim on the DBS and 190E, opaque brick-car windscreens and
+undersized Track-Tor tyres. The original lamp and material coverage
+report is in `out/fleet-evidence` (#919, #924, #926). Only the six
+pilots and five more cars (Chiron, i8, 2016 NSX and both 6x6 trucks,
+`vm1-20261222-060501`) had driving checks in this trial.
 
-Of 759 reports, 149 include all four checked lamp functions. 492 lack
-indicators, 407 reverse, 197 tail and 27 head. Counts overlap. Each report
-lists 11 to 57 unresolved swatch names. See out/fleet-evidence and #919,
-#924 and #926. The 1997 RX-7 still needs its manual calibration. The later
-[graph survey](fh4-gauges.md) covers automatic endpoints.
-
-The previous build contained 722 cars. The combined selection in
-out/fleet-install contains 759 FH4, 68 FM4 and 20 FH1. The intersection
-kept 94 package IDs, 274 FH4 replacements inherited the previous media
-ID, 354 IDs moved to unrelated cars and 125 slots were previously vacant
-or inactive. There were 847 distinct media names and no conflicting UIDs.
-Restoring out/restore-722/build with its original ID file in an isolated
-game directory reproduced all 722 active keys and 727 reservations.
-
-PowerShell redirected installer output through a code page that could
-not encode CITROГ‹N. Escape unrepresentable characters only on the CLI
-output stream. The name stored in the package and HUD remains intact.
-The 847-car test generated 847 pictures, 865 glyphs and three emblems.
-The register.lua harness with the installed Lua tables reported all 847
-selectable, 24 in ADDED CARS and all 759 FH4 entries on emblem 1.
+The mixed install in `out/fleet-install` had 759 FH4, 68 FM4 and 20 FH1
+cars with distinct media names and unique UIDs. The Lua harness exposed
+all 847 cars, 24 in ADDED CARS and all 759 FH4 entries on emblem 1.
+Restoring `out/restore-722/build` with its ID file reproduced all 722
+active keys and 727 reservations. If redirected PowerShell output
+cannot encode a name, escape it only on the CLI output stream to
+preserve the package and HUD text.
 
 On Windows the optional -CompressCars switch to tools/install.ps1 checks
 for compact.exe, WofUtil.dll and volume file compression support before

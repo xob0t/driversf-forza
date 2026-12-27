@@ -356,86 +356,24 @@ may be on its holder). Each flag's severity is its size times the region's weigh
 
 ## Calibration
 
-Known cases, each car rendered from a build that had the bug and one that has its fix
-(`out/rc/k-*` in the `t3-1b4e7c10` worktree, `--keep`; `out/rc/calib.py` prints the
-table). Bad builds: the main checkout's `out/master` (master of 2026-10-27, before
-#143/#163/#164/#175/#177) and `out/build` (master at 50b7cb6, before #190), and two small
-builds of these cars from old commits (5e6ce2d, before #178; c5fce5c, before #167). Good:
-the same cars built from master d1fbc57 (17 cars), and `out/build` for what was fixed
-before it. The flags of the case's region:
+The 17 regression cases compare the same car before and after a fix.
+They cover Mustang bowls and domes (#158, #190), X5 M lens tint (#145),
+X6 M tails (#190), the Devon GTX tail plate (#160), washed-out trims
+on the Camaro ZL1, Raptor and Express (#176), daylight glare on the
+GTI VR6, Evo VI and M3 E30 (#167), the Mazda 2 badge (#159), two R10
+cockpits (#157), shared Camaro trim (#173) and two Esperante lamp
+defects (#190).
 
-| Case | Car | Bad build: flags (car score) | Fixed: flags (score) |
-| --- | --- | --- | --- |
-| #158 bowls drawn as glass, no front lamp | Mustang GT 05 | drawn as glass 89%, no glow by day and dark, detail lost 78% (14.6) | glows elsewhere than Forza's mask, 29% (2.6) |
-| #190 white domes | Mustang GT 05 | flat glow by day (4.4) | as above (2.6) |
-| #145 swatch lens tint | X5 M | no glow by day and dark (ours 0.008 / 0.02, Forza 0.16) (12.9) | darker than Forza by day, L* -22 (1.9) |
-| #190 flat tail lenses | X6 M | no glow by day and dark (7.4) | colour off, delta E 26 (2.7) |
-| #160 flat red tail plate | Devon GTX | detail lost 85%, too dark, flat glow by day (15.2) | colour off, delta E 32 (#166, open) (6.5) |
-| #176 cream splitter, vent insert | Camaro ZL1 12 | trims washed out, L* +21 (3.4) | - (1.8) |
-| #176 khaki vents | SVT Raptor 12 | trims washed out, L* +10 (2.0) | - (1.5) |
-| #176 cream bumper | Express 2500 | trims washed out, L* +23 (11.0) | - (8.7) |
-| #167 white plates by day | GTI VR6 | white plate by day, glow 7.2 (7.2) | - (0) |
-| #167 | Lancer Evo VI | white plate by day, glow 8.5 (11.1) | washed out by day, structure (4.1) |
-| #167 | M3 E30 | white plate by day, glow 7.6; detail lost 54%; drawn as glass 38% (12.3) | - (1.6) |
-| #159 plate on the badge | Mazda 2 | plate 18% over the badge (14.7) | - (10.3) |
-| #157 shell lid in the cockpit | Audi R10 (10) | cockpit 3.1% covered (12.1) | - (8.8) |
-| #157 | Audi R10 (08) | cockpit 4.6% covered (11.0) | - (8.0) |
-| #173 trims as shared trim on the player's car | Camaro ZL1 12 | trims detail lost 66% (11.6) | - (1.8) |
-| #190 painted-on head lamps | Esperante GTLM | head lamps washed out, L* +26 (7.9) | washed out, L* +29 (9.2): not separated |
-| #190 left and right tails differ | Esperante GTLM | glows elsewhere (7.9) | glows elsewhere (9.2): not separated |
+The original run (`out/rc/k-*`) separated 15 of 17. The cockpit limit
+of 2% came from 3.1% and 4.6% covered against at most 0.4% on controls.
+The trim limit of +8 L* lay between controls at +6 or less and misses
+at +10 to +23. The Mazda 2 plate covered 18% of its badge against the
+10% limit. The original glare limit of 3 has since changed.
 
-15 of the 17 cases separate: the bad build carries the case's flag, the fixed build
-doesn't. The limits came from these cars (`LIMITS`, the numbers in its comments): the
-glare limit 3 (#167 7.2 to 8.5, fixed 1.6; a 0x01 lamp's texel at full alpha glows 2), the
-cockpit cover 2% (#157 3.1 and 4.6%, fixed and controls 0.4% at most), trims 8 L* lighter
-(good builds +6 at most, #176 +10 to +23), a plate 10% over badges, lamps or chrome
-(#159 18%; the fixed Mazda 2's plate sits on its trim holder). The Esperante's head lamps
-look alike to the scores before and after #190 (the reference draws its clear lens over
-dark bowls, both builds lighter); left/right symmetry is not measured.
-
-The build of 2026-10-27 shows #160 on 9 of the 10 cars rendered from it: their front lamp
-covers are DSF's window glass ("front lamps: drawn as glass" 70 to 100%); on master
-(d1fbc57) 3 of 17 still have such covers (Devon GTX, Cougar Eliminator, Golf R).
-
-Flags that remain on fixed builds are differences from Forza that the converter makes on
-purpose or that are open: rear lamps darker than Forza by day (the red lamp texels are
-darkened to vanilla's, #166), front lamps glowing where Forza's mask doesn't (the
-converter lights reflectors and gives head lamps vanilla's daytime glow, #124), the
-Esperante's lamps lighter than Forza's.
-
-**Rerun after #313 (2026-10-30).** The 17 cases again, master 6c02916's code against #313's
-on the same builds: `out/master` and `out/rc/b-head` (worktree t3-1b4e7c10), and the three
-builds that are gone rebuilt from their commits (50b7cb6, c5fce5c and 5e6ce2d, the case's
-cars only; `out/r313/b-<commit>` in worktree t3-47f7edee). Runs `out/r313/cal-master` and
-`cal-mine`, table `out/r313/calib-table.md` (`out/r313/calib.py`). Every case that separates
-on master's code still separates, with the same flag on the bad build: #158, #190 domes, #145,
-#190 X6 M, #160, #176 (3), #167 (3), #159, #173. What changed:
-
-- #190 domes: the fixed Mustang's "glows elsewhere than Forza's mask" (29%) is gone: its
-  front lamps now have no flag. The domes are inside the reference's bowls, which glow now.
-- #190 Esperante head lamps now separate: the bad build is "colour off, delta E 34" on top
-  of washed out, the fixed one only washed out (L* +22 against +26 to +29 before). The tails
-  still don't.
-- #157 (R10 lid) doesn't separate on master's code either: the fixed builds are flagged at
-  5.1% and 4.3% (#245: none). It's older than #313, which gives the same numbers (#321).
-- New flags on lamps the reference used to draw empty, now lit: the fixed Devon's head
-  lamps "no glow" by day and dark (its covers are DSF window glass, #160 above); the
-  Oct-27 Mazda 2's the same (window-glass covers); the Mustang's tails "no glow" (ours 0.027
-  against the 0.03 floor, Open 8) and too dark. Rear lamps "too dark" go 5 to 7 L* deeper on
-  the X5 M, the M3 E30 and the bad Devon (the reference's tails now draw their recessed
-  reflectors).
-  Car scores move with them (fixed Mustang 2.6 to 10.6, Devon 6.5 to 12.2).
-
-#294's 15 ports (its after-build `out/l8/n2` in worktree t3-a7c21235; `out/r313/s15-master`
-against `s15-mine`, flag diff `out/r313/s15-flagdiff.txt`): "glows elsewhere than Forza's
-mask" goes on 6 cars: the R8, the 458 Spider (rear), the Mustang, the Thunderbird, the
-Carlton, the Esperante (rear). Also gone: "detail lost" on the Carlton's and Thunderbird's
-head lamps and the Carlton's tails, "washed out" on the Evo VI's and Esperante's head lamps
-and the 458's tails, "colour off" on the Thunderbird's and S60's tails. New:
-rear lamps "too dark" on the Carlton (L* -31) and Esperante (-33), deeper on the S60 (-22 to
--36); "no glow" on the Golf R's tails (0.016) and the Mustang's (0.027); "colour off" on the
-Esperante's head lamps (delta E 27). The white plate by day flags (glare) don't change: they
-measure ours.
+#313 changed the reference lighting. In `out/r313/calib-table.md` the
+Esperante's headlamps separated on colour (delta E 34), its tails still
+didn't, and both renderers flagged the fixed R10s (5.1% and 4.3%).
+The later run below tests which cases still separate.
 
 **Rerun for #320 (2026-12-15).** The original builds were gone. Rebuilt the
 case cars with the historical `port_batch.worker` and the Nov 19 roster's sources

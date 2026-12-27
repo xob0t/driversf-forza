@@ -142,7 +142,7 @@ For the 67 unexplained VO3D parameters see [handling](handling.md),
 “Blind VO3D parameters decoded”. These counts predate generation and
 cannot be used to infer which fields still need a donor.
 
-### Single-template `--host-free` mode
+## Single-template `--host-free` mode
 
 The command-line defaults changed on 2026-12-26. The low-level
 `ConvertOptions.host_free_hierarchy` option still defaults to false.
@@ -188,7 +188,7 @@ Aventador retained only one colour. The converter now installs bank 236
 Earlier FH4 manifests without `host_free` keep their donor selection.
 Six-wheel builds use 152 for the Mercedes G63 AMG 6×6 and Hennessey
 VelociRaptor 6×6.
-- Full 5-pillar wiring in `build/fh4.py`: passes FH4 `ForzaInfo` (using
+- `build/fh4.py` passes FH4 `ForzaInfo` (using
   `Data_Car_Buckets` via `host_select.FH4_CAR_BUCKETS`, since FH4 repurposed
   `Data_Car.FamilyBodyID` into Horizon divisions with 418 cars set to `1 = None`)
   into `port_car.build_car` so `derive_host_free_vsct` receives the car's real

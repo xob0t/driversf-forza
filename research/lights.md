@@ -462,16 +462,10 @@ Issues #104, #124, #167, #250, #286, #389, #573.
   `60/65/90 -> 23/94/158`, Carlton `48/28/26 -> 26/84/129`, Lancer Evo VI
   `18/40/55 -> 25/90/150` (confirmed-runtime).
 
-- **Superseded `DAYTIME_GLOW` history (#167 -> #250 -> #286 -> #389):** Before
-  `lights-re.md` showed `0x1D` runs at level `1` (not `10`) by day and while
-  plain glass covers were stripped, `DAYTIME_GLOW` scaled `0x1D` alpha to `0.2`
-  (#167) then `0.45` (#286), with #250 fixing S60/Venom/Boss 429 white plates
-  (dropping clear swatch lenses when any ray hits a lamp, excluding
-  `dropped_lenses` from front views, and reading entry owner type). With plain
-  glass kept (#389), `DAYTIME_GLOW`, `set_daytime` and `daytime_mask` were
-  removed; the clear-swatch drop and `dropped_lenses` view exclusion remain
-  (affecting Venom GT, Viper CC 03, Hyundai ix20 11, BMW M635CSi 84; rear
-  `visible_red` still includes dropped rear lenses on 98 cars, open).
+- Plain glass and the measured daytime level of 1 on `0x1D` made
+  `DAYTIME_GLOW` redundant (#389). The clear-swatch exclusion from
+  front views remains. Rear `visible_red` still includes dropped lenses
+  on 98 cars in the #389 survey.
 
 ### Entry assignment, breaking and rear pairs
 
@@ -502,18 +496,9 @@ hosts), Corvette GS 96 reverse and SC430 02 rear indicators/reverse on host 161
 
 ### Pop-up head lamps
 
-Issues #88, #122, #123. 28 Forza cars ship separate `<base>up` and `<base>down`
-(or plain `<base>`) sections (27 drew both simultaneously at LOD 1; BMW M1 at
-LOD 5; GTO Judge `headlightL_Cover` is single-state):
-
-- `ACU_NSX_97`, `BMW_M1_81`, `CHE_CamaroZ28_69`, `CHE_CorvetteGrandSport_96`,
-  `CHE_CorvetteZ06_02`, `CHE_CorvetteZR1_70`, `DET_Pantera_71`,
-  `DOD_ChargerDaytona_69`, `FER_355Berlinetta_94`, `FER_512TR_91`,
-  `HON_NSXR_92`, `JAG_XJ220_93`, `LAM_Countach_88`, `LAN_Stratos_74`,
-  `LOT_ElanSprint_72`, `LOT_Esprit_02`, `LOT_EspritTurbo_80`, `MAZ_RX7_90`,
-  `MAZ_RX7SpiritR_02`, `MIT_Starion_88`, `MRC_CougarEliminator_70`,
-  `PON_TransAm_02`, `PON_TransAmGTA_87`, `TOY_2000GT_69`,
-  `TOY_CelicaSupra_84`, `TOY_MR2GT_95`, `TOY_MR2SC_89`, `TOY_Supra20GT_92`.
+The first mesh audit (#88, #122, #123) found 28 cars drawing both
+raised and lowered meshes. See [the source inventory](pop-up-headlamps.md)
+for the larger roster and the switch and hinge checks.
 
 **Vanilla DSF (confirmed-static & confirmed-runtime):** Vanilla pop-up cars use
 chassis variants (`upvh.md`): Countach (210), Diablo (211) and Jalpa (213) have
@@ -525,10 +510,9 @@ spoilers; `0x5xx` are convertible roofs. In game (`-Views 'nose,nose+lit,nose+ni
 no lamp-driven geometry switch (the 13 UPVH animation blobs are spoilers and
 the tow truck).
 
-**Fix (`forza2dsf.raised_lamp` in `vanilla_sections`):** Drops `<base>up`
-whenever `<base>down` or `<base>` exists, leaving lowered lids flush in all
-views (confirmed-runtime on RX-7 FC, NSX, Countach, Cougar Eliminator,
-Stratos; 28 -> 0 cars drawing both states).
+`raised_lamp` filters the raised copy out of the ordinary body when
+a matching lowered or base section exists. This removed all 28 double
+draws. The animation paths below handle the moving geometry.
 
 #### Production pop-up / hidden headlamp animation (#122, FH1 16/16)
 
@@ -620,39 +604,13 @@ calipers, 29/32 with calipers; max hinges 22/32; exact `0.0000 mm` rest
 identity at `t = 0`; `<= 0.0001 mm` vertex error vs GR2 across all 120 Hz
 ticks `t > 0` and `0.0000 mm` at open endpoint on all 16/16 cars; all 13
 moving-pod cars receive `0x01` with `37.5..183.7 mm` open-pose table shifts;
-all 3 moving-cover cars leave fixed bulbs untouched):
+all 3 moving-cover cars leave fixed bulbs untouched).
 
-| Car | Host | Type | Slots | Hinges | Open err (mm) | Max tick err (mm) | Light open shift (mm) |
-| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| `BMW_M1_81` | 205 | moving pod | 21 | 20 | 0.0000 | 0.0000 | 116.0 |
-| `CHE_CamaroSS_69` | 146 | moving cover | 28 | 20 | 0.0000 | 0.0000 | fixed bulbs |
-| `CHE_CorvetteStingray_67` | 161 | moving pod | 21 | 16 | 0.0000 | 0.0001 | 37.5 |
-| `DOD_ChargerRT_69` | 175 | moving cover | 26 | 20 | 0.0000 | 0.0000 | fixed bulbs |
-| `FER_355Challenge_95` | 125 | moving pod | 23 | 20 | 0.0000 | 0.0000 | 114.5 |
-| `FER_F40_87` | 225 | moving pod | 25 | 22 | 0.0000 | 0.0000 | 115.5 |
-| `FER_GTO_84` | 125 | moving pod | 23 | 20 | 0.0000 | 0.0000 | 139.0 |
-| `LAM_Countach_88` | 210 | moving pod | 28 | 20 | 0.0000 | 0.0000 | 117.6 |
-| `LAM_DiabloSV_97` | 211 | moving pod | 24 | 18 | 0.0000 | 0.0000 | 155.3 |
-| `LAM_MiuraP400_67` | 215 | moving pod | 20 | 16 | 0.0000 | 0.0000 | 40.2 |
-| `LAN_Stratos_74` | 217 | moving pod | 24 | 17 | 0.0000 | 0.0000 | 183.7 |
-| `LOT_ElanSprint_72` | 129 | moving pod | 18 | 18 | 0.0000 | 0.0000 | 126.1 |
-| `MAZ_Miata_94` | 126 | moving pod | 14 | 15 | 0.0000 | 0.0000 | 124.9 |
-| `MAZ_RX7_97` | 278 | moving pod | 24 | 22 | 0.0000 | 0.0000 | 135.8 |
-| `PON_GTOJudge_69` | 233 | moving cover | 25 | 21 | 0.0000 | 0.0000 | fixed bulbs |
-| `TOY_Sprinter_85` | 129 | moving pod | 18 | 18 | 0.0000 | 0.0000 | 125.9 |
-
-**FM4 31 mesh-only candidates (open for follow-up in #122):**
-
-Offline geometry comparison of `<base>down` vs `<base>up` across all 31 FM4
-mesh-only cars confirms they cannot be cleanly driven by a single rigid UPVH
-hinge: none ship a GR2 clip or opening duration; 20 of 31 have different closed
-vs open vertex/triangle topology even at LOD 1 (e.g. `ACU_NSX_97`, `DET_Pantera_71`,
-`FER_512TR_91`, `LOT_Esprit_02`, `MAZ_RX7SpiritR_02`, `MIT_Starion_88`,
-`MRC_CougarEliminator_70`, `TOY_MR2GT_95`); and while 11 of 31 share LOD 1
-topology within `0.005..0.167 mm` rigid fit, several diverge in topology at
-LODs 2–5 (e.g. `PON_FieroGT_88` LOD 5: 2 closed tris vs 24 open tris). Driving
-those 31 FM4 cars cleanly requires a mesh/surface visibility swap (two rigid
-states toggled by Headlights bit 0) rather than rigid hinge interpolation.
+**FM4 mesh pairs.** The [30-car audit](pop-up-headlamps.md#30-car-fm4-pure-hinge-audit)
+found two exact hinges across LODs 1–5, the 1969 Charger Daytona and 1995
+MR2 GT. The other 28 use the `0x4C53` visibility swap. Four had axial
+translation, three passed only at LOD 1, three deformed and 18 failed
+the LOD 1 topology check. See [cockpit.md](cockpit.md) for kind 1.
 
 **Verification (confirmed-runtime):**
 
@@ -1535,6 +1493,81 @@ On DSF `RUNNING_LEVEL` slots (`0x18..0x1C`, `run_frac = 0.2`), emit two-state
   strip; while parked/braking (`rear`), all 4 cars light crisp, vivid red brake
   lamps (including `AMC_Pacer_77` punching cleanly through `max_op = 0.98` glass)
   with zero blowout.
+
+### Comparing lamp states
+
+Run `uv run dsff lamp_audit run --build out/build --out out/lamp-audit`.
+The audit compares off (0), running (4), brake (6), reverse (36 minus
+4), heads with running lamps (5) and indicators (24 minus 0). See
+[the shader reference](forza-lenses-re.md) for the source masks.
+
+FH1 can supply all states. FM4 only has brake and reverse emission.
+Where running emission is absent the audit uses these checks.
+
+- `fm4_proxy` compares the rear pattern, hue and spill against the
+  brake mask at DSF's 0.2 running level, excluding brake-only centre
+  lights (0x02).
+- `fm4_head_proxy` lights the headlamps or bare reflectors behind the
+  source glass to test their shape, colour and cover blocking.
+- `fm4_no_forza_state` checks FM4 indicators for hue and overlap with
+  reverse and headlamps.
+
+Before the native lamp conversion, `4a60ab2a` flagged 607 of 721
+cars (163 of 175 FH1, 444 of 546 FM4) at 400×225 in
+`out/lamp-audit/baseline`. The most frequent rear failure by rate
+was reverse (305 of 608 tested). Passive optics lit up and several
+functions shared a slot. The Esprit Turbo was clean, the M3 E30
+passed the rear checks only and the 512 TR showed reverse bleed.
+For the native results see section 13 of the shader reference.
+
+#### Running-to-brake contrast (#820)
+
+The brake score compares braking with lamps off. To check what changes when
+the running lights are already on, run a fresh audit and read
+`views.rear.brake.running_to_brake` in the per-car JSON.
+
+```sh
+uv run dsff lamp_audit run --build <build> --out out/contrast --cars NIS_Fairlady432Z_69 --size 960x540
+```
+
+Sample reference rear lamp pixels with brake-minus-off above the existing
+0.03 linear floor in any channel and a change from running to braking.
+This excludes steady lights and keeps weak increments and missing port
+pixels. `ref_running_px` counts those also lit above the floor while running.
+FM4 has no running emission, so its reference starts dark even when DSF lights
+the tail. The comparison adds no score or flag.
+
+`delta_linear_r` and `delta_r8` are medians of signed per-pixel differences.
+The latter uses the DSF scene clamp, daylight tone map (exposure 1.7, white 5),
+grade and sRGB rounding on each frame separately, without bloom or grain
+([lights-re.md](lights-re.md), §1). The individual frame medians can come
+from different pixels.
+
+**Fairlady Z 432, confirmed-static.** The FH1 car's `ShaderSettings.xml` sets
+`GlassMaxOpacity=0.8` on `lights_gls_tail_light`. The upper rectangles use
+`lights_gls_taillight2S`, whose opacity is 1. Its texel alpha A masks emission.
+The inner `taillight2S` (0.4 to 1.5 linear red) is hidden. The outer shader
+uses the shared 0.5 and 0.7 colours, linearised to 0.214041 and 0.447988
+([forza-lenses-re.md](forza-lenses-re.md), §§1, 7, 13). DSF slot 0x18 levels
+0.2 and 1 select these endpoints in `FORZA_LampBacking_LOD1`. The predicted
+increase is A × 0.233947.
+
+At 960×540 on build `9e7c2aa0`, the outer material covers all 10,101 sampled
+reference pixels and 10,097 in the port. Median A is 0.600 vs 0.592. The
+linear red changes are 0.14037 vs 0.13854. Both give off/running/braking red
+medians of 219/228/233 and a paired change of 4. Removing reflections in the
+port leaves 4. Removing direct light gives 37 on both sides. At the audit
+angle with only the key power changed from 0.96 to ClearDay's red intensity
+of 3, both give 0 as the grade saturates. This isolates the lighting input.
+It does not reconstruct either game's scene.
+
+**Confirmed-runtime in DSF.** Headless run `vm1-20261220-161250`, ID 576,
+left upper lamp, `6throttle` to `2brake` crops, gave median red 235 to 235 by
+day and 139 to 170 at dusk. At rest the player's brakes are on regardless of
+`setLights` (see “Player vs traffic control”). FH1's own
+daytime tails start off ([forza-recomp.md](forza-recomp.md), §4.2, Viper).
+The matched reference measures the authored two-state response under DSF
+conditions. No FH1 Fairlady frame or live pre-grade DSF buffer was captured.
 
 ### Open
 

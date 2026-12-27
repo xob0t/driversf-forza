@@ -430,7 +430,7 @@ a 30 degree vertical field of view and fit by distance. Nothing is
 written to the package or game camera. The WebGL
 shader uses the garage rig and material responses from
 `car_render.GARAGE_STUDIO`, `_environment`, `Paint.at` and `_shade_studio`.
-See [the studio validation](gui-assets.md#studio-search).
+See [the studio validation](gui-assets.md#studio-search-550).
 
 **Material paths.** Follow `_shade_material_slice` for the exterior
 loaded with `physical=False`. Studio surfaces use raw AO. Native trims,

@@ -411,13 +411,14 @@ when diagnosing missing geometry in kind 1.
    1–2 crack slivers and state-3 rim shards on each window's panel
    record. The shards measure 1.2–3.5 cm at 3.5 cm intervals. The
    `-GlassLadder` check confirmed the three layers in game.
-2. **Visibility culling (`visible_triangles`).** A 256² cube-map ID buffer uses the
-   head camera (`cf.eye`) + `cull_offsets(vo3d)` (`Driver.exe` 1.04 G-force sway
-   `±10 cm` X/Z, `±7 cm` Y, retained rearward samples at `max(p542, p583)`,
-   parked right-look advance `p583`, and steady-state speed-forward advance `p542`
-   when `p542 > max(0.100, p583)`), glass transparent, near-plane triangle clipping, sub-pixel
-   triangles kept within 3% depth slack, everything within 25 cm + 1-ring
-   neighbours kept. Across 40 cars, hole pixels dropped from median 1,497
+2. **Visibility culling (`visible_triangles`).** The 256² cube-map ID
+   buffer samples `cf.eye` and `cull_offsets(vo3d)`. These cover the
+   1.04 engine's G-force sway (±10 cm X/Z, ±7 cm Y), rearward samples
+   at `max(p542, p583)`, the parked right-look advance `p583` and the
+   speed-forward advance `p542` when `p542 > max(0.100, p583)`. Glass
+   is transparent. Clip triangles at the near plane and keep sub-pixel
+   triangles within 3% depth slack, everything within 25 cm and one ring
+   of neighbours. Across 40 cars, hole pixels dropped from median 1,497
    (worst 5,748) to <=23 edge noise; kept triangles grow ~50% (e.g. IS F
    30,907 -> 44,778, MDXN `0x18B800`, covered by `0x2C0000`).
 
