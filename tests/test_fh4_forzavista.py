@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from dsfforza.convert import fh4, fh4_emblems, fh4_paint, forza2dsf
+from dsfforza.convert import fh4, fh4_aero, fh4_emblems, fh4_needles, fh4_paint, forza2dsf
 from dsfforza.convert import fh4_forzavista as vista
 from dsfforza.convert.damage.core import Box
 from dsfforza.convert.damage.mesh_fields import DECAL_CLEAN_UV1
@@ -69,6 +69,129 @@ def test_visible_engine_even_in_separate_attachment_excludes_engine_and_bay():
     models = [_model("engine"), _model("enginebay"), _model("engine", mask=126, mesh_mask=2), _model("trunkbay")]
     assert [a for a, _, _ in vista.candidates(models)] == ["trunkbay"]
     assert not list(vista.candidates([_model("engine", mask=3, mesh_mask=3)]))
+
+
+def _strut_scene():
+    parents = {"GrannyRootBone": None, "root": "GrannyRootBone"}
+    for lid in ("boneHood", "boneTrunk"):
+        parents["root_" + lid] = "root"
+        parents[lid] = "root_" + lid
+        parents[lid + "StrutAim"] = lid
+        parents[lid + "StrutArm"] = lid + "StrutAim"
+        parents[lid + "StrutBase"] = "root_" + lid
+    bones = {name: SimpleNamespace(parent=parent) for name, parent in parents.items()}
+    return SimpleNamespace(name="GrannyRootBone", bones=bones, basis=np.eye(4))
+
+
+def _lid_clip(lid="boneHood", *extra):
+    rotation = SimpleNamespace(controls=np.array([[0, 0, 0, 1], [1, 0, 0, 0], [0, 0, 0, 1]]))
+    tracks = {name: SimpleNamespace(orientation=rotation) for name in (lid, *extra)}
+    return SimpleNamespace(basis=np.eye(4), tracks=tracks)
+
+
+def _strut_candidates(parts, skeleton, *clips):
+    archive = object()
+    lib = SimpleNamespace(index={part[1].attachment[1]: (archive, "model") for part in parts}, resolve=str)
+    with (
+        patch.object(fh4_needles, "_scene", return_value=skeleton),
+        patch.object(fh4_aero, "_read_clip", side_effect=clips),
+        patch.object(vista, "_touches_bay", return_value=True),
+    ):
+        return [name for name, _, _ in vista.candidates(parts, strut_owner=vista._strut_resolver(lib))]
+
+
+def test_strut_gr2_parent_chain_distinguishes_lid_and_fixed_mount():
+    for name, lid, mount in (("hoodliner", "boneHood", "hoodmount"), ("trunkliner", "boneTrunk", "trunkmount")):
+        parts = [_model(name, bone=lid + "Strut" + suffix) for suffix in ("Arm", "Aim", "Base")]
+        parts.append(_model(name, bone=lid + "StrutBase", skin=1))
+        found = _strut_candidates(parts, _strut_scene(), _lid_clip(lid), _lid_clip(lid))
+        assert found == [name, name, mount]
+        plan = SimpleNamespace(
+            car=_car(*map(_draw, found)),
+            chassis=(0, 0),
+            panels={(0, 0): SimpleNamespace(part=1)},
+            _first=lambda _: None,
+        )
+        picked = vista.replacement(plan, 4, object())
+        assert picked.owners == {mount: (0, 0)}
+        assert [draw.assembly for draw in picked.draws] == [mount]
+        bay = SimpleNamespace(assembly="enginebay" if name == "hoodliner" else "trunkbay")
+        assert not picked.separate([SimpleNamespace(subsections=[bay])], {id(bay): 1})
+
+
+def test_only_explicit_rigid_hinge_bases_on_root_are_mounts():
+    base, mixed, unrelated = (_model("hoodliner") for _ in range(3))
+    base[1].meshes[0].name = "hoodLinerHingeBaseL_a_LODS|hoodLinerHingeBaseR_a_LODS"
+    mixed[1].meshes[0].name = "hoodLinerHingeBaseL_a_LODS|hoodLinerHingeUpperR_a_LODS"
+    parts = [base, mixed, unrelated]
+    assert _strut_candidates(parts, _strut_scene(), _lid_clip(), _lid_clip()) == ["hoodmount"]
+    assert not _strut_candidates(parts, _strut_scene(), _lid_clip(), _lid_clip("boneHood", "root"))
+    assert not _strut_candidates(parts, _strut_scene(), None, _lid_clip())
+
+
+def test_strut_lid_branch_does_not_admit_a_rigid_upper_arm():
+    arm = _model("hoodliner", bone="boneHoodStrutArm")
+    arm[1].meshes[0].name = "hoodLinerHingeUpperL_a_LODS"
+    assert not _strut_candidates([arm], _strut_scene(), _lid_clip(), _lid_clip())
+
+
+def test_mount_requires_real_contact_even_when_driving_engine_keeps_its_bay():
+    base = _model("trunkliner", bone="boneTrunkStrutBase")
+    bay = _model("enginebay", mask=3)
+    bay[1].materials = [SimpleNamespace(name="frame")]
+    parts = [_model("engine", mask=2), bay, base]
+    floor = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=float)
+    foot = np.array([[0.2, 0.2, -1], [0.2, 0.2, 1], [0.3, 0.3, 1]])
+
+    def decode(model, _mesh):
+        return (floor if model is bay[1] else foot), None, None, np.arange(3)
+
+    with patch.object(fh4, "decode", side_effect=decode):
+        assert not list(vista.candidates(parts))
+        resolve = Mock(return_value="trunkmount")
+        assert [n for n, _, _ in vista.candidates(parts, strut_owner=resolve)] == ["trunkmount"]
+        foot[:, :2] += 0.5  # Still inside the box, outside the triangle.
+        assert not list(vista.candidates(parts, strut_owner=resolve))
+        foot[:, :2] -= 0.5
+        foot[:, 2] += 2  # Extending an edge to an infinite ray would hit.
+        assert not list(vista.candidates(parts, strut_owner=resolve))
+
+
+def test_strut_own_or_inherited_track_in_either_direction_disqualifies_only_its_branch():
+    parts = [_model("hoodliner", bone="boneHoodStrut" + suffix) for suffix in ("Arm", "Aim", "Base")]
+    for bone, expected in (
+        ("boneHoodStrutArm", ["hoodliner", "hoodmount"]),
+        ("boneHoodStrutAim", ["hoodmount"]),
+        ("boneHoodStrutBase", ["hoodliner", "hoodliner"]),
+        ("root_boneHood", []),
+        ("root", []),
+        ("GrannyRootBone", []),
+    ):
+        moving = _lid_clip("boneHood", bone)
+        for clips in ((moving, _lid_clip()), (_lid_clip(), moving)):
+            assert _strut_candidates(parts, _strut_scene(), *clips) == expected
+
+
+def test_strut_requires_matching_lid_bay_and_complete_motion_evidence():
+    parts = [_model("hoodliner", bone="boneHoodStrutAim"), _model("hoodliner", bone="boneHoodStrutBase")]
+    wrong = [_model("hoodliner", bone="boneTrunkStrutAim"), _model("hoodliner", bone="boneTrunkStrutBase")]
+    assert not _strut_candidates(wrong, _strut_scene(), _lid_clip(), _lid_clip())
+    static = _lid_clip()
+    static.tracks["boneHood"].orientation.controls[:] = [0, 0, 0, 1]
+    different_basis = _lid_clip()
+    different_basis.basis[2, 2] = -1
+    for invalid in (None, _lid_clip("boneTrunk"), static, different_basis):
+        assert not _strut_candidates(parts, _strut_scene(), invalid, _lid_clip())
+        assert not _strut_candidates(parts, _strut_scene(), _lid_clip(), invalid)
+    missing = _strut_scene()
+    del missing.bones["root_boneHood"]
+    assert not _strut_candidates(parts, missing, _lid_clip(), _lid_clip())
+    with patch.object(fh4_needles, "_scene", side_effect=ValueError("missing or corrupt skeleton")):
+        model = parts[0][1]
+        archive = object()
+        lib = SimpleNamespace(index={model.attachment[1]: (archive, "model")}, resolve=str)
+        with patch.object(fh4_aero, "_read_clip", return_value=_lid_clip()):
+            assert not list(vista.candidates(parts, strut_owner=vista._strut_resolver(lib)))
 
 
 def test_shared_bay_level_is_decoded_once_and_backing_is_skipped():
