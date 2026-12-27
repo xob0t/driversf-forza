@@ -725,6 +725,7 @@ def _bore(x=0.0, y=0.0, end=2.0, radius=0.04):
         (2 * radius, 2 * radius),
         0.05,
         False,
+        ((0, 3), (3, 2), (2, 1), (1, 0)),
     )
 
 
@@ -871,7 +872,8 @@ def test_side_tube_inlets_are_not_the_exterior_ends():
 def test_oversized_sill_cut_cannot_be_refined_into_a_pipe():
     band = replace(_band(_bore()), hi=np.ones(3), fitting=[], chosen=[])
     assert not band.fits()
-    assert exhaust._refine(band, band.part, np.array([[0, 1, 2], [1, 2, 3]]), [_bore()]) == [band]
+    vid = np.array([[0, 1, 2], [1, 2, 3]])
+    assert exhaust._refine(band, band.part, vid, [_bore()], _bore().pts[vid]) == [band]
 
 
 def test_nonplanar_sibling_keeps_box_and_evidence():
@@ -879,3 +881,135 @@ def test_nonplanar_sibling_keeps_box_and_evidence():
     broken = replace(_bore(0.1), planarity=0.5)
     assert not exhaust._choose_rims([a, broken], a.normal, 2.0)
     assert exhaust._choose_rims([a, replace(broken, area=0.0)], a.normal, 2.0) == [a]
+
+
+def test_bezel_requires_two_disjoint_visible_cavities():
+    box = replace(_band(replace(_bore(radius=0.15), planarity=0.2)), chosen=[])
+    left, right = (_band(_bore(x, end=1.95), 0.05) for x in (-0.05, 0.05))
+    # A triangle along the top of the bezel, clear of both centre rays.
+    tris = np.array([[[-0.1, 0.1, -2], [0.1, 0.1, -2], [0, 0.15, -2]]])
+
+    def test(*inner):
+        owners = {o: (np.array([i]), o.fitting) for i, o in enumerate((box, *inner))}
+        return exhaust._bezel(box, owners, tris)
+
+    assert test(left, right)
+    assert not test(left, replace(right, gap=0.20))
+    assert not test(left, _band(_bore(-0.05, end=1.96, radius=0.03)))
+    assert not test(left, replace(right, chosen=[]))
+    tris[0] = [[-0.1, -0.1, -2], [0.1, -0.1, -2], [0, 0.2, -2]]
+    assert not test(left, right)
+
+
+def test_annular_wall_recovers_only_opposite_inward_strip_with_cavity_evidence():
+    tris = np.array(_tube((0, 0, 0), 0.04, -2, -1.9))
+    vid = exhaust._welded(tris)
+    (piece,) = exhaust._pieces(vid)
+    (rim,) = [r for r in exhaust._rim_loops(tris, vid, piece) if r.kind == "open" and r.normal[2] < 0]
+    (band,) = exhaust._openings(tris, vid, piece, (exhaust.BACK, 0), [])
+
+    def refine(*loops):
+        (found,) = exhaust._refine(band, piece, vid, [rim, *loops], tris)
+        return found.chosen
+
+    assert not refine()
+    # Simulate the lower sibling on the same housing, off this cut.
+    evidence = replace(_bore(), vids=frozenset({100, 101, 102, 103}))
+    (mouth,) = refine(evidence)
+    np.testing.assert_allclose(mouth.centre, [0, 0, -2], atol=1e-12)
+    assert math.isclose(mouth.depth, 0.1)
+    assert not exhaust._strip_boundary(rim, vid[:-1])
+    reversed_face = vid.copy()
+    reversed_face[0] = vid[0, ::-1]
+    assert not exhaust._strip_boundary(rim, reversed_face)
+    # Same two rings with the wall facing out instead of in.
+    inverted = replace(rim, edges=tuple((b, a) for a, b in rim.edges), normal=-rim.normal)
+    assert not list(exhaust._strip_mouths(tris[:, ::-1], vid[:, ::-1], piece, [inverted]))
+
+
+def test_inlet_box_requires_unique_support_and_undersized_competitors():
+    a, b = (replace(_band(_bore(x)), fitting=[], chosen=[]) for x in (-0.2, 0.2))
+    inlet = replace(_bore(-0.2, end=1.9), kind="open", normal=-np.array(exhaust.BACK))
+    small = replace(inlet, span=(0.04, 0.004))
+    tris = np.array([inlet.pts[:3], inlet.pts[1:]])
+
+    def select(first, second):
+        owners = {a: (a.part, [first]), b: (b.part, [second])}
+        return exhaust._inlet_box([a, b], owners, tris)
+
+    assert select(inlet, small) == [a]
+    assert select(inlet, inlet) == [a, b]
+    assert select(inlet, replace(inlet, normal=-inlet.normal)) == [a, b]
+    assert select(replace(inlet, blocked=True), small) == [a, b]
+    assert select(replace(inlet, depth=0), small) == [a, b]
+    tris[0, 0, 2] += 2 * exhaust.WELD
+    assert select(inlet, small) == [a, b]
+
+
+def _side_fan(radius, depth=0.02, z=-1.0):
+    # Rotate the -z lip onto +x. The apex sits inside the pipe.
+    rim = _bore(radius=radius, end=0)
+    pts = rim.pts[:, [2, 1, 0]] + [0.7, 0, z]
+    apex = [0.7 - depth, 0, z]
+    return np.array([(pts[a], pts[b], apex) for a, b in rim.edges])
+
+
+def _side_result(tris):
+    vid = exhaust._welded(tris)
+    pieces = [(p, [], exhaust._rim_loops(tris, vid, p)) for p in exhaust._pieces(vid)]
+    piece, _, loops = pieces[0]
+    box = replace(_band(_bore(), 0.01), direction=(1.0, 0.0, 0.0), fitting=[], chosen=[])
+    lo, hi = np.array([[0.0, 0.0, -2.0]]), np.array([[0.9, 1.0, 0.0]])
+    return exhaust._named_outlets([box], {box: (piece, loops)}, pieces, tris, vid, lo, hi)
+
+
+def test_side_cavity_needs_unique_terminal_lip_and_whole_mesh_clearance():
+    fan = _side_fan(0.04)
+    (opening,) = _side_result(fan)
+    assert opening.cavity and math.isclose(opening.gap, 0.2)
+    np.testing.assert_allclose(opening.tip.centre, [0.7, 0, -1])
+    second = _side_fan(0.04, z=-1.2)
+    wall = np.array([[[0.75, -0.1, -1.1], [0.75, 0.1, -1.1], [0.75, 0, -0.9]]])
+    for other in (second, wall):
+        (box,) = _side_result(np.concatenate([fan, other]))
+        assert not box.chosen
+
+
+def test_small_conical_fan_requires_recess_and_exact_apex_incidence():
+    fan = _side_fan(0.012)
+    vid = exhaust._welded(fan)
+    (rim,) = [lp for lp in exhaust._rim_loops(fan, vid, np.arange(len(fan))) if lp.kind == "cavity"]
+    assert not exhaust._physical_mouth(rim)
+    assert exhaust._conical_fan(rim, fan, vid)
+    assert not exhaust._conical_fan(rim, _side_fan(0.012, depth=-0.02), vid)
+    assert not exhaust._conical_fan(rim, fan[:-1], vid[:-1])
+    extra = np.concatenate([vid, [[vid[0, 2], 10, 11]]])
+    assert not exhaust._conical_fan(rim, np.concatenate([fan, fan[:1]]), extra)
+    tube = np.asarray(_tube((0, 0, -1), 0.012, 0.6, 0.7, axis=0))
+    assert not _side_result(tube)[0].chosen
+
+
+def test_small_fan_side_recut_preserves_gap_and_sources_under_translation():
+    for dz in (0, -0.30, 0.23):
+        fan = _side_fan(0.012, z=-1 + dz)
+        (opening,) = _side_result(fan)
+        assert opening.cavity and math.isclose(opening.tip.gap, 0.2)
+        np.testing.assert_allclose(opening.tip.centre, [0.7, 0, -1 + dz])
+        np.testing.assert_allclose(opening.tip.direction, [1, 0, 0])
+        assert set(opening.part) == set(range(len(fan)))
+
+
+def test_small_fans_need_separate_bores_on_a_shared_end():
+    a = _side_fan(0.012)
+
+    def pair(z):
+        b = _side_fan(0.009, depth=0.025, z=z)
+        # A level bridge connects both lips without sharing an apex.
+        bridge = [[a[1, 0], b[1, 0], [0.68, -0.04, -1]]]
+        return _side_result(np.concatenate([a, b, bridge]))
+
+    left, right = pair(-0.96)
+    assert left.cavity and right.cavity
+    assert set(left.part) & set(right.part) == {8}
+    (box,) = pair(-1)
+    assert not box.chosen
