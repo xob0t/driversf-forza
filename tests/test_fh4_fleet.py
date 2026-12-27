@@ -43,7 +43,7 @@ class FleetTests(unittest.TestCase):
         self.enterContext(patch.object(fh4, "read_car", return_value=(car, None, sheets, {})))
         self.enterContext(patch.object(fh4.port_car, "build_car", side_effect=self.convert))
         self.limits = self.enterContext(patch.object(fh4.port_car, "build_limits", wraps=fh4.port_car.build_limits))
-        self.enterContext(patch.object(fh4.port_batch, "_populate_lint_ctx_from_vanilla"))
+        self.enterContext(patch.object(fh4.port_batch.lint, "_populate_lint_ctx_from_vanilla"))
         self.lint = self.enterContext(patch.object(upvh, "lint_vehicle", return_value=0))
         self.standalone_lint = self.enterContext(patch.object(fh4.port_car, "run_lint", return_value=(True, "ok")))
         self.backdrop = self.enterContext(
