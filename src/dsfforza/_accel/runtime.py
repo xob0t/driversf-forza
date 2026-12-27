@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
+import dsfforza
 from dsfforza import REPO
 
 from .abi import _C_I32, ABI_VERSION
@@ -465,7 +466,7 @@ def _stale_warning(st: AccelStatus, repo: Path | None) -> str:
 
 def warning(st: AccelStatus | None = None, *, repo: Path | None = None) -> str | None:
     """Single-line warning when the accelerator is stale or unavailable (None when loaded or disabled)."""
-    st = status() if st is None else st
+    st = dsfforza._accel.status() if st is None else st
     if st.state in ("loaded", "disabled"):
         return None
     lib_name = _default_lib_name()
@@ -496,7 +497,7 @@ def warning(st: AccelStatus | None = None, *, repo: Path | None = None) -> str |
 
 def describe(st: AccelStatus | None = None, *, repo: Path | None = None) -> str:
     """Concise status line for logs and banners."""
-    st = status() if st is None else st
+    st = dsfforza._accel.status() if st is None else st
     if st.active:
         return f"native accelerator: {_display_path(st.path, repo)} (ABI v{st.abi})"
     if st.state == "disabled":
@@ -523,10 +524,9 @@ def _take_array(ptr_val: int, count: int, dtype) -> np.ndarray:
 
 
 def _load_kernel() -> ctypes.CDLL | None:
-    # Resolve the public hook only at call time, so replacing _accel.load affects every kernel.
-    from . import load as public_load
-
-    return public_load()
+    # Look up load (and status above) on the public package at call time.
+    # This keeps both hooks replaceable without importing the facade during initialization.
+    return dsfforza._accel.load()
 
 
 def _load_track4() -> ctypes.CDLL | None:
