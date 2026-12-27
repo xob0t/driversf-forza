@@ -193,11 +193,11 @@ carbin's body round it at its finest LOD (the converter's coarser shell can clos
 cockpit, #157). Forza's digital displays (`digital_gauge*`) and DSF's live digital dials
 are drawn live by the games: region `displays`, not compared.
 
-**Against Forza's own pictures** (`render_compare thumbnail`): FM4's 503
-`Thumbnails/Thumbnail_<id>.xds` (by FM4 gamedb id) and FH1's, at a camera like theirs and
-in the picture's paint: the reference has Forza's shapes, the X6 M's body-coloured
-mirrors, the Devon's black stripe and lower body; Forza's studio is darker and its rims
-read darker than both renders (`img/render-compare-thumbnails.jpg`).
+**Checking the reference.** `render_compare thumbnail` puts the game's
+thumbnail beside the Forza reference and the converted car. Use the X6 M's
+body-coloured mirrors and the Devon's black stripe and lower body to check
+material placement. Forza's studio lighting makes the rims darker than in
+either render.
 
 ## The ID buffer: which Forza triangle each pixel is
 
@@ -488,13 +488,11 @@ second pass (`out/rc/roster-final-cockpit`). Flags by kind (cars):
 | plates | over badges, lamps or chrome | 44 | over chrome bumpers on most; over a lamp on five race cars (#251) |
 | front lamps | white plate by day | 3 | Volvo S60 11 7.7, Venom GT 12 6.1, Boss 429 3.1 (#250) |
 
-The worst-ranked cars (score): FER_458Spider_12 20.7 (head lamps under window glass;
-rear lamps' structure), PON_FirebirdTransAm_69 18.0 (tails unlit; trims L* 6 against 69),
-DOD_StealthTurbo_96 17.7, FOR_Thunderbird_57 17.6, CAD_6_LMP_02 17.5, AUD_2_R8_06 17.3
-(head lamps at about 4% of Forza's glow under lexan covers drawn as window glass, #247),
-BMW_15_LMR_99 16.7, CHE_CorvetteGrandSport_96 16.4, NIS_12_GTR_10 16.3,
-CHE_ElCaminoSS_70 16.0; `sheet.html` has all 573 and the flag table. Ten cars, ours |
-Forza: `img/render-compare-sample.jpg`.
+The highest scores in this run included the 458 Spider (20.7), Firebird
+Trans Am (18.0) and Stealth Turbo (17.7). Several cars had headlamps under
+lexan covers drawn as window glass, leaving about 4% of Forza's glow (#247).
+For a current ranking and flag table, run `render_compare sheet` on a new
+comparison and open `sheet.html`.
 
 The second pass (the cockpit view and the full entry's two traffic views; 573 cars, no
 errors; car score median 3.8, p90 8.6) repeats the exterior's categories at the traffic
@@ -510,26 +508,23 @@ converter's design or vanilla's behaviour.
 
 ## Before/after
 
-`render_compare diff --before A --after B` (`render_diff.py`): the cars whose drawn
-data differ are found by hashing, in both archives, each car's three VEHC entries: their
-MDXN and NONR's MODL, UPVH and paint palette (SPSR). VO3D (handling, cameras) and VSRT
-are left out, so a handling change touches no car. Hashing 573 cars in both archives
-reads a few GB; on 17 cars it takes 4 s. Only those cars are rendered, from both builds
-against the same Forza reference. Per view, mode and region it reports the share of the
-region's pixels that changed (moved, or delta E 6 or more), the delta E, what draws the
-region before and after, and the flags each build raises against Forza (fixed, new).
-`diff.html` shows before | after (changed pixels outlined) | Forza.
+`render_compare diff --before A --after B` hashes the visual data in each
+car's VEHC entries (MDXN and the MODL, UPVH and SPSR chunks of NONR).
+Changes confined to VO3D or VSRT do not trigger a render. A handling
+change can still move the settled hubs in UPVH.
 
-On #190 (the 17 calibration cars built from 50b7cb6 and from d1fbc57 at the same IDs,
-`out/rc/diff-190`): all 17 cars' drawn data changed, 6 are drawn differently: the X6 M's
-tails (82 to 88% of the region's pixels; "no glow by day and dark" fixed, score 7.4 to
-2.7), the Mustang GT 05's head lamps (68 to 79%; 4.4 to 2.6), the Esperante GTLM's head
-lamps (91 to 94%), the Golf R's and Mazda 2's tails, the X5 M a little (8 to 15% in the
-lit modes). The other 11 render alike: their data differ because #192's handling change
-moves the settled hubs (UPVH, a few bytes) and the full entry's atlas is not built byte
-for byte the same twice (#84); `diff.json` lists them as `renders_alike`
-(`img/render-compare-diff-190.jpg`). 359 s for the 17 cars at 2 jobs (21 s a car
-and build pair).
+For each changed hash, the tool renders both builds against the same
+Forza reference. It reports the share of pixels that moved or changed by
+at least 6 delta E per view, mode and region, the DSF programs that drew
+them and any new or resolved flags. `diff.html` shows both builds with
+changed pixels outlined alongside the Forza reference.
+
+A changed hash need not mean a visible change. In the #190 comparison
+(`50b7cb6` against `d1fbc57`, `out/rc/diff-190`), all 17 hashes changed
+but only six cars rendered differently. The X6 M's rear lamps changed
+across 82–88% of their pixels and its score fell from 7.4 to 2.7.
+`diff.json` lists the other 11 cars under `renders_alike`. Their differences
+included settled hub positions (#192) and atlas bytes (#84).
 
 **One frame for both builds (#254).** Each render is framed by the car's extent; in the
 diff both builds of a car are framed by the union of their extents (`union_box`), so a
@@ -539,14 +534,16 @@ badges 76% and wheels 42% in the report; with one frame only its plate changes, 
 2-Eleven's plate and the badge it now uncovers. The #190 pair reports what it did before
 (the same 6 cars drawn differently, the same regions and shares).
 
-**Added geometry and the cockpit (#249).** The diff lists the cockpit view too (the after
-build's eye for both builds), and region `other` as `added`: our triangles with no Forza
-triangle under them, such as the virtual displays' housings (`dsf_dial_panel`) and moved
-wheel displays (`dsf_dash_panel`), which no region held before. On #249's build
-(`out/g147/build` in worktree t3-adf67db3, against master ede81a1): the ARX-02a's new dash
-housing is "added, cockpit, 84% of its pixels", the R10's "added, 43%"
-(`img/render-compare-diff-added.jpg`); before, both cars listed no change. A build without
-`batch-report.json` is read from its `work/<media>.json` reports.
+**Added geometry and the cockpit (#249).** When both builds have a cockpit,
+the diff uses the after build's eye for both. It reports region `other` as
+`added` for triangles with no Forza triangle behind them. This catches
+virtual display housings (`dsf_dial_panel`) and moved wheel displays
+(`dsf_dash_panel`). The original comparison missed both the ARX-02a and
+R10 housings. With this region, 84% and 43% of their pixels respectively
+registered as changed.
+
+If `batch-report.json` is missing, the tool reads `work/<media>.json`
+for each car.
 
 ## Runtime
 
