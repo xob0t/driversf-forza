@@ -735,3 +735,68 @@ class RootVoronoiLids(unittest.TestCase):
         self.assertEqual(list(fh4.lid_accessories(body, body, 1)), [])
         self.assertIsInstance(door, fh4_glass.DoorSection)
         self.assertIsNot(fh4_forzavista.DrivingSection, LidSection)
+
+    def test_rejected_joined_draw_vetoes_standalone_coarser_lod_token_and_dummy_archive(self):
+        # Dummy archive without namelist() (as passed by tests/test_fh4_glass.py) must not fail.
+        sections = {}
+        tracker = RootLidTracker(object())
+        hood_pts, hood_idx = _quad(-0.6, 0.6, 0.0, -2.0, -1.0)
+        body_pts, body_idx = _quad(-0.6, 0.6, 0.0, -1.0, 1.0)
+        self._record_quad(
+            tracker,
+            sections,
+            kind="Hood",
+            ext_name="hooda",
+            mesh_name="hood_a_LODS0",
+            part="hood",
+            lods=(1, 2, 3),
+            pts=hood_pts,
+            idx=hood_idx,
+        )
+        for lod in (1, 2, 3):
+            _add_poly(sections, "body", lod, body_pts, body_idx)
+        hc_pts, hc_idx = _quad(-0.1, 0.1, 0.01, -1.6, -1.4)
+        # LOD 1 joins hoodHoneycomb with non-accessory grille (like BMW_E46M3_05).
+        self._record_quad(
+            tracker,
+            sections,
+            kind="Hood",
+            ext_name="body",
+            mesh_name="grille_a_LODS0|hoodHoneycomb_a_LODS0",
+            part="grille",
+            lods=(1,),
+            pts=hc_pts,
+            idx=hc_idx,
+        )
+        # Standalone coarse LOD draws of hoodHoneycomb sit cleanly over the hood,
+        # but must be vetoed so ownership never splits across LODs.
+        self._record_quad(
+            tracker,
+            sections,
+            kind="Hood",
+            ext_name="body",
+            mesh_name="hoodHoneycomb_a_LOD2",
+            part="hoodhoneycomb",
+            lods=(2, 3),
+            pts=hc_pts,
+            idx=hc_idx,
+        )
+        # An unrelated standalone badge on the same hood still moves cleanly across all LODs.
+        badge_pts, badge_idx = _quad(-0.04, 0.04, 0.01, -1.85, -1.75)
+        self._record_quad(
+            tracker,
+            sections,
+            kind="Hood",
+            ext_name="body",
+            mesh_name="hoodBadge_a_LODS0",
+            part="hoodbadge",
+            lods=(1, 2, 3),
+            pts=badge_pts,
+            idx=badge_idx,
+        )
+        tracker.bind(sections)
+        body = list(sections.values())
+        for lod in (1, 2, 3):
+            bound = list(fh4.lid_accessories(body, body, lod))
+            self.assertEqual(len(bound), 1, lod)
+            self.assertEqual(bound[0][1], 4)

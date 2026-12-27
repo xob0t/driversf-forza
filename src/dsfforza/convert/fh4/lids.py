@@ -140,10 +140,11 @@ def lid_accessories(body, sections, lod):
 
 def _animated_lids(archive) -> set[str]:
     """Lids with opening or closing GR2 clips in the car archive (#1272)."""
-    if archive is None:
+    namelist = getattr(archive, "namelist", None)
+    if not callable(namelist):
         return set()
     animated = set()
-    for member in archive.namelist():
+    for member in namelist():
         low = member.lower()
         if low.startswith("animations/") and low.endswith(".gr2"):
             for kind in ("hood", "trunk"):
@@ -160,10 +161,14 @@ def _is_root_draw(model, mesh) -> bool:
     return 0 <= mesh.bone_index < len(bones) and bones[mesh.bone_index].name.casefold() in _ROOT_BONES
 
 
+def _mesh_tokens(mesh_name: str) -> list[str]:
+    return [seg.split("_")[0].strip().lower() for seg in mesh_name.split("|")]
+
+
 def _root_accessory_tokens(mesh_name: str, kind: str) -> bool:
     """True when every |-joined mesh token is <lid> or <lid><suffix>, with at least one accessory."""
     allowed = {kind} | {kind + suffix for suffix in _ROOT_ACCESSORY_SUFFIXES}
-    tokens = [seg.split("_")[0].strip().lower() for seg in mesh_name.split("|")]
+    tokens = _mesh_tokens(mesh_name)
     return bool(tokens) and all(tok in allowed for tok in tokens) and any(tok != kind for tok in tokens)
 
 
@@ -284,6 +289,8 @@ class RootLidTracker:
         self.excluded: set[str] = _animated_lids(archive)
         self.root_skins: dict[str, list] = {"hood": [], "trunk": []}
         self.candidates: dict[str, dict[str, list]] = {"hood": defaultdict(list), "trunk": defaultdict(list)}
+        self.part_tokens: dict[str, dict[str, set[str]]] = {"hood": defaultdict(set), "trunk": defaultdict(set)}
+        self.vetoed_parts: dict[str, set[str]] = {"hood": set(), "trunk": set()}
 
     def record(self, kind, ext_name, ext_tech, model, mesh, part, lid_bind, subs) -> None:
         if not subs:
@@ -296,33 +303,45 @@ class RootLidTracker:
             elif k == target and part == target and fm.classify(ext_tech)[1] != fm.LIGHTS:
                 self.root_skins[target].extend(subs)
             return
-        if (
-            k in ("hood", "trunk")
-            and ext_name == "body"
-            and lid_bind is None
-            and fm.classify(ext_tech)[1] != fm.LIGHTS
-            and _is_root_draw(model, mesh)
-            and _root_accessory_tokens(mesh.name, k)
-        ):
-            eligible = [s for s in subs if type(s) in (carbin.SubSection, fh4_forzavista.DrivingSection)]
-            if eligible:
-                self.candidates[k][part].extend(eligible)
+        if k in ("hood", "trunk") and ext_name == "body" and lid_bind is None and fm.classify(ext_tech)[1] != fm.LIGHTS:
+            tokens = _mesh_tokens(mesh.name)
+            accessories = {k + suffix for suffix in _ROOT_ACCESSORY_SUFFIXES}
+            if _is_root_draw(model, mesh) and _root_accessory_tokens(mesh.name, k):
+                eligible = [s for s in subs if type(s) in (carbin.SubSection, fh4_forzavista.DrivingSection)]
+                if eligible:
+                    self.candidates[k][part].extend(eligible)
+                    self.part_tokens[k][part].update(tok for tok in tokens if tok in accessories)
+            else:
+                # Any rejected draw carrying a lid-accessory token (e.g. grille_a_LODS0|hoodHoneycomb_a_LODS0)
+                # vetoes standalone coarser-LOD draws of that token so ownership never splits across LODs.
+                self.vetoed_parts[k].update(tok for tok in tokens if tok in accessories)
+
+    def _eligible_candidates(self, kind: str) -> dict[str, list]:
+        vetoed = self.vetoed_parts[kind]
+        return {
+            p: subs
+            for p, subs in self.candidates[kind].items()
+            if p not in vetoed and not (self.part_tokens[kind][p] & vetoed)
+        }
 
     def bind(self, sections: dict[str, carbin.Section]) -> None:
-        eligible = [
-            k for k in ("hood", "trunk") if k not in self.excluded and self.root_skins[k] and self.candidates[k]
-        ]
-        if not eligible:
+        active_by_kind = {
+            k: cands
+            for k in ("hood", "trunk")
+            if k not in self.excluded and self.root_skins[k] and (cands := self._eligible_candidates(k))
+        }
+        if not active_by_kind:
             return
-        lods_needed = {sub.lod for k in eligible for subs in self.candidates[k].values() for sub in subs}
-        cand_ids = {id(sub) for k in eligible for subs in self.candidates[k].values() for sub in subs}
+        lods_needed = {sub.lod for cands in active_by_kind.values() for subs in cands.values() for sub in subs}
+        cand_ids = {id(sub) for cands in active_by_kind.values() for subs in cands.values() for sub in subs}
         by_lod = _collect_exterior_triangles(sections, lods_needed, cand_ids)
-        for k in eligible:
-            self._resolve_lid(k, sections, by_lod)
+        for k, parts_map in active_by_kind.items():
+            self._resolve_lid(k, parts_map, sections, by_lod)
 
-    def _resolve_lid(self, kind: str, sections: dict[str, carbin.Section], by_lod: dict) -> None:
+    def _resolve_lid(
+        self, kind: str, parts_map: dict[str, list], sections: dict[str, carbin.Section], by_lod: dict
+    ) -> None:
         target_sec = PANELS[kind]
-        parts_map = self.candidates[kind]
         d2_lid, pts_map = _lid_distances(target_sec, parts_map, by_lod)
         active = _voronoi_fixed_point(target_sec, parts_map, d2_lid, pts_map, by_lod)
         if not active:

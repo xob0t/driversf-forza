@@ -1340,7 +1340,10 @@ Candidate non-light rigid `root` draws in `sections["body"]` from
 the matching `Hood`/`Trunk` attachment must have every `|`-joined
 mesh token in `{<lid>, <lid>badge, <lid>emblem, <lid>trim, <lid>vent,
 <lid>handle, <lid>honeycomb, <lid>diamond}` with at least one
-accessory token. Group candidates by `(kind, part)` and take the
+accessory token; any rejected draw carrying a lid-accessory token
+(such as `grille_a_LODS0|hoodHoneycomb_a_LODS0` on `BMW_E46M3_05`)
+vetoes standalone coarser-LOD draws of that token so ownership never
+splits across LODs. Group candidates by `(kind, part)` and take the
 unique greatest fixed point of unanimous strict Voronoi proximity:
 for every draw and every emitted LOD in an accepted group, every
 referenced vertex and every triangle centroid must be strictly closer
@@ -1352,30 +1355,35 @@ sentinel bind `(kind, "root", (kind,))`, reusing `lid_accessories`
 and `#1161`'s box/hinge preservation unchanged.
 
 Across all 759 stock player scenes (verified via `read_parts` +
-`lid_accessories` on `ocean` against `master` `d30849d`), this
-promotes 1,253 draws / 296,283 triangles across 122 cars (392 bonnet
-draws / 104,220 triangles on 61 cars; 861 boot draws / 192,063
+`lid_accessories` on `ocean` against `master` `7a7f63ce`), this
+promotes 1,249 draws / 296,259 triangles across 122 cars (388 bonnet
+draws / 104,196 triangles on 61 cars; 861 boot draws / 192,063
 triangles on 99 cars; 405 exterior-badge decal draws / 32,859
 triangles on 77 cars), preserves all 9,487 existing `#1161`/`#1218`
 boned draws, and moves 0 root draws on animated lids. On
 `HON_CivicTypeR_97` all 15 badge/emblem draws (2,486 triangles across
-LODs 1–5) move to bonnet/boot. `HON_NSXR_05`, `MAS_MC12_04`,
-`LR_RangeRover_70`, and `NIS_SkylineGTR_93`'s rear `trunkBadge` stay
-stationary (`NIS_SkylineGTR_93`'s front `hoodBadge`, 4.8 mm from the
-hood and 50.9 mm from the nearest competing panel, moves to bonnet).
+LODs 1–5) move to bonnet/boot. `BMW_E46M3_05` keeps its bonnet
+honeycomb consistently on chassis across all LODs while moving its
+bonnet badge (5 draws) and boot badges/emblems (11 draws).
+`HON_NSXR_05`, `MAS_MC12_04`, `LR_RangeRover_70`, and
+`NIS_SkylineGTR_93`'s rear `trunkBadge` stay stationary
+(`NIS_SkylineGTR_93`'s front `hoodBadge`, 4.8 mm from the hood and
+50.9 mm from the nearest competing panel, moves to bonnet).
 
 In five paired `--host-free` builds on `ocean`, both controls
 (`HON_NSXR_05` and `LR_RangeRover_70`) produce byte-identical
-packages and `car.sp` chunks. All three moved cars
+package members and `car.sp` chunks (outer `.dsfcar` ZIP bytes may
+differ only in ZIP timestamps). All three moved cars
 (`HON_CivicTypeR_97`, `LOT_Elise111S_05`, `AUD_RS4_06`) keep
-byte-identical UPVH chunks, identical `render_compare.vehc_digest`
-across all three VEHC entries, and zero pixel differences in rest
-renders (front and rear 3/4), while moving packed `MODL` semantic-9
-pairs from chassis/front structure to bonnet/boot across mask 2 and
-full masks 4/8/16 (both merged part 0 and separate damage panels).
-Clearing UPVH roles 4 and 5 in `car_render` confirms the Civic's red
-`H` badges and `TYPE R` emblem, the Elise's bonnet roundel, and the
-RS4's Audi rings and `RS4` emblem detach cleanly with their lids.
+byte-identical UPVH chunks, unchanged entry 1 (`render_diff.vehc_digest`
+changes only on entries 0 and 2 where packed semantic-9 bytes move),
+and zero pixel differences in rest renders (front and rear 3/4),
+while moving packed `MODL` semantic-9 pairs from chassis/front
+structure to bonnet/boot across mask 2 and full masks 4/8/16 (both
+merged part 0 and separate damage panels). Clearing UPVH roles 4 and
+5 in `car_render` confirms the Civic's red `H` badges and `TYPE R`
+emblem, the Elise's bonnet roundel, and the RS4's Audi rings and
+`RS4` emblem detach cleanly with their lids.
 
 ## Verification
 
