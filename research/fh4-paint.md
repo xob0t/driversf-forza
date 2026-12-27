@@ -850,7 +850,10 @@ the following new routes. Previously all these bindings fell back to swatches.
 | CLC | 280 | 274 | 141 | 214 | 60 |
 | CH1 constant | 82 | 80 | 50 | 79 | 1 |
 
-The 191 cars are disjoint and no existing badge binding changed type.
+The two sets of cars are disjoint and no existing badge binding changed type.
+Of the 274 CLC bindings, 215 use mapped colour and 59 use a constant.
+All 100 distinct new inputs across both programs packed successfully,
+with 43,648–1,392,768 bytes per DDS before spool budgeting.
 CLC on `BMW_Z4_19` rim3 and `ITA_Zerouno_18` badge lies outside the six
 supported slots. `MCL_650SSpider_14` detail lacks the zero paint mask.
 Constant CH1 on `PON_Firebird_68` and `PON_GTOJudge_69` has `[9].y` set,
@@ -881,6 +884,23 @@ previously took 1.0, 346 took 0.4 and 81 took 0.0. The count includes
 `wheel_emblem` slots mapped to `rim` for blur. This is a material survey.
 An individual build can select fewer LODs, and a sharp badge can cover
 the swatch. The union of badge and scale changes covers 755 players.
+
+Paired host-free fleet builds at `d12e7c03` and with the change applied
+passed archive lint on all ten chunks. Kind 1 visual digests matched.
+Kinds 0 and 2 changed on all five. Measured packed wheel texels at
+exterior triangle centroids and inspected matched physical close-ups
+(`out/rc/919`).
+
+| Car | Chunk delta | Result |
+| --- | ---: | --- |
+| HON_CivicTypeR_18 | +364,544 B | Silver H on the red cap |
+| FOR_MustangGT_18 | +368,640 B | Black cutout, still no pony relief |
+| AST_DBS_09 | +192,512 B | Wings replace the blue rectangle. Rim linear Y 0.855 to 0.563, hub stays 0.855 |
+| POR_911GT3RS_16 | 0 B | Rim stays 0.517 in this LOD selection, rim2 recovers from 0.517 to 0.796 |
+| MAZ_MX5_16 | 0 B | Badge and lugs regain white. The shared rotor colour stays scaled |
+
+The FH1 `BMW_M3E30_91` chunk and merged archive and the FM4
+`BMW_X6M_10` chunk matched byte for byte.
 
 ## Specular mapping and `#796` blockers (confirmed-static)
 
