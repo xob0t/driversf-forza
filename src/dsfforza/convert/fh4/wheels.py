@@ -166,6 +166,21 @@ def _pitch_vector(vec, c, s):
     return (x, y * c + z * s, -y * s + z * c)
 
 
+def _pitch_vertices(verts, y_pivot, mid_z, c, s):
+    # Run the scalar formulas on binary64 columns to preserve their operation
+    # order. Rebuild the tuples because other sections can share the input vertices.
+    y = np.asarray([v.position[1] for v in verts], dtype=float)
+    z = np.asarray([v.position[2] for v in verts], dtype=float)
+    ny = np.asarray([v.normal[1] for v in verts], dtype=float)
+    nz = np.asarray([v.normal[2] for v in verts], dtype=float)
+    _, y, z = _pitch_point((None, y, z), y_pivot, mid_z, c, s)
+    _, ny, nz = _pitch_vector((None, ny, nz), c, s)
+    return [
+        carbin.Vertex((v.position[0], py, pz), v.uv0, v.uv1, (v.normal[0], dy, dz), v.extra)
+        for v, py, pz, dy, dz in zip(verts, y.tolist(), z.tolist(), ny.tolist(), nz.tolist(), strict=True)
+    ]
+
+
 def _pitch_sections(sections, y_pivot, mid_z, c, s, seen):
     for sec in sections:
         if id(sec) in seen:
@@ -175,20 +190,7 @@ def _pitch_sections(sections, y_pivot, mid_z, c, s, seen):
             verts = getattr(sec, attr)
             if not verts:
                 continue
-            setattr(
-                sec,
-                attr,
-                [
-                    carbin.Vertex(
-                        _pitch_point(v.position, y_pivot, mid_z, c, s),
-                        v.uv0,
-                        v.uv1,
-                        _pitch_vector(v.normal, c, s),
-                        v.extra,
-                    )
-                    for v in verts
-                ],
-            )
+            setattr(sec, attr, _pitch_vertices(verts, y_pivot, mid_z, c, s))
         # Preserve DialSection identity tracking (#1030) against the pitched vertex pool.
         for sub in sec.subsections:
             if isinstance(sub, DialSection):
