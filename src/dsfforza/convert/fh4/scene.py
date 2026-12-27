@@ -11,6 +11,9 @@ import struct
 import zipfile
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import override
 from uuid import UUID
 
 from dsfforza import REPO
@@ -20,16 +23,29 @@ from dsfforza.convert import fh4_calipers, fh4_emblems, fh4_forzavista, fh4_lamp
 READER = "edb0636ece7ff59473c637618100561837224c424941d395030145ebefaeec84"
 
 
-def reader():
-    """Use the pinned local Blender importer's data classes without running its scene/UI code."""
-    path = REPO / "_ref/ForzaTech-extraction-tools/scripts/carbin_importer.py"
-    if not path.is_file():
-        raise FileNotFoundError(f"Install ForzaTech-extraction-tools d126767b under _ref, missing {path}")
+def _signature(path):
+    stat = path.stat()
+    return path, stat.st_mtime_ns, stat.st_size
+
+
+@lru_cache(maxsize=1)
+def _reader_code(signature, pin):
+    """Verify and compile only the pinned importer's class definitions."""
+    path = signature[0]
     source = path.read_text(encoding="utf-8")
-    if hashlib.sha256(source.encode()).hexdigest() != READER:
+    if hashlib.sha256(source.encode()).hexdigest() != pin:
         raise ValueError(f"Need ForzaTech-extraction-tools d126767b at {path}")
     tree = ast.parse(source)
     tree.body = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+    return compile(tree, str(path), "exec")
+
+
+def reader():
+    """Create fresh classes and globals for each car's archive and method bindings."""
+    path = REPO / "_ref/ForzaTech-extraction-tools/scripts/carbin_importer.py"
+    if not path.is_file():
+        raise FileNotFoundError(f"Install ForzaTech-extraction-tools d126767b under _ref, missing {path}")
+    code = _reader_code(_signature(path), READER)
     # Reference importer settings for Horizon, all seven LOD bits, no Blender materials.
     ns = {
         "io": io,
@@ -44,7 +60,7 @@ def reader():
         "shader_processor": 0,
         "requested_level_of_detail": 127,
     }
-    exec(compile(tree, str(path), "exec"), ns)
+    exec(code, ns)
     # The importer keeps views into parent BytesIO streams. Keep the backing bytes alive instead.
     ns["BinaryStream"].__getitem__ = lambda self, key: memoryview(self._stream.getvalue())[key]
     _retain_skin_buffers(ns)
@@ -96,24 +112,55 @@ def stock(scene):
     yield from scene.part_wheels.models
 
 
+def _library_paths(cars):
+    paths = defaultdict(list)
+    for root, directory in [(cars, "cars/_library"), (cars.parent, "_library")]:
+        for name in ("Materials", "Textures", "Shaders"):
+            prefix = f"game:/media/{directory}/{name.lower()}/"
+            paths[prefix].extend(sorted((root / "_library").glob(name + "*.zip")))
+    # The PG library is split by category, e.g. the Megane R26.R
+    # references materialspg/characters/ZeroBlack.materialbin.
+    for category in ("materialspg", "shaderspg", "texturespg"):
+        for path in sorted((cars.parent / "_library" / category).glob("*.zip")):
+            paths[f"game:/media/_library/{category}/{path.stem.lower()}/"].append(path)
+    return paths
+
+
+# A full FH4 media tree has about 25 shared ZIPs. Bound the number of
+# cached directory versions when a worker sees multiple roots or updates.
+@lru_cache(maxsize=32)
+def _library_index(signature):
+    """Parse a split library in overlay order. Only ZipInfo metadata survives."""
+    index = {}
+    for path, _, _ in signature:
+        with zipfile.ZipFile(path) as archive:
+            for info in archive.infolist():
+                index[info.filename.lower()] = path, info
+    return index
+
+
+class _MemberZip(zipfile.ZipFile):
+    """Per-car handle for read(ZipInfo), never used for name lookups."""
+
+    @override
+    def _RealGetContents(self):
+        # Python 3.13 ZipFile.__init__ calls this to parse the central
+        # directory. read(ZipInfo) already has the offsets and CRC from it.
+        pass
+
+
 class Library:
     """Resolve reference-reader GAME: paths only inside the supplied media ZIPs."""
 
     def __init__(self, stack, cars, archive, ns, media):
         self.ns = ns
         self.stack = stack
-        self.cars = cars
+        self.cars = Path(os.path.normcase(cars.resolve()))
         self.index = {}
+        self.paths = _library_paths(self.cars)
+        self.indices = {}
+        self.handles = {}
         self.mount(archive, "cars/" + media)
-        for root, directory in [(cars, "cars/_library"), (cars.parent, "_library")]:
-            for name in ("Materials", "Textures", "Shaders"):
-                for path in sorted((root / "_library").glob(name + "*.zip")):
-                    self.mount(stack.enter_context(zipfile.ZipFile(path)), directory + "/" + name)
-        # The PG library is split by category, e.g. the Megane R26.R
-        # references materialspg/characters/ZeroBlack.materialbin.
-        for category in ("materialspg", "shaderspg", "texturespg"):
-            for path in (cars.parent / "_library" / category).glob("*.zip"):
-                self.mount(stack.enter_context(zipfile.ZipFile(path)), f"_library/{category}/{path.stem}")
         ns["path_resolver"] = self
         ns["open"] = self.open
         ns["MaterialInstance"].deserialize = self.bind(ns)
@@ -126,8 +173,27 @@ class Library:
     def resolve(self, path):
         return path.replace("\\", "/").lower()
 
+    def _shared_read(self, key):
+        # Discover overlays per car and validate each prefix on first use.
+        for prefix, paths in self.paths.items():
+            if key.startswith(prefix):
+                if prefix not in self.indices:
+                    self.indices[prefix] = _library_index(tuple(map(_signature, paths)))
+                hit = self.indices[prefix].get(key[len(prefix) :])
+                if hit is None:
+                    return None
+                path, info = hit
+                if path not in self.handles:
+                    self.handles[path] = self.stack.enter_context(_MemberZip(path))
+                return self.handles[path].read(info)
+        return None
+
     def read(self, path):
         key = self.resolve(path)
+        if key not in self.index and key.startswith(("game:/media/cars/_library/", "game:/media/_library/")):
+            data = self._shared_read(key)
+            if data is not None:
+                return data
         if key not in self.index and key.startswith("game:/media/cars/"):
             # Some materials are inherited from another car (Bone Shaker
             # references Twin Mill). Only mount a sibling archive by stem.
