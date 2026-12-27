@@ -1302,7 +1302,18 @@ class PerformanceAndParityTest(unittest.TestCase):
             mock.patch.object(gui_assets, "_fit_backdrop_car", side_effect=fake_fit),
             mock.patch.dict("os.environ", DSF_GAME_DIR=str(self.game)),
         ):
-            with worker_py._with_out_paths(out_a / "cache"):
+            # The desktop recovery path and the web worker must see the same mocks.
+            with (
+                worker_py._with_out_paths(out_a / "cache"),
+                mock.patch.multiple(
+                    gui_assets.backdrop,
+                    _vanilla_picture_records=gui_assets._vanilla_picture_records,
+                    vanilla_stats=gui_assets.vanilla_stats,
+                    _multi_maker_dxt5_ref=gui_assets._multi_maker_dxt5_ref,
+                    _vanilla_glyph_masks=gui_assets._vanilla_glyph_masks,
+                    _fit_backdrop_car=gui_assets._fit_backdrop_car,
+                ),
+            ):
                 gui_assets.vanilla_backdrop(gui_sp, jobs=1, rebuild=True)
 
             prep = worker_py.backdrop_prepare(self.game, out_b / "cache")

@@ -779,9 +779,9 @@ def test_vanilla_backdrop_cache_rejects_missing_gui_and_all_failed_fits():
             # Changing recovery constants invalidates cache metadata.
             with mock.patch.object(cr, "GARAGE_SHADOW", (-1, 1, 1, 50, 200)):
                 assert g._load_backdrop_cache(cdir, g._backdrop_cache_meta(fake_gui, fake_sp, fake_fonts)) is None
-            with mock.patch.object(g, "DXT5_BLOCK", 8):
+            with mock.patch.object(g.backdrop, "DXT5_BLOCK", 8):
                 assert g._load_backdrop_cache(cdir, g._backdrop_cache_meta(fake_gui, fake_sp, fake_fonts)) is None
-            with mock.patch.object(g, "BACKDROP_FIT_RECALL", 0.5):
+            with mock.patch.object(g.backdrop, "BACKDROP_FIT_RECALL", 0.5):
                 assert g._load_backdrop_cache(cdir, g._backdrop_cache_meta(fake_gui, fake_sp, fake_fonts)) is None
             # Mutating payload without updating metadata (mixed generation) fails SHA-256 check.
             (cdir / g.BACKDROP_COV_CACHE).write_bytes(bytes(w * h))
@@ -791,7 +791,7 @@ def test_vanilla_backdrop_cache_rejects_missing_gui_and_all_failed_fits():
         with (
             mock.patch.object(g.game_paths, "vanilla", return_value=fake_sp),
             mock.patch.object(g, "VEHICLE_STATS_LUA", tmp_path / "nope.lua"),
-            mock.patch.object(g, "vanilla_file", return_value=fake_fonts),
+            mock.patch.object(g.backdrop, "vanilla_file", return_value=fake_fonts),
         ):
             try:
                 g.vanilla_backdrop_with_coverage(fake_gui, cache_dir=cdir, jobs=1)
@@ -806,14 +806,16 @@ def test_vanilla_backdrop_cache_rejects_missing_gui_and_all_failed_fits():
         with (
             mock.patch.object(g.game_paths, "vanilla", return_value=fake_sp),
             mock.patch.object(g, "VEHICLE_STATS_LUA", fake_lua),
-            mock.patch.object(g, "vanilla_file", return_value=fake_fonts),
-            mock.patch.object(g, "_vanilla_picture_records", return_value=[("car_a", b"", dummy_pic)] * 3),
-            mock.patch.object(g, "vanilla_stats", dict),
+            mock.patch.object(g.backdrop, "vanilla_file", return_value=fake_fonts),
+            mock.patch.object(g.backdrop, "_vanilla_picture_records", return_value=[("car_a", b"", dummy_pic)] * 3),
+            mock.patch.object(g.backdrop, "vanilla_stats", dict),
             mock.patch.object(
-                g, "_multi_maker_dxt5_ref", return_value=(np.zeros((h, w, 3), np.int16), np.zeros((h, w), bool))
+                g.backdrop,
+                "_multi_maker_dxt5_ref",
+                return_value=(np.zeros((h, w, 3), np.int16), np.zeros((h, w), bool)),
             ),
-            mock.patch.object(g, "_vanilla_glyph_masks", return_value=(np.zeros((3, h, w), bool), 0, 0)),
-            mock.patch.object(g, "_fit_backdrop_car", return_value=(np.zeros((h, w), bool), 0.2)),
+            mock.patch.object(g.backdrop, "_vanilla_glyph_masks", return_value=(np.zeros((3, h, w), bool), 0, 0)),
+            mock.patch.object(g.backdrop, "_fit_backdrop_car", return_value=(np.zeros((h, w), bool), 0.2)),
         ):
             try:
                 g.vanilla_backdrop_with_coverage(fake_gui, cache_dir=cdir2, jobs=1)
@@ -949,11 +951,11 @@ def test_filled_backdrop_cache_reuses_and_invalidates():
         with (
             mock.patch.object(g.game_paths, "vanilla", return_value=fake_sp),
             mock.patch.object(g, "VEHICLE_STATS_LUA", fake_lua),
-            mock.patch.object(g, "vanilla_file", return_value=fake_fonts),
+            mock.patch.object(g.backdrop, "vanilla_file", return_value=fake_fonts),
         ):
             meta = g._backdrop_cache_meta(fake_gui, fake_sp, fake_fonts)
             g._save_backdrop_cache(cdir, img0, cov, meta)
-            with mock.patch.object(g, "_apply_compositor_fill", wraps=g._apply_compositor_fill) as fill_spy:
+            with mock.patch.object(g.backdrop, "_apply_compositor_fill", wraps=g._apply_compositor_fill) as fill_spy:
                 filled1, _ = g.vanilla_backdrop_with_coverage(fake_gui, cache_dir=cdir, jobs=1, fill_unknown=True)
                 filled2, _ = g.vanilla_backdrop_with_coverage(fake_gui, cache_dir=cdir, jobs=1, fill_unknown=True)
             assert fill_spy.call_count == 1
@@ -964,7 +966,7 @@ def test_filled_backdrop_cache_reuses_and_invalidates():
             rgba2 = rgba.copy()
             rgba2[10, 10, :3] = (200, 100, 50)
             g._save_backdrop_cache(cdir, g.Image.from_array(rgba2), cov, meta)
-            with mock.patch.object(g, "_apply_compositor_fill", wraps=g._apply_compositor_fill) as fill_spy2:
+            with mock.patch.object(g.backdrop, "_apply_compositor_fill", wraps=g._apply_compositor_fill) as fill_spy2:
                 filled3, _ = g.vanilla_backdrop_with_coverage(fake_gui, cache_dir=cdir, jobs=1, fill_unknown=True)
             assert fill_spy2.call_count == 1
             assert tuple(filled3.array()[10, 10, :3]) == (200, 100, 50)

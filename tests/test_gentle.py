@@ -101,17 +101,19 @@ def test_gui_assets_and_cockpit_survey_use_idle_priority():
     with (
         mock.patch.object(gentle, "set_idle") as set_idle,
         mock.patch.object(gentle, "apply") as apply,
-        mock.patch.object(gui_assets, "one_blas_thread"),
+        mock.patch.object(gui_assets.jobs, "one_blas_thread"),
+        mock.patch.object(gui_assets.backdrop, "one_blas_thread"),
+        mock.patch.object(gui_assets.pipeline, "one_blas_thread"),
     ):
         gui_assets._init_backdrop_worker(Path("v.sp"), np.zeros((1, 1, 3)), np.zeros((1, 1), bool))
         gui_assets._start_render_process()
         assert set_idle.call_count == 2
 
-        with mock.patch.object(gui_assets, "_build", return_value={}):
+        with mock.patch.object(gui_assets.pipeline, "_build", return_value={}):
             gui_assets.build(Path("m.json"), Path("out"))
         assert set_idle.call_count == 3 and apply.call_count == 1
 
-        with mock.patch.object(gui_assets, "vanilla_backdrop_with_coverage", side_effect=RuntimeError("stop")):
+        with mock.patch.object(gui_assets.cli, "vanilla_backdrop_with_coverage", side_effect=RuntimeError("stop")):
             try:
                 gui_assets._cmd_backdrop(SimpleNamespace(gui=None, rebuild=False, jobs=1, cache_dir=None, out=None))
             except RuntimeError as exc:
