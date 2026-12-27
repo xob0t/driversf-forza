@@ -804,6 +804,59 @@ confirmed:
   Mercedes-Benz chrome star (inverted F0 endpoints), Porsche 356A gold/crimson
   crest (inverted F0 endpoints), and 1997 Civic Type R red H (dielectric `t16.a = 0`).
 
+## Wheel CLC and constant CH1 badges (#919, confirmed-static)
+
+Disassembled the Steam `media/_library/Shaders.zip` DXBC with
+`d3dcompiler_47.dll` (`tools/re/gpch.py`, `disassemble`). The register numbers
+below are `CB0[0]` in each `CarLightScenario.pc.pso`. Match them to material
+hashes through the corresponding `.shaderbin` CBMP byte offsets and TXMP
+texture registers. Both vertex shaders pass transformed UV0 to `v0.xy`
+(line 363). Only unit tiling is handled for the active scaled samples.
+
+* `badge_ch1difnormglossao` (CBMP at `0x704`, TXMP at `0x8d4`), PS
+  132–154. With `[9].x` (83425786) off, `mov r5.yzw, CB0[0][0].xxyz`
+  supplies linear diffuse D directly. Offset 0 is **4111874494**
+  (`0xf51639be`, `DiffuseColorGroupColorParam`). The 0.02–0.75 clamp
+  belongs only to the other branch. The lerp weight w is `t17.r`
+  (2837404023) at `v0.xy * [4].zw` (1711498804). This is BC4 or
+  sRGB-decoded red on the BC7 aftermarket artwork, e.g. `AST_Vulcan_HE_16`.
+  With `[9].y` off, F0 is `lerp([1], [2] * [3], w)` when `[9].z` is set
+  and `[2] * [3]` otherwise. As on the mapped path, `[10].z` selects raw
+  `t23.a` or opaque (717–718, 797–809).
+* `badge_clc_diffusemetallerpch1masknorm` (CBMP at `0x858`, TXMP at
+  `0x9bc`), PS 134–149. With `[7].x` (94634471) set, use
+  `C = min(t17.rgb, 0.75)` and `w = t17.a` (2165207588, unscaled UV0).
+  Otherwise C is `[0]` (1661209993) and w is `t16.r` (70589296) at
+  `v0.xy * [4].xy` (734603102). With `[7].y` (145932671) off, force w to 1.
+  The shader computes `D = C * w` and `F0 = lerp([1], [2], w)`
+  (530277512 and 2434032491 respectively). PS 706–707 and 768–773
+  give coverage `saturate((t22.a - 0.3) * 2.5)` with `[7].z`
+  (3417561480) set, otherwise 1. The normal map (4192733069) uses
+  `[4].zw` (2485952580). BC5_UNORM has only RG, so D3D supplies alpha 1.
+
+Both paths use the #1125 normal-incidence inversion above. In particular
+`FOR_MustangGT_18` has D near 0.007 and F0 from 0.04 to zero. Both
+endpoints fall below the DSF decal's minimum reflectance, so the decal
+albedo clips to black and the normal alpha supplies the silhouette.
+The new routes follow existing emblem IDs, including on wheels that carry
+both a cap and a separate emblem. Blur keeps sampling the wheel swatch.
+
+## Wheel paint on shared solid cells (#1240, confirmed-static)
+
+`fh4/sheets.py:Sheets.solid` interns RGB and repeats the same UV at every
+vertex. The UV rasterizer assigns the degenerate triangles to that centre
+texel. Whichever scale group draws last then controls every technique at
+that RGB. For example, the DBS rim and hub share (240, 240, 240) and the
+911 GT3 RS rim and rim2 share (232, 232, 235).
+
+Resolve point swatches on the decoded scene atlas per subsection, applying
+the existing `wheel_paint_scale` in linear light and keeping alpha. This
+puts the scale before final swatch deduplication and feeds the same colours
+to sharp and blur. Rim uses 0.65 and hub and rim2 use 1.0 under the existing
+wheel technique mapping (see “Rim brightness” in `wheels.md`). This fixes
+which draw gets each scale. The FH1/FM4 wheel texture rasterizer, chrome
+constants and the choice of technique factors stay as before.
+
 ## Specular mapping and `#796` blockers (confirmed-static)
 
 The DSF vehicle pixel shaders targeted by FH4 ports (`tools/re/gpch.py dis 133 155
