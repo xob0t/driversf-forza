@@ -162,7 +162,6 @@ def test_fh4_exhaust_identity_requires_a_whole_pipe_draw():
     for name in (
         "exhaustC",
         "exhaust",
-        "exhaustTrim",
         "exhaustCustom",
         "exhaustA",
         "exhaustCLivery",
@@ -179,6 +178,7 @@ def test_fh4_exhaust_identity_requires_a_whole_pipe_draw():
         "damage_exhaustL_label",
         "exhaustC_label",
         "exhaustCover",
+        "exhaustTrim",
         "exhaustShroudC",
         "exhaustLF",
         "exhaustRF",
@@ -191,6 +191,23 @@ def test_fh4_exhaust_identity_requires_a_whole_pipe_draw():
     assert not parts._exhaust_mesh("exaustC_a_LODS0", model, spec)
     assert section_name("Chassis", "exhaustc") == "body"
     assert section_name("BumperR", "exhaustc") == "bumperRa"
+
+
+def test_fh4_pipe_draw_respects_attachment_kind():
+    spec = SimpleNamespace(media="ABC_Car_01")
+    model = SimpleNamespace(meshes=[])
+    mat = SimpleNamespace(name="chrome")
+
+    def binding(kind, name):
+        mesh = SimpleNamespace(name=name)
+        section = section_name(kind, name.partition("_")[0].lower())
+        return parts._exhaust_binding(kind, section, model, mesh, mat, spec)
+
+    assert binding("Suspension", "ExhaustR_a_LODS0") == ("body", False)
+    assert binding("Suspension", "exhaust_a_LODS0") == ("body", False)
+    assert binding("Chassis", "ExhaustR_a_LODS0") == ("exhaust", False)
+    assert binding("Exhaust", "exhaust_a_LODS0") == ("body", True)
+    assert binding("Chassis", "exhaustTrim_a_LODS0") == ("body", False)
 
 
 def test_fh4_only_a_matching_wall_and_bore_exclude_the_surround():

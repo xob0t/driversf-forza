@@ -31,7 +31,8 @@ from .selection import DRIVER_PANELS, driver_binding, insert_panels, selected_me
 from .wheels import _bind_dial_vertices, _shared_rim, _wheel_models
 
 # Stock exterior mesh tokens, including joined L/R draws and the spellings
-# under Chassis/exhaust_a.modelbin. See research/fh4-import.md, "Exhaust identity".
+# under Chassis/exhaust_a.modelbin. The DB5 Bond's exhaustTrim is a gadget.
+# See research/fh4-import.md, "Exhaust identity" and research/upvh.md, #1257.
 _EXHAUST_PARTS = {
     "exhaust",
     "exhaustl",
@@ -40,7 +41,6 @@ _EXHAUST_PARTS = {
     "exhausta",
     "exhaustla",
     "exhaustra",
-    "exhausttrim",
     "exhaustcustom",
     "exhaustlcustom",
     "exhaustrcustom",
@@ -95,6 +95,14 @@ def _pipe_draw(model, mesh, mat, spec):
         and m.render_pass & 16  # Same visible pass bit as selection.selected_meshes.
     }
     return not {"wall", "bore"} <= surfaces
+
+
+def _exhaust_binding(kind, section, model, mesh, mat, spec):
+    # The Isetta's Suspension attachment names a rear shock ExhaustR (#1257).
+    # The exhaust section counts in full, even without an ExhaustDraw tag.
+    if kind == "Suspension":
+        return ("body" if section == "exhaust" else section), False
+    return section, section != "exhaust" and _pipe_draw(model, mesh, mat, spec)
 
 
 @dataclass
@@ -388,8 +396,8 @@ def _emit_exterior_lods(
     dial,
 ):
     ext_tech, ext_vertices = _exterior_draw(tech, vertices, route)
+    ext_name, exhaust = _exhaust_binding(kind, ext_name, model, mesh, mat, spec)
     lid_bind = _lid_bind(kind, ext_name, ext_tech, model, mesh, part=part, aero=aero) if lods else None
-    exhaust = ext_name != "exhaust" and _pipe_draw(model, mesh, mat, spec)
     for lod in lods:
         _add_mesh(
             sections,
