@@ -1244,6 +1244,79 @@ constant in `swatch()`, e.g. `PLY_AtomicPunkBJ_59` exposed engine
 cockpit drop paths (`gls_clear` opaque `0x11` slots, window overlays and
 cockpit damage).
 
+## Rigid bonnet and boot accessories (#1161, confirmed static)
+
+The stock CarScene attachment can be on `<root>` while an individual
+exterior mesh moves with a lid. On POR_911GT3RS_16 attachment 57
+(`Trunk`), `trunkvent_a.modelbin` mesh `trunkVent_a_LOD3` has bone
+index 50, `boneTrunk`. The pinned reader (d126767b,
+`scripts/carbin_importer.py` lines 527 and 535) reads the signed mesh
+bone index and skinning count. Its skeleton reader (1086–1111)
+multiplies the local 4×4 matrix by the accumulated parent transform.
+The vent and boot skin have identical names on their bones and match
+in all 16 accumulated elements, including rotation and translation.
+
+`section_name` sends the vent to `body`. Its ordinary nearest-surface
+vote uses `damage.core.BODY`, which excludes both lids. Keep that vote
+through shut-line detection and door assignment. Before recording
+membership, give a generic exterior draw the existing host pair of
+the unique emitted skin or liner sharing the rigid bind. Match names
+case-insensitively and matrices exactly across driving LODs. Require
+the attachment kind to agree with the destination. `hood` and
+`hoodliner` emit `hooda` (UPVH 4), `trunk` and `trunkliner` emit
+`trunk` (5). LAM_LP6704SV_10 reverses the usual bone names.
+Keeping all section names preserves the input to
+`hierarchy_gen._detect_exterior_panels`, including which lids exist.
+
+Final UPVH pivots also depend on the assigned geometry. In a trial
+on POR_911GT3RS_16 the wing lifted the boot pivot from 0.258301 to
+0.444824 m when `finalize_host_free_upvh` recomputed it from the
+changed panel box. Retain the original triangle votes for mirror
+planning and for those boxes at the finest full-entry LOD. Only the
+draws and their damage membership follow the lid. On the same car
+the final hinge records then match the baseline byte for byte.
+
+This rule covers only direct `boneHood` and `boneTrunk` binds, with
+no skinning. It leaves other bones, lamp techniques, independent
+sections and missing host pairs on their original routes. A rear
+glass draw still has its own glass link. A liner keeps its assembly
+identifier for the mask 4 Forzavista replacement.
+
+The #1161 stock survey matched bind and assignment records for all
+759 player cars. Across the five driving LODs, 511 cars have 2,424,326
+generic triangles with an unambiguous lid and a host panel. These are
+source assignments before splitting and Forzavista replacement. A
+chassis-only correction would miss 187,023 of them.
+
+| Destination | Cars | From 31 | From 32 | From 33 | From 34 | From 37 | From 38 | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bonnet (4) | 366 | 992 | 992 | 2,653 | 2,954 | 175,803 | 585,148 | 768,542 |
+| Boot (5) | 399 | 2 | 0 | 0 | 0 | 3,627 | 1,652,155 | 1,655,784 |
+
+On POR_911GT3RS_16 the prediction is 4,500 vent triangles, 808 wing,
+78 diamond and 38 emblem triangles going to the boot, and 45 badge
+triangles going to the bonnet. On MER_C63AMG_12 the 5,866 hood vent
+triangles keep role 38 because there is no bonnet panel. The boot
+accessories on that car can still move.
+
+In the paired Porsche builds the vent's quantised triangle positions
+match 112, 108 and 4 triangles at masks 4, 8 and 16 respectively, in
+both merged part 0 and the separate panel. All move from (0,0) to
+(19,22) on template 266 and (21,23) on host 240, leaving no matching
+chassis triangle. The mask 4 removal render exposes the oil label.
+The six host-free builds and legacy Porsche keep their panel lists
+and hinge records. The intact exterior and cockpit views compare
+pixel-for-pixel equal.
+
+In `ocean-20261227-054556` and `ocean-20261227-061724`, compare
+observe-15 for the vent and observe-39/38 for the Mustang bonnet
+carrying its two vent inserts. The Porsche bay is too bright in these
+captures to read the label. After observe-12 shows a wing leaving
+with the boot, a second wing remains (#1218). Trunk attachment 75
+has rigid `boneTrunk` meshes only at LOD3/4/5. LODS0 and LOD2 have
+two skinning elements and index 0 (`<root>`). A rigid owner cannot
+be inferred from those fields.
+
 ## Verification
 
 In `vm2-20261222-231310` observe-10 the I-PACE lacks the triangular

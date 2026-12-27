@@ -139,12 +139,13 @@ class _AssignMap(Mapping):
     eliminating hundreds of thousands of per-triangle `(sid, k)` tuple keys and `dict.get` calls.
     """
 
-    __slots__ = ("_arrays", "_extra", "_len", "_uniform")
+    __slots__ = ("_arrays", "_extra", "_len", "_uniform", "box_votes")
 
     def __init__(self):
         self._uniform: dict[int, tuple[tuple, int]] = {}
         self._arrays: dict[int, tuple[np.ndarray, list[tuple]]] = {}
         self._extra: dict[tuple[int, int], tuple] = {}
+        self.box_votes: dict[int, dict[tuple, np.ndarray]] = {}
         self._len: int | None = 0
 
     def set_sub_uniform(self, sid: int, pair: tuple, count: int) -> None:
@@ -160,6 +161,25 @@ class _AssignMap(Mapping):
         self._uniform.pop(sid, None)
         self._arrays[sid] = (pair_ids, pair_table)
         self._len = None
+
+    def reassign_sub(self, sub, pair, counts: Counter) -> None:
+        """Replace all previous votes, including individual slow-path entries."""
+        sid, n = id(sub), len(sub.tri_array())
+        previous = self.sub_pairs_ks(sid, n)
+        if not previous:
+            return
+        # Preserve the original partition for mirror mounts, collision boxes
+        # and final UPVH pivots. A tall static wing must not lift the hinge.
+        self.box_votes[sid] = previous
+        for old, indices in previous.items():
+            counts[old] -= len(indices)
+            if not counts[old]:
+                del counts[old]
+        if sid not in self._uniform and sid not in self._arrays:
+            for k in range(n):
+                self._extra.pop((sid, k), None)
+        self.set_sub_uniform(sid, pair, n)
+        counts[pair] += n
 
     def set_sub_labels(self, sid: int, labels: list[tuple], start: int, count: int) -> None:
         if count <= 0:
@@ -2754,6 +2774,15 @@ class DamagePlan:
                 per_section.setdefault(name, Counter()).update(out[(sid, k)] for sid, k, *_ in picks)
         if mixed_front:
             self._assign_mixed_front(mixed_front, mixed_lamps, lod, sections, out, per_section)
+        # Keep the original body votes for shut lines, door spans and majorities.
+        # Only an existing lid can take its rigid accessories (#1161). Never use
+        # the skin's fallback role or change the sections that define the hinges.
+        if getattr(self.car, "scene", None) is not None:
+            from dsfforza.convert import fh4
+
+            for sub, role in fh4.lid_accessories(self.car.body, sections, lod):
+                if (pair := self._first((role,))) is not None:
+                    out.reassign_sub(sub, pair, per_section["body"])
         self._assign[key] = out
         sub_owner = {id(sub): id(section) for section in sections for sub in section.subsections}
         members = out.members_by_owner(sub_owner)
@@ -2855,6 +2884,8 @@ class DamagePlan:
             if subs:
                 out[pair] = subs
                 self.drawn.add(pair)
+        if record_box and isinstance(assign, _AssignMap) and assign.box_votes:
+            self._restore_lid_boxes(assign, lod)
         backing = getattr(getattr(self.car, "scene", None), "exterior_backing", ())
         if backing and kwargs.get("textures") is not None:
             from dsfforza.convert import fh4_backing
@@ -4938,16 +4969,28 @@ class DamagePlan:
     # body (Devon GTX, Lancer Evo X). Such a mirror goes under the record
     # that moves its mount as drawn.
 
-    def _finest_panel_points(self) -> dict[tuple, np.ndarray]:
-        """Placed, quantised vertex points per assigned panel at the finest body LOD
-        (matching _finish's self.boxes without building DSF buffers)."""
+    def _restore_lid_boxes(self, assign: _AssignMap, lod: int) -> None:
+        """Keep the pre-accessory panel shapes even when the full entry starts at a coarser LOD."""
+        affected = {pair for votes in assign.box_votes.values() for pair in votes}
+        for sid in assign.box_votes:
+            affected.update(assign.sub_pairs(sid))
+        original = self._finest_panel_points(lod=lod, pairs=affected)
+        for pair in affected:
+            if pair in original:
+                self.boxes[pair] = original[pair].tolist()
+            else:
+                self.boxes.pop(pair, None)
+
+    def _finest_panel_points(self, *, lod=None, pairs=None) -> dict[tuple, np.ndarray]:
+        """Placed, quantised panel points without DSF buffers. Mirror planning
+        uses the finest body LOD. Box restoration uses the full entry's LOD."""
         from dsfforza.convert import forza_materials as fm
         from dsfforza.formats.carbin import pool_arrays
 
         lods = [sub.lod for s in self.car.body for sub in s.subsections if sub.lod > 0]
         if not lods:
             return {}
-        finest = min(lods)
+        finest = min(lods) if lod is None else lod
         assign = self.assignment(self.car.body, finest)
         dy, dz = self.place.dy, self.place.dz
         chunks: dict[tuple, list[np.ndarray]] = defaultdict(list)
@@ -4969,7 +5012,7 @@ class DamagePlan:
                     pool_pos[pid] = placed
                 sid = id(sub)
                 if isinstance(assign, _AssignMap):
-                    by_p = assign.sub_pairs_ks(sid, len(t_arr))
+                    by_p = assign.box_votes.get(sid) or assign.sub_pairs_ks(sid, len(t_arr))
                 else:
                     by_p = defaultdict(list)
                     for k in range(len(t_arr)):
@@ -4979,7 +5022,7 @@ class DamagePlan:
                 n_t = len(t_arr)
                 for pr, ks in by_p.items():
                     owner = self._box_owner(pr)
-                    if owner is not None:
+                    if owner is not None and (pairs is None or owner in pairs):
                         if isinstance(ks, np.ndarray) and len(ks) == n_t and int(ks[0]) == 0 and int(ks[-1]) == n_t - 1:
                             chunks[owner].append(placed[np.unique(t_arr)])
                         else:
