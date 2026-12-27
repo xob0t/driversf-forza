@@ -74,6 +74,50 @@ def test_model_preview_draw_ranges_and_texture_offsets():
     assert payload[end:] == bytes(range(24)) + bytes([32, 64, 128, 255])
 
 
+def test_model_preview_keeps_separate_transparent_submodels():
+    scene = _scene()
+    scene.mat[:] = [2, 1, 2, 1, 0]
+    scene.trans_order = np.array([0, 1, 2, 1, -1])
+    glass = scene.materials[2]
+    glass.texture = scene.materials[1].texture
+    glass.glass_texkill = True
+    with mock.patch.object(model_preview, "_load", return_value=(scene, [])):
+        header, _ = _unpack(model_preview.pack(Path("vanilla.sp"), Path("car.sp")))
+    draws = header["materials"]
+    assert [(d.get("layer"), d["first"], d["count"]) for d in draws] == [
+        (None, 0, 3),
+        (1, 3, 6),
+        (0, 9, 3),
+        (2, 12, 3),
+    ]
+    assert [d["glassTexkill"] for d in draws] == [False, False, True, True]
+
+
+def test_model_preview_carbon_tangents_and_shared_weave():
+    scene = _scene()
+    scene.fibre = scene.pos.astype(np.float64) / 32
+    scene.mat[4] = 1
+    weave = np.arange(16, dtype=np.uint8).reshape(2, 2, 4)
+    for i in (1, 4):
+        mat = scene.materials[i]
+        mat.kind = "textured"
+        mat.trim = trims.Surface(-1, (0, 0, 0, 1), (0.1, 0, 0, -0.2), (0, 0, 0, 5), (0, 0.2, 0, 0.1), 0.15, 1)
+        mat.weave = weave
+    with mock.patch.object(model_preview, "_load", return_value=(scene, [])):
+        header, payload = _unpack(model_preview.pack(Path("vanilla.sp"), Path("car.sp")))
+    paint, a, glass, b = header["materials"]
+    assert "weave" not in paint and "weave" not in glass
+    assert a["texture"] == paint["texture"] and a["weave"] == b["weave"]
+    assert a["trim"]["tint"][3] == -0.2 and b["trim"]["thread"] == [0, 0.2, 0, 0.1]
+    # Only the three carbon triangles have tangents, in stable draw order.
+    start = header["vertexCount"] * 9 * 4
+    tangents = np.frombuffer(payload, "<f4", count=27, offset=start).reshape(3, 3, 3)
+    np.testing.assert_array_equal(tangents, scene.fibre[[3, 4, 0]])
+    assert a["texture"]["offset"] == start + tangents.nbytes
+    assert a["weave"] == {"width": 2, "height": 2, "offset": start + tangents.nbytes + 24}
+    assert payload[a["weave"]["offset"] :] == weave.tobytes() + bytes([32, 64, 128, 255])
+
+
 def test_model_preview_keeps_special_material_parameters():
     scene = _scene()
     paint, trim, glass, _, wheel = scene.materials

@@ -3,6 +3,7 @@
 A little-endian u32 gives the byte length of the space-padded UTF-8 JSON
 header. The payload starts on the next 4-byte boundary with drawArrays
 triangles (position.xyz, normal.xyz, uv, AO as little-endian float32).
+Carbon draws alone then have a float32 tangent.xyz per vertex in draw order.
 Material first/count are in vertices. Texture offsets are in bytes from
 the start of the payload, with RGBA8 rows in the archive decoder's order.
 """
@@ -13,6 +14,7 @@ import json
 import struct
 import tempfile
 from dataclasses import asdict
+from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
@@ -62,10 +64,8 @@ def _load(vanilla: Path, car_sp: Path) -> tuple[car_render.Scene, list[dict]]:
 
 
 def _material(mat: car_render.Material) -> dict:
-    # _shade_material_slice uses a decal's own Shading when supplied,
-    # otherwise _shade_studio uses the underlying palette's paint class.
-    # Trim and lamp optics have dedicated shaders. Keep their parameters
-    # alongside the generic studio response for their material class.
+    # _shade_material_slice routes a decal with its own shading to
+    # _shade_physical and palette-linked paint to _shade_studio.
     kind = mat.kind
     if mat.decal:
         kind = "metallic" if mat.paint.metallic else "paint"
@@ -81,6 +81,7 @@ def _material(mat: car_render.Material) -> dict:
         "paint": asdict(mat.paint) if mat.paint is not None else None,
         "paletteShading": mat.paint is not None and mat.shading is None,
         "alphaTest": mat.alpha_test,
+        "glassTexkill": mat.glass_texkill and mat.texture is not None,
         "texture": None,
         "shading": asdict(shading),
         "trim": asdict(mat.trim) if mat.trim is not None else None,
@@ -99,6 +100,22 @@ def _material(mat: car_render.Material) -> dict:
     }
 
 
+def _draw_ranges(scene: car_render.Scene, order: np.ndarray):
+    # Keep the MODL extra=0x7 order used by _peel_modl_ordered, including
+    # distinct submodels which share a material but straddle another pass.
+    if not len(order):
+        return
+    indices = scene.mat[order]
+    split = indices[1:] != indices[:-1]
+    if scene.trans_order is not None:
+        layers = scene.trans_order[order]
+        split |= layers[1:] != layers[:-1]
+    starts = np.r_[0, np.flatnonzero(split) + 1, len(order)]
+    for start, end in pairwise(starts):
+        layer = int(scene.trans_order[order[start]]) if scene.trans_order is not None else -1
+        yield scene.materials[indices[start]], int(end - start), layer
+
+
 def pack(vanilla: Path, car_sp: Path) -> bytes:
     """Resolve a raw or DSFZ car.sp against the player's vanilla dngvehicles.sp."""
     scene, palette = _load(vanilla, car_sp)
@@ -114,23 +131,31 @@ def pack(vanilla: Path, car_sp: Path) -> bytes:
     offset = vertices.nbytes
     textures = {}
     buffers = [vertices]
-    for index, triangles in enumerate(np.bincount(scene.mat)):
-        if not triangles:
-            continue
-        mat = scene.materials[index]
+    if scene.fibre is not None:
+        # Match the stable vertex order, omitting the zero-filled directions
+        # on ordinary surfaces. load_scene sets weave for trim.mode[3].
+        carbon = np.array([m.weave is not None for m in scene.materials])
+        carbon_order = order[carbon[scene.mat[order]]]
+        tangents = np.ascontiguousarray(scene.fibre[carbon_order], dtype="<f4")
+        buffers.append(tangents)
+        offset += tangents.nbytes
+    for mat, triangles, layer in _draw_ranges(scene, order):
         draw = _material(mat)
-        count = 3 * int(triangles)
+        if layer >= 0:
+            draw["layer"] = layer
+        count = 3 * triangles
         draw.update(first=first, count=count)
         first += count
-        tex = mat.texture
-        if tex is not None:
+        for name, tex in (("texture", mat.texture), ("weave", mat.weave)):
+            if tex is None:
+                continue
             # load_scene caches each decoded RGBA8 array by texture UID.
             if id(tex) not in textures:
                 height, width, _ = tex.shape
                 textures[id(tex)] = {"offset": offset, "width": width, "height": height}
                 buffers.append(tex)
                 offset += tex.nbytes
-            draw["texture"] = textures[id(tex)]
+            draw[name] = textures[id(tex)]
         materials.append(draw)
 
     header = {

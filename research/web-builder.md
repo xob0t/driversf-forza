@@ -512,8 +512,12 @@ objects.
 package's three VEHC entries. It selects the clean exterior and instances
 the wheels at the UPVH hubs. The packet header holds the bounds, draw
 ranges and materials. The vertex buffer contains position, normal, UV0
-and the baked sky term. Textures are decoded RGBA8, with the first row
-at v=0 as in `car_render._sample_raw`.
+and the baked sky term. A second range in that buffer carries the three
+float32 tangent components per carbon vertex, in draw order. Textures
+are decoded RGBA8, with the first row at v=0 as in `car_render._sample_raw`.
+The strand selector and weave share the same texture cache. Both use
+`trim.tint.w` as mip bias on the already scaled UVs. See
+[Carbon fibre](forza-materials.md#carbon-fibre).
 
 **Paint.** Read the full entry's NONR / SPSR / SPSS via
 `paint.palette_set`, preserving SPSP order as in
@@ -522,8 +526,9 @@ at v=0 as in `car_render._sample_raw`.
 swatch shows the face tint (`c2`) converted to sRGB. Selecting another
 entry changes uniforms for paint and paint-linked decals, including the
 studio paint/metallic response unless the decal specifies its own. No
-geometry or texture upload is needed. Cars without a palette retain the
-existing garage fallback.
+geometry or texture upload is needed. For paint decals only, an optional
+linear RGB `paint.stripe` replaces the ink before coat attenuation and
+keeps the atlas alpha. Cars without a palette retain the garage fallback.
 
 Opening the viewer or resetting it uses the same front-right camera as
 `gui_assets.render_car` (`car_render.VANILLA_CAMERA`). The viewer's yaw
@@ -535,11 +540,39 @@ a 30 degree vertical field of view and fit by distance. Nothing is
 written to the package or game camera. The WebGL
 shader uses the garage rig and material responses from
 `car_render.GARAGE_STUDIO`, `_environment`, `Paint.at` and `_shade_studio`.
-See [the studio validation](gui-assets.md#studio-search). The viewer
-uses texture mipmaps and browser blending. Glass transmission, lamp
-optics, trims and decal coats are approximations. The packet omits the
-extra fibre direction and weave map used on carbon trim (for example,
-the Alfa 8C and Viper). There is no live
+See [the studio validation](gui-assets.md#studio-search).
+
+**Material paths.** Follow `_shade_material_slice` for the exterior
+loaded with `physical=False`. Studio surfaces use raw AO. Native trims,
+independently shaded decals and lamp optics use `_sky_occlusion`.
+Trim mode selects constant, textured, ambient-only or carbon shading.
+Paint-linked decals use `_decal_base` and the palette's studio response.
+Decals with their own `Shading` use the Phong, cube tint and reflection
+terms of `_shade_physical`. Lamp backings and lamp glass share
+`_eval_backing_rgb`. Covers have their own opacity and highlight.
+The garage leaves the lamps off, so the emission maps, live slot levels
+and brake tints do not enter this packet. Source-only lenses and the
+comparison renderer's DSF physical paint program also do not occur in
+this loader.
+
+Apply the MODL extra=7 order from `_peel_modl_ordered` to transparent
+submodels. Blend premultiplied linear light before applying the studio
+grade and sRGB transfer once. Glass multiplies the background by RGB
+transmission and then adds reflection. The two passes group overlapping
+fragments within a glass draw. Untagged layers fall back to material
+rank, without per-pixel depth peeling. The viewer also uses filtered
+mipmaps and hardware depth and antialiasing. Without floating-point
+colour attachments the linear RGBA8 fallback clips highlights and loses
+some dark precision.
+
+**Verification.** Set `DSFFORZA_WEBGL_BROWSER` to a Chromium executable
+and run `uv run python -m tests web_model_pixels` to compare synthetic
+WebGL 2 pixels with `car_render.shade` and `to_rgba`. The centre samples
+use constant maps to isolate material and blending maths from filtering.
+The 24 cases include the carbon selector boundary, packed channels,
+coats, glass transmission and FH1 and FM4 lamp paths.
+
+There is no live
 lighting state, vehicle damage, driver, separate cockpit model or world
 reflection capture. Use [the Windows replay](headless.md) for a
 same-frame comparison with the game.
