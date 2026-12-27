@@ -438,8 +438,218 @@ bool visit_turn(
     return true;
 }
 
+// Live uncovered t = tan(theta/2) gap list over [-1, 1] for early full-cover termination
+// and dynamic rotated-arc pruning without trig calls:
+//   cos(2*atan(t)) = (1 - t^2) / (1 + t^2),  sin(2*atan(t)) = 2*t / (1 + t^2).
+// If > MAX_GAPS disjoint slits arise on an adversarial mesh, overflow falls back to exact visit_turn.
+struct GapList {
+    static constexpr int MAX_GAPS = 64;
+    Interval gaps[MAX_GAPS];
+    int n_gaps = 1;
+    bool overflow = false;
+    double rem_lo = -1.0;
+    double rem_hi = 1.0;
+    float c_min = 0.0f;
+    float c_max = 1.0f;
+    float s_min = -1.0f;
+    float s_max = 1.0f;
+
+    void reset() {
+        gaps[0] = {-1.0, 1.0};
+        n_gaps = 1;
+        overflow = false;
+        rem_lo = -1.0;
+        rem_hi = 1.0;
+        c_min = 0.0f;
+        c_max = 1.0f;
+        s_min = -1.0f;
+        s_max = 1.0f;
+    }
+
+    bool full() const { return !overflow && n_gaps == 0; }
+
+    void update_trig() {
+        if (n_gaps <= 0) return;
+        const double tl = gaps[0].lo;
+        const double th = gaps[n_gaps - 1].hi;
+        rem_lo = tl;
+        rem_hi = th;
+        const double dl = 1.0 + tl * tl;
+        const double dh = 1.0 + th * th;
+        const double cl = (1.0 - tl * tl) / dl;
+        const double ch = (1.0 - th * th) / dh;
+        const double sl = (2.0 * tl) / dl;
+        const double sh = (2.0 * th) / dh;
+        c_min = static_cast<float>(std::max(0.0, std::min(cl, ch) - 1e-5));
+        c_max = static_cast<float>((tl <= 0.0 && th >= 0.0) ? 1.0 : std::min(1.0, std::max(cl, ch) + 1e-5));
+        s_min = static_cast<float>(std::max(-1.0, sl - 1e-5));
+        s_max = static_cast<float>(std::min(1.0, sh + 1e-5));
+    }
+
+    void subtract(double a, double b) {
+        if (overflow || n_gaps == 0 || b <= rem_lo || a >= rem_hi) return;
+        const double old_lo = rem_lo;
+        const double old_hi = rem_hi;
+        Interval next[MAX_GAPS];
+        int nn = 0;
+        for (int i = 0; i < n_gaps; ++i) {
+            const double gl = gaps[i].lo;
+            const double gh = gaps[i].hi;
+            if (b <= gl || a >= gh) {
+                if (nn >= MAX_GAPS) { overflow = true; return; }
+                next[nn++] = {gl, gh};
+            } else {
+                if (a > gl) {
+                    if (nn >= MAX_GAPS) { overflow = true; return; }
+                    next[nn++] = {gl, a};
+                }
+                if (b < gh) {
+                    if (nn >= MAX_GAPS) { overflow = true; return; }
+                    next[nn++] = {b, gh};
+                }
+            }
+        }
+        n_gaps = nn;
+        for (int i = 0; i < nn; ++i) gaps[i] = next[i];
+        if (nn > 0 && (gaps[0].lo != old_lo || gaps[nn - 1].hi != old_hi)) {
+            update_trig();
+        }
+    }
+
+    // Sums covered complement intervals in exact ascending order, bit-identical to sorted-hit merge.
+    double blocked_angle(double full_angle) const {
+        if (n_gaps == 0) return full_angle;
+        double acc = 0.0;
+        if (gaps[0].lo > -1.0) {
+            acc += 2.0 * (std::atan(gaps[0].lo) - std::atan(-1.0));
+        }
+        for (int i = 0; i + 1 < n_gaps; ++i) {
+            acc += 2.0 * (std::atan(gaps[i + 1].lo) - std::atan(gaps[i].hi));
+        }
+        if (gaps[n_gaps - 1].hi < 1.0) {
+            acc += 2.0 * (std::atan(1.0) - std::atan(gaps[n_gaps - 1].hi));
+        }
+        return acc;
+    }
+};
+
+inline bool quadratic_split_range(const Quadratic& qf, double lo, double hi, double* cuts, int& count) {
+    const double disc = qf.b * qf.b - 4.0 * qf.a * qf.c;
+    if (disc < 0.0) return true;
+    const double flo = qf.eval(lo);
+    const double fhi = qf.eval(hi);
+    if (flo > 0.0 && fhi > 0.0) {
+        if (qf.a <= 0.0) return true;
+        const double two_a = 2.0 * qf.a;
+        if (-qf.b <= two_a * lo * (1.0 - 1e-12) - 1e-12 || -qf.b >= two_a * hi * (1.0 + 1e-12) + 1e-12) {
+            return true;
+        }
+    } else if (flo < 0.0 && fhi < 0.0) {
+        if (qf.a >= 0.0) return true;
+        const double two_a = 2.0 * qf.a;
+        if (-qf.b >= two_a * lo * (1.0 - 1e-12) + 1e-12 || -qf.b <= two_a * hi * (1.0 + 1e-12) - 1e-12) {
+            return true;
+        }
+    }
+    const double q = -0.5 * (qf.b + std::copysign(std::sqrt(disc), qf.b));
+    const int prev = count;
+    if (qf.a != 0.0) {
+        const double r1 = q / qf.a;
+        if (r1 > lo && r1 < hi) cuts[count++] = r1;
+    }
+    if (q != 0.0) {
+        const double r2 = qf.c / q;
+        if (r2 > lo && r2 < hi) cuts[count++] = r2;
+    }
+    return (count == prev) && ((flo > 0.0 && fhi > 0.0) || (flo < 0.0 && fhi < 0.0));
+}
+
+inline void triangle_turn_gaps(
+    double x,
+    double y,
+    double z,
+    double dx,
+    double dy,
+    double zdx,
+    double zdy,
+    double moment,
+    const double* tri,
+    GapList& gaps
+) {
+    const double rlo = gaps.rem_lo;
+    const double rhi = gaps.rem_hi;
+    Quadratic tests[4];
+    double cuts[10] = {rlo, rhi};
+    int count = 2;
+    bool can_pos = true;
+    bool can_neg = true;
+
+    // Plane (k = 3) first: cheapest and rejects ~50% of triangles early.
+    {
+        const double* e = tri + 18;
+        const double* c = e + 3;
+        const double base = (c[0] - x) * e[0] + c[1] * e[1] + c[2] * e[2];
+        const double cosine = -y * e[1] - z * e[2];
+        const double sine = z * e[1] - y * e[2];
+        tests[3] = {base - cosine, 2.0 * sine, base + cosine};
+        if (quadratic_split_range(tests[3], rlo, rhi, cuts, count)) {
+            const double mv = tests[3].eval(0.5 * (rlo + rhi));
+            if (mv > 0.0) can_neg = false;
+            else if (mv < 0.0) can_pos = false;
+        }
+    }
+
+    for (int k = 0; k < 3; ++k) {
+        const double* e = tri + 6 * k;
+        const double* c = e + 3;
+        const double base = dx * c[0] - zdy * e[0];
+        const double cosine = dy * c[1] + zdx * e[1] + moment * e[2];
+        const double sine = dy * c[2] - moment * e[1] + zdx * e[2];
+        tests[k] = {base - cosine, 2.0 * sine, base + cosine};
+        if (quadratic_split_range(tests[k], rlo, rhi, cuts, count)) {
+            const double mv = tests[k].eval(0.5 * (rlo + rhi));
+            if (mv > 0.0) {
+                can_neg = false;
+                if (!can_pos) return;
+            } else if (mv < 0.0) {
+                can_pos = false;
+                if (!can_neg) return;
+            }
+        }
+    }
+
+    if (count == 2) {
+        const double t = 0.5 * (rlo + rhi);
+        const double a = tests[0].eval(t), b = tests[1].eval(t);
+        const double c = tests[2].eval(t), d = tests[3].eval(t);
+        if (((a >= 0 && b >= 0 && c >= 0 && d >= 0) || (a <= 0 && b <= 0 && c <= 0 && d <= 0)) && a + b + c != 0) {
+            gaps.subtract(rlo, rhi);
+        }
+        return;
+    }
+    for (int i = 2; i < count; ++i) {
+        const double key = cuts[i];
+        int j = i - 1;
+        while (j >= 0 && cuts[j] > key) {
+            cuts[j + 1] = cuts[j];
+            --j;
+        }
+        cuts[j + 1] = key;
+    }
+    for (int k = 1; k < count; ++k) {
+        if (cuts[k] == cuts[k - 1]) continue;
+        const double t = (cuts[k - 1] + cuts[k]) * 0.5;
+        const double a = tests[0].eval(t), b = tests[1].eval(t);
+        const double c = tests[2].eval(t), d = tests[3].eval(t);
+        if (((a >= 0 && b >= 0 && c >= 0 && d >= 0) || (a <= 0 && b <= 0 && c <= 0 && d <= 0)) && a + b + c != 0) {
+            gaps.subtract(cuts[k - 1], cuts[k]);
+            if (gaps.full() || gaps.overflow) return;
+        }
+    }
+}
+
 struct TurnBuildNode {
-    double box[4];  // lo_x, hi_x, rmin2, rmax2
+    double box[8];  // lo_x, hi_x, rmin2, rmax2, lo_y, hi_y, lo_z, hi_z
     int32_t left;
     int32_t start;
     int32_t count;
@@ -447,8 +657,18 @@ struct TurnBuildNode {
 
 struct alignas(16) TurnQNode {
     float lo_x[4], hi_x[4], rmin2[4], rmax2[4];
+    float lo_y[4], hi_y[4], lo_z[4], hi_z[4];
     int32_t child[4];  // >= 0: internal TurnQNode; < 0 (and != INT32_MIN): leaf (~child)
     int32_t valid_mask;
+};
+
+struct alignas(16) TurnLeaf {
+    float lo_x[4], hi_x[4], rmin2[4], rmax2[4];
+    float lo_y[4], hi_y[4], lo_z[4], hi_z[4];
+    int32_t start;
+    int32_t count;
+    int32_t valid_mask;
+    int32_t pad;
 };
 
 constexpr int32_t TURN_CHILD_EMPTY = INT32_MIN;
@@ -465,12 +685,108 @@ inline float turn_f32_hi(double v) {
     return std::nextafter(f, std::numeric_limits<float>::infinity());
 }
 
-struct alignas(16) TurnLeaf {
-    float lo_x[4], hi_x[4], rmin2[4], rmax2[4];
-    int32_t start;
-    int32_t count;
-    int32_t valid_mask;
-};
+// Recover conservative [lo_y, hi_y, lo_z, hi_z] bounds of a triangle from _arch_tree's 24-double encoding:
+//   e0=B-A, c0=AxB, e1=C-B, c1=BxC, e2=A-C, c2=CxA, N=(B-A)x(C-A), A=(Ax,Ay,Az).
+// Verifies e0+e1+e2==0 and AxB==c0, CxA==c2 so synthetic inputs that violate the layout
+// fall back to [-1e30, +1e30] (never prune).
+inline void recover_tri_yz(const double* t, double out_yz[4]) {
+    out_yz[0] = -1e30;
+    out_yz[1] = 1e30;
+    out_yz[2] = -1e30;
+    out_yz[3] = 1e30;
+    for (int k = 0; k < 24; ++k) {
+        if (!std::isfinite(t[k])) return;
+    }
+    const double ax = t[21], ay = t[22], az = t[23];
+    const double bx = ax + t[0], by = ay + t[1], bz = az + t[2];
+    const double cx = ax - t[12], cy = ay - t[13], cz = az - t[14];
+    const double scale = 1.0 + std::fabs(ax) + std::fabs(ay) + std::fabs(az) +
+                         std::fabs(bx) + std::fabs(by) + std::fabs(bz) +
+                         std::fabs(cx) + std::fabs(cy) + std::fabs(cz);
+    const double tol_e = 1e-9 * scale;
+    if (std::fabs(t[0] + t[6] + t[12]) > tol_e ||
+        std::fabs(t[1] + t[7] + t[13]) > tol_e ||
+        std::fabs(t[2] + t[8] + t[14]) > tol_e) {
+        return;
+    }
+    const double tol_c = 1e-9 * scale * scale;
+    const double abx = ay * bz - az * by, aby = az * bx - ax * bz, abz = ax * by - ay * bx;
+    const double cax = cy * az - cz * ay, cay = cz * ax - cx * az, caz = cx * ay - cy * ax;
+    if (std::fabs(abx - t[3]) > tol_c || std::fabs(aby - t[4]) > tol_c || std::fabs(abz - t[5]) > tol_c ||
+        std::fabs(cax - t[15]) > tol_c || std::fabs(cay - t[16]) > tol_c || std::fabs(caz - t[17]) > tol_c) {
+        return;
+    }
+    const double cy2 = by + t[7];
+    const double cz2 = bz + t[8];
+    out_yz[0] = std::min(std::min(ay, by), std::min(cy, cy2)) - tol_e;
+    out_yz[1] = std::max(std::max(ay, by), std::max(cy, cy2)) + tol_e;
+    out_yz[2] = std::min(std::min(az, bz), std::min(cz, cz2)) - tol_e;
+    out_yz[3] = std::max(std::max(az, bz), std::max(cz, cz2)) + tol_e;
+}
+
+#if DSFF_HAS_SSE2
+// Portable 4-wide SSE2 / WASM-SIMD128 conservative rotated-arc test:
+// Any hit Q = (Q_x, Q_y, Q_z) at rotation theta satisfies Q_z * cos(theta) - Q_y * sin(theta) == z.
+// Prunes boxes whose [min, max] range over theta in [2*atan(rem_lo), 2*atan(rem_hi)] cannot contain z.
+inline __m128 arc_cull_sse2(
+    const float* lo_y,
+    const float* hi_y,
+    const float* lo_z,
+    const float* hi_z,
+    __m128 vz,
+    const GapList& gaps,
+    __m128 vsign,
+    __m128 vrel,
+    __m128 vabs
+) {
+    const __m128 vly = _mm_loadu_ps(lo_y);
+    const __m128 vhy = _mm_loadu_ps(hi_y);
+    const __m128 vlz = _mm_loadu_ps(lo_z);
+    const __m128 vhz = _mm_loadu_ps(hi_z);
+    const __m128 vcmin = _mm_set1_ps(gaps.c_min);
+    const __m128 vcmax = _mm_set1_ps(gaps.c_max);
+    const __m128 vsmin = _mm_set1_ps(gaps.s_min);
+    const __m128 vsmax = _mm_set1_ps(gaps.s_max);
+
+    const __m128 zc_min = _mm_min_ps(_mm_mul_ps(vlz, vcmin), _mm_mul_ps(vlz, vcmax));
+    const __m128 zc_max = _mm_max_ps(_mm_mul_ps(vhz, vcmin), _mm_mul_ps(vhz, vcmax));
+    const __m128 ys0 = _mm_mul_ps(vly, vsmin);
+    const __m128 ys1 = _mm_mul_ps(vly, vsmax);
+    const __m128 ys2 = _mm_mul_ps(vhy, vsmin);
+    const __m128 ys3 = _mm_mul_ps(vhy, vsmax);
+    const __m128 ys_min = _mm_min_ps(_mm_min_ps(ys0, ys1), _mm_min_ps(ys2, ys3));
+    const __m128 ys_max = _mm_max_ps(_mm_max_ps(ys0, ys1), _mm_max_ps(ys2, ys3));
+    const __m128 lhs_min = _mm_sub_ps(zc_min, ys_max);
+    const __m128 lhs_max = _mm_sub_ps(zc_max, ys_min);
+    const __m128 mag = _mm_max_ps(
+        _mm_andnot_ps(vsign, vz),
+        _mm_max_ps(_mm_andnot_ps(vsign, lhs_min), _mm_andnot_ps(vsign, lhs_max))
+    );
+    const __m128 pad = _mm_add_ps(_mm_mul_ps(mag, vrel), vabs);
+    return _mm_and_ps(
+        _mm_cmple_ps(_mm_sub_ps(lhs_min, pad), vz),
+        _mm_cmpge_ps(_mm_add_ps(lhs_max, pad), vz)
+    );
+}
+#else
+inline bool arc_cull_scalar(
+    float ly, float hy, float lz, float hz, float fz, const GapList& gaps
+) {
+    const float zc_min = std::min(lz * gaps.c_min, lz * gaps.c_max);
+    const float zc_max = std::max(hz * gaps.c_min, hz * gaps.c_max);
+    const float ys0 = ly * gaps.s_min;
+    const float ys1 = ly * gaps.s_max;
+    const float ys2 = hy * gaps.s_min;
+    const float ys3 = hy * gaps.s_max;
+    const float ys_min = std::min(std::min(ys0, ys1), std::min(ys2, ys3));
+    const float ys_max = std::max(std::max(ys0, ys1), std::max(ys2, ys3));
+    const float lhs_min = zc_min - ys_max;
+    const float lhs_max = zc_max - ys_min;
+    const float mag = std::max(std::fabs(fz), std::max(std::fabs(lhs_min), std::fabs(lhs_max)));
+    const float pad = mag * 5e-4f + 1e-4f;
+    return (lhs_min - pad <= fz) && (lhs_max + pad >= fz);
+}
+#endif
 
 struct TurnBvh {
     PodBuf<TurnQNode> qnodes;
@@ -490,17 +806,20 @@ struct TurnBvh {
     bool build(const double* src_bounds, const double* src_tris, int64_t n) {
         PodBuf<int32_t> order;
         PodBuf<TurnBuildNode> bnodes;
-        PodBuf<double> cx, cr, r0_arr, r1_arr;
+        PodBuf<double> cx, cr, cy, cz, r0_arr, r1_arr, yz_arr;
         auto cleanup = [&]() {
             order.destroy();
             bnodes.destroy();
             cx.destroy();
             cr.destroy();
+            cy.destroy();
+            cz.destroy();
             r0_arr.destroy();
             r1_arr.destroy();
+            yz_arr.destroy();
         };
         if (!order.reserve(n) || !bnodes.reserve(n * 2 + 4) || !cx.reserve(n) || !cr.reserve(n) ||
-            !r0_arr.reserve(n) || !r1_arr.reserve(n)) {
+            !cy.reserve(n) || !cz.reserve(n) || !r0_arr.reserve(n) || !r1_arr.reserve(n) || !yz_arr.reserve(n * 4)) {
             cleanup();
             return false;
         }
@@ -513,6 +832,11 @@ struct TurnBvh {
             r0_arr.data[i] = r0;
             r1_arr.data[i] = r1;
             cr.data[i] = 0.5 * (r0 + r1);
+            double yz[4];
+            recover_tri_yz(src_tris + i * 24, yz);
+            std::memcpy(yz_arr.data + i * 4, yz, 4 * sizeof(double));
+            cy.data[i] = (yz[1] < 1e20) ? 0.5 * (yz[0] + yz[1]) : 0.0;
+            cz.data[i] = (yz[3] < 1e20) ? 0.5 * (yz[2] + yz[3]) : 0.0;
         }
         order.len = n;
         if (!bnodes.push({})) {
@@ -520,14 +844,17 @@ struct TurnBvh {
             return false;
         }
         const bool ok = build_node(
-            bnodes, order.data, src_bounds, cx.data, cr.data, r0_arr.data, r1_arr.data, 0, 0, static_cast<int32_t>(n), 0
+            bnodes, order.data, src_bounds, cx.data, cr.data, cy.data, cz.data,
+            r0_arr.data, r1_arr.data, yz_arr.data, 0, 0, static_cast<int32_t>(n), 0
         );
         if (!ok) {
             cleanup();
             return false;
         }
-        if (!leaf_bounds.reserve(n * 4) || !leaf_tris.reserve(n * 24) || !qnodes.reserve(bnodes.len / 2 + 16) ||
-            !leaves.reserve(bnodes.len / 2 + 16)) {
+        PodBuf<double> leaf_yz;
+        if (!leaf_bounds.reserve(n * 4) || !leaf_tris.reserve(n * 24) || !leaf_yz.reserve(n * 4) ||
+            !qnodes.reserve(bnodes.len / 2 + 16) || !leaves.reserve(bnodes.len / 2 + 16)) {
+            leaf_yz.destroy();
             cleanup();
             return false;
         }
@@ -535,10 +862,12 @@ struct TurnBvh {
             const int32_t idx = order.data[i];
             std::memcpy(leaf_bounds.data + i * 4, src_bounds + static_cast<int64_t>(idx) * 4, 4 * sizeof(double));
             std::memcpy(leaf_tris.data + i * 24, src_tris + static_cast<int64_t>(idx) * 24, 24 * sizeof(double));
+            std::memcpy(leaf_yz.data + i * 4, yz_arr.data + static_cast<int64_t>(idx) * 4, 4 * sizeof(double));
         }
         leaf_bounds.len = n * 4;
         leaf_tris.len = n * 24;
-        root = collapse(bnodes.data, 0);
+        root = collapse(bnodes.data, leaf_yz.data, 0);
+        leaf_yz.destroy();
         cleanup();
         return root != TURN_CHILD_EMPTY;
     }
@@ -549,34 +878,47 @@ struct TurnBvh {
         const double* src_bounds,
         const double* cx,
         const double* cr,
+        const double* cy,
+        const double* cz,
         const double* r0_arr,
         const double* r1_arr,
+        const double* yz_arr,
         int32_t ni,
         int32_t start,
         int32_t count,
         int depth
     ) {
         double lo_x = 1e300, hi_x = -1e300, rmin2 = 1e300, rmax2 = -1e300;
-        double cx_lo = 1e300, cx_hi = -1e300, cr_lo = 1e300, cr_hi = -1e300;
+        double lo_y = 1e300, hi_y = -1e300, lo_z = 1e300, hi_z = -1e300;
+        double clo[4] = {1e300, 1e300, 1e300, 1e300};
+        double chi[4] = {-1e300, -1e300, -1e300, -1e300};
         for (int32_t i = start; i < start + count; ++i) {
             const int32_t idx = order[i];
             const double* b = src_bounds + static_cast<int64_t>(idx) * 4;
+            const double* yz = yz_arr + static_cast<int64_t>(idx) * 4;
             if (b[0] < lo_x) lo_x = b[0];
             if (b[1] > hi_x) hi_x = b[1];
             if (b[2] < rmin2) rmin2 = b[2];
             if (b[3] > rmax2) rmax2 = b[3];
-            const double vx = cx[idx];
-            const double vr = cr[idx];
-            if (vx < cx_lo) cx_lo = vx;
-            if (vx > cx_hi) cx_hi = vx;
-            if (vr < cr_lo) cr_lo = vr;
-            if (vr > cr_hi) cr_hi = vr;
+            if (yz[0] < lo_y) lo_y = yz[0];
+            if (yz[1] > hi_y) hi_y = yz[1];
+            if (yz[2] < lo_z) lo_z = yz[2];
+            if (yz[3] > hi_z) hi_z = yz[3];
+            const double kv[4] = {cx[idx], cr[idx], cy[idx], cz[idx]};
+            for (int a = 0; a < 4; ++a) {
+                if (kv[a] < clo[a]) clo[a] = kv[a];
+                if (kv[a] > chi[a]) chi[a] = kv[a];
+            }
         }
         TurnBuildNode& nd = bnodes.data[ni];
         nd.box[0] = lo_x;
         nd.box[1] = hi_x;
         nd.box[2] = rmin2;
         nd.box[3] = rmax2;
+        nd.box[4] = lo_y;
+        nd.box[5] = hi_y;
+        nd.box[6] = lo_z;
+        nd.box[7] = hi_z;
         if (count <= 4 || depth >= 48) {
             nd.left = -1;
             nd.start = start;
@@ -584,72 +926,98 @@ struct TurnBvh {
             return true;
         }
 
+        const double* keys[4] = {cx, cr, cy, cz};
         int32_t mid = start;
         if (count > 32) {
-            // 8-bin 2D SAH over (x, r) using half-perimeter cost.
+            // 8-bin 4D SAH over (x, r, y, z) separates lower-body and opposite-arc triangles cleanly.
             constexpr int BINS = 8;
             int best_axis = -1;
             double best_split = 0.0;
             double best_cost = 1e300;
-            for (int axis = 0; axis < 2; ++axis) {
-                const double lo = (axis == 0) ? cx_lo : cr_lo;
-                const double hi = (axis == 0) ? cx_hi : cr_hi;
+            for (int axis = 0; axis < 4; ++axis) {
+                const double lo = clo[axis];
+                const double hi = chi[axis];
                 const double span = hi - lo;
-                if (!(span > 1e-12)) continue;
-                const double* key = (axis == 0) ? cx : cr;
-                double bx0[BINS], bx1[BINS], br0[BINS], br1[BINS];
+                if (!(span > 1e-12) || span > 1e20) continue;
+                const double* key = keys[axis];
+                double b0[4][BINS], b1[4][BINS];
                 int32_t bcnt[BINS];
                 for (int b = 0; b < BINS; ++b) {
-                    bx0[b] = 1e300; bx1[b] = -1e300; br0[b] = 1e300; br1[b] = -1e300; bcnt[b] = 0;
+                    bcnt[b] = 0;
+                    for (int d = 0; d < 4; ++d) {
+                        b0[d][b] = 1e300;
+                        b1[d][b] = -1e300;
+                    }
                 }
                 const double scale = static_cast<double>(BINS) / span;
                 for (int32_t i = start; i < start + count; ++i) {
                     const int32_t idx = order[i];
                     int b = static_cast<int>((key[idx] - lo) * scale);
                     if (b < 0) b = 0;
-                    if (b >= BINS) b = BINS - 1;
+                    else if (b >= BINS) b = BINS - 1;
                     const double* bb = src_bounds + static_cast<int64_t>(idx) * 4;
-                    if (bb[0] < bx0[b]) bx0[b] = bb[0];
-                    if (bb[1] > bx1[b]) bx1[b] = bb[1];
-                    if (r0_arr[idx] < br0[b]) br0[b] = r0_arr[idx];
-                    if (r1_arr[idx] > br1[b]) br1[b] = r1_arr[idx];
+                    const double* yz = yz_arr + static_cast<int64_t>(idx) * 4;
+                    if (bb[0] < b0[0][b]) b0[0][b] = bb[0];
+                    if (bb[1] > b1[0][b]) b1[0][b] = bb[1];
+                    if (r0_arr[idx] < b0[1][b]) b0[1][b] = r0_arr[idx];
+                    if (r1_arr[idx] > b1[1][b]) b1[1][b] = r1_arr[idx];
+                    if (yz[0] < b0[2][b]) b0[2][b] = yz[0];
+                    if (yz[1] > b1[2][b]) b1[2][b] = yz[1];
+                    if (yz[2] < b0[3][b]) b0[3][b] = yz[2];
+                    if (yz[3] > b1[3][b]) b1[3][b] = yz[3];
                     bcnt[b]++;
                 }
-                double rx0[BINS - 1], rx1[BINS - 1], rr0[BINS - 1], rr1[BINS - 1];
+                double r0s[4][BINS - 1], r1s[4][BINS - 1];
                 int32_t rcnt[BINS - 1];
-                double ax0 = 1e300, ax1 = -1e300, ar0 = 1e300, ar1 = -1e300;
+                double a0[4] = {1e300, 1e300, 1e300, 1e300};
+                double a1[4] = {-1e300, -1e300, -1e300, -1e300};
                 int32_t ac = 0;
                 for (int b = BINS - 1; b >= 1; --b) {
                     if (bcnt[b] > 0) {
-                        if (bx0[b] < ax0) ax0 = bx0[b];
-                        if (bx1[b] > ax1) ax1 = bx1[b];
-                        if (br0[b] < ar0) ar0 = br0[b];
-                        if (br1[b] > ar1) ar1 = br1[b];
+                        for (int d = 0; d < 4; ++d) {
+                            if (b0[d][b] < a0[d]) a0[d] = b0[d][b];
+                            if (b1[d][b] > a1[d]) a1[d] = b1[d][b];
+                        }
                         ac += bcnt[b];
                     }
-                    rx0[b - 1] = ax0; rx1[b - 1] = ax1; rr0[b - 1] = ar0; rr1[b - 1] = ar1; rcnt[b - 1] = ac;
+                    for (int d = 0; d < 4; ++d) {
+                        r0s[d][b - 1] = a0[d];
+                        r1s[d][b - 1] = a1[d];
+                    }
+                    rcnt[b - 1] = ac;
                 }
-                ax0 = 1e300; ax1 = -1e300; ar0 = 1e300; ar1 = -1e300; ac = 0;
+                for (int d = 0; d < 4; ++d) {
+                    a0[d] = 1e300;
+                    a1[d] = -1e300;
+                }
+                ac = 0;
                 for (int b = 0; b < BINS - 1; ++b) {
                     if (bcnt[b] > 0) {
-                        if (bx0[b] < ax0) ax0 = bx0[b];
-                        if (bx1[b] > ax1) ax1 = bx1[b];
-                        if (br0[b] < ar0) ar0 = br0[b];
-                        if (br1[b] > ar1) ar1 = br1[b];
+                        for (int d = 0; d < 4; ++d) {
+                            if (b0[d][b] < a0[d]) a0[d] = b0[d][b];
+                            if (b1[d][b] > a1[d]) a1[d] = b1[d][b];
+                        }
                         ac += bcnt[b];
                     }
                     if (ac == 0 || rcnt[b] == 0) continue;
-                    const double lc = ((ax1 - ax0) + (ar1 - ar0)) * static_cast<double>(ac);
-                    const double rc = ((rx1[b] - rx0[b]) + (rr1[b] - rr0[b])) * static_cast<double>(rcnt[b]);
-                    if (lc + rc < best_cost) {
-                        best_cost = lc + rc;
+                    double lper = 0.0;
+                    double rper = 0.0;
+                    for (int d = 0; d < 4; ++d) {
+                        const double ls = a1[d] - a0[d];
+                        const double rs = r1s[d][b] - r0s[d][b];
+                        if (ls < 1e20) lper += ls;
+                        if (rs < 1e20) rper += rs;
+                    }
+                    const double cost = lper * static_cast<double>(ac) + rper * static_cast<double>(rcnt[b]);
+                    if (cost < best_cost) {
+                        best_cost = cost;
                         best_axis = axis;
                         best_split = lo + span * (static_cast<double>(b + 1) / static_cast<double>(BINS));
                     }
                 }
             }
             if (best_axis >= 0) {
-                const double* key = (best_axis == 0) ? cx : cr;
+                const double* key = keys[best_axis];
                 int32_t* p = std::partition(order + start, order + start + count, [key, best_split](int32_t idx) {
                     return key[idx] < best_split;
                 });
@@ -657,15 +1025,22 @@ struct TurnBvh {
             }
         }
         if (mid == start || mid == start + count) {
-            const double span_x = cx_hi - cx_lo;
-            const double span_r = cr_hi - cr_lo;
-            if (!(span_x > 1e-12 || span_r > 1e-12)) {
+            int best_a = 0;
+            double best_sp = -1.0;
+            for (int a = 0; a < 4; ++a) {
+                const double sp = chi[a] - clo[a];
+                if (sp < 1e20 && sp > best_sp) {
+                    best_sp = sp;
+                    best_a = a;
+                }
+            }
+            if (!(best_sp > 1e-12)) {
                 bnodes.data[ni].left = -1;
                 bnodes.data[ni].start = start;
                 bnodes.data[ni].count = count;
                 return true;
             }
-            const double* key = span_x >= span_r ? cx : cr;
+            const double* key = keys[best_a];
             mid = start + count / 2;
             std::nth_element(order + start, order + mid, order + start + count, [key](int32_t a, int32_t b) {
                 return key[a] < key[b];
@@ -677,11 +1052,11 @@ struct TurnBvh {
         bnodes.data[ni].start = 0;
         bnodes.data[ni].count = 0;
         if (!bnodes.push({}) || !bnodes.push({})) return false;
-        return build_node(bnodes, order, src_bounds, cx, cr, r0_arr, r1_arr, left, start, mid - start, depth + 1) &&
-               build_node(bnodes, order, src_bounds, cx, cr, r0_arr, r1_arr, left + 1, mid, start + count - mid, depth + 1);
+        return build_node(bnodes, order, src_bounds, cx, cr, cy, cz, r0_arr, r1_arr, yz_arr, left, start, mid - start, depth + 1) &&
+               build_node(bnodes, order, src_bounds, cx, cr, cy, cz, r0_arr, r1_arr, yz_arr, left + 1, mid, start + count - mid, depth + 1);
     }
 
-    int32_t collapse(const TurnBuildNode* bnodes, int32_t bi) {
+    int32_t collapse(const TurnBuildNode* bnodes, const double* leaf_yz, int32_t bi) {
         const TurnBuildNode& bn = bnodes[bi];
         if (bn.left < 0) {
             const int32_t li = static_cast<int32_t>(leaves.len);
@@ -692,16 +1067,26 @@ struct TurnBvh {
                 lf.valid_mask = (1 << bn.count) - 1;
                 for (int c = 0; c < 4; ++c) {
                     if (c < bn.count) {
-                        const double* b = leaf_bounds.data + static_cast<int64_t>(bn.start + c) * 4;
+                        const int64_t ti = static_cast<int64_t>(bn.start + c);
+                        const double* b = leaf_bounds.data + ti * 4;
+                        const double* yz = leaf_yz + ti * 4;
                         lf.lo_x[c] = turn_f32_lo(b[0]);
                         lf.hi_x[c] = turn_f32_hi(b[1]);
                         lf.rmin2[c] = turn_f32_lo(b[2]);
                         lf.rmax2[c] = turn_f32_hi(b[3]);
+                        lf.lo_y[c] = turn_f32_lo(yz[0]);
+                        lf.hi_y[c] = turn_f32_hi(yz[1]);
+                        lf.lo_z[c] = turn_f32_lo(yz[2]);
+                        lf.hi_z[c] = turn_f32_hi(yz[3]);
                     } else {
                         lf.lo_x[c] = 1e30f;
                         lf.hi_x[c] = -1e30f;
                         lf.rmin2[c] = 1e30f;
                         lf.rmax2[c] = -1e30f;
+                        lf.lo_y[c] = 1e30f;
+                        lf.hi_y[c] = -1e30f;
+                        lf.lo_z[c] = 1e30f;
+                        lf.hi_z[c] = -1e30f;
                     }
                 }
             } else {
@@ -740,7 +1125,11 @@ struct TurnBvh {
                 qnodes.data[qi].hi_x[c] = turn_f32_hi(b[1]);
                 qnodes.data[qi].rmin2[c] = turn_f32_lo(b[2]);
                 qnodes.data[qi].rmax2[c] = turn_f32_hi(b[3]);
-                const int32_t sub = collapse(bnodes, ch[c]);
+                qnodes.data[qi].lo_y[c] = turn_f32_lo(b[4]);
+                qnodes.data[qi].hi_y[c] = turn_f32_hi(b[5]);
+                qnodes.data[qi].lo_z[c] = turn_f32_lo(b[6]);
+                qnodes.data[qi].hi_z[c] = turn_f32_hi(b[7]);
+                const int32_t sub = collapse(bnodes, leaf_yz, ch[c]);
                 if (sub == TURN_CHILD_EMPTY) return TURN_CHILD_EMPTY;
                 qnodes.data[qi].child[c] = sub;
             } else {
@@ -748,13 +1137,17 @@ struct TurnBvh {
                 qnodes.data[qi].hi_x[c] = -1e30f;
                 qnodes.data[qi].rmin2[c] = 1e30f;
                 qnodes.data[qi].rmax2[c] = -1e30f;
+                qnodes.data[qi].lo_y[c] = 1e30f;
+                qnodes.data[qi].hi_y[c] = -1e30f;
+                qnodes.data[qi].lo_z[c] = 1e30f;
+                qnodes.data[qi].hi_z[c] = -1e30f;
                 qnodes.data[qi].child[c] = TURN_CHILD_EMPTY;
             }
         }
         return qi;
     }
 
-    bool visit(const double* ray, PodBuf<Interval>& hits, bool& full_cover) const {
+    void visit_gaps(const double* ray, GapList& gaps) const {
         const double x = ray[0], y = ray[1], z = ray[2], dx = ray[3], dy = ray[4];
         const double ydx = y * dx;
         const double z2 = z * z;
@@ -764,55 +1157,47 @@ struct TurnBvh {
         const bool dx_nz = (dx != 0.0);
         const double moment = x * dy - ydx;
 
-        const TurnQNode* ndata = qnodes.data;
-        const TurnLeaf* ldata = leaves.data;
-        const double* lb = leaf_bounds.data;
-        const double* lt = leaf_tris.data;
-
         // If ray coordinates exceed float32 safe magnitude, fall back to exact linear scan.
         const double ray_mag = std::fabs(x) + std::fabs(y) + std::fabs(z) + std::fabs(dx) + std::fabs(dy);
         if (!(ray_mag < 1e4)) {
-            const int64_t n = leaf_bounds.len / 4;
-            for (int64_t k = 0; k < n; ++k) {
-                const double* tb = lb + k * 4;
-                if (x > tb[1]) continue;
-                const double td0 = tb[0] - x;
-                const double ta = ydx + dy * (td0 > 0.0 ? td0 : 0.0);
-                const double tb_v = ydx + dy * (tb[1] - x);
-                const double tab = ta > -tb_v ? ta : -tb_v;
-                const double tnear = tab > 0.0 ? tab : 0.0;
-                if (tnear * tnear > (tb[3] - z2) * dx2) continue;
-                if (dx_nz) {
-                    const double tfar = -ta > tb_v ? -ta : tb_v;
-                    if (tfar * tfar < (tb[2] - z2) * dx2) continue;
-                }
-                if (!triangle_turn(x, y, z, dx, dy, zdx, zdy, moment, lt + k * 24, hits, full_cover)) {
-                    return false;
-                }
-                if (full_cover) return true;
-            }
-            return true;
+            gaps.overflow = true;
+            return;
         }
 
         const float fx = static_cast<float>(x);
+        const float fz = static_cast<float>(z);
         const float fydx = static_cast<float>(ydx);
         const float fdy = static_cast<float>(dy);
         const float fz2 = static_cast<float>(z2);
         const float fdx2 = static_cast<float>(dx2);
         const float eps_x = std::fabs(fx) * 1e-5f + 1e-5f;
 
+        // Minimum origin height over theta in [-pi/2, +pi/2]: p_y(theta) = y*cos - z*sin.
+        // Since d_y(theta) = dy * cos(theta) >= 0 (for dy >= 0), any hit Q has Q.y >= y_orig_min.
+        const double y_orig_min_d = (y >= 0.0) ? -std::fabs(z) : -std::hypot(y, z);
+        const float fy_min = (dy >= 0.0)
+            ? turn_f32_lo(y_orig_min_d - (std::fabs(y_orig_min_d) * 1e-4 + 1e-4))
+            : -1e30f;
+
 #if DSFF_HAS_SSE2
         const __m128 vx = _mm_set1_ps(fx);
         const __m128 vx_lo = _mm_set1_ps(fx - eps_x);
+        const __m128 vz = _mm_set1_ps(fz);
         const __m128 vydx = _mm_set1_ps(fydx);
         const __m128 vdy = _mm_set1_ps(fdy);
         const __m128 vz2 = _mm_set1_ps(fz2);
         const __m128 vdx2 = _mm_set1_ps(fdx2);
+        const __m128 vy_min = _mm_set1_ps(fy_min);
         const __m128 vzero = _mm_setzero_ps();
         const __m128 vsign = _mm_set1_ps(-0.0f);
         const __m128 vrel = _mm_set1_ps(5e-4f);
         const __m128 vabs = _mm_set1_ps(1e-4f);
 #endif
+
+        const TurnQNode* ndata = qnodes.data;
+        const TurnLeaf* ldata = leaves.data;
+        const double* lb = leaf_bounds.data;
+        const double* lt = leaf_tris.data;
 
         int32_t stack[192];
         int sp = 0;
@@ -825,7 +1210,7 @@ struct TurnBvh {
                 if (lf.valid_mask >= 0) {
                     const __m128 vlo = _mm_loadu_ps(lf.lo_x);
                     const __m128 vhi = _mm_loadu_ps(lf.hi_x);
-                    __m128 ok = _mm_cmple_ps(vx_lo, vhi);
+                    __m128 ok = _mm_and_ps(_mm_cmple_ps(vx_lo, vhi), _mm_cmpge_ps(_mm_loadu_ps(lf.hi_y), vy_min));
                     int lmask = _mm_movemask_ps(ok) & lf.valid_mask;
                     if (!lmask) continue;
                     const __m128 d0 = _mm_max_ps(vzero, _mm_sub_ps(vlo, vx));
@@ -847,6 +1232,9 @@ struct TurnBvh {
                     }
                     lmask = _mm_movemask_ps(ok) & lf.valid_mask;
                     if (!lmask) continue;
+                    ok = _mm_and_ps(ok, arc_cull_sse2(lf.lo_y, lf.hi_y, lf.lo_z, lf.hi_z, vz, gaps, vsign, vrel, vabs));
+                    lmask = _mm_movemask_ps(ok) & lf.valid_mask;
+                    if (!lmask) continue;
                     for (int c = 0; c < lf.count; ++c) {
                         if (!(lmask & (1 << c))) continue;
                         const int32_t k = lf.start + c;
@@ -862,10 +1250,8 @@ struct TurnBvh {
                             const double tfar = -ta > tb_v ? -ta : tb_v;
                             if (tfar * tfar < (tb[2] - z2) * dx2) continue;
                         }
-                        if (!triangle_turn(x, y, z, dx, dy, zdx, zdy, moment, lt + static_cast<int64_t>(k) * 24, hits, full_cover)) {
-                            return false;
-                        }
-                        if (full_cover) return true;
+                        triangle_turn_gaps(x, y, z, dx, dy, zdx, zdy, moment, lt + static_cast<int64_t>(k) * 24, gaps);
+                        if (gaps.full() || gaps.overflow) return;
                     }
                     continue;
                 }
@@ -884,10 +1270,8 @@ struct TurnBvh {
                         const double tfar = -ta > tb_v ? -ta : tb_v;
                         if (tfar * tfar < (tb[2] - z2) * dx2) continue;
                     }
-                    if (!triangle_turn(x, y, z, dx, dy, zdx, zdy, moment, lt + static_cast<int64_t>(k) * 24, hits, full_cover)) {
-                        return false;
-                    }
-                    if (full_cover) return true;
+                    triangle_turn_gaps(x, y, z, dx, dy, zdx, zdy, moment, lt + static_cast<int64_t>(k) * 24, gaps);
+                    if (gaps.full() || gaps.overflow) return;
                 }
                 continue;
             }
@@ -896,7 +1280,7 @@ struct TurnBvh {
 #if DSFF_HAS_SSE2
             const __m128 vlo = _mm_loadu_ps(nd.lo_x);
             const __m128 vhi = _mm_loadu_ps(nd.hi_x);
-            __m128 ok = _mm_cmple_ps(vx_lo, vhi);
+            __m128 ok = _mm_and_ps(_mm_cmple_ps(vx_lo, vhi), _mm_cmpge_ps(_mm_loadu_ps(nd.hi_y), vy_min));
             if (!(_mm_movemask_ps(ok) & nd.valid_mask)) continue;
             const __m128 d0 = _mm_max_ps(vzero, _mm_sub_ps(vlo, vx));
             const __m128 a = _mm_add_ps(vydx, _mm_mul_ps(vdy, d0));
@@ -916,10 +1300,13 @@ struct TurnBvh {
                 ok = _mm_and_ps(ok, _mm_cmpge_ps(_mm_add_ps(far2, rmin_pad), rmin_rhs));
             }
             mask = _mm_movemask_ps(ok) & nd.valid_mask;
+            if (!mask) continue;
+            ok = _mm_and_ps(ok, arc_cull_sse2(nd.lo_y, nd.hi_y, nd.lo_z, nd.hi_z, vz, gaps, vsign, vrel, vabs));
+            mask = _mm_movemask_ps(ok) & nd.valid_mask;
 #else
             for (int c = 0; c < 4; ++c) {
                 if (nd.child[c] == TURN_CHILD_EMPTY) continue;
-                if (fx - eps_x > nd.hi_x[c]) continue;
+                if (fx - eps_x > nd.hi_x[c] || nd.hi_y[c] < fy_min) continue;
                 const float d0 = nd.lo_x[c] - fx;
                 const float a = fydx + fdy * (d0 > 0.0f ? d0 : 0.0f);
                 const float b = fydx + fdy * (nd.hi_x[c] - fx);
@@ -936,15 +1323,30 @@ struct TurnBvh {
                     const float rmin_pad = std::max(far2, std::fabs(rmin_rhs)) * 5e-4f + 1e-4f;
                     if (far2 + rmin_pad < rmin_rhs) continue;
                 }
+                if (!arc_cull_scalar(nd.lo_y[c], nd.hi_y[c], nd.lo_z[c], nd.hi_z[c], fz, gaps)) continue;
                 mask |= (1 << c);
             }
 #endif
-            if (mask & 8) stack[sp++] = nd.child[3];
-            if (mask & 4) stack[sp++] = nd.child[2];
-            if (mask & 2) stack[sp++] = nd.child[1];
-            if (mask & 1) stack[sp++] = nd.child[0];
+            if (!mask) continue;
+            // Push farthest lo_x first so nearest lo_x pops first and saturates GapList early.
+            int32_t ch[4];
+            float key[4];
+            int nh = 0;
+            for (int c = 0; c < 4; ++c) {
+                if (mask & (1 << c)) {
+                    const float kc = nd.lo_x[c];
+                    int j = nh++;
+                    while (j > 0 && key[j - 1] < kc) {
+                        key[j] = key[j - 1];
+                        ch[j] = ch[j - 1];
+                        --j;
+                    }
+                    key[j] = kc;
+                    ch[j] = nd.child[c];
+                }
+            }
+            for (int i = 0; i < nh; ++i) stack[sp++] = ch[i];
         }
-        return true;
     }
 };
 
@@ -1059,14 +1461,20 @@ DSFF_API int32_t dsff_wheel_turn(const double* rays, int64_t nr, const double* b
     }
 
     PodBuf<Interval> hits;
+    GapList gaps;
     const double full_angle = 2.0 * (std::atan(1.0) - std::atan(-1.0));
     for (int64_t i = 0; i < nr; ++i) {
+        if (use_bvh) {
+            gaps.reset();
+            active_bvh->visit_gaps(rays + i * 5, gaps);
+            if (!gaps.overflow) {
+                blocked[i] = gaps.blocked_angle(full_angle);
+                continue;
+            }
+        }
         hits.len = 0;
         bool full_cover = false;
-        const bool ok = use_bvh
-            ? active_bvh->visit(rays + i * 5, hits, full_cover)
-            : visit_turn(rays + i * 5, bounds, tri, n, hits, full_cover);
-        if (!ok) {
+        if (!visit_turn(rays + i * 5, bounds, tri, n, hits, full_cover)) {
             hits.destroy();
             local_bvh.destroy();
             return -1;
