@@ -93,7 +93,7 @@ class PrintedDials(unittest.TestCase):
         for fmt in (70, 74, 75, 77, 78, 80, 97):
             self.assertIsNone(fh4_dials.decode_face(texture(fmt), (8, 4)))
 
-    def test_bc1_face_shares_its_path_without_claiming_the_other_draw(self):
+    def test_bc1_center_stack_shares_the_cluster_face(self):
         for fmt, rgb in ((71, (213, 156, 3)), (72, (170, 85, 3))):
             stack, draw = part("CenterStack"), part()
             dial = draw[1].materials[0]
@@ -102,8 +102,9 @@ class PrintedDials(unittest.TestCase):
             for parts in ((stack, draw), (draw, stack)):
                 sheets = planned(*parts, data=bc1(fmt))
                 other = stack[1].materials[0]
-                self.assertIs(sheets.printed_gauge, dial)
-                self.assertEqual(fh4.role("CenterStack", "centerstackbezels", other, sheets=sheets), "interior")
+                self.assertEqual(set(sheets.printed_gauges), {id(dial), id(other)})
+                self.assertEqual(fh4.role("CenterStack", "centerstackbezels", other, sheets=sheets), "gauge_emissive")
+                self.assertEqual(len(sheets.images), 1)
                 self.assertEqual(sheets.images[0, 0].getpixel((2, 0)), (*rgb, 255))
                 self.assertEqual(sheets.counts["gayge_001"], 1)
                 sheets.ns["Texture"].from_path.assert_called_once_with("odd.swatchbin")
@@ -152,14 +153,15 @@ class PrintedDials(unittest.TestCase):
             sheets.ns["Texture"].from_path.assert_called_once_with("odd.swatchbin")
 
     def test_wrapped_face_keeps_interpolation_and_owns_only_its_material(self):
-        stack, draw = part("CenterStack"), part()
+        stack, draw = part("Hood"), part()
         model = draw[1]
         model.meshes[0].uv_transforms[0] = ((0, 1.25), (-0.25, 1))
         model.uvs[0] = [(0.875, 1.125), (1.125, 0.875)]
         sheets = planned(stack, draw, data=texture(fmt=99))
         mat = model.materials[0]
         self.assertTrue(fh4.gauge_art(mat, sheets))
-        self.assertFalse(fh4.gauge_art(stack[1].materials[0], sheets))
+        self.assertTrue(fh4.gauge_art(stack[1].materials[0], sheets))
+        self.assertEqual(len(sheets.images), 1)
         self.assertEqual(sheets.counts["gayge_001"], 1)
         pixels = np.array(sheets.uv(mat, model, 0, 2)) * fh4.SIZE
         np.testing.assert_array_equal(pixels, [[15, 7.5], [17, 8.5]])
@@ -170,19 +172,95 @@ class PrintedDials(unittest.TestCase):
         sheets.ns["Texture"].from_path.assert_called_once_with("odd.swatchbin")
 
     def test_other_draw_does_not_claim_the_face(self):
-        # Non-Dash/Gauges and non-int_gauges never claim a shared file; a Dash
-        # int_gauges draw with a distinct t16 is also excluded without splitting.
-        distinct = {"odd.swatchbin": texture(fmt=98), "clock.swatchbin": texture(fmt=99)}
-        for other, data in (
-            (part("CenterStack", "odd.swatchbin"), None),
-            (part("Dash", "odd.swatchbin", shader="int_symbols"), None),
-            (part("Dash", "clock.swatchbin"), distinct),
-        ):
+        exterior = part("CenterConsole")
+        exterior[1].draw_groups = fh4.EXTERIOR
+        shared = part("Hood")
+        shared[1].meshes.append(Obj(**(vars(shared[1].meshes[0]) | {"levels_of_detail": 8})))
+        for other in (part("Doors"), part("Dash", shader="int_symbols"), exterior, (*shared[:2], 10)):
             draw = part()
-            sheets = planned(other, draw, data=data)
+            sheets = planned(other, draw)
             self.assertFalse(fh4.gauge_art(other[1].materials[0], sheets))
             self.assertTrue(fh4.gauge_art(draw[1].materials[0], sheets))
             self.assertEqual(sheets.counts["gayge_001"], 1)
+
+    def test_sibling_cluster_passes_and_switches(self):
+        normal = part(shader="int_gauges_normal")
+        self.assertIs(planned(normal).printed_gauge, normal[1].materials[0])
+        self.assertFalse(planned(normal, data=texture(alpha=0)).printed_gauges)
+        normal[1].meshes[0].render_pass = 0x11
+        self.assertFalse(planned(normal).printed_gauges)
+
+        lerp = part(shader="gauges_diffemissivelerp")
+        mat = lerp[1].materials[0]
+        fields = mat.params.parameters
+        fields.update({83425786: Obj(value=True), 2797540840: Obj(value=False)})
+        self.assertFalse(planned(lerp).printed_gauges)  # 0x38
+        lerp[1].meshes[0].render_pass = 0x11
+        self.assertIs(planned(lerp).printed_gauge, mat)
+        for key, wrong in ((83425786, False), (2797540840, True), (1972415244, (1, 2))):
+            original = fields.pop(key)
+            self.assertFalse(planned(lerp).printed_gauges)
+            fields[key] = Obj(value=wrong)
+            self.assertFalse(planned(lerp).printed_gauges)
+            fields[key] = original
+
+    def test_distinct_faces_keep_native_pixels_and_share_secondary_placement(self):
+        draw = part(path="car_gauges_diff")
+        console, stack = part("CenterConsole", "clock"), part("CenterStack", "clock")
+        data = {"car_gauges_diff": texture(98), "clock": texture(99)}
+        sheets = planned(console, draw, stack, data=data)
+        self.assertEqual(sheets.counts["gayge_001"], 1)
+        self.assertEqual(set(sheets.images), {(0, 0), (24, 0)})
+        for item, offset, mid in ((draw, 0, 137), (console, 24, 64), (stack, 24, 64)):
+            model = item[1]
+            uv = np.array(sheets.uv(model.materials[0], model, 0, 2)) * fh4.SIZE
+            np.testing.assert_array_equal(uv, [[offset + 10, 9], [offset + 14, 11]])
+            self.assertEqual(sheets.images[offset, 0].getpixel((10, 9)), (3, mid, 225, 255))
+
+    def test_vertical_stack_and_overflow_preserve_the_primary(self):
+        draw, pod = part(), part("Dash", "pod")
+        data = {"odd.swatchbin": texture(98), "pod": texture(99)}
+        # At width 8, 128 periods plus both aligned borders need 1040
+        # texels per face. At height 4, 124 periods give exactly 512.
+        for item in (draw, pod):
+            item[1].meshes[0].uv_transforms = [((0, 128), (0, 124))]
+        sheets = planned(draw, pod, data=data)
+        self.assertEqual(set(sheets.images), {(0, 0), (0, 512)})
+        pixels = np.array(sheets.uv(pod[1].materials[0], pod[1], 0, 2)) * fh4.SIZE
+        np.testing.assert_array_equal(pixels, [[10, 521], [14, 523]])
+        pod[1].meshes[0].uv_transforms = [((0, 128), (0, 125))]
+        refused = planned(draw, pod, data=data)
+        self.assertIs(refused.printed_gauge, draw[1].materials[0])
+        self.assertEqual(refused.images, planned(draw, data=data).images)
+        self.assertIsNone(refused.private_gauge)
+
+    def test_rejected_secondary_keeps_the_legacy_slot(self):
+        draw, pod = part(path="car_gauges_diff"), part("CenterStack", "pod")
+        for invalid in (texture(80), texture(alpha=0)):
+            sheets = planned(draw, pod, data={"car_gauges_diff": texture(98), "pod": invalid})
+            self.assertFalse(sheets.printed_gauges)
+            self.assertFalse(sheets.images)
+            self.assertEqual(sheets.counts["gayge_001"], 1)
+
+        # A valid additional material cannot displace another legacy draw.
+        legacy = part("Dash", "other_gauges_diff")
+        data = {"car_gauges_diff": texture(98), "other_gauges_diff": texture(80), "pod": texture(99)}
+        sheets = planned(draw, legacy, pod, data=data)
+        self.assertFalse(sheets.printed_gauges)
+        self.assertFalse(sheets.images)
+        self.assertEqual(sheets.counts["gayge_001"], 2)
+
+    def test_inset_primary_needs_full_padding_before_sharing(self):
+        # An inset 1024-square primary fits alone. The padded copy would
+        # cross the bottom of gayge_001, even with a tiny clock beside it.
+        primary, clock = part(), part("CenterStack", "clock")
+        primary[1].meshes[0].uv_transforms = [((0.125, 0.75), (1 / 1024, 1022 / 1024))]
+        header = dds.dds_header(1024, 1024, 1, fourcc=b"DX10") + struct.pack("<5I", 98, 3, 0, 1, 0)
+        data = {"odd.swatchbin": header + texture()[148:164] * (256 * 256), "clock": texture(99)}
+        sheets = planned(primary, clock, data=data)
+        self.assertIs(sheets.printed_gauge, primary[1].materials[0])
+        self.assertEqual(sheets.images[0, 0].size, (1024, 1024))
+        self.assertIsNone(sheets.private_gauge)
 
     def test_shared_t16_dash_and_lone_dash_are_planned(self):
         # Secondary Dash int_gauges sharing the exact same t16 joins Gauges
