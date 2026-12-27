@@ -265,10 +265,18 @@ def _bind_cockpit_popup_sections(cf, dmg) -> None:
     )
 
 
+def _read_host_glass_links(stream, full: Entry, opts: ConvertOptions) -> dict[str, bytes] | None:
+    # install_host_free_hierarchy replaces UPVH while the template mesh still
+    # carries its original model indices, even without damage (#1242).
+    if not opts.glass_links or opts.host_free_hierarchy or (opts.damage and opts.skip_full):
+        return None
+    return host_glass_links(stream, full)
+
+
 def _interior_glass_bindings(dmg, car: ForzaCar, opts: ConvertOptions, host_links):
     """Return section skins and per-face redirects for the cockpit and its shell."""
     if dmg is None:
-        return {}, host_links
+        return {}, None if opts.host_free_hierarchy else host_links
 
     from dsfforza.convert.damage.host import glass_name
 
@@ -281,11 +289,12 @@ def _interior_glass_bindings(dmg, car: ForzaCar, opts: ConvertOptions, host_link
     # already computes the finest body LOD before assigning coarser ones.
     missing = {glass_name(s.name) for s in car.body if s.name not in skin} & {"glassf", "glassr"}
     if missing:
-        finest = min(sub.lod for s in car.body for sub in s.subsections if sub.lod > 0)
-        fine_opts = replace(opts, lods=dict.fromkeys(opts.lods, finest))
-        for name, binding in interior_glass_skin(dmg, car, fine_opts).items():
-            if glass_name(name) in missing:
-                skin.setdefault(name, binding)
+        finest = min((sub.lod for s in car.body for sub in s.subsections if sub.lod > 0), default=None)
+        if finest is not None:
+            fine_opts = replace(opts, lods=dict.fromkeys(opts.lods, finest))
+            for name, binding in interior_glass_skin(dmg, car, fine_opts).items():
+                if glass_name(name) in missing:
+                    skin.setdefault(name, binding)
 
     if car.scene is None or not car.scene.door_panes:
         return skin, None
@@ -784,8 +793,8 @@ def convert(
                     # chase views' driver onto that rim too).
                     align_steering_wheel(cf.wheel, "cockpit's")
 
-    # With damage only the full entry's shadow LOD still uses the host links.
-    links = host_glass_links(stream, full) if opts.glass_links and not (opts.damage and opts.skip_full) else None
+    # With legacy damage only the full entry's shadow LOD uses the host links.
+    links = _read_host_glass_links(stream, full, opts)
     if links is not None:
         key = "shadow_glass_links" if opts.damage else "glass_links"
         log(f"{key.replace('_', ' ')}: { ({k: tuple(v) for k, v in links.items()}) }")

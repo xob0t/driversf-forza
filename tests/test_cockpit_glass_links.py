@@ -2,6 +2,7 @@
 
 import struct
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from tests.test_damage import _plan
 from tests.test_interior_glass import CRACK_UV, SHARD_UV, _host_window
@@ -84,8 +85,30 @@ def test_legacy_uses_donor_panels_including_hatch_without_rear_glass_record():
     _check_layers(opts, 6, 17, rear_role=124)
 
 
-def test_without_damage_keeps_host_redirects():
+def test_legacy_without_damage_keeps_host_redirects():
     _check_layers(conversion.ConvertOptions(glass_links=True), 5, 22)
+
+
+def test_host_free_never_reads_template_links_even_for_shadows():
+    with patch.object(conversion, "host_glass_links", return_value=HOST) as read:
+        for damage in (False, True):
+            opts = conversion.ConvertOptions(host_free_hierarchy=True, damage=damage, glass_links=True)
+            assert conversion._read_host_glass_links(None, None, opts) is None
+        read.assert_not_called()
+        assert conversion._read_host_glass_links(None, None, conversion.ConvertOptions(glass_links=True)) == HOST
+        read.assert_called_once_with(None, None)
+
+
+def test_host_free_without_damage_ignores_supplied_template_links():
+    opts = conversion.ConvertOptions(host_free_hierarchy=True, damage=False, glass_links=True)
+    assert conversion._interior_glass_bindings(None, None, opts, HOST) == ({}, None)
+
+
+def test_missing_pane_without_a_positive_body_lod():
+    car = SimpleNamespace(body=[SimpleNamespace(name="glassF", subsections=[])], scene=None)
+    plan = SimpleNamespace(assignment=lambda _body, _lod: {})
+    opts = conversion.ConvertOptions(damage=True, glass_links=True)
+    assert conversion._interior_glass_bindings(plan, car, opts, HOST) == ({}, None)
 
 
 def test_cockpit_and_shell_keep_glass_missing_from_full_lods():
