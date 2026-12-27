@@ -1910,8 +1910,10 @@ transforms, nested transform groups, matrices, nonzero transform centres
 and unsupported animation tracks still block the separation proof.
 The change only skips elements proven clear of the padded crop.
 
-The 485-page scan found no `MatrixTransform` or named transform. The
-three layouts exercise different parts of the composition.
+The 485-page scan found no `MatrixTransform` or named transform.
+Reject named transforms too, since an animation can target them
+directly and escape the owner's angle range. The three layouts
+exercise different parts of the composition.
 
 - Fiat `Tach_Black` reaches a minimum page Y of 72.703. The old full
   circle reached 70.015. The additional LED's half-scale crop ends
@@ -1928,7 +1930,7 @@ three layouts exercise different parts of the composition.
 
 ### Finder replay
 
-At `14d4cec4`, run `fh4_gauges.find` on all 485 stock pages using the
+At `14d4cec4` and again at `d12e7c03`, run `fh4_gauges.find` on all 485 stock pages using the
 static survey's selected UV triangles, stock archives and DG fonts.
 118 pages have no selected digital mesh and return immediately.
 Coverage rises from 68 to 71. Comparing protocol-5 pickles including the
@@ -1960,3 +1962,27 @@ Substituting the On swatches gives only 61 within a byte. This confirms
 registration but leaves the discrepancy between the capture and XAML
 opacity open ([#935](https://github.com/xob0t/driversf-forza/issues/935#issuecomment-8114054204)).
 The converter keeps the XAML opacity and applies no capture correction.
+
+### Packed cars and offline DriverEye
+
+Paired `fh4 fleet --host-free --jobs 1` builds on `ocean` at
+`d12e7c03` used the table order above, then `MAZ_MX5_16`. All ten
+packages passed lint. VEHC kinds 0 and 2 match throughout. Kind 1
+changed by 0, +389,120, +389,120 and +303,104 bytes respectively.
+The Mazda CHNK and all six unzipped package members match byte for byte.
+
+`render_compare diff` on merge plans 304–308 reported four changed
+and one unchanged. Region scores need reference caches unavailable
+for these FH4 cars. Instead compare the packed interiors directly at
+1280 × 720 with `car_render.load_scene`, `entry="interior"`,
+`physical=True` and `render_compare.cockpit_camera`. Changes cover
+26, 714, 787, 525 and 0 pixels respectively, all in the LED clusters.
+
+The viewer shows base art. For a second offline check at XAML MaxRpm,
+use the same rasterized fragments and evaluate the 512-square
+`FORZA_Dashboard` shader on the tach material. Decode the inclusive
+layer range from negative position W and interpolate the packed UV4.
+Read the final opacity key and rectangles from the BC3 alpha rows,
+sample the layers bilinearly and composite in shader order. The visible
+range counts are 9 → 10, 0 → 10, 0 → 10 and 0 → 6. This checks the
+packed end state. It does not test the game's RPM input or switching.

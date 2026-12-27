@@ -999,7 +999,7 @@ class LiveGearIslandTests(unittest.TestCase):
         # Two Canvas offsets plus translation put the pivot at (730, 420).
         # The scaled 100-pixel bar reaches x=796 only on the rightward sweep,
         # even though the endpoints of both sweeps miss the gear crop.
-        def find(start, end, base):
+        def find(start, end, base, *, direct=False):
             page = self._build_xaml(
                 include_static=False,
                 extra_text=f"""
@@ -1024,14 +1024,20 @@ class LiveGearIslandTests(unittest.TestCase):
                   </DoubleAnimationUsingKeyFrames>
                 </Storyboard>""",
             )
+            if direct:
+                page.find(".//{*}RotateTransform").set(gauges._X + "Name", "Pivot")
+                track = resources.find(".//{*}DoubleAnimationUsingKeyFrames")
+                track.set("Storyboard.TargetName", "Pivot")
+                track.set("Storyboard.TargetProperty", "Angle")
             page.find("{*}Page.Resources").extend(resources.find("{*}Page.Resources"))
             return self._find(page, with_capture=False)
 
         self.assertIsNotNone(find(90, 270, 90))
         self.assertIsNone(find(90, -90, 90))
         self.assertIsNone(find(90, 270, 0))  # Base pose intersects.
+        self.assertIsNone(find(90, -90, 90, direct=True))
 
-    def test_rejects_out_of_order_and_duplicate_transform_group(self):
+    def test_rejects_unsupported_transform_groups(self):
         ns = 'xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"'
         bad_groups = [
             # Out-of-order even when all values are identity defaults (0/1).

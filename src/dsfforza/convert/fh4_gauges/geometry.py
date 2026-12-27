@@ -11,7 +11,7 @@ from xml.etree import ElementTree as ET
 import numpy as np
 
 from dsfforza.convert import decals, digital_dash
-from dsfforza.convert.fh4_gauges.resources import _PLANAR_MAX_DEV_M, _SIZE, _UI
+from dsfforza.convert.fh4_gauges.resources import _NAME, _PLANAR_MAX_DEV_M, _SIZE, _UI
 from dsfforza.convert.forza2dsf.materials import POSITION_SCALE
 
 # Exact DSF int16 position quantization lattice (forza2dsf.POSITION_SCALE = 4096 -> 1/4096 m = 0.2441 mm):
@@ -91,6 +91,10 @@ def _iter_transforms(rt: ET.Element) -> list[ET.Element] | None:
 
 def _parse_transform_group(rt: ET.Element) -> tuple[float, float, float, float, float] | None:
     """Parse strict Scale->Skew->Rotate->Translate into (sx, sy, tx, ty, angle in degrees)."""
+    # A named transform can be targeted directly. Its angle keys would
+    # be missing from the owning Rectangle/Image's animation ranges.
+    if any(e.get(_NAME) or e.get("Name") for e in rt.iter()):
+        return None
     items = _iter_transforms(rt)
     if items is None:
         return None
