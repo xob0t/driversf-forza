@@ -1986,3 +1986,127 @@ Read the final opacity key and rectangles from the BC3 alpha rows,
 sample the layers bilinearly and composite in shader order. The visible
 range counts are 9 → 10, 0 → 10, 0 → 10 and 0 → 6. This checks the
 packed end state. It does not test the game's RPM input or switching.
+
+## Fixed `Dash` display admission (Part 8A, #935, confirmed-static)
+
+### Bone and attachment census across all 759 stock player scenes
+
+Across all 784 FH4 car archives (`759` player scenes via `build.fh4._player_scene`,
+`485` with a single `UI/*.xaml` page, `0` errors), `kind == "Dash"` carries
+`245` driver-view `digitalgauge` / `digitalgauge_clearcoat` draws across `222`
+cars:
+
+- **`217` rigid chassis-root draws**: `section == "interior"`, `bone == "root"`
+  (all ancestors strictly in `{"root", "<root>"}`), `skinning_elements_count == 0`,
+  `morph_weights_count == 0`, `detached_dash == False`, `door_origin is None`,
+  `dial_needle == False`, `deferred == False`, zero animation-clip or active-aero
+  bone tracks.
+- **`28` non-root / moving draws (strictly excluded)**:
+  - `22` `part == "steeringwheel"` draws (`section == "steering_wheel"`,
+    `bone == "boneSteeringWheelSpindle"`), including `10` XAML cars whose
+    rotating steering-wheel shift LEDs would otherwise match `fh4_gauges.find`
+    (`FER_458Speciale_15`, `FER_488Pista_19`, `FER_Enzo_02`, `FER_F12_13`,
+    `FER_F12tdf_15`, `FER_F430Scuderia_07`, `FER_FXX_05`, `MAS_MC12Corsa_06`,
+    `ULT_EvolutionCoupe_15`, `VW_94_IDR_18`);
+  - `2` `section == "interior"` draws bound to `boneSteeringWheelSpindle`
+    (`RAE_Tachyon_19` `nav_a_LODS0` and `VW_94_IDR_18` `gaugeCluster_a_LODS0`);
+  - `1` `section == "interior"` draw bound to animated Forzavista child bone
+    `boneStorage_002` under `boneSteeringWheelSpindle` (`BMW_Z8Bond_99`
+    `steeringWheelCustomButtons_a_LODS0`, clips `storage_open` / `storage_close`);
+  - `3` `section == "interior"` draws bound to needle bones (`CHE_CamaroIROCZ_90`
+    `oilTemp` / `temp` / `voltage` on `boneoilTemps` / `bonetemps` / `bonevoltage`).
+
+Note: `CAT_R500_13` and `CAT_R500_HE_13` author their pod under singular
+`kind == "Gauge"` (`materials.py` `PART_TYPES` maps only `"gauges"`), which stays
+outside Part 8A.
+
+### Derived admission rule (`convert/fh4/parts.py`)
+
+DSF digital display quads live in the chassis-fixed cockpit frame (`interior`).
+`_fixed_dash_display(model, mesh, name)` in `src/dsfforza/convert/fh4/parts.py`
+admits a `Dash` driver draw with `digitalgauge` / `digitalgauge_clearcoat` only
+when `name == "interior"`, `mesh.skinning_elements_count == 0`,
+`mesh.morph_weights_count == 0`, `0 <= mesh.bone_index < len(bones)`, and
+`bones[mesh.bone_index].name == "root"` (matching `selection._fixed_instrument_cover`),
+after existing `detached_dash` and dial-needle (`part in inputs and part in pivots`)
+skips and with final guard `section == "interior" and origin is None`. Existing
+`kind == "Gauges"` handling is unchanged.
+
+### 485-XAML `read_parts` replay (`c2f06afe` before vs after)
+
+Replaying `fh4.parts.read_parts` + `fh4_gauges.find` across all `485` XAML
+player cars (`0` errors) against the post-`#1258` base (`c2f06afe`) grows live
+digital-panel coverage from **`77` → `116`** cars (**`+39` NEW**,
+**`+3` UPGRADED**, `74` unchanged byte-for-byte, **`42` total changed**, `0`
+regressions, `0` `steering_wheel` or non-root meshes admitted; pre-`#1258` at
+`c7027f0d` the same change was `71` → `101`, `+30` NEW / `+3` UPGRADED, with
+`#1258`'s `Horizon_A` fallback, transparent-canvas init, and non-DSF text
+skipping unlocking `9` additional `Dash` cars):
+
+- **39 NEW cars**:
+  - `21` live tach shift-LED cars: `AC_Class10_15`, `AC_Class10_HE_15`,
+    `ARI_Atom_13`, `ARI_Nomad_16`, `AST_VulcanAMRPro_19`, `AST_Vulcan_HE_16`,
+    `ast_vulcan_16`, `FOR_FocusRSRXG10_16`, `FOR_FocusRSRXWP_16`,
+    `FOR_FocusRSRX_16`, `HON_CivicGRC_H4_16`, `KOE_CCGT_08`,
+    `LAM_SestoElemento_11`, `LOT_3Eleven_16`, `MER_E63AMG_13`,
+    `NIS_777_240SXFD_97`, `PEU_207Super2000_07`, `SUB_199_WRXSTIVT15rWP_16`,
+    `SUB_199_WRXSTIVT15r_16`, `VUH_05_17`, `rad_rxc_15`;
+  - `7` live `AnalogGear` cars: `DOD_Durango_18`, `FOR_MustangRTRSpec5_18`,
+    `LAM_Urus_12`, `MER_C63AMGCoupe_16`, `MER_G63AMG6x6_14`, `MER_G65AMG_13`,
+    `MER_XClass_18`;
+  - `4` live `Horizon_A` speed-digits cars: `MIN_JCWGP_13` (`mph`),
+    `MIN_JohnCooperWorks_09` (`mph`), `VW_SciroccoR_11` (`kmh`),
+    `VW_TouaregR50_08` (`kmh`);
+  - `2` live `DG4_PF_Ronda_Seven` gear cars: `AST_One77_10`, `AST_Vanquish_13`;
+  - `1` live `DG2_LCD` gear car: `FER_Enzo_02` (its rotating steering-wheel
+    shift LEDs remain excluded);
+  - `1` live `DG2_LCD` speed-digits car: `SUB_BRZ_13` (`mph`, 3 digit slots);
+  - `1` live `Horizon_A` gear car: `BMW_X5M_11`;
+  - `1` live `Moire` gear car: `TOY_LandCruiserArctic_16`;
+  - `1` static markings car: `BMW_1M_11` (`Text_Static_Temp`, `°C` unit label,
+    no preprinted reading).
+- **3 UPGRADED dual `Gauges` + `Dash` cars** (all `42 / 42` changed cars pass
+  4×4 BC3 block disjointness and 0 cross-cell gear bleed):
+  - `DOD_43_ViperFD_06`: `DG2_LCD` gear (`Gauges`) → `DG2_LCD` gear + `10`
+    tach LED islands / `26` layers (`Dash/gaugePod`, 0 page-bbox overlap);
+  - `NIS_R390_98`: `2` tach LED islands (`Gauges`) → `2` tach LED islands +
+    `DG2_LCD` live gear (`Dash/gaugePod`, 0 page-bbox overlap);
+  - `MIN_JCWBuggy_18`: `10` tach LED islands / `10` layers (`Gauges` cluster)
+    → `28` islands / `23` layers adding `2` physically separate `Dash/dashPadCustom`
+    shift bars (`8` upper-dash LEDs at `z ≈ -0.80 m` and `10` center-dash LEDs
+    at `x ≈ 0.0 m`) sharing the same XAML canvas shift-light crops cleanly.
+
+### Paired `fh4 fleet --host-free` builds, `render_compare diff`, and DriverEye verification
+
+Matched before (`c7027f0d`) vs after builds of 6 changed cars (`FER_Enzo_02`,
+`SUB_BRZ_13`, `FOR_MustangRTRSpec5_18`, `DOD_43_ViperFD_06`, `NIS_R390_98`,
+`MIN_JCWBuggy_18`) and 2 unchanged controls (`FER_FXX_05` excluded
+steering-wheel LED car, `MAZ_MX5_16` existing `Gauges` car) merged to spool IDs
+`304..311`, plus paired post-rebase (`c2f06afe` vs `67c9ace7`) host-free builds
+of 2 of the 9 `#1258` + Part 8A cars (`VW_SciroccoR_11` and
+`MER_C63AMGCoupe_16`):
+
+- `port_car.run_lint`: `0 problem(s)` on all `20 / 20` builds (`10` before + `10` after).
+- VEHC byte-identity: kinds `0` and `2` are `100%` byte-identical on all `10` cars;
+  both controls (`FER_FXX_05` and `MAZ_MX5_16`) are `100%` byte-identical across
+  all `.dsfcar` members and all 3 VEHC kinds (`0 px` DriverEye diff).
+- `render_compare diff`: `6 changed, 2 unchanged` (`FER_FXX_05` and `MAZ_MX5_16`
+  unchanged; FH4 cars lack FM4/FH1 reference caches).
+- Offline `1280 × 720` DriverEye interior renders (`car_render.load_scene`,
+  `entry="interior"`, `physical=True`, `render_compare.cockpit_camera`):
+  note on `FOR_MustangRTRSpec5_18`, the pre-existing steering-wheel rim occludes
+  `358 / 362` projected gear pixels at the rest DriverEye camera (unchanged
+  from parent).
+
+| Spool ID | Car | Delta | VEHC kind 1 delta | Changed DriverEye px |
+| ---: | --- | --- | ---: | ---: |
+| 304 | `FER_Enzo_02` | NEW `DG2_LCD` live gear (SW LEDs excluded) | `+274,432 B` | `269` |
+| 305 | `SUB_BRZ_13` | NEW `DG2_LCD` live speed (`mph`) | `+278,528 B` | `733` |
+| 306 | `FOR_MustangRTRSpec5_18` | NEW `AnalogGear` live gear (rim-occluded at rest) | `+266,240 B` | `606` |
+| 307 | `DOD_43_ViperFD_06` | UPGRADED `DG2_LCD` gear + `10` tach LEDs | `+57,344 B` | `1,693` |
+| 308 | `NIS_R390_98` | UPGRADED `2` tach LEDs + `DG2_LCD` gear | `+0 B` | `267` |
+| 309 | `MIN_JCWBuggy_18` | UPGRADED `10 -> 28` tach LEDs (`+2` Dash bars) | `+57,344 B` | `346` |
+| 310 | `FER_FXX_05` | CONTROL (excluded steering-wheel LEDs) | `+0 B` (identical) | `0` |
+| 311 | `MAZ_MX5_16` | CONTROL (existing `Gauges` static + gear) | `+0 B` (identical) | `0` |
+| 1 | `VW_SciroccoR_11` | NEW `Horizon_A` live speed (`kmh`, post-`#1258`) | `+274,432 B` | `3,755` |
+| 1 | `MER_C63AMGCoupe_16` | NEW `AnalogGear` live gear (post-`#1258`) | `+266,240 B` | `5,106` |

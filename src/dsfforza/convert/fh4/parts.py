@@ -237,6 +237,25 @@ def detached_dash(xyz, indices, hubs):
     return all(hi[i] < min(h[i] for h in hubs) or lo[i] > max(h[i] for h in hubs) for i in (0, 2))
 
 
+# FH4 PC digital instrument shaders (research/fh4-digital-gauges.md, #935).
+_DIGITAL_SHADERS = frozenset({"digitalgauge", "digitalgauge_clearcoat"})
+
+
+def _fixed_dash_display(model, mesh, name):
+    """True for a rigid chassis-root Dash display draw (never steering-wheel or moving bones).
+
+    DSF digital display quads live in the chassis-fixed cockpit frame. Across all 759 FH4
+    stock player scenes (research/fh4-digital-gauges.md, #935 Part 8A), 217/245 Dash
+    digitalgauge draws are rigid root-bone interior meshes; the other 28 sit on
+    boneSteeringWheelSpindle (22 steeringwheel + 2 interior nav/gaugecluster draws),
+    boneStorage_002 (1), or needle bones (3).
+    """
+    if name != "interior" or mesh.skinning_elements_count or mesh.morph_weights_count:
+        return False
+    bones = model.skeleton.bones
+    return 0 <= mesh.bone_index < len(bones) and bones[mesh.bone_index].name == "root"
+
+
 def _window_panels(parts, panes, archive, door_panes, door_bones=None):
     bindings = {}
     panels = insert_panels(parts, panes)
@@ -359,10 +378,11 @@ def read_parts(
                 deferred_cockpit.append((kind, part, mat, name, tech, model, mesh, shift))
                 continue
             # Save UV0 before the sheet maps it to a generic interior swatch.
+            # Admit stock Gauges and rigid chassis-root Dash display draws (#935 Part 8A).
             digital = (
                 driver
-                and kind == "Gauges"
-                and mat.params.shader_name.lower() in ("digitalgauge", "digitalgauge_clearcoat")
+                and mat.params.shader_name.lower() in _DIGITAL_SHADERS
+                and (kind == "Gauges" or (kind == "Dash" and _fixed_dash_display(model, mesh, name)))
             )
             face = sheets.private_gauge
             private = (
@@ -420,7 +440,7 @@ def read_parts(
                     kind, part, mat, name, tech, render_pass=mesh.render_pass, source=(model, mesh)
                 )
                 driver_meshes.add(section, material, model, mesh, vertices, indices, origin=origin, dial=dial)
-                if digital:
+                if digital and (kind == "Gauges" or (section == "interior" and origin is None)):
                     start = decoded[2]
                     uv = np.asarray(model.uvs[0][start : start + len(xyz)])
                     displays.append((section, cabin[section].subsections[-1], uv, indices))
