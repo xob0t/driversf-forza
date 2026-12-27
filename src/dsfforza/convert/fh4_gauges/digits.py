@@ -33,7 +33,6 @@ from dsfforza.convert.fh4_gauges.geometry import (
     _slice_tris_into_cutouts,
     _slots_covered_by_triangles,
     _tri_area_3d,
-    _tri_uv_hits_cutout,
 )
 from dsfforza.convert.fh4_gauges.needle import (
     _build_needle_dict,
@@ -810,11 +809,6 @@ def _slice_tris_into_grid(
     y_bands = ((None, isl.y_top), (isl.y_top, isl.y_bot), (isl.y_bot, None))
     s2, s1, s0, s_hi = isl.s_edges
     s_bands = ((None, s2), (s2, s1), (s1, s0), (s0, s_hi), (s_hi, None))
-    speed_cutouts = (
-        (isl.y_top, isl.y_bot, isl.s_slope, s0, s_hi),
-        (isl.y_top, isl.y_bot, isl.s_slope, s1, s0),
-        (isl.y_top, isl.y_bot, isl.s_slope, s2, s1),
-    )
     comp_polys: list[np.ndarray] = []
     digit_polys: list[list[np.ndarray]] = [[], [], []]
     digit_areas = [0.0, 0.0, 0.0]
@@ -827,10 +821,7 @@ def _slice_tris_into_grid(
         if _poly_area_2d(xy_tri) <= 1e-9:
             if _tri_area_3d(p3_tri) <= 1e-12:
                 continue
-            if any(_tri_uv_hits_cutout(xy_tri, c) for c in speed_cutouts):
-                return None
-            comp_polys.append(poly5)
-            continue
+            return None
         for iy, (ylo, yhi) in enumerate(y_bands):
             y_clipped = _clip_poly_cell(poly5, ylo, yhi, isl.s_slope, None, None)
             if len(y_clipped) < 3:

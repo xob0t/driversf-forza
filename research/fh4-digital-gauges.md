@@ -2134,10 +2134,9 @@ and `Gauges`-only coverage from **77 -> 88** (**+11 new**, **+6 upgraded**,
      arrangement, shared edges across adjacent regions split at identical 3D
      points with zero T-junctions and exact 3D surface interpolation even on
      curved meshes.
-   - Preserves UV-degenerate 3D faces strictly outside all live cutouts
-     untouched on `STATIC (5, 0)` (conserving 100% of 3D surface area) and
-     rejects the island cleanly if a UV-degenerate 3D face intersects any
-     live cutout.
+   - Rejects the island cleanly (`return None`) if any non-zero-3D-area face
+     is UV-degenerate, guaranteeing both 100% 3D area conservation and zero
+     unmatched T-junctions along shared edges.
    - Removes the unnecessary global `_is_planar_3d(pos3_all)` gate on
      UV-sliced `Speed` / `Gear` / `AnalogGear` quads, immediately fixing
      `AUD_S1_15` (`Gauges`) and `VW_TouaregR50_08` (`Dash`) curved digital

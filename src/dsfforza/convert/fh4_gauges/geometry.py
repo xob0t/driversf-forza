@@ -377,45 +377,6 @@ def _tri_area_3d(p3: np.ndarray) -> float:
     return float(0.5 * np.linalg.norm(np.cross(p3[1] - p3[0], p3[2] - p3[0])))
 
 
-def _seg_hits_aabb_2d(
-    p0: tuple[float, float], p1: tuple[float, float], x0: float, y0: float, x1: float, y1: float
-) -> bool:
-    """Exact Liang-Barsky intersection test of closed 2D segment `p0..p1` against closed `[x0, x1] x [y0, y1]`."""
-    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
-    t0, t1 = 0.0, 1.0
-    for p, q in (
-        (-dx, p0[0] - x0),
-        (dx, x1 - p0[0]),
-        (-dy, p0[1] - y0),
-        (dy, y1 - p0[1]),
-    ):
-        if abs(p) <= 1e-18:
-            if q < 0.0:
-                return False
-        else:
-            r = q / p
-            if p < 0.0:
-                if r > t1:
-                    return False
-                t0 = max(t0, r)
-            else:
-                if r < t0:
-                    return False
-                t1 = min(t1, r)
-    return t0 <= t1
-
-
-def _tri_uv_hits_cutout(xy_tri: np.ndarray, cutout: tuple[float, float, float, float, float]) -> bool:
-    """True when UV-degenerate triangle `xy_tri` (3x2) intersects closed cutout `(ylo, yhi, slope, slo, shi)`."""
-    ylo, yhi, slope, slo, shi = cutout
-    pts = [(float(p[0] + slope * p[1]), float(p[1])) for p in xy_tri]
-    return any(_seg_hits_aabb_2d(pts[i], pts[(i + 1) % 3], slo, ylo, shi, yhi) for i in range(3))
-
-
-def _poly_keeps_face(poly: np.ndarray) -> bool:
-    return len(poly) >= 3 and (_poly_area_2d(poly) > 1e-9 or (len(poly) == 3 and _tri_area_3d(poly[:, 2:5]) > 1e-12))
-
-
 def _emit_sliced_quad(
     polys: list[np.ndarray],
     slot: tuple[int, int],
@@ -429,7 +390,7 @@ def _emit_sliced_quad(
     uvs: list[tuple[float, float]] = []
     tris: list[list[int]] = []
     for poly in polys:
-        if not _poly_keeps_face(poly):
+        if len(poly) < 3 or _poly_area_2d(poly) <= 1e-9:
             continue
         base = len(corners)
         for v in poly:
@@ -462,7 +423,7 @@ def _emit_sliced_quad_uv4(
     tris: list[list[int]] = []
     hx, hy = _PAGE[0] / 2.0, _PAGE[1] / 2.0
     for poly in polys:
-        if not _poly_keeps_face(poly):
+        if len(poly) < 3 or _poly_area_2d(poly) <= 1e-9:
             continue
         base = len(corners)
         for v in poly:
@@ -528,8 +489,8 @@ def _slice_tris_into_cutouts(
 
     Each cutout is `(y_lo, y_hi, s_slope, s_lo, s_hi)` covering `y in [y_lo, y_hi]` and
     `x + s_slope * y in [s_lo, s_hi]`. Cutouts must be pairwise disjoint.
-    Preserves UV-degenerate 3D faces strictly outside all cutouts in `comp_polys`, and
-    returns `None` if a UV-degenerate 3D face intersects any live cutout.
+    Returns `None` if any non-zero-3D-area face is UV-degenerate (avoiding both dropped
+    surface area and unmatched T-junctions along shared edges).
     """
     lines = _unique_cutout_lines(cutouts)
     comp_polys: list[np.ndarray] = []
@@ -543,10 +504,7 @@ def _slice_tris_into_cutouts(
         if _poly_area_2d(xy_tri) <= 1e-9:
             if _tri_area_3d(p3_tri) <= 1e-12:
                 continue
-            if any(_tri_uv_hits_cutout(xy_tri, c) for c in cutouts):
-                return None
-            comp_polys.append(tri5)
-            continue
+            return None
         polys = [tri5]
         for a, b, c in lines:
             nxt: list[np.ndarray] = []

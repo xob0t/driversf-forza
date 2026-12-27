@@ -921,9 +921,11 @@ class ReviewRegressionTests(unittest.TestCase):
             )
         )
 
-    def test_uv_degenerate_3d_face_conserves_area_or_rejects_cleanly(self):
+    def test_uv_degenerate_3d_face_rejects_cleanly_without_t_junctions(self):
         # Exact repro: tall-gear island (200, 50)-(440, 670) plus a 10 mm raised edge triangle
-        # collapsed to degenerate UV (440, 360) outside the live gear cutout -> 100% 3D area preserved!
+        # collapsed to degenerate UV (440, 360) sharing edge (1, 2) with the sliced dial.
+        # Slicing rejects the island cleanly (preserving all 3 original triangles = 38,750 mm^2
+        # with zero dropped area and zero T-junctions along the shared edge).
         xy = np.array(
             [
                 [200.0, 50.0],
@@ -944,8 +946,6 @@ class ReviewRegressionTests(unittest.TestCase):
             ],
             dtype=np.float32,
         )
-        # Raised edge triangle (1, 2, 4) has non-zero 3D area = 0.5 * 0.310 * 0.010 = 1,550 mm^2,
-        # while its UV points (440, 50), (440, 670), (440, 360) are collinear (UV area = 0).
         ix = np.array([[0, 1, 2], [0, 2, 3], [1, 2, 4]], dtype=int)
         sec, sub, uv, pos3_arr = _make_section(xy, ix, pos3=pos3)
         xml = (
@@ -957,36 +957,109 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIsNotNone(panel)
         sections = cull_sections([sec], {(0, 0): {0, 1, 2}})
         fit = panel.bind(self.fit, sections)
-        self.assertEqual(sections[0].subsections, [])
-        orig_area = _triangle_area_3d(pos3_arr[ix])
-        emitted_area = sum(_quad_area_3d(q) for q in fit.digital_plan.quads)
-        self.assertAlmostEqual(orig_area, 0.03875, places=5)
-        self.assertAlmostEqual(emitted_area, orig_area, places=6)
+        # Cleanly rejected: all 3 original triangles remain untouched in the static mesh (38,750 mm^2, 0 T-junctions).
+        self.assertIs(fit, self.fit)
+        self.assertEqual(len(sections[0].subsections[0].indices), 9)
+        self.assertAlmostEqual(_triangle_area_3d(pos3_arr[ix]), 0.03875, places=5)
 
-        # If a UV-degenerate 3D face crosses INSIDE the live gear cutout, slicing must reject
-        # cleanly rather than silently deleting the face!
-        xy_bad = np.array(
+    def test_standalone_speed_needle_retries_half_scale_and_preserves_all_shift_leds(self):
+        # Exact repro: border-clamped 464x464 AnalogSpeed island at (0.5, 128)-(464.5, 592) with
+        # Speedo_Needle at (222.5, 260) + two 40x40 shift-light LEDs (second at y=1.5).
+        # Must retry standalone speed_needle at 0.5x so BOTH LEDs + 0.5x speed needle fit!
+        xy = np.array(
             [
-                [200.0, 50.0],
-                [440.0, 50.0],
-                [440.0, 670.0],
-                [200.0, 670.0],
-                [320.0, 360.0],
+                [0.5, 128.0],
+                [464.5, 128.0],
+                [464.5, 592.0],
+                [0.5, 592.0],
+                [620.0, 60.0],
+                [660.0, 60.0],
+                [660.0, 100.0],
+                [620.0, 100.0],
+                [740.0, 1.5],
+                [780.0, 1.5],
+                [780.0, 41.5],
+                [740.0, 41.5],
             ],
             dtype=float,
         )
-        pos3_bad = np.vstack([pos3[:4], np.array([[0.16, -0.16, 0.01]], dtype=np.float32)])
-        # Triangle (0, 2, 4) is UV-collinear along the diagonal through (320, 360) with non-zero 3D area.
-        ix_bad = np.array([[0, 1, 2], [0, 2, 3], [0, 2, 4]], dtype=int)
-        sec_b, sub_b, uv_b, _ = _make_section(xy_bad, ix_bad, pos3=pos3_bad)
-        xml_b = xml.replace('Canvas.Top="300"', 'Canvas.Top="340"')
-        panel_b = _find(_page(xml_b), sub_b, uv_b, ix_bad, fonts=self.fonts)
-        self.assertIsNotNone(panel_b)
-        sections_b = cull_sections([sec_b], {(0, 0): {0, 1, 2}})
-        fit_b = panel_b.bind(self.fit, sections_b)
-        # Cleanly rejected: all 3 original triangles remain untouched in the static mesh.
-        self.assertIs(fit_b, self.fit)
-        self.assertEqual(len(sections_b[0].subsections[0].indices), 9)
+        ix = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7], [8, 9, 10], [8, 10, 11]], dtype=int)
+        _sec, sub, uv, _ = _make_section(xy, ix)
+        needle_img = _make_needle_rgba(20, 200, 0, 40, 6, 14)
+        sb = """
+        <Storyboard x:Key="ShiftSB">
+          <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="Shift_On_1">
+            <DiscreteObjectKeyFrame KeyTime="0" Value="{x:Static Visibility.Hidden}"/>
+            <DiscreteObjectKeyFrame KeyTime="0:0:0.80" Value="{x:Static Visibility.Visible}"/>
+          </ObjectAnimationUsingKeyFrames>
+          <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="Shift_On_2">
+            <DiscreteObjectKeyFrame KeyTime="0" Value="{x:Static Visibility.Hidden}"/>
+            <DiscreteObjectKeyFrame KeyTime="0:0:0.90" Value="{x:Static Visibility.Visible}"/>
+          </ObjectAnimationUsingKeyFrames>
+        </Storyboard>
+        <Storyboard x:Key="SpeedSB">
+          <DoubleAnimationUsingKeyFrames Storyboard.TargetName="Speedo_Needle"
+            Storyboard.TargetProperty="(UIElement.RenderTransform).(TransformGroup.Children)[2].(RotateTransform.Angle)">
+            <LinearDoubleKeyFrame KeyTime="0" Value="-120"/>
+            <LinearDoubleKeyFrame KeyTime="0:0:1" Value="120"/>
+          </DoubleAnimationUsingKeyFrames>
+        </Storyboard>
+        """
+        children = (
+            '<Rectangle Canvas.Left="0" Canvas.Top="128" Width="465" Height="464" Fill="#FF101820"/>'
+            '<Image x:Name="Speedo_Needle" Source="needle.png" Canvas.Left="222.5" Canvas.Top="260" '
+            'Width="20" Height="200" RenderTransformOrigin="0.5,0.5">'
+            "<Image.RenderTransform><TransformGroup>"
+            '<ScaleTransform/><SkewTransform/><RotateTransform Angle="-120"/><TranslateTransform/>'
+            "</TransformGroup></Image.RenderTransform></Image>"
+            '<f:StoryboardController SeekPct="{Binding AnalogSpeed}" Target="{StaticResource SpeedSB}"/>'
+            '<f:StoryboardController SeekPct="{Binding Tach}" Target="{StaticResource ShiftSB}"/>'
+            '<Rectangle x:Name="Shift_Off_1" Fill="#FF202020" Canvas.Left="620" Canvas.Top="60" Width="40" Height="40"/>'
+            '<Rectangle x:Name="Shift_On_1" Fill="#FFFF2020" Canvas.Left="625" Canvas.Top="65" Width="30" Height="30" Visibility="Hidden"/>'
+            '<Rectangle x:Name="Shift_Off_2" Fill="#FF202020" Canvas.Left="740" Canvas.Top="1" Width="40" Height="41"/>'
+            '<Rectangle x:Name="Shift_On_2" Fill="#FF20FF20" Canvas.Left="745" Canvas.Top="6" Width="30" Height="30" Visibility="Hidden"/>'
+        )
+        panel = _find(
+            _page(children, resources=sb, use_mph=True, max_speed=200, max_rpm=8000),
+            sub,
+            uv,
+            ix,
+            fonts=self.fonts,
+            images={"needle.png": needle_img},
+        )
+        self.assertIsNotNone(panel)
+        self.assertIsNotNone(panel.tach)
+        self.assertEqual(len(panel.tach.islands), 2)
+        self.assertIsNotNone(panel.speed_needle)
+        self.assertEqual(panel.speed_needle.scale, 0.5)
+
+        # If a Speed island consumes rows [0, 240) so even 0.5x speed_needle would leave < 44 rows
+        # and drop the y=1.5 LED, the final fallback MUST omit the optional speed_needle and keep ALL 2 LEDs!
+        xy_tight = np.vstack(
+            [
+                xy,
+                [[800.0, 260.0], [1220.0, 260.0], [1220.0, 496.0], [800.0, 496.0]],
+            ]
+        )
+        ix_tight = np.vstack([ix, [[12, 13, 14], [12, 14, 15]]])
+        _sec2, sub2, uv2, _ = _make_section(xy_tight, ix_tight)
+        extra_speed = (
+            '<Rectangle Canvas.Left="800" Canvas.Top="260" Width="420" Height="236" Fill="#FF101010"/>'
+            '<f:FastTextBlock x:Name="Text_Speed" Text="{Binding Speed}" FontFamily="DG1_Arial" '
+            'Foreground="White" TextAlignment="Right" Canvas.Left="960" Canvas.Top="340" Width="120" FontSize="36"/>'
+        )
+        panel2 = _find(
+            _page(children + extra_speed, resources=sb, use_mph=True, max_speed=200, max_rpm=8000),
+            sub2,
+            uv2,
+            ix_tight,
+            fonts=self.fonts,
+            images={"needle.png": needle_img},
+        )
+        self.assertIsNotNone(panel2)
+        self.assertIsNotNone(panel2.tach)
+        self.assertEqual(len(panel2.tach.islands), 2)
+        self.assertIsNone(panel2.speed_needle)
 
 
 if __name__ == "__main__":

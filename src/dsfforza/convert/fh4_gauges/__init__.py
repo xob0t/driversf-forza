@@ -1167,13 +1167,22 @@ def _find_speed_needle_or_composite(
     allow_speed: bool,
     comp_max_scale: float | None = 1.0,
 ) -> tuple[_NeedleIsland | None, list, int, bool, bool]:
+    if comp_max_scale is None:
+        return None, unclaimed, right_limit, allow_gear, allow_speed
     speed_needle_hit = _find_speed_needle_island(
-        page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, right_limit, composites=tuple(composites)
+        page,
+        resolve,
+        fonts,
+        all_fonts,
+        unclaimed,
+        static_hit,
+        speed_hit,
+        right_limit,
+        composites=tuple(composites),
+        max_scale=comp_max_scale,
     )
     if speed_needle_hit is not None:
         return speed_needle_hit, _drop_claimed(unclaimed, speed_needle_hit), right_limit, allow_gear, allow_speed
-    if comp_max_scale is None:
-        return None, unclaimed, right_limit, allow_gear, allow_speed
     sn_plan = _parse_analog_speed(page)
     occ = _occupied_boxes(static_hit, speed_hit, composites=tuple(composites))
     c_sn = _find_composite_needle_island(
@@ -1351,10 +1360,11 @@ def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
             right_limit,
             comp_max_scale=sc,
         )
-        chosen = res
         if base_tach_only is None or _tach_group_preserves(res[2], base_tach_only, res[3], []):
+            chosen = res
             break
-    assert chosen is not None
+    if chosen is None:
+        chosen = (None, None, base_tach_only, [])
     speed_needle_hit, tach_needle_hit, tach_group, composites = chosen
     return static_hit, tuple(gear_hits), speed_hit, speed_needle_hit, tach_needle_hit, tach_group, tuple(composites)
 
