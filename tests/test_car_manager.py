@@ -521,7 +521,10 @@ class ManagerTest(unittest.TestCase):
         )
         with mock.patch.object(dsfcar, "requires_of", wraps=dsfcar.requires_of) as scan:
             install_ops.install_build(opts, log=self.lines.append)
-        self.assertCountEqual([call.args[0] for call in scan.call_args_list], list(packages.glob("*.dsfcar")))
+        self.assertCountEqual(
+            [call.args[0].resolve() for call in scan.call_args_list],
+            [p.resolve() for p in packages.glob("*.dsfcar")],
+        )
         self.assertEqual(self.manager().verify(), [])
 
         # A package whose requirements changed since preflight must still be refused.
