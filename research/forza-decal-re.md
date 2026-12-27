@@ -1153,3 +1153,38 @@ Of the other stock RGB techniques only `weatherstrip` and `race_kit_red`
 occur in the surveyed stock draws at LOD0/1/3/4/5 alongside the body
 family and livery badges.
 
+### Main-carbin panels seen from the cockpit
+
+The cockpit entry combines two sources. The LOD0 carbin has the cabin
+remap above. The shell seen through the windows consists of retained
+main-carbin sections at their own LOD (see `cockpit.md`, #1035). A
+stock shell draw therefore uses the same transformed UV0 and stock
+shader branch as that main-carbin draw in the exterior. Its vertices
+address `nodamage.xds`, including the original BC3 alpha blocks for
+cutouts. Keep this sheet separate from `nodamage_LOD0.xds`, as for
+promoted pop-up panels. The same distinction applies to the Lights
+family. A stock weatherstrip uses this UV too, bypassing the shell's
+flat trim colour. The LOD0 classifier skips only keys from its own
+sections. The reference renderer also distinguishes direct RGB and
+remapped cabin materials in its cache, even for the same technique.
+
+Prediction checked on all 148 qualifying cars. With the default LOD1
+shell and stationary cockpit occluders, every car retained stock shell
+triangles. The previous cockpit plan routed none of them. The table
+counts triangles after the converter's 256 × 256 cube-face visibility
+test and before geometry simplification. The test also keeps near-eye
+geometry and one ring of neighbours. The second row uses the default
+head offsets without a host-specific VO3D.
+
+| Eye samples | Opaque stock RGB | Badge triangles kept | Cars with badges | Badge triangles culled by alpha |
+| --- | ---: | ---: | ---: | ---: |
+| Forza eye | 66,990 | 1,519 | 55 | 85 |
+| Head movement volume | 176,613 | 4,689 | 76 | 341 |
+
+At the eye the 2013 #93 Viper has 137 body, 16 weatherstrip and 12
+badge triangles on this shell. The #91 has 128, 16 and 12. The Radical
+SR8 LM has 1,771 in total. The 2000 Dodge #91 keeps 342 of 358, with
+16 transparent badge triangles excluded. Its head movement volume
+adds 26 visible badge triangles. A host's camera offsets and animated
+occluders can change these counts in a built car.
+
