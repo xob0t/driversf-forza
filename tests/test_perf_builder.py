@@ -603,13 +603,13 @@ class TestGuiAssetsAndCarRender(unittest.TestCase):
                 return fake_fitted[f"car_{sids[0] - 1}"]
 
             with (
-                mock.patch.object(gui_assets, "_prepare_vanilla_backdrop_inputs", side_effect=fake_prepare),
-                mock.patch.object(gui_assets, "_vanilla_picture_records", return_value=pics),
-                mock.patch.object(gui_assets, "_init_backdrop_worker"),
-                mock.patch.object(gui_assets, "_fit_backdrop_car", side_effect=fake_fit),
+                mock.patch.object(gui_assets.backdrop, "_prepare_vanilla_backdrop_inputs", side_effect=fake_prepare),
+                mock.patch.object(gui_assets.backdrop, "_vanilla_picture_records", return_value=pics),
+                mock.patch.object(gui_assets.backdrop, "_init_backdrop_worker"),
+                mock.patch.object(gui_assets.backdrop, "_fit_backdrop_car", side_effect=fake_fit),
                 mock.patch.object(gui_assets, "VEHICLE_STATS_LUA", fake_gui),
                 mock.patch.object(gui_assets.game_paths, "vanilla", return_value=fake_sp),
-                mock.patch.object(gui_assets, "vanilla_file", return_value=fake_fonts),
+                mock.patch.object(gui_assets.backdrop, "vanilla_file", return_value=fake_fonts),
             ):
                 m1 = gui_assets.vanilla_backdrop_masks_subset(fake_gui, car_keys=["car_0", "car_1"])
                 m2 = gui_assets.vanilla_backdrop_masks_subset(fake_gui, car_keys=["car_2", "car_3"])

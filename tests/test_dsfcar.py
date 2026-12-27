@@ -574,7 +574,7 @@ class PackNoPackReusePicturesTest(PackBuilderVersionTest):
             # A new manifest can reuse a media name and still have different inputs.
             changed = [dict(cars[0], spool_id=3)]
             with (
-                mock.patch.object(g, "_forza_car_cache_dir", return_value=None),
+                mock.patch.object(g.emblem_jobs, "_forza_car_cache_dir", return_value=None),
                 mock.patch.object(g.plate_fonts, "xbox_face", return_value=None),
             ):
                 result = dsfcar._package_plates(self.build, changed, {}, None, None)
@@ -589,14 +589,14 @@ class PackNoPackReusePicturesTest(PackBuilderVersionTest):
         emblem = g.Image(7, 4, fill=(40, 100, 220, 255))
         with (
             mock.patch.object(dsfcar, "_gui", return_value=gui),
-            mock.patch.object(g, "_forza_car_cache_dir", return_value=None),
+            mock.patch.object(g.emblem_jobs, "_forza_car_cache_dir", return_value=None),
             mock.patch.object(g.plate_fonts, "xbox_face", return_value=None),
         ):
             [old] = dsfcar.pack(self.build, [media], self.tmp / "old", image_cache=stale, jobs=1)
             manifest, _, images = dsfcar.read(old)
             self.assertEqual(manifest["source"]["plate_source"], "text")
             self.assertEqual(images["plate.png"], dsfcar._png_bytes(g.nameplate("CAR")))
-            with mock.patch.object(g, "_collect_emblem_plates", return_value={media: emblem}):
+            with mock.patch.object(g.nameplates, "_collect_emblem_plates", return_value={media: emblem}):
                 [new] = dsfcar.pack(self.build, [media], self.tmp / "new", image_cache=stale, jobs=1)
             manifest, _, images = dsfcar.read(new)
             self.assertEqual(manifest["source"]["plate_source"], "emblem")
