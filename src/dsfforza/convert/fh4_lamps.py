@@ -176,6 +176,19 @@ def _emissive_offset(fields, *, allow_alt_turn=False, require_scalar_emission=Fa
     return field.value
 
 
+def passive_lighting(shader, fields):
+    """Check the shader's own controller for Offset_Null (research/fh4-lenses.md, #1269)."""
+    if not fields:
+        return False
+    if shader == "lighting_ch1normlitertint":
+        return _emissive_offset(fields) == 70
+    # _wrad adds headlight radiosity from CB3[4][3].y independently of this index.
+    if shader not in LIGHTING or shader.endswith("_wrad"):
+        return False
+    field = fields.get(LIGHT_OFFSET)
+    return field is not None and field.type == 4 and field.value == 70
+
+
 def black_scalar_emission(fields):
     colour = getattr(fields.get(GLASS_EMISSION_COLOUR), "value", None)
     return (

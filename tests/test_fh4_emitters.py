@@ -168,6 +168,54 @@ class Controller(unittest.TestCase):
         m = material("gls_lightBulb", "gls_ch1glossopacityemissive", 1, enabled=False)
         self.assertEqual(fh4.role("SecondaryLights", "taillightrbulbs", m), "dsf_trim_art")
 
+    def test_passive_lighting_requires_the_shader_index(self):
+        for shader, key, other in [
+            ("lighting_ch1normlitertint", lamps.EMISSIVE_OFFSET, lamps.LIGHT_OFFSET),
+            ("lighting_ch1simple", lamps.LIGHT_OFFSET, lamps.EMISSIVE_OFFSET),
+            ("lighting_ch1normlite_ch1mask", lamps.LIGHT_OFFSET, lamps.EMISSIVE_OFFSET),
+            ("lighting_ch1normlite_ch1mask_ch1opacity", lamps.LIGHT_OFFSET, lamps.EMISSIVE_OFFSET),
+            ("lighting_ch2normlite_ch1mask", lamps.LIGHT_OFFSET, lamps.EMISSIVE_OFFSET),
+            ("lighting_nomaps", lamps.LIGHT_OFFSET, lamps.EMISSIVE_OFFSET),
+        ]:
+            with self.subTest(shader=shader):
+                fields = {other: Obj(type=4, value=70)}
+                self.assertFalse(lamps.passive_lighting(shader, None))
+                self.assertFalse(lamps.passive_lighting(shader, fields))
+                for kind, value in [(3, 70), (4, 13), (4, 72)]:
+                    fields[key] = Obj(type=kind, value=value)
+                    self.assertFalse(lamps.passive_lighting(shader, fields))
+                fields[key] = Obj(type=4, value=70)
+                fields[other].value = 13
+                self.assertTrue(lamps.passive_lighting(shader, fields))
+
+    def test_null_bucket_keeps_its_reflector_without_a_headlight(self):
+        from dsfforza.convert.fh4.materials import LIGHTING_IS_METAL, backing_technique
+
+        for shader, gloss in [("lighting_ch1normlitertint", 1391041955), ("lighting_ch1simple", 1610174055)]:
+            mat = material("LBK_standardCH1_003", shader, 70)
+            mat.params.parameters.update({gloss: Obj(value=0.8), LIGHTING_IS_METAL: Obj(value=False)})
+            role = fh4.role("PrimaryLights", "headlightl", mat)
+            self.assertEqual(role, "dsf_trim_art")
+            self.assertEqual(backing_technique(role, mat.params), "fh4_reflector")
+            for name in ("hl", "LBK_custom_001(headlight)", "highhead"):
+                mat.name = name
+                self.assertEqual(fh4.role("PrimaryLights", "headlightl", mat), "oldhead")
+            for offset, expected in [(13, "oldhead"), (15, "drlwhite"), (18, "fogwhite")]:
+                live = material("LBK_standardCH1_003", shader, offset)
+                self.assertEqual(fh4.role("PrimaryLights", "headlightl", live), expected)
+
+    def test_null_index_alone_cannot_rule_out_radiosity_or_unknown_shaders(self):
+        for shader in (
+            "lighting_ch1normlite_ch1mask_wrad",
+            "lighting_ch2normlite_ch1mask_wrad",
+            "lighting_ch1simple_wrad",
+            "lighting_unknown",
+        ):
+            mat = material("metal_satin_A", shader, 70)
+            mat.params.parameters[lamps.LIGHT_OFFSET] = Obj(type=4, value=70)
+            self.assertFalse(lamps.passive_lighting(shader, mat.params.parameters))
+            self.assertEqual(fh4.role("PrimaryLights", "headlightl", mat), "oldhead")
+
     def test_front_turn_precedes_headlight_fallback(self):
         for part, shader, offset, side in [
             ("headlightl", "lighting_ch1simple", 21, "left"),
@@ -178,7 +226,8 @@ class Controller(unittest.TestCase):
             turn = material("lights_smooth_CH1_turn", "lighting_ch1simple", 70)
             self.assertEqual(fh4.role("PrimaryLights", part + "bulbs", turn), "indicator_" + side)
             turn.name = "lights_smooth_CH1_NULL"
-            self.assertEqual(fh4.role("PrimaryLights", part + "bulbs", turn), "oldhead")
+            self.assertEqual(fh4.role("PrimaryLights", part + "bulbs", turn), "dsf_trim_art")
+            self.assertEqual(fh4.role("SecondaryLights", "taillightchmsl", turn), "tail_light")
 
     def test_sided_turn_precedes_unsided_material_default(self):
         for name in ("turnsignal", "turn_signal"):
