@@ -1,6 +1,6 @@
 # Licence plates
 
-Updated: 2026-12-26
+Updated: 2026-12-27
 
 How vanilla DSF cars draw licence plates, what Forza cars carry, and how
 `src/dsfforza/convert/plates.py` places plates on converted cars
@@ -919,6 +919,74 @@ depth rasterization and with `DSFFORZA_NO_ACCEL=1`. Paired builds also kept
 FH1 `AST_DBR1_58` and FH4 `MAZ_RX7_97` byte-identical at the vehicle chunk
 level. The MC12 rear day render changed zero pixels outside the two plate
 silhouettes at 1792 × 1008. See `out/1284/` for the survey and render diff.
+
+### Excluding unbacked openings from fallback `mixed` (#1297, confirmed-static)
+
+After #508 Part 3 (#1295) replaced `trim_art.seen_from_outside`'s 2 cm depth-buffer slack
+with exact BVH ray occlusion, FM4 `CHE_CamaroZ28_70`'s host-free front fallback plate moved
+off the grille onto the shallow lower chin valance (`y = 0.3338 m`), leaving its bottom
+edge overhanging unbacked air (`12.1%` depth-map opening, `14.1%` direct LOD-1 mesh-ray
+unbacked within `OPENING = 100 mm`, `0%` bottom-edge backed).
+
+- **Root cause (`fallback_height`):** `face_cells(dm)` accepts every surface within `0.30 m`
+  of the frontmost centre surface, so recessed underbody/air-dam geometry `100..300 mm`
+  behind a shallow chin valance still belongs to `ok` and often shares the valance's own
+  `(section, class)` (`bumperFa`, paint). `mixed` previously took
+  `1 - max(bincount(sec_cls[r, c_][ok])) / ok.sum()`, rewarding unbacked air/recesses
+  `> OPENING` with `mixed = 0.0` (cost `GAP_COST * 0.10 = 0.20` per overhanging cell vs
+  `GAP_COST * 0.08 + MIX_COST * 1 = 0.26` for a backed recessed grille of a different class).
+- **Parameter-free fix (`_backed_window_mask`, zero new constants/thresholds/weights):**
+  Using `(tilt, bend, nearest, gaps) = rest(dm, r, c_, (0.0, y), rest_mask)` already
+  computed in `fallback_height` and the exact rested-plane opening test already used by
+  `_rest_fallback` (`pr, pc = _plate_cells(dm, (0.0, y), size)`,
+  `plane = (nearest - PROUD) + tilt * (y_of - y) + bend * |s_of|`,
+  `p_open = ~isfinite(p_win) | (p_win - plane > OPENING)`), unbacked inside-plate cells are
+  excluded from `ok_backed` when counting the dominant `(sec, cls)` bucket (retaining
+  `float(ok.sum())` in the denominator, and setting `mixed = 1.0` when `ok_backed` is
+  empty). `dm.art.mixed(...)`, `cover`, `gap`, `hide`, `_rest_fallback`, and all constants
+  stay untouched.
+- **1,480-car host-free replay (`ca94d153` vs fix, 721 Xbox + 759 FH4 player cars, 0 errors,
+  0 native-vs-software accel mismatches):**
+  - **51 plates change** across 51 cars (**0 drops**, **0 lamp regressions**).
+  - **`fm4/CHE_CamaroZ28_70` front:** moves `+2.0 cm` (`y = 0.3338 -> 0.3538 m`), depth-map
+    opening `12.1% -> 0.0%`, direct LOD-1 mesh-ray unbacked `14.1% -> 0.0%`, bottom-edge
+    backed `0% -> 100%`.
+  - **Key wins:** `fh4/QDA_VTech_77` front recovers a flush front plate (`none -> host`,
+    `4.9 mm` median gap, `0.0%` unbacked, `100%` bottom-edge backed); `fh1/CHE_CorvetteStingray_67`
+    (`+3.0 cm`, open `18.2% -> 0.0%`), `fh4/ALF_33Stradale_68` (`+1.0 cm`, open `8.3% -> 0.0%`,
+    bottom `0% -> 100%`), `fh4`/`fm4` `DOD_ViperSRT10ACR_08` (`+8.0 cm`, open `19.2% -> 3.0%..3.2%`),
+    `fh4/PAG_ZondaR_10` rear (`+33.0 cm`, open `45.5% -> 36.4%`, gap `44.9 -> 33.0 mm`),
+    `fm4/NIS_32_R390GT1_98` rear (`-1.0 cm`, open `26.9% -> 14.4%`, gap `79.4 -> 76.9 mm`),
+    `fm4/AUD_2_R10_08` & `AUD_14_R10_10` (`+10.0 cm`), `fh4/NIS_R390_98` (`+11.0 cm`).
+  - **Controls unchanged:** `fh1/MAS_MC12Corsa_08` rear (`y = 0.6046 m`), `fm4/NIS_Micra_11`
+    (front & rear), `fh1/FOR_GT40_66` (front & rear).
+  - **Full 51-plate visual contact-sheet review — misses / trade-offs:**
+    - `fm4/DET_Pantera_71` front (`-15.0 cm`): eliminates `45.5%` unbacked nose overhang
+      (`open 45.5% -> 0.0%`, `gap 44.0 -> 27.5 mm`) but covers the small lower grille crest
+      (`badge 0.0% -> 8.3%`).
+    - `fh4/FER_F12_13` front (`+27.0 cm`): eliminates `38.5%` lower-splitter overhang
+      (`open 38.5% -> 0.0%`) but clips the bottom of the small yellow hood crest
+      (`badge 0.0% -> 3.6%`, `gap 20.7 -> 35.6 mm`).
+    - `fh1/MAS_MC12Corsa_08` front (`-14.0 cm`): eliminates `31.1%` nose overhang
+      (`open 31.1% -> 0.0%`, `gap 57.1 -> 32.3 mm`) but clips the bottom tip of the small
+      nose emblem (`badge 0.0% -> 4.5%`; main grille trident clear, rear untouched).
+    - `fh4/FER_Dino246_69` front (`-24.0 cm`): uncovers the Dino nose badge
+      (`badge 5.3% -> 0.0%`), trading for lower chin overhang (`open 15.4% -> 27.3%`,
+      `bot 100% -> 0%`, `gap 12.1 -> 40.3 mm`).
+    - `fh1/LOT_2Eleven_09` rear (`none -> host`): recovers rear plate centered between
+      taillights above Lotus lettering (`open 0.0%`, `bot 100%`, `badge 0.0%`), standing
+      `93.0 mm` proud of the recessed rear mesh just inside `OPENING = 100 mm`.
+    - Minor mixed/recessed shifts: `fm4/FER_330P4_67` (`-12.0 cm`, `open 29.9% -> 0.0%`,
+      `gap 13.1 -> 62.4 mm`), `fm4/MAZ_16_B09_{09,10}` (`-10.0 cm`, `open 37.1% -> 0.0%`,
+      `gap 44.1 -> 70.3 mm`), `fh4/PAG_ZondaCinque_09` & `fm4/PAG_ZondaCinque_09` (`-1.0 cm`,
+      `open 7.1% -> 9.5%`, `gap -1 mm`).
+- **Paired builds & `render_compare diff`:**
+  - *Xbox (`CHE_CamaroZ28_70@fm4`, `DET_Pantera_71@fm4`, `LOT_2Eleven_09@fh1`,
+    `MAS_MC12Corsa_08@fh1`, `NIS_Micra_11@fm4`):* 5/5 lint ok; `NIS_Micra_11.chnk`
+    byte-identical (`sha256: 02c33323...`); `render_compare diff` shows 4 changed cars
+    (strictly in their moved plate end — `MAS_MC12Corsa_08` rear unchanged), 1 unchanged.
+  - *FH4 (`QDA_VTech_77`, `ALF_33Stradale_68`, `FER_F12_13`, `FER_Dino246_69`):* 4/4 build
+    and lint `0 problem(s)`, verified visually in physical `car_render` before/after views.
 
 ### Left fitted or unknown, with their issues
 

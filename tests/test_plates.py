@@ -1193,3 +1193,88 @@ def test_fh4_plate_base_material_filter_and_numplate_lamp_wiring():
     lamp_sec.subsections[0].material = tech
     assert len(P.plate_lamps([lamp_sec], "rear", place, 0.0)) == 1
     assert P.lamp_aim([lamp_sec], "rear", place, 0.0) == "down"
+
+
+def test_fallback_excludes_unbacked_chin_overhang_from_mixed():
+    # #1297 (fm4/CHE_CamaroZ28_70): a shallow chin valance (9 cm tall for a 12 cm plate)
+    # over recessed same-section underbody (> OPENING = 10 cm behind, < 30 cm face_cells)
+    # must not score mixed = 0.0 for unbacked air; the fully backed height above wins.
+    chin_and_underbody = (
+        quad(-0.5, 0.5, 0.14, 0.19, 1.84, cls=1, name="bumperFa")  # 16 cm behind chin (> OPENING)
+        + quad(-0.5, 0.5, 0.19, 0.28, 2.00, cls=1, name="bumperFa")  # 9 cm shallow chin valance
+        + quad(-0.5, 0.5, 0.28, 0.35, 1.93, cls=2, name="bumperFa", feat=P.FEAT_GRILLE)  # backed grille
+        + quad(-0.5, 0.5, 0.35, 0.42, 1.96, cls=1, name="bumperFa")  # backed bumper bar
+        + quad(-0.5, 0.5, 0.42, 0.49, 1.93, cls=2, name="hooda")
+    )
+    dm = front_map(chin_and_underbody)
+    # On the overhanging chin itself (y = 0.22, spanning 0.166..0.274 at 0.9x), unbacked
+    # cells inside _plate_cells are excluded from ok_backed instead of rewarded with mixed = 0.0.
+    shrunk = (SIZE[0] * 0.9, SIZE[1] * 0.9)
+    r, c_ = P._in_bounds_window(dm, (0.0, 0.22), shrunk, 0.14)
+    ok = P.face_cells(dm)[r, c_]
+    tilt, bend, nearest, _ = P.rest(dm, r, c_, (0.0, 0.22), ok)
+    ok_backed = P._backed_window_mask(dm, r, c_, 0.22, shrunk, ok, tilt, bend, nearest)
+    assert ok_backed.shape == ok.shape
+    assert 0 < int(ok_backed.sum()) < int(ok.sum())
+    # Fallback search skips the overhanging chin (which won at y = 0.22 before #1297) and
+    # picks the fully backed height above it.
+    y, size, _ = P.fallback_height(dm, 0.22, SIZE, ground=0.14)
+    assert y > 0.23, (y, size)
+    r_win, c_win = P._plate_cells(dm, (0.0, y), size)
+    assert float(dm.depth[r_win, c_win].max()) <= -1.92, dm.depth[r_win, c_win].max()
+
+
+def test_fallback_mixed_is_one_when_ok_backed_is_empty():
+    # A protruding non-mount wing/exhaust > OPENING ahead of every face cell inside the
+    # plate pushes the rested plane out so ok_backed is empty; mixed must be 1.0 without crashing.
+    tris = quad(-0.04, 0.04, 0.38, 0.42, 2.16, cls=2, name="winga", feat=P.FEAT_WING) + quad(
+        -0.5, 0.5, 0.0, 0.8, 2.00, cls=1, name="bumperFa"
+    )
+    dm = front_map(tris)
+    # Only the non-mount strip sits at z=2.16 while face cells lie 16 cm behind (> OPENING).
+    r, c_ = P._in_bounds_window(dm, (0.0, 0.40), SIZE, 0.0)
+    ok = P.face_cells(dm)[r, c_]
+    # Restrict face cells strictly inside _plate_cells so every ok cell is unbacked.
+    pr, pc = P._plate_cells(dm, (0.0, 0.40), SIZE)
+    strict_ok = np.zeros_like(ok)
+    strict_ok[pr.start - r.start : pr.stop - r.start, pc.start - c_.start : pc.stop - c_.start] = ok[
+        pr.start - r.start : pr.stop - r.start, pc.start - c_.start : pc.stop - c_.start
+    ]
+    non_mount = P._non_mount_mask(dm)[r, c_]
+    rest_mask = strict_ok | (np.isfinite(dm.depth[r, c_]) & non_mount)
+    tilt, bend, nearest, _ = P.rest(dm, r, c_, (0.0, 0.40), rest_mask)
+    ok_backed = P._backed_window_mask(dm, r, c_, 0.40, SIZE, strict_ok, tilt, bend, nearest)
+    assert strict_ok.sum() > 6 and not ok_backed.any()
+
+    # End-to-end fallback_height on a single-height window where ok_backed is empty:
+    # must not raise ValueError from np.bincount([]).max() and must report 100% mixed.
+    dm_only = P.depth_map(
+        quad(-0.04, 0.04, 0.39, 0.41, 2.16, cls=2, name="winga", feat=P.FEAT_WING)
+        + quad(-0.11, 0.11, 0.36, 0.44, 2.00, cls=1, name="bumperFa"),
+        "front",
+        (-0.15, 0.15),
+        (0.33, 0.47),
+    )
+    _, _, note = P.fallback_height(dm_only, 0.40, SIZE, ground=0.33)
+    assert "100% on other sections" in note, note
+
+
+def test_fallback_unbacked_mixed_accel_parity():
+    from unittest.mock import patch
+
+    tris = (
+        quad(-0.5, 0.5, 0.14, 0.19, 1.84, cls=1, name="bumperFa")
+        + quad(-0.5, 0.5, 0.19, 0.28, 2.00, cls=1, name="bumperFa")
+        + quad(-0.5, 0.5, 0.28, 0.35, 1.93, cls=2, name="bumperFa", feat=P.FEAT_GRILLE)
+        + quad(-0.5, 0.5, 0.35, 0.42, 1.96, cls=1, name="bumperFa")
+        + quad(-0.5, 0.5, 0.42, 0.49, 1.93, cls=2, name="hooda")
+    )
+    dm_native = front_map(tris)
+    res_native = P.fallback_height(dm_native, 0.22, SIZE, ground=0.14)
+    with (
+        patch("dsfforza._accel.plates_depth_map", return_value=None),
+        patch("dsfforza._accel.plates_rest", return_value=None),
+    ):
+        dm_sw = front_map(tris)
+        res_sw = P.fallback_height(dm_sw, 0.22, SIZE, ground=0.14)
+    assert res_native == res_sw
