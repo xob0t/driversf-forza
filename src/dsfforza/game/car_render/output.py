@@ -186,7 +186,16 @@ def shade(
                 continue
             if mat.kind == "optics_refl":
                 # ONE, ONE: additive Fresnel clearcoat over the multiplied lens.
-                add_r = _shade_optics_refl(mat, n[sel], ray[sel], _sky_occlusion(ao[sel], n[sel, 1]), lighting)
+                add_r = _shade_optics_refl(
+                    mat,
+                    n[sel],
+                    ray[sel],
+                    _sky_occlusion(ao[sel], n[sel, 1]),
+                    lighting,
+                    uv=uv[sel],
+                    lamp=scene.lamp[gtri[sel]] if scene.lamp is not None else None,
+                    lamp_rgb=lamp_rgb,
+                )
                 a = alpha[px]
                 new_a = np.clip(np.maximum(a, add_r.max(axis=1)), 0.0, 1.0)
                 colour[px] = (colour[px] * a[:, None] + add_r) / np.maximum(new_a[:, None], 1e-6)

@@ -38,6 +38,35 @@ def emitting_glass(offset):
 
 
 class Controller(unittest.TestCase):
+    def test_active_covers_require_both_controller_and_emission(self):
+        from dsfforza.convert import lenses
+        from dsfforza.convert.fh4.materials import GLASS_TINT
+
+        for shader in (*lamps.ILLUMINATING_GLASS, "gls_ch1glossopacityemissive"):
+            for part, offset, expected in [
+                ("glassctl", 1, "reverse_light"),
+                ("reverselightglass", 1, "reverse_light"),
+                ("glassltl", 69, "taillight2S"),
+                ("glassrtl", 69, "taillight2S"),
+            ]:
+                mat = material("cover", shader, offset)
+                mat.params.parameters[GLASS_TINT] = Obj(value=(1, 0, 0, 1))
+                tech = fh4.role("SecondaryLights", part, mat)
+                self.assertEqual(tech, lamps.EMITTING_LENS + expected)
+                self.assertTrue(lenses.is_glass_technique(tech))
+            for offset, gain in [(70, 1), (72, 1), (1, 0), (13, 1)]:
+                mat = material("cover", shader, offset, gains=(gain, 1))
+                self.assertIsNone(lamps.cover_function("SecondaryLights", "glassctl", mat.params))
+
+    def test_marker_housing_keeps_its_original_material(self):
+        from dsfforza.convert.fh4.materials import LIGHTING_IS_METAL, backing_technique
+
+        mat = material("housing", "lighting_ch1normlite_ch1mask", 72)
+        mat.params.parameters.update({LIGHTING_IS_METAL: Obj(value=True), 1610174055: Obj(value=0.5)})
+        self.assertEqual(backing_technique("chrome", mat.params), "chrome")
+        mat.params.parameters[lamps.LIGHT_OFFSET].value = 70
+        self.assertEqual(backing_technique("chrome", mat.params), "fh4_reflector")
+
     def test_combination_indicator_report(self):
         lamps = [{"function": f} for f in ("head", "tail", "reverse")]
         self.assertEqual(build.missing_lamp_functions(lamps), ["indicator"])

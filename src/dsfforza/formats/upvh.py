@@ -1261,6 +1261,12 @@ def _expected_optics_spec(kind: int, name: str) -> tuple[bytes, int, int, int, b
     lod1 = kind == 2
     if name.startswith(ls.MAT_PREFIX_MUL):
         return (ls.UID_LENS_MUL, ls.RS_BLEND_DESTCOLOR, ls.RS_BLEND_ZERO, ls.RS_CULL_CW, False)
+    if name.startswith(ls.MAT_PREFIX_EMISSIVE_REFL):
+        uid = ls.UID_EMISSIVE_REFL_LOD1 if lod1 else ls.UID_EMISSIVE_REFL_FULL
+        return (uid, ls.RS_BLEND_ONE, ls.RS_BLEND_ONE, ls.RS_CULL_CW, False)
+    if name.startswith(ls.MAT_PREFIX_FH4_BACKING):
+        uid = ls.UID_FH4_BACKING_LOD1 if lod1 else ls.UID_FH4_BACKING_FULL
+        return (uid, -1, -1, ls.RS_CULL_CW, True)
     if name.startswith(ls.MAT_PREFIX_REFL):
         uid = ls.UID_LENS_REFL_LOD1 if lod1 else ls.UID_LENS_REFL_FULL
         return (uid, ls.RS_BLEND_ONE, ls.RS_BLEND_ONE, ls.RS_CULL_CW, False)
@@ -1632,11 +1638,11 @@ def _optics_role(name: str, ls) -> str | None:
         return "grille_alpha" if tech in trims.CLIPPED else "decal"
     if name.startswith(ls.MAT_PREFIX_MUL):
         return "mul"
-    if name.startswith(ls.MAT_PREFIX_REFL):
+    if name.startswith((ls.MAT_PREFIX_REFL, ls.MAT_PREFIX_EMISSIVE_REFL)):
         return "refl"
     if name.startswith(ls.MAT_PREFIX_COVER):
         return "cover"
-    if name.startswith(ls.MAT_PREFIX_BACKING):
+    if name.startswith((ls.MAT_PREFIX_BACKING, ls.MAT_PREFIX_FH4_BACKING)):
         return "backing"
     if name.startswith(ls.MAT_PREFIX_LAMP_GLASS):
         return "lamp_glass"

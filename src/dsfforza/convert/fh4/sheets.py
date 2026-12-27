@@ -11,6 +11,7 @@ import numpy as np
 from PIL import Image
 
 from dsfforza.convert import fh4_forzavista, fh4_lamps, paint
+from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.fh4_dials import PrivateGauge, joint_gauge_window
 
 from .materials import (
@@ -18,22 +19,31 @@ from .materials import (
     CHECK_LENS,
     DIFFUSE,
     GLASS_TINT,
+    ILLUMINATING_GLASS,
+    LBK_SCALES,
     LENS_CELL,
     LENS_MASK,
+    LENS_MASK_ENABLED,
+    LENS_MIN,
     LENS_STRIP_X,
+    LENS_TILING,
     OPACITY,
     PATTERN_GLASS,
     PATTERN_TINT,
+    RTNT_SW,
     SIZE,
     _pre_lens_role,
     _slot_role,
     atlas_uv,
+    backing_pbr,
+    backing_technique,
     gauge_art,
     inset_lens_uv,
     lamp_cover,
     lens_filter,
     lens_key,
     masked_lens,
+    role,
     swatch,
     zero_emission_cover,
 )
@@ -162,12 +172,111 @@ def _lens_strip(existing, fits, wrapped):
     return (fits if len(existing | fits) <= capacity else set()), set()
 
 
+def _emission_maps(shader, fields):
+    """TXMP texture, CBMP tiling and UV channel. See fh4-emitters.md, v5."""
+
+    def enabled(key):
+        return getattr(fields.get(key), "value", False)
+
+    if shader in ILLUMINATING_GLASS or shader in ("gls_ch1glossopacityemissive", "lighting_ch1normlitertint"):
+        yield 1156339763, 763429556, int(shader.startswith("glm_ch2"))
+        if enabled(3589082118):
+            yield 3714532035, 2949269687, 0  # optional T8.r
+    elif shader.startswith("lighting_ch1simple"):
+        # The scalar branch always takes T5.r even when the RGB switch is off.
+        if enabled(3755275132) or not enabled(128760095):
+            yield 2408123936, 694459652, 0
+    elif shader in fh4_lamps.LIGHTING:
+        if enabled(2088924629):
+            if shader.startswith("lighting_ch2"):
+                yield 3692254628, 11282934, 1
+            else:
+                yield 2408123936, 694459652, 0
+        if enabled(fh4_lamps.LIGHT_MASK_ENABLED):
+            yield 70589296, 734603102, 0
+
+
+def _sample_channel(image, x, y, channel="R"):
+    """Bilinear periodic samples at unflipped source coordinates."""
+    plane = image if image.mode == "L" else image.getchannel(channel)
+    data = np.asarray(plane, dtype=np.float32) / 255
+    if "gamma" in image.info or image.info.get("srgb"):
+        data = np.where(data <= 0.04045, data / 12.92, ((data + 0.055) / 1.055) ** 2.4)
+    u, v = x * plane.width - 0.5, y * plane.height - 0.5
+    i, j = np.floor(u).astype(int), np.floor(v).astype(int)
+    a, b = u - i, v - j
+
+    def row(index):
+        line = data[index % plane.height, i % plane.width]
+        return line + a * (data[index % plane.height, (i + 1) % plane.width] - line)
+
+    return (1 - b) * row(j) + b * row(j + 1)
+
+
+def _project_ch2(window, draws, image, tiling):
+    """Resample TEXCOORD1 on the TEXCOORD0 grid shared with tint and mask."""
+    from dsfforza.convert.dsf_materials.zbuffer import _zbuffer_fragments
+
+    from .mesh import decode
+
+    result = np.zeros(window.size[::-1])
+    for model, mesh in reversed(draws):
+        xyz, _, start, indices = decode(model, mesh)
+        uv, uv2 = (np.asarray(ch[start : start + len(xyz)]) for ch in model.uvs[:2])
+        pos = np.column_stack((window.pixels(uv), np.zeros(len(xyz))))
+        samples = (uv2 * (1, -1) + (0, 1)) * tiling
+        tris = indices.reshape(-1, 3)
+        idx, _, u, v = _zbuffer_fragments(pos[tris], samples[tris], 0, 0, *window.size, step_x=1, step_y=1)
+        result.flat[idx] = _sample_channel(image, u, v)
+    return result
+
+
+def _lamp_image(window, rgb, maps, colour, draws):
+    w, h = window.size
+    x, y = (
+        (np.arange(n) + off + 0.5) / scale
+        for n, off, scale in zip(window.size, window.origin, window.source_size, strict=True)
+    )
+    y = y[:, None]
+    image = Image.new("RGBA", (w, h), rgb)
+    if colour:
+        src, (sx, sy), tint, minimum = colour
+        if minimum is None:  # T7/T8.rgb reflectance
+            linear = np.stack([_sample_channel(src, x * sx, y * sy, c) for c in "RGB"], axis=-1) * tint[:3]
+        else:  # T9.r transmission
+            linear = np.maximum(_sample_channel(src, x * sx, y * sy), minimum)[:, :, None] * tint[:3]
+        encoded = np.where(linear <= 0.0031308, 12.92 * linear, 1.055 * linear ** (1 / 2.4) - 0.055)
+        image = Image.fromarray(np.rint(np.clip(encoded, 0, 1) * 255).astype(np.uint8)).convert("RGBA")
+    alpha = np.ones((h, w), dtype=float)
+    for src, (sx, sy), channel in maps:
+        if channel:
+            alpha *= _project_ch2(window, draws, src, (sx, sy))
+        else:
+            alpha *= _sample_channel(src, x * sx, y * sy)
+    image.putalpha(Image.fromarray(np.rint(alpha * 255).astype(np.uint8)))
+    return image
+
+
+def _collect_lamp(lamps, kind, part, mat, model, mesh, sheets):
+    if getattr(mat.params, "shader_name", "") not in fh4_lamps.GLASS_EMISSIVE_SHADERS and not backing_pbr(mat.params):
+        return
+    tech = backing_technique(role(kind, part, mat, sheets=sheets), mat.params)
+    if not tech or fm.classify(tech) != (fm.TEXTURED, fm.LIGHTS):
+        return
+    lens = tech.startswith(fh4_lamps.EMITTING_LENS)
+    if lens or (not tech.startswith("detail_glass") and backing_pbr(mat.params)):
+        lamps[id(mat)].append((model, mesh, mat, lens))
+
+
 class Sheets:
     """In-memory diffuse textures, kept out of the disc cache."""
 
     def __init__(self, ns):
         self.ns = ns
         self.cells = {}
+        self.lamp_cells = {}
+        self.lamp_images = {}
+        self.backings = []
         self.lens_cells = {}
         self.wrapped_lenses = set()
         self.variable_lenses = set()
@@ -194,6 +303,7 @@ class Sheets:
         trim_filters = set()
         black_filters = set()
         candidates = defaultdict(list)
+        lamps = defaultdict(list)
         gauges = []
         dash_gauges = []
         patterns = defaultdict(list)
@@ -212,6 +322,7 @@ class Sheets:
                     dash_gauges.append((model, mesh, mat))
                 else:
                     other_mats.add(id(mat))
+                _collect_lamp(lamps, kind, part, mat, model, mesh, self)
                 if lamp_cover(kind, part) and masked_lens(mat):
                     _collect_lens(kind, part, mat, model, mesh, existing, candidates, trim_filters, black_filters)
                 slot_name = mat.name.lower().split("|")[0]
@@ -238,6 +349,73 @@ class Sheets:
         self.plan_surfaces(surfaces, paths)
         self.counts.update({name: len(group) for name, group in paths.items()})
         self.plan_lenses(existing, candidates, trim_filters, black_filters)
+        self.plan_lamps(lamps)
+
+    def _lamp_maps(self, mat, *, lens):
+        fields = mat.params.parameters
+
+        def load(texture, tiling):
+            path = getattr(fields.get(texture), "path", None)
+            if not path:
+                return None
+            try:
+                src = self.texture(path)
+            except (KeyError, FileNotFoundError, NotImplementedError):
+                return None
+            return src, getattr(fields.get(tiling), "value", (1, 1))
+
+        shader = mat.params.shader_name
+        maps = [(*m, ch) for key, scale, ch in _emission_maps(shader, fields) if (m := load(key, scale))]
+        colour_map = None
+        if (
+            lens
+            and getattr(fields.get(LENS_MASK_ENABLED), "value", False)
+            and fields[LENS_MIN].value < 1
+            and (mask := load(LENS_MASK, LENS_TILING))
+        ):
+            colour_map = (*mask, fields[GLASS_TINT].value, fields[LENS_MIN].value)
+        elif (
+            (shader == "lighting_ch1normlitertint" or shader in LBK_SCALES)
+            and getattr(fields.get(RTNT_SW), "value", False)
+            and (texture := load(1284940182, 977636089))
+        ):
+            scale = fields[LBK_SCALES[shader]].value if shader in LBK_SCALES else (1, 1, 1)
+            colour_map = (*texture, scale, None)
+        return maps, colour_map
+
+    def plan_lamps(self, lamps):
+        # The lights sheet can reuse the 2048 x 1024 gauge rectangle. Keep
+        # source repeats and padding in each cell, including across UV seams.
+        if not lamps:
+            return
+        _, _, _, w, h = ART["gayge_001"]
+        columns = math.ceil(math.sqrt(len(lamps) * w / h))
+        cw, ch = w // columns, h // math.ceil(len(lamps) / columns)
+        for i, (key, group) in enumerate(lamps.items()):
+            _, _, mat, lens = group[0]
+            x, y = (i % columns) * cw, (i // columns) * ch
+            rgb = swatch(self.ns, mat)
+            if rgb is None:
+                continue
+            maps, colour_map = self._lamp_maps(mat, lens=lens)
+            sources = [m[:2] for m in maps] + ([colour_map[:2]] if colour_map else [])
+            draws = [(model, mesh) for model, mesh, _, _ in group]
+            size = (
+                np.ceil(np.max([np.asarray(src.size) * np.abs(scale) for src, scale in sources], axis=0))
+                if sources
+                else None
+            )
+            fit = _surface_window(draws, np.maximum(size, 1), (1, 1), (cw, ch)) if sources else None
+            if fit:
+                window = fit[0]
+                image = _lamp_image(window, rgb, maps, colour_map, draws)
+            else:
+                window = None
+                image = Image.new("RGBA", (cw, ch), rgb)
+            self.lamp_cells[key] = window, (x, y), image.size
+            self.lamp_images[x, y] = image
+            if not lens:
+                self.backings.append((x / SIZE, y / SIZE, (x + cw) / SIZE, (y + ch) / SIZE, backing_pbr(mat.params)))
 
     def plan_surfaces(self, surfaces, paths):
         cells = _surface_cells(paths, len(surfaces))
@@ -437,6 +615,9 @@ class Sheets:
             if fmt in (72, 75, 78):
                 data = bytearray(data)
                 struct.pack_into("<I", data, 128, fmt - 1)
+                image = Image.open(io.BytesIO(data))
+                image.info["srgb"] = True
+                return image
         return Image.open(io.BytesIO(data))
 
     def lens_uv(self, params, samples):
@@ -458,6 +639,13 @@ class Sheets:
             samples = (samples + 1) / 3
         return atlas_uv(samples, *pos, *self.images[pos].size)
 
+    def lamp_uv(self, mat, model, start, count):
+        window, pos, size = self.lamp_cells[id(mat)]
+        if window is None:
+            return [tuple((np.asarray(size) / 2 + pos) / SIZE)] * count
+        uv = np.asarray(model.uvs[0][start : start + count], dtype=float)
+        return [tuple(p) for p in (window.pixels(uv) + pos) / SIZE]
+
     def uv(self, mat, model, start, count, *, samples=None, heater=False, lamp_lens=False):
         if lamp_lens:
             # The native filter multiplies by the sampled RGB. Encode the
@@ -468,6 +656,8 @@ class Sheets:
             tint = mat.params.parameters[key].value
             rgb = tuple(round(paint.linear_to_srgb(c) * 255) for c in tint[:3])
             return self.solid(rgb, count)
+        if id(mat) in self.lamp_cells:
+            return self.lamp_uv(mat, model, start, count)
         if id(mat) in self.printed_gauges:
             _, x, y, _, _ = ART["gayge_001"]
             uv = np.asarray(model.uvs[0][start : start + count], dtype=float) if samples is None else samples
@@ -529,4 +719,9 @@ class Sheets:
             x, y = i % 16 * SIZE // 16, (56 + i // 16) * SIZE // 64
             self.sheet.paste((*rgb, 255), (x, y, x + SIZE // 16, y + SIZE // 64))
         self.raw = self.sheet.tobytes()
+        if self.lamp_images:
+            lights = self.sheet.copy()
+            for pos, image in self.lamp_images.items():
+                lights.paste(image, pos)
+            self.raw = fm.SceneSheets(self.raw, lights.tobytes(), tuple(self.backings))
         print("Unresolved swatches:", sorted(self.unresolved))

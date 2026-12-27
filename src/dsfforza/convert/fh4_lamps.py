@@ -237,6 +237,26 @@ def _glass_emissive_active(fields):
     return bool(colour and any(channel > 0 for channel in colour[:3]))
 
 
+EMITTING_LENS = "detail_glass_fh4_"
+
+
+def cover_function(kind, part, params):
+    """Only live glass on a light assembly, with a controller for that end."""
+    if kind not in ("PrimaryLights", "SecondaryLights") or not (
+        part.startswith(("glass", "lens")) or part.endswith("glass")
+    ):
+        return None
+    if params.shader_name not in ILLUMINATING_GLASS and params.shader_name != "gls_ch1glossopacityemissive":
+        return None
+    fields = params.parameters
+    if not _glass_emissive_active(fields):
+        return None
+    offset = _emissive_offset(fields, allow_alt_turn=True)
+    if offset in (20, 21):
+        return _glass_turn(kind, part, fields)
+    return (FRONT if kind == "PrimaryLights" else REAR).get(offset)
+
+
 def _active_offset(part, params, *, allow_alt_turn=False):
     shader, fields = params.shader_name, params.parameters
     if shader in LIGHTING:

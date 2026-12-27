@@ -187,6 +187,37 @@ class Binding:
         self.texturing.__dict__.pop("_dds_reuse", None)
         self.texturing.__dict__.pop("_render_kept", None)
 
+    def _install_emitting_lens(self, stream, drsp, k, spec, uid, refl):
+        from dsfforza.convert import lamp_shaders as ls
+
+        if self._glass_template is None:
+            raise ValueError("Missing transparent lamp template")
+        lod1 = self._lod1
+        tag = "LOD1" if lod1 else "Full"
+        lens = ls.lens_mul_spec("detail_glass_fh4", {})
+        mul_maco = ls.build_optics_maco(
+            stream,
+            self._glass_template,
+            uid,
+            f"{ls.MAT_PREFIX_MUL}FH4_{k}",
+            ls.UID_LENS_MUL,
+            ls.make_mul_marps(lens, self.installed.texture),
+        )
+        refl_maco = ls.build_optics_maco(
+            stream,
+            self._glass_template,
+            refl,
+            f"{ls.MAT_PREFIX_EMISSIVE_REFL}{tag}_{k}",
+            ls.UID_EMISSIVE_REFL_LOD1 if lod1 else ls.UID_EMISSIVE_REFL_FULL,
+            ls.make_refl_marps(lens, lod1=lod1, emitter=spec, tex_uid=self.installed.texture),
+        )
+        for order, (key, maco) in enumerate(((uid, mul_maco), (refl, refl_maco))):
+            _upsert_drsp_entry(drsp, stream, "MACO", "MAHE", key, maco)
+            self.installed.layout[key] = (32, 7)
+            self.installed.optics_order[key] = order
+        self.installed.mul_to_refl[uid] = refl
+        self.installed.materials[f"{OPTICS_BACKING_PREFIX}{k}"] = uid
+
     def _install_backing_and_glass_macos(self, stream, vehc: Entry, data: NativeLampBundle) -> None:
         """Install deduplicated opaque `FORZA_LampBacking` and translucent `FORZA_LampGlass` MACOs."""
         from dsfforza.convert import lamp_shaders as ls
@@ -196,15 +227,24 @@ class Binding:
         lod1 = self._lod1
         tag = "LOD1" if lod1 else "Full"
         if data.backing_specs and self._lights_template is not None:
-            b_gpch = ls.UID_LAMP_BACKING_LOD1 if lod1 else ls.UID_LAMP_BACKING_FULL
             b_prefix = seed[:3] + bytes([seed[3] ^ (0xEA if lod1 else 0xE2)])
             for k, spec in enumerate(data.backing_specs):
                 uid = gloss_uid(b_prefix, k)
+                if spec.emitting_lens:
+                    refl = gloss_uid(b_prefix, len(data.backing_specs) + k)
+                    self._install_emitting_lens(stream, drsp, k, spec, uid, refl)
+                    continue
+                if spec.fh4_pbr is not None:
+                    name = ls.MAT_PREFIX_FH4_BACKING
+                    b_gpch = ls.UID_FH4_BACKING_LOD1 if lod1 else ls.UID_FH4_BACKING_FULL
+                else:
+                    name = ls.MAT_PREFIX_BACKING
+                    b_gpch = ls.UID_LAMP_BACKING_LOD1 if lod1 else ls.UID_LAMP_BACKING_FULL
                 maco = ls.build_optics_maco(
                     stream,
                     self._lights_template,
                     uid,
-                    f"{ls.MAT_PREFIX_BACKING}{tag}_{k}",
+                    f"{name}{tag}_{k}",
                     b_gpch,
                     ls.make_backing_marps(spec, self.installed.texture, lod1=lod1, translucent=False),
                     opaque=True,

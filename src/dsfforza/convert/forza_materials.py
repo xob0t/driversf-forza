@@ -160,7 +160,7 @@ _add(PAINT, None, "dsf_plate dsf_inner")  # dsf_inner: damage.split_exposed (pan
 # Trim triangles on light artwork (trim_art.split_trim_art: the Alfa GTA's quadrifoglio
 # badges are `misc` triangles on white and green texels): drawn through the atlas.
 _add(TEXTURED, NODAMAGE, "dsf_trim_art")
-_add(TEXTURED, LIGHTS, "dsf_trim_art_lights")
+_add(TEXTURED, LIGHTS, "dsf_trim_art_lights fh4_reflector")
 _add(CHROME, NODAMAGE, "dsf_trim_metal")  # legacy bare-metal artwork: shared chrome
 # Dark trims with detail (the Cougar Eliminator's grille bars) through the atlas, flat
 # mid-grey ones as one colour cell (trim_art.classify_texels).
@@ -1120,16 +1120,37 @@ def family_scale(family: str) -> float:
     return float(family.split(SCALED_SEP, 1)[1]) if SCALED_SEP in family else 1.0
 
 
+@dataclass(frozen=True)
+class SceneSheets:
+    """FH4 uses the top of Lights for lamp cells where the cabin stores gauge art."""
+
+    rgba: bytes
+    lights: bytes
+    # Cell bounds in normalized sheet coordinates and the source IsMetal/gloss.
+    backings: tuple[tuple[float, float, float, float, tuple[bool, float]], ...]
+
+    def backing(self, bounds):
+        u, v, right, bottom = bounds
+        return next(
+            (spec for x, y, r, b, spec in self.backings if x <= u <= right <= r and y <= v <= bottom <= b), None
+        )
+
+
 # Different parts of the converter open independent caches for the same source.
 # Scope the decoded atlas to this build and its folder, including nested builds.
 _SCENE_ATLAS = ContextVar("scene_atlas", default=None)
 
 
 @contextmanager
-def scene_atlas(folder: Path, width: int, height: int, rgba: bytes):
+def scene_atlas(folder: Path, width: int, height: int, rgba: bytes | SceneSheets):
+    sheets = rgba if isinstance(rgba, SceneSheets) else None
+    if sheets is not None:
+        rgba = sheets.rgba
+        if len(sheets.lights) != len(rgba):
+            raise ValueError("Inconsistent FH4 lights atlas")
     if width <= 0 or height <= 0 or len(rgba) != width * height * 4:
         raise ValueError("Invalid scene atlas")
-    token = _SCENE_ATLAS.set((folder.resolve(), (width, height, rgba)))
+    token = _SCENE_ATLAS.set((folder.resolve(), (width, height, rgba), sheets))
     try:
         yield
     finally:
@@ -1139,6 +1160,11 @@ def scene_atlas(folder: Path, width: int, height: int, rgba: bytes):
 def decoded_atlas(folder: Path):
     current = _SCENE_ATLAS.get()
     return current[1] if current is not None and current[0] == folder.resolve() else None
+
+
+def scene_sheets(folder: Path) -> SceneSheets | None:
+    current = _SCENE_ATLAS.get()
+    return current[2] if current is not None and current[0] == folder.resolve() else None
 
 
 class AtlasCache:
@@ -1161,6 +1187,8 @@ class AtlasCache:
                 family == LIGHTS_RAW or base_family(family) == family
             ):
                 width, height, rgba = atlas
+                if family in (LIGHTS, LIGHTS_RAW) and (sheets := scene_sheets(self.car_dir)):
+                    rgba = sheets.lights
                 self._cache[family] = (width, height, rgba if self.read_only else bytearray(rgba))
             elif family == LIGHTS_RAW:
                 width, height, rgba = _decoded(texture_path(self.car_dir, LIGHTS, self.lod0))

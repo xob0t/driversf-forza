@@ -236,6 +236,45 @@ class Reflectors(unittest.TestCase):
 
 
 class LampLenses(unittest.TestCase):
+    def test_light_cell_keeps_transmission_independent_of_emission(self):
+        from dsfforza.convert.fh4.sheets import _emission_maps, _lamp_image
+        from dsfforza.convert.fh4_dials import GaugeWindow
+
+        window = GaugeWindow((2, 1), (-2, 0), (4, 1))
+        lite = Image.fromarray(np.array([[128, 255]], dtype=np.uint8))
+        mask = Image.fromarray(np.array([[128, 0]], dtype=np.uint8))
+        tint = (mask, (1, 1), (1.0, 0.0, 0.0), 0.25)
+        cell = _lamp_image(window, (0, 0, 0), [(lite, (1, 1), 0), (mask, (1, 1), 0)], tint, [])
+        self.assertEqual(np.asarray(cell)[0, :, 3].tolist(), [64, 0, 64, 0])
+        self.assertEqual(np.asarray(cell)[0, :, 0].tolist(), [188, 137, 188, 137])
+        self.assertEqual(cell.getchannel("B").getextrema(), (0, 0))
+        self.assertEqual(
+            list(_emission_maps("glm_ch2_illuminatingglass_ch1mask", {3589082118: Obj(value=True)})),
+            [(1156339763, 763429556, 1), (3714532035, 2949269687, 0)],
+        )
+        self.assertEqual(
+            list(
+                _emission_maps(
+                    "lighting_ch1normlite_ch1mask",
+                    {2088924629: Obj(value=True), fh4_lamps.LIGHT_MASK_ENABLED: Obj(value=True)},
+                )
+            ),
+            [(2408123936, 694459652, 0), (70589296, 734603102, 0)],
+        )
+
+    def test_ch2_maps_project_through_the_same_triangles_as_ch1(self):
+        from dsfforza.convert.fh4.sheets import _project_ch2
+        from dsfforza.convert.fh4_dials import GaugeWindow
+
+        window = GaugeWindow((2, 2), (0, 0), (2, 2))
+        uv = np.array([[0, 0], [0, 1], [1, 1], [1, 0]], dtype=float)
+        model = Obj(uvs=[uv, 1 - uv])
+        lite = Image.fromarray(np.array([[0, 255], [64, 128]], dtype=np.uint8))
+        decoded = np.zeros((4, 3)), None, 0, np.array([0, 1, 2, 0, 2, 3])
+        with patch("dsfforza.convert.fh4.mesh.decode", return_value=decoded):
+            values = _project_ch2(window, [(model, Obj())], lite, (1, 1))
+        np.testing.assert_allclose(values, np.array([[128, 64], [255, 0]]) / 255)
+
     def test_black_emission_precedes_slot_names_but_not_emitters(self):
         mat = black_emission_glass()
         self.assertEqual(fh4.role("SecondaryLights", "lensrtl", mat), "detail_glass_fh4")

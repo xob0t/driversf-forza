@@ -152,6 +152,7 @@ class Optics:
     glow_color: tuple[float, float, float] = (0.0, 0.0, 0.0)
     glow_run_color: tuple[float, float, float] = (0.0, 0.0, 0.0)
     run_lvl: float = 0.0
+    fh4_pbr: tuple[bool, float] | None = None  # IsMetal, gloss
 
 
 @dataclass(frozen=True)

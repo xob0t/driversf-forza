@@ -6,6 +6,7 @@ import math
 
 import numpy as np
 
+from dsfforza.convert import fh4_lamps
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.dsf_materials.base import TEXTURED_COVERS, VISIBLE_STEP, WINDOW_SECTIONS
 from dsfforza.convert.dsf_materials.zbuffer import _zbuffer_fragments
@@ -29,6 +30,8 @@ class _OpticsMixin:
 
     def _reset_native_optics_state(self) -> None:
         self.optics_mul_specs = []
+        self.fh4_backings = {}
+        self.emitting_lenses = set()
         self.optics_mul_map = {}
         self.optics_cov_specs = []
         self.optics_cov_map = {}
@@ -42,18 +45,35 @@ class _OpticsMixin:
         self.optics_glass_map = {}
         self.optics_sub_lb_map = {}
 
+    def _collect_backing(self, sid, material, settings, sheets):
+        from dsfforza.convert import lenses
+
+        t = material.technique.lower()
+        glass = (t.startswith(lenses.LAMP_GLASS) and t not in TEXTURED_COVERS) or t == "reflector"
+        if glass and float(settings.get(t, {}).get("glassmaxopacity", 1.0)) < 0.999:
+            self.optics_glass_subs[sid] = t
+            return
+        # Active twins are installed after slot assignment. Only passive
+        # glass belongs in the shatter-only optics_mul_map.
+        self.optics_backing_subs[sid] = t
+        if t.startswith(fh4_lamps.EMITTING_LENS):
+            self.emitting_lenses.add(sid)
+        elif sheets is not None and (pbr := sheets.backing(material.bounds)) is not None:
+            self.fh4_backings[sid] = pbr
+
     def _collect_native_optics(self, body) -> None:
         """Route detail_glass_*, non-window lights_glass, lamp-cover glass, translucent
         lights_gls_*/reflector (FORZA_LampGlass), and all opaque Forza backing lamps
         (FORZA_LampBacking) onto native GPU GPCH shaders sampling the raw Lights sheet."""
         import dataclasses
 
-        from dsfforza.convert import lamp_shaders, lenses
+        from dsfforza.convert import lamp_shaders
 
         full_settings = lamp_shaders.parse_lamp_settings(self.car_dir)
         # The PC sheet already encodes sRGB. Only the disc atlas needs Xenos PWL.
         backing_family = fm.LIGHTS_FH4 if fm.decoded_atlas(self.car_dir) is not None else fm.LIGHTS_RAW
         self._reset_native_optics_state()
+        sheets = fm.scene_sheets(self.car_dir)
         mul_by_spec: dict = {}
         cov_by_spec: dict = {}
         raw_families = set()
@@ -71,7 +91,12 @@ class _OpticsMixin:
                 if m is None:
                     continue
                 t = m.technique.lower()
-                if t.startswith("detail_glass_") and m.family == fm.LIGHTS and m.kind in ("textured", "swatch"):
+                if (
+                    t.startswith("detail_glass_")
+                    and not t.startswith(fh4_lamps.EMITTING_LENS)
+                    and m.family == fm.LIGHTS
+                    and m.kind in ("textured", "swatch")
+                ):
                     spec = lamp_shaders.lens_mul_spec(t, full_settings)
                     idx = mul_by_spec.setdefault(spec, len(self.optics_mul_specs))
                     if idx == len(self.optics_mul_specs):
@@ -105,13 +130,7 @@ class _OpticsMixin:
                     self.optics_cov_map[id(sub)] = idx
                     self.optics_sub_info[id(sub)] = (section.name, sub.material)
                 elif m.family == fm.LIGHTS and m.kind in ("textured", "swatch") and m.role == fm.TEXTURED:
-                    is_translucent = (
-                        (t.startswith(lenses.LAMP_GLASS) and t not in TEXTURED_COVERS) or t == "reflector"
-                    ) and float(full_settings.get(t, {}).get("glassmaxopacity", 1.0)) < 0.999
-                    if is_translucent:
-                        self.optics_glass_subs[id(sub)] = t
-                    else:
-                        self.optics_backing_subs[id(sub)] = t
+                    self._collect_backing(id(sub), m, full_settings, sheets)
                     self.optics_sub_info[id(sub)] = (section.name, sub.material)
                     self.resolved[(id(section), id(sub))] = dataclasses.replace(m, family=backing_family)
                     raw_families.add(backing_family)
@@ -145,7 +164,7 @@ class _OpticsMixin:
                 if not sel.any():
                     continue
                 p_end = pos[sel]
-                if sid in self.optics_mul_map:
+                if sid in self.optics_mul_map or sid in self.emitting_lenses:
                     mul_by_lod.setdefault(sub.lod, []).append(p_end)
                 elif sid in self.optics_cov_map or sid in self.optics_glass_subs:
                     cov_by_lod.setdefault(sub.lod, {}).setdefault(sid, []).append(p_end)
@@ -225,7 +244,9 @@ class _OpticsMixin:
         (`detail_glass_*`) from actual 3D depth on mutually visible (unoccluded) overlapping pixels."""
         import dataclasses
 
-        if not self.optics_mul_map or (not self.optics_cov_map and not self.optics_glass_subs):
+        if not (self.optics_mul_map or self.emitting_lenses) or (
+            not self.optics_cov_map and not self.optics_glass_subs
+        ):
             return
         sub_state = self._cover_behind_lens_states(body)
         if not sub_state:

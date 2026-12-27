@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
+from dsfforza.convert import fh4_lamps
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.dsf_materials.base import (
     OPTICS_BACKING_PREFIX,
@@ -181,7 +182,7 @@ class _EmissionMixin:
                 for lb in lbs:
                     slot = lb_slot.get(lb) if lb > 0 else None
                     spec = ls.backing_spec(
-                        tech,
+                        tech.removeprefix(fh4_lamps.EMITTING_LENS),
                         settings,
                         fm4=is_fm4,
                         dsf_type=getattr(slot, "type", None),
@@ -190,6 +191,10 @@ class _EmissionMixin:
                         has_fh1_head_emitter=has_fh1_head,
                         behind_lens=behind,
                     )
+                    if tech.startswith(fh4_lamps.EMITTING_LENS):
+                        spec = replace(spec, emitting_lens=True, mask_mode=0)
+                    elif (pbr := getattr(self, "fh4_backings", {}).get(sid)) is not None:
+                        spec = replace(spec, fh4_pbr=pbr, mask_mode=0)
                     lb_to_idx[lb] = _add_spec(spec, is_glass=is_glass)
                 unique_idxs = sorted(set(lb_to_idx.values()))
                 dest_map[sid] = unique_idxs[0]
