@@ -874,8 +874,9 @@ progress::-moz-progress-bar { background: var(--gold); }
   border: 1px solid #ffffff50;
   cursor: pointer;
   scroll-margin: 5px;
+  background-image: var(--sheen, none), linear-gradient(115deg, transparent 40%, var(--stripe, transparent) 40% 60%, transparent 60%);
 }
-.model-swatches input.metallic { background-image: linear-gradient(135deg, transparent 25%, #ffffff4d 48%, transparent 70%); }
+.model-swatches input.metallic { --sheen: linear-gradient(135deg, transparent 25%, #ffffff4d 48%, transparent 70%); }
 .model-swatches input:hover { border-color: white; }
 .model-swatches input:checked { box-shadow: 0 0 0 2px #151719, 0 0 0 4px var(--gold); }
 .model-swatches input:focus-visible {

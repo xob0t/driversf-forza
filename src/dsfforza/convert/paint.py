@@ -7,7 +7,7 @@ A DSF vehicle's full entry holds NONR/SPSR (research/lights.md, "Paint"):
           one per spawned car (garageSpawnVehicle passes the index as `shader`)
           SPSP  9 MARP render parameters (7 on two vehicles):
                 g_vec4TintColour1_Alpha  (x, 1, z, 1) metallic, (0, 0, 0, 1) solid;
-                                         read by no shader
+                                         ignored by vanilla, used by port stripes (tint1)
                 g_vec3TintColour2        the albedo, linear RGB (shown where the
                                          fresnel term is 0)
                 g_vec3TintColour3        mixed in by the fresnel term
@@ -69,6 +69,7 @@ class ForzaColour:
     metallic: bool
     colour_class: str
     body: dict = field(default_factory=dict)  # the colour's own `body` settings (colour_settings)
+    stripe: tuple[int, int, int] | None = None  # StripeColors.ColorStripe, sRGB bytes
 
 
 def srgb_to_linear(c: float) -> float:
@@ -145,6 +146,36 @@ def _add_distinct_finish(colour: ForzaColour, group: list[tuple[ForzaColour, tup
     return True
 
 
+def _stripe_colours(db: sqlite3.Connection, ordinal: int, folder: Path | None) -> dict[int, int | None]:
+    """Sequences using the shipped atlas and any overrides (paint-re.md, #1202)."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='StripeColors'").fetchone():
+        return {}
+    # The stock race program (b134) always uses texture RGB, even with a StripeColors row.
+    if db.execute("SELECT 1 FROM Data_Car WHERE Id=? AND HasRaceLivery=1", (ordinal,)).fetchone():
+        return {}
+    variants = {}
+    if folder and (source := folder / "source.json").is_file():
+        stamp = json.loads(source.read_text(encoding="utf-8"))
+        if not isinstance(stamp, dict) or not isinstance(stamp.get("variants", {}), dict):
+            return {}
+        variants = stamp.get("variants", {})
+    filename = variants.get("nodamage.xds", "nodamage.xds")
+    if not isinstance(filename, str):
+        return {}
+    atlas = Path(filename).with_suffix(".tga").name
+    return dict(
+        db.execute(
+            "SELECT c.Sequence, s.ColorStripe FROM Combo_Colors c LEFT JOIN StripeColors s USING(Ordinal, Sequence) "
+            "WHERE c.Ordinal = ? AND c.BaseTexture = ? COLLATE NOCASE",
+            (ordinal, atlas),
+        )
+    )
+
+
+def _rgb_bytes(rgb: int) -> tuple[int, int, int]:
+    return ((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255)
+
+
 def forza_colours(gamedb: Path, media: str, folder: Path | None = None) -> list[ForzaColour]:
     """The car's factory colours, in the game's order (Combo_Colors.Sequence), each with its
     own `body` settings from the car folder (colour_settings).
@@ -152,7 +183,7 @@ def forza_colours(gamedb: Path, media: str, folder: Path | None = None) -> list[
     Repeats are dropped: some cars list each colour once per livery texture
     (BaseTexture: stripes), e.g. the FH1 Challenger SRT8 392's 26 rows are 7
     colours, the 500 Abarth's 13 are 5. Rows that share (RGB, metallic) but resolve
-    to distinct DSF finishes via per-sequence ColorShaderSettings<Sequence>.xml are
+    to distinct stripe colours or finishes via per-sequence ColorShaderSettings<Sequence>.xml are
     kept in Sequence order."""
     db = sqlite3.connect(f"file:{Path(gamedb).as_posix()}?mode=ro", uri=True)
     try:
@@ -165,23 +196,41 @@ def forza_colours(gamedb: Path, media: str, folder: Path | None = None) -> list[
             "WHERE c.Ordinal = ? ORDER BY c.Sequence",
             (row[0],),
         ).fetchall()
+        try:
+            stripes = _stripe_colours(db, row[0], folder)
+        except (sqlite3.Error, OSError, ValueError):
+            # An incomplete cache stamp or reduced database must not lose the base colours.
+            stripes = {}
     except sqlite3.Error:
         return []
     finally:
         db.close()
     out: list[ForzaColour] = []
-    seen: dict[tuple[int, bool], list[tuple[ForzaColour, tuple | None]]] = {}
+    seen: dict[tuple, list[tuple[ForzaColour, tuple | None]]] = {}
+    # Don't create a second choice for a different sheet we can't bind (#1209).
+    # Keep its body finish if it has no equivalent on the available sheet.
+    available: dict[tuple, list[tuple[ForzaColour, tuple | None]]] = {}
+    if any(value is not None for value in stripes.values()):
+        rows.sort(key=lambda row: row[0] not in stripes)
+    else:
+        stripes = {}
     for seq, rgb, metallic, cls in rows:
-        base = (rgb & 0xFFFFFF, bool(metallic))
-        swatch = ((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255)
-        colour = ForzaColour(seq, swatch, bool(metallic), cls, colour_settings(folder, seq))
+        value = stripes.get(seq)
+        stripe = _rgb_bytes(value) if value is not None else None
+        swatch = _rgb_bytes(rgb)
+        base = (swatch, bool(metallic), stripe)
+        colour = ForzaColour(seq, swatch, bool(metallic), cls, colour_settings(folder, seq), stripe)
+        if seq in stripes:
+            available.setdefault(base[:2], []).append((colour, None))
+        elif (matches := available.get(base[:2])) and not _add_distinct_finish(colour, matches):
+            continue
         group = seen.get(base)
         if group is None:
             seen[base] = [(colour, None)]
             out.append(colour)
         elif _add_distinct_finish(colour, group):
             out.append(colour)
-    return out
+    return sorted(out, key=lambda colour: colour.sequence)
 
 
 def pick_colours(colours: list[ForzaColour], limit: int = MAX_COLOURS) -> list[ForzaColour]:
@@ -253,6 +302,24 @@ def set_wheel_blur_colour(stream, full: Entry, rgb) -> bool:
                         p.payload = set_marp(data, (*(float(c) for c in rgb[:3]), 1.0))
                         done = True
     return done
+
+
+def tint1(*, metallic: bool, stripe: tuple[float, float, float] | None) -> tuple[float, float, float, float]:
+    """Port palette convention. Vanilla ignores this float4 (forza-decal-re.md section 1).
+    Keep Y for metallic and mark a live stripe with W = -1 - blue so black is distinct
+    from no override, including on old archives with nonzero X/Z.
+    """
+    if stripe is None:
+        return (0.0, float(metallic), 0.0, 1.0)
+    r, g, b = stripe
+    return (r, float(metallic), g, -1.0 - b)
+
+
+def stripe_colour(params: dict) -> tuple[float, float, float] | None:
+    value = params.get("g_vec4TintColour1_Alpha")
+    if value is None or value[3] > -1:
+        return None
+    return value[0], value[2], -1.0 - value[3]
 
 
 def is_metallic(params: dict) -> bool:
@@ -1016,7 +1083,10 @@ def shade(colour: ForzaColour) -> dict:
     if coat["g_hSecondSpecularIntensity"] > sheen_cap:
         coat["g_hSecondSpecularIntensity"] = round(sheen_cap, 4)
     return {
-        "g_vec4TintColour1_Alpha": (0.0, 1.0 if colour.metallic else 0.0, 0.0, 1.0),
+        "g_vec4TintColour1_Alpha": tint1(
+            metallic=colour.metallic,
+            stripe=None if colour.stripe is None else tuple(srgb_to_linear(c / 255) for c in colour.stripe),
+        ),
         "g_vec3TintColour2": c2 + (1.0,),
         "g_vec3TintColour3": c3 + (1.0,),
         "g_fresnelpower": power,
@@ -1083,6 +1153,7 @@ def install(stream, full: Entry, colours: list[ForzaColour], nonr_limit: int | N
                     "sequence": c.sequence,
                     "rgb": "#{:02x}{:02x}{:02x}".format(*c.rgb),
                     "metallic": c.metallic,
+                    **({"stripe": "#{:02x}{:02x}{:02x}".format(*c.stripe)} if c.stripe else {}),
                     "class": c.colour_class,
                     "colour2": [round(x, 3) for x in p["g_vec3TintColour2"][:3]],
                     "colour3": [round(x, 3) for x in p["g_vec3TintColour3"][:3]],

@@ -220,6 +220,7 @@ float wear(Pixel i, inout float3 A) {
 """
 
 _DECAL_PS = """
+float4 g_vec4TintColour1_Alpha;
 // paint.diffuse_peak, ClearDay GPCH 26. The maximum of a dot product
 // over unit normals is the length of the combined sunlight and sky axis.
 float inkPeak(float3 w) {
@@ -251,6 +252,11 @@ float4 mainPS(Pixel i) : COLOR0 {
     float3 ink = t.rgb*lerp(g_v4DecalTint.rgb,1,t.a)*g_v4DecalMode.x;
     float e2 = edge*edge;
     float F = saturate(g_v4DecalGloss.w*lerp(g_v4DecalGloss.z,1,e2*e2*edge));
+    // Port palette encoding in paint.tint1. Only body* and stripe_badge use
+    // StripeColor in place of RGB. The original alpha still controls coverage.
+    float4 tint1 = g_vec4TintColour1_Alpha;
+    if (g_v4DecalMode.w && tint1.w <= -1)
+        ink = float3(tint1.x, tint1.z, -1 - tint1.w);
     bool liveBody = g_v4DecalMode.w && g_fAlphaClip < 0 && g_fresnelpower == 5;
     bool stripe = g_v4DecalMode.w && g_fAlphaClip >= 0;
     // FH1 0x7a3e8 / FM4 0x16600 put body artwork under the live coat.
@@ -403,7 +409,7 @@ def _parameters(name):
                 *(
                     ("g_v4TrimMode", "g_v4TrimGloss", "g_v4TrimTint", "g_v4TrimThread")
                     if trim
-                    else ("g_v4DecalMode", "g_v4DecalGloss", "g_v4DecalTint")
+                    else ("g_v4DecalMode", "g_v4DecalGloss", "g_v4DecalTint", "g_vec4TintColour1_Alpha")
                 ),
             )
         )

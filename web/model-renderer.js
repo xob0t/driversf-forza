@@ -635,6 +635,6 @@ export function createRenderer(canvas, bytes) {
     gl.disable(gl.BLEND);
     if (!view.unlit) studio.display();
   }
-  const swatches = palette.map(({ swatch, paint }) => ({ rgb: swatch, metallic: paint.metallic }));
+  const swatches = palette.map(({ swatch, stripe, paint }) => ({ rgb: swatch, stripe, metallic: paint.metallic }));
   return { render, dispose, triangles: vertexCount / 3, swatches };
 }

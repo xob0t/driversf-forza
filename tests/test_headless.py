@@ -84,6 +84,12 @@ def test_palette_preserves_other_registers():
     assert tuple(shifted[31]) == (*p.c2, 1)
     assert tuple(shifted[38:41, 0]) == (8, 0.25, 0.75)
     assert np.all(shifted[16] == 1)
+    decal["g_vec4TintColour1_Alpha"] = 44
+    striped = replace(p, stripe=(0.25, 0.5, 0.75), metallic=True)
+    live = scene.recolour(constants.tobytes(), striped, decal)
+    assert tuple(np.frombuffer(live, "<f4").reshape(-1, 4)[256 + 44]) == (0.25, 1, 0.5, -1.75)
+    reset = scene.recolour(live, p, decal)
+    assert tuple(np.frombuffer(reset, "<f4").reshape(-1, 4)[256 + 44]) == (0, 0, 0, 1)
     vs_ps = np.frombuffer(output, "<f4").reshape(-1, 4)
     assert np.all(vs_ps[:256] == 1)
     ps = vs_ps[256:]
