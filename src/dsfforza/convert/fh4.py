@@ -1024,6 +1024,29 @@ HEATER_ZERO_DIFFUSE = 2560295535
 HEATER_USE_OPACITY = 2797540840
 
 
+# int_ch1_normdiffuseopacityCarLightScenario.pc.pso, textured branch
+# (research/fh4-glass.md, "Shift patterns"). t17 supplies all four channels.
+SHIFT_DIFFUSE = 3165326196
+SHIFT_TILING = 142355561
+
+
+def shift_pattern_path(mesh, mat):
+    if getattr(mat.params, "shader_name", None) != "int_ch1_normdiffuseopacity" or mesh.render_pass != 0x38:
+        return None
+    fields = mat.params.parameters
+    path = getattr(fields.get(SHIFT_DIFFUSE), "path", None)
+    if (
+        path
+        and path.replace("\\", "/").casefold().startswith("game:/media/cars/_library/textures/shiftpatterns/swatches/")
+        and getattr(fields.get(HEATER_USE_DIFFUSE), "value", None) is True
+        and getattr(fields.get(HEATER_ZERO_DIFFUSE), "value", None) is False
+        and getattr(fields.get(HEATER_USE_OPACITY), "value", None) is True
+        and getattr(fields.get(SHIFT_TILING), "value", None) == (1, 1)
+    ):
+        return path
+    return None
+
+
 def cutout_heater(part, mesh, mat):
     """Rear 0x38 wires with a separate opacity texture and diffuse swatch."""
     if mat.params.shader_name != "int_ch1_normdiffuseopacity" or part not in ("glassr", "glassrint"):
@@ -1189,6 +1212,7 @@ class Sheets:
         self.counts = defaultdict(int)
         self.unresolved = set()
         self.printed_gauges = {}
+        self.shift_patterns = {}
         self.gauge_window = None
         self.private_gauge = None
 
@@ -1204,10 +1228,13 @@ class Sheets:
         candidates = defaultdict(list)
         gauges = []
         dash_gauges = []
+        patterns = defaultdict(list)
         other_gayge = False
         other_mats = set()
         for kind, model, mask, *_ in parts:
             for mesh, part, mat, _, driver in selected_meshes(kind, model, mask, panes):
+                if path := shift_pattern_path(mesh, mat):
+                    patterns[path].append((model, mesh))
                 is_ig = getattr(mat.params, "shader_name", None) == "int_gauges"
                 if kind == "Gauges" and is_ig:
                     # An exterior-only mesh can reuse the same material with other UVs.
@@ -1241,8 +1268,39 @@ class Sheets:
             has_uncovered = any(not gauge_art(mat) for _, _, mat in (*gauges, *dash_gauges))
             if has_uncovered and (gauges or dash_gauges):
                 self.plan_gauges(gauges, dash_gauges, paths)
+        self.plan_shift_patterns(patterns, paths)
         self.counts.update({name: len(group) for name, group in paths.items()})
         self.plan_lenses(existing, candidates)
+
+    def plan_shift_patterns(self, patterns, paths):
+        from dsfforza.convert.fh4_dials import joint_gauge_window
+
+        for path, draws in patterns.items():
+            texture = _load_texture(self.ns, path)
+            if texture is None:
+                continue
+            data = texture.buffer
+            # DDS_HEADER_DXT10.dxgiFormat = BC7_UNORM_SRGB. Pillow returns
+            # the encoded RGB bytes and linear alpha, ready for DSF's sRGB read.
+            if data[:4] != b"DDS " or data[84:88] != b"DX10" or data[128:132] != struct.pack("<I", 99):
+                continue
+            height, width = struct.unpack_from("<II", data, 12)
+            if not width or not height or len(data) < 148 + ((width + 3) // 4) * ((height + 3) // 4) * 16:
+                continue  # Complete base level, 16 bytes per 4x4 BC7 block.
+            image = Image.open(io.BytesIO(data))
+            # Borrow only unused symbol cells, smallest first. One native
+            # periodic window per binding, shared only by the selected meshes.
+            for name in ("int_symbolscustom_001", "symbols_embossed"):
+                if name in paths:
+                    continue
+                _, x, y, w, h = ART[name]
+                window = joint_gauge_window(draws, image.size, (w, h))
+                if window is not None:
+                    self.images[x, y] = window.repeat(image)
+                    paths[name].add(path.casefold())
+                    for _, mesh in draws:
+                        self.shift_patterns[id(mesh)] = (window, (x, y))
+                    break
 
     @staticmethod
     def _gauge_path(mesh, mat):
@@ -2256,10 +2314,16 @@ def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False, chrome=
             samples = source
         else:
             xyz, nrm, indices, samples = tiled_uv(xyz, nrm, indices, source)
+    badge = heater
     if chrome:
         # Cockpit exterior chrome routes to GLOBAL_LOD_Chrome (CHROME_UV); keep UVs in
         # [0, 1]^2 without allocating an unused white swatch or flagging unresolved.
         uv = [(0.5, 0.5)] * len(xyz)
+    elif mat.params.shader_name == "int_ch1_normdiffuseopacity" and (pattern := sheets.shift_patterns.get(id(mesh))):
+        window, pos = pattern
+        source = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=float)
+        uv = [tuple(p) for p in (window.pixels(source) + pos) / SIZE]
+        badge = True
     elif mat.params.shader_name == WINDSCREEN_LIVERY and opaque_banner(mat):
         stored = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=float)
         colour = banner_colour(sheets, mat.params.parameters, stored[indices])
@@ -2277,7 +2341,7 @@ def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False, chrome=
     vertices = [
         carbin.Vertex(tuple(p), u, v, tuple(n)) for p, n, u, v in zip(xyz.tolist(), nrm.tolist(), uv, uv1, strict=True)
     ]
-    return xyz, vertices, indices, heater
+    return xyz, vertices, indices, badge
 
 
 def detached_dash(xyz, indices, hubs):
@@ -2349,12 +2413,12 @@ def _door_origin(bindings, door_bones, kind, model, mesh, part, mat, *, dial=Non
 
 def _emit_deferred_cockpit(deferred_cockpit, driver_meshes, sheets, hubs, bindings, door_bones):
     for kind, part, mat, name, tech, model, mesh, shift in deferred_cockpit:
-        xyz, vertices, indices, heater = mesh_data(model, mesh, mat, part, shift, sheets, chrome=tech == "chrome")
+        xyz, vertices, indices, badge = mesh_data(model, mesh, mat, part, shift, sheets, chrome=tech == "chrome")
         if not len(indices) or (kind == "Dash" and detached_dash(xyz, indices, hubs)):
             continue
         origin = _door_origin(bindings, door_bones, kind, model, mesh, part, mat)
         section, material = driver_binding(
-            kind, part, mat, name, "cockpit_badge" if heater else tech, render_pass=mesh.render_pass
+            kind, part, mat, name, "cockpit_badge" if badge else tech, render_pass=mesh.render_pass
         )
         driver_meshes.add(section, material, model, mesh, vertices, indices, origin=origin)
 
@@ -2425,12 +2489,12 @@ def read_parts(
                 and lods == [1]
             )
             decoded = decode(model, mesh, shift) if digital or private else None
-            xyz, vertices, indices, heater = mesh_data(
+            xyz, vertices, indices, badge = mesh_data(
                 model, mesh, mat, part, shift, sheets, lamp_lens=tech == "detail_glass_fh4", decoded=decoded
             )
             if not len(indices) or (kind == "Dash" and detached_dash(xyz, indices, hubs)):
                 continue
-            if heater:
+            if badge:
                 tech = "cockpit_badge"
             dial = (
                 face.vertex_uv(mesh, model.uvs[0][decoded[2] : decoded[2] + len(xyz)], indices)
