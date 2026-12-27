@@ -492,8 +492,8 @@ struct SkyBvh {
     }
 
     bool build(const double* raw_tris, int64_t n_tris) {
-        if (n_tris <= 0) return true;
         use_avx2 = dsff_sky::cpu_has_avx2();
+        if (n_tris <= 0) return true;
         PodBuf<BuildPrim> prims;
         if (!prims.reserve(n_tris)) {
             prims.destroy();
@@ -1916,6 +1916,15 @@ static int32_t body_sky_query_range_impl(
     double normal_eps,
     double* sky_out
 ) {
+    if (extra_bvh) {
+        if (extra_bvh->root == QCHILD_EMPTY) {
+            extra_bvh = nullptr;
+        } else if (bvh.root == QCHILD_EMPTY) {
+            return body_sky_query_range_impl(
+                *extra_bvh, nullptr, pts, nrm, idx_map, order, v_begin, v_end, hemi, n_rays, normal_eps, sky_out
+            );
+        }
+    }
 #if DSFF_HAS_X64_AVX2_DISPATCH
     if (bvh.use_avx2 && (!extra_bvh || extra_bvh->use_avx2)) {
         if (extra_bvh) {

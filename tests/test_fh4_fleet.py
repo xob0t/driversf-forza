@@ -141,26 +141,35 @@ class FleetTests(unittest.TestCase):
             self.assertEqual(os.environ["MKL_NUM_THREADS"], "1")
             self.assertEqual(os.environ["OMP_NUM_THREADS"], "2")
 
-        # _init_fleet_worker seeds backdrop/emblem (zero worker calls) and caps vgmstream when workers > 1.
+        # _init_fleet_worker seeds backdrop/emblem (zero worker calls) and enforces vgmstream=1 when workers > 1,
+        # even if the caller's environment already set a higher or malformed value.
         fh4._package_inputs.cache_clear()
         self.backdrop.reset_mock()
         self.emblem.reset_mock()
         prewarmed_bd = gui.Image(*gui.PICTURE_SIZE)
         prewarmed_emb = dds()
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop(fh4_sound._VGMSTREAM_WORKERS_ENV, None)
-            fh4._init_fleet_worker(self.cars, prewarmed_bd, prewarmed_emb, 4)
-            self.assertEqual(os.environ.get(fh4_sound._VGMSTREAM_WORKERS_ENV), "1")
-            self.assertEqual(fh4_sound._decode_workers(), 1)
-            self.assertIs(fh4._package_inputs(self.cars).backdrop, prewarmed_bd)
-            self.assertIs(fh4._package_inputs(self.cars).game_emblem, prewarmed_emb)
-            self.backdrop.assert_not_called()
-            self.emblem.assert_not_called()
+        for ambient in (None, "4", "invalid"):
+            with patch.dict(os.environ, {}, clear=False):
+                if ambient is None:
+                    os.environ.pop(fh4_sound._VGMSTREAM_WORKERS_ENV, None)
+                else:
+                    os.environ[fh4_sound._VGMSTREAM_WORKERS_ENV] = ambient
+                fh4._init_fleet_worker(self.cars, prewarmed_bd, prewarmed_emb, 4)
+                self.assertEqual(os.environ.get(fh4_sound._VGMSTREAM_WORKERS_ENV), "1")
+                self.assertEqual(fh4_sound._decode_workers(), 1)
+                self.assertIs(fh4._package_inputs(self.cars).backdrop, prewarmed_bd)
+                self.assertIs(fh4._package_inputs(self.cars).game_emblem, prewarmed_emb)
+        self.backdrop.assert_not_called()
+        self.emblem.assert_not_called()
 
-        # Single-worker init leaves vgmstream at its default 4 threads.
+        # Single-worker init leaves vgmstream at its default 4 threads; malformed/out-of-range env clamps safely.
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop(fh4_sound._VGMSTREAM_WORKERS_ENV, None)
             fh4._init_fleet_worker(self.cars, prewarmed_bd, prewarmed_emb, 1)
             self.assertNotIn(fh4_sound._VGMSTREAM_WORKERS_ENV, os.environ)
             self.assertEqual(fh4_sound._decode_workers(), 4)
             self.assertEqual(fh4_sound._decode_workers(2), 2)
+            self.assertEqual(fh4_sound._decode_workers(99), 4)
+            for raw, expected in (("abc", 1), ("", 1), ("0", 1), ("-3", 1), ("2", 2), ("99", 4)):
+                os.environ[fh4_sound._VGMSTREAM_WORKERS_ENV] = raw
+                self.assertEqual(fh4_sound._decode_workers(), expected)

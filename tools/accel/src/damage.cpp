@@ -1418,7 +1418,6 @@ static int32_t damage_votes_query_impl(
     const bool fw_nonneg = std::isfinite(facing_weight) && facing_weight >= 0.0;
     const double inf_d = std::numeric_limits<double>::infinity();
     uint32_t gen = 0;
-    const double inv_cell = 1.0 / cell;
     double limit[8];
     for (int r = 0; r < 8; ++r) limit[r] = static_cast<double>(r) * cell;
     static const int32_t RMAX_STEPS[5] = {0, 1, 2, 3, 7};
@@ -1445,9 +1444,9 @@ static int32_t damage_votes_query_impl(
             out_slow[qi] = 1;
             continue;
         }
-        const int64_t qk0 = static_cast<int64_t>(std::floor(px * inv_cell));
-        const int64_t qk1 = static_cast<int64_t>(std::floor(py * inv_cell));
-        const int64_t qk2 = static_cast<int64_t>(std::floor(pz * inv_cell));
+        const int64_t qk0 = static_cast<int64_t>(std::floor(px / cell));
+        const int64_t qk1 = static_cast<int64_t>(std::floor(py / cell));
+        const int64_t qk2 = static_cast<int64_t>(std::floor(pz / cell));
 
         cands.len = 0;
         deferred.len = 0;

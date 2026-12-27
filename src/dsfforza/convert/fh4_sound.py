@@ -59,19 +59,20 @@ def _unique_layers(event, layers):
 
 
 _VGMSTREAM_WORKERS_ENV = "DSFFORZA_VGMSTREAM_WORKERS"
+_DEFAULT_DECODE_WORKERS = 4
 
 
 def _decode_workers(max_workers: int | None = None) -> int:
     """Concurrent vgmstream processes per car: 4 standalone, capped via env in multi-worker fleets."""
     if max_workers is not None:
-        return max(1, int(max_workers))
+        return min(_DEFAULT_DECODE_WORKERS, max(1, int(max_workers)))
     env = os.environ.get(_VGMSTREAM_WORKERS_ENV)
-    if env:
+    if env is not None:
         try:
-            return max(1, int(env))
+            return min(_DEFAULT_DECODE_WORKERS, max(1, int(env.strip())))
         except ValueError:
-            pass
-    return 4
+            return 1
+    return _DEFAULT_DECODE_WORKERS
 
 
 def recordings(audio, media, redline, *, max_workers: int | None = None):

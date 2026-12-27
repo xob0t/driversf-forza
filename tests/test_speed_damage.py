@@ -877,3 +877,79 @@ def test_build_and_remap_host_free_field_array_native():
     assert remapped.tris[0][1] == (0, 0)
     assert {(t[1]) for t in remapped.tris} == {(0, 0), (7, 9), (2, 3)}
     assert "_tri_arrays" in remapped.__dict__ and "_tri_meta" in remapped.__dict__
+
+
+def test_damage_votes_cell_boundary_division_parity():
+    """Query cell quantization uses division (q / cell) matching Python _vote on IEEE-754
+    boundaries where q * (1.0 / cell) rounds up to the next cell (e.g. nextafter(0.4, 0.0) / 0.08)."""
+    import os
+
+    import numpy as np
+
+    from dsfforza import _accel
+    from dsfforza.convert.damage.core import PANEL_FACING
+
+    # Place pair (0, 1) at cell x=-3 (distance 7 cells from x-cell 4, but 8 cells from x-cell 5)
+    # and pair (0, 2) at cell x=12 (distance 8 cells from x-cell 4, but 7 cells from x-cell 5),
+    # so cell 4 vs cell 5 flips the assigned panel directly.
+    cell = 0.08
+    up = (0.0, 0.0, 1.0)
+    tri_left = ((-3.0 * cell + 0.01, 0.01, 0.01), (-3.0 * cell + 0.03, 0.01, 0.01), (-3.0 * cell + 0.01, 0.03, 0.01))
+    tri_right = ((12.0 * cell + 0.01, 0.01, 0.01), (12.0 * cell + 0.03, 0.01, 0.01), (12.0 * cell + 0.01, 0.03, 0.01))
+    # Same layout on y and z axes so all 3 coordinate divisions are covered.
+    tri_y_lo = ((0.01, -3.0 * cell + 0.01, 0.01), (0.03, -3.0 * cell + 0.01, 0.01), (0.01, -3.0 * cell + 0.03, 0.01))
+    tri_y_hi = ((0.01, 12.0 * cell + 0.01, 0.01), (0.03, 12.0 * cell + 0.01, 0.01), (0.01, 12.0 * cell + 0.03, 0.01))
+    tri_z_lo = ((0.01, 0.01, -3.0 * cell + 0.01), (0.03, 0.01, -3.0 * cell + 0.01), (0.01, 0.03, -3.0 * cell + 0.01))
+    tri_z_hi = ((0.01, 0.01, 12.0 * cell + 0.01), (0.03, 0.01, 12.0 * cell + 0.01), (0.01, 0.03, 12.0 * cell + 0.01))
+
+    host_tris = [
+        (tri_left, (0, 1), up, False),
+        (tri_right, (0, 2), up, False),
+        (tri_y_lo, (0, 3), up, False),
+        (tri_y_hi, (0, 4), up, False),
+        (tri_z_lo, (0, 5), up, False),
+        (tri_z_hi, (0, 6), up, False),
+    ]
+    f_mock = SimpleNamespace(tris=host_tris)
+    plan = _plan()
+    plan._grids = {}
+    plan.forza_box = damage.Box((-1.0, -1.0, -1.0), (1.0, 1.0, 1.0))
+    index = plan._tri_index(f_mock, {(0, p) for p in range(1, 7)})
+
+    edge = math.nextafter(0.4, 0.0)
+    assert math.floor(edge / cell) == 4 and math.floor(edge * (1.0 / cell)) == 5
+    q_pts = [
+        (edge, 0.01, 0.01),
+        (0.01, edge, 0.01),
+        (0.01, 0.01, edge),
+        (0.4, 0.01, 0.01),
+    ]
+    q_nrms = [up, up, up, up]
+
+    want_oracle = [plan._vote(index, f_mock, p, n, None) for p, n in zip(q_pts, q_nrms, strict=True)]
+    got_acc = plan._votes(index, f_mock, q_pts, q_nrms, None)
+    assert got_acc == want_oracle
+
+    prev = os.environ.get("DSFFORZA_NO_ACCEL")
+    os.environ["DSFFORZA_NO_ACCEL"] = "1"
+    try:
+        got_py = plan._votes(index, f_mock, q_pts, q_nrms, None)
+    finally:
+        if prev is None:
+            os.environ.pop("DSFFORZA_NO_ACCEL", None)
+        else:
+            os.environ["DSFFORZA_NO_ACCEL"] = prev
+    assert got_acc == got_py
+
+    if _accel.load() is not None:
+        _, _, handle = plan._get_vote_accel_entry(index, f_mock)
+        _, out_slow = _accel.damage_votes_query(
+            handle,
+            np.asarray(q_pts, dtype=np.float64),
+            np.ones(len(q_pts), dtype=bool),
+            np.asarray(q_nrms, dtype=np.float64),
+            cell,
+            PANEL_FACING,
+            None,
+        )
+        assert not out_slow.any()

@@ -840,7 +840,7 @@ def _init_fleet_worker(cars, backdrop, game_emblem, worker_count: int) -> None:
     _limit_blas_threads()
     gentle.set_idle()
     if worker_count > 1:
-        os.environ.setdefault(fh4_sound._VGMSTREAM_WORKERS_ENV, "1")
+        os.environ[fh4_sound._VGMSTREAM_WORKERS_ENV] = "1"
     inputs = _package_inputs(cars)
     inputs.__dict__["backdrop"] = backdrop
     inputs.__dict__["game_emblem"] = game_emblem

@@ -202,6 +202,43 @@ class AccelParityPerf3aTest(unittest.TestCase):
         proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
         self.assertEqual(proc.stdout.strip(), want)
 
+    def test_body_sky_bvh_union_empty_operand_parity(self):
+        """AVX2/SSE2 body_sky union queries handle empty BVHs in either operand order cleanly."""
+        rng = np.random.default_rng(3103)
+        tris = rng.uniform(-1.0, 1.0, (96, 3, 3))
+        pts = rng.uniform(-0.8, 0.8, (40, 3))
+        nrm = rng.normal(size=(40, 3))
+        nrm /= np.linalg.norm(nrm, axis=1, keepdims=True)
+        hemi = f2d_vert._body_hemisphere(f2d_vert.BODY_SKY_RAYS)
+        eps = f2d_vert.BODY_SKY_EPS
+
+        with _no_accel():
+            want_full = np.asarray(f2d_vert.body_sky(pts, nrm, tris), dtype=np.float64)
+            want_empty = np.asarray(
+                f2d_vert.body_sky(pts, nrm, np.empty((0, 3, 3), dtype=np.float64)), dtype=np.float64
+            )
+
+        with (
+            _accel.body_sky_bvh_create(np.empty((0, 3, 3), dtype=np.float64)) as empty_bvh,
+            _accel.body_sky_bvh_create(np.full((2, 3, 3), np.nan, dtype=np.float64)) as nan_empty_bvh,
+            _accel.body_sky_bvh_create(tris) as full_bvh,
+        ):
+            self.assertIsNotNone(empty_bvh)
+            self.assertIsNotNone(nan_empty_bvh)
+            self.assertIsNotNone(full_bvh)
+            for b_a, b_b in (
+                (empty_bvh, full_bvh),
+                (full_bvh, empty_bvh),
+                (nan_empty_bvh, full_bvh),
+                (full_bvh, nan_empty_bvh),
+            ):
+                got = _accel.body_sky_bvh_query_union(b_a, b_b, pts, nrm, hemi, eps)
+                self.assertIsNotNone(got)
+                self.assertTrue(np.array_equal(got, want_full))
+            got_both_empty = _accel.body_sky_bvh_query_union(empty_bvh, nan_empty_bvh, pts, nrm, hemi, eps)
+            self.assertIsNotNone(got_both_empty)
+            self.assertTrue(np.array_equal(got_both_empty, want_empty))
+
 
 if __name__ == "__main__":
     unittest.main()
