@@ -119,10 +119,10 @@ def test_scene_needle_keeps_crop_edges_hub_and_orientation():
     # Rest turns the right-pointing image up. 90 mph turns it back clockwise.
     turn = ((500, 400), -math.pi / 180, math.pi / 2, -math.pi / 2)
     with (
-        patch.object(dd, "_turning", return_value={7: "speed"}),
-        patch.object(dd, "_subtree", return_value={7, 8}),
-        patch.object(dd, "_pose"),
-        patch.object(dd, "_fit_needle_turn", return_value=turn),
+        patch.object(dd.needles, "_turning", return_value={7: "speed"}),
+        patch.object(dd.needles, "_subtree", return_value={7, 8}),
+        patch.object(dd.needles, "_pose"),
+        patch.object(dd.needles, "_fit_needle_turn", return_value=turn),
         patch.object(ds, "render_cropped", return_value=((796, 844, 396, 404), image)) as render,
     ):
         # Earlier patches contain the pivot in their rectangles only or
