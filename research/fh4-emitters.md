@@ -755,3 +755,90 @@ In-game captures confirm:
   trim to clear transmissive glass (`R4b`), allowing the newly bound
   `fenderssidemarkerl/r` repeaters (`R4a`) to illuminate cleanly through the
   lens on the commanded side.
+
+## Explicit turns on Offset_Null (#926, confirmed static)
+
+The controller enum at VA `0x145501640` identifies 70 as `Offset_Null`.
+The [759-car audit](https://github.com/xob0t/driversf-forza/issues/926)
+found no unused active turn controllers across indices 20–22, 40–45,
+53–54, 56–59 and 61–68. The Mini Cooper S and Continental SS examples
+with 20/21 have emission disabled. An explicit material label can still
+identify a turn surface for DSF to switch. Amber alone cannot.
+
+In `int_m_ch2normglossalphaemissive.shaderbin` the CBMP entries below
+give the inputs to the indexed term in `CarLightScenario.pc.pso`.
+
+| Parameter | CBMP file offset | Constant byte | Use |
+| --- | ---: | ---: | --- |
+| 200487307 | 0x994 | 152 | [9].z enables emission |
+| 1227912096 | 0x8fa | 116 | [7].y indexes CB3[4] |
+| 2614023278 | 0x808 | 48 | [3].rgb scalar-path colour |
+| 1866843633 | 0x8b8 | 104 | [6].z gain |
+
+Require the switch, at least one positive RGB component and positive
+gain. The second glass multiplier 325377669 is absent. Limit this new
+shader path to labelled turns at 70. The other shader gates stay in force.
+
+Match a complete turn, indicator or signal token, including side and
+bulb forms. The function can precede more tokens (`turn_gls_lightbulb`,
+`turnsignal_left`, `turn_null`). Exclude the off variant. All eight
+`lights_smooth_CH1_turn_off` draws on VAU_InsigniaVXR_10 stay trim.
+Use the assembly for side. HON_CivicTypeR_15 has `LBK_LeftSignal` on
+both headlights. The Elise has `hoodSideMarkerLBulbs` on Hood, and
+GMC_Syclone_92 and MAZ_RX8R3_11 use bare `sidemarkerL/R` on Fenders.
+Keep the existing centre-plane split for merged meshes.
+
+### Stock replay and packages
+
+Compare `role` with d12e7c03 on 602,388 selected exterior draws in 759
+stock player scenes, counting each source mesh once across its active
+LODs. Skip wheels, tyres, brakes, control arms, plates and interior
+windows. Of 576 changed draws on 67 cars, 362 are primary or secondary
+lights and 214 are exterior attachments. All 22,111 triangles agree
+with the chosen sides in decoded coordinates (left X < 0, right X > 0),
+including 87 merged draws split with `indicator_faces`. No disabled,
+unlabelled, off or non-turn surfaces changed. Five already named draws
+on CAD_Escalade_12 and MCL_F1GT_97 switch sides. Four `rightsignal`
+draws on lol_6_t70_69 move from head to right indicator. The other
+567 move from trim.
+
+| Cars with a source assignment | Before | After |
+| --- | ---: | ---: |
+| Plain indicator | 356 | 377 |
+| Including combined indicators | 358 | 379 |
+| Both sides after splitting merged draws | 354 | 373 |
+| Head, tail, reverse and any indicator | 319 | 338 |
+
+Head, tail and reverse counts stay at 756, 753 and 595. The report
+also counts `drl_ind` and `brake_ind` from `lights.TECHNIQUE_FUNCTION`.
+OLD_442_69 and PON_TransAm_73 already had `slinlorange/slinrorange`.
+Thus 23 more cars satisfy the reporting rule, including 21 with new
+geometry assignments. Of those 21, 19 have both sides at LOD 1.
+MER_AMGGTR_17 and MER_AMGGTR_RETAIL_17 supply only a right mirror at
+LODs 2–4. Their close mirror materials use `ext_simplemetal`.
+
+Build seven paired `fh4 fleet` packages with the full SQLite export.
+All 14 pass lint. In `car_render.DARK`, compare masks 8 and 16 separately
+against off at 600 × 294, FOV 36°. Aim at each after-report lamp position
+from 0.16 m above, 1.1 m out along the car axis and 0.33 m out laterally
+(0.65 m for mirrors). Count changed RGB pixels per side after display.
+
+| Car and view | Lamps before → after | Responding pixels before → after |
+| --- | ---: | --- |
+| HON_CivicTypeR_15 front | 15 → 19 | 0 → 1,801 each, mirrors 0 → 0 |
+| HON_NSXR_92 front | 8 → 10 | 0 → 7,089 each |
+| LOT_Elise111S_05 rear | 10 → 14 | 0 → 1,342 each, front 0 → 0 |
+| ALF_GTA_65 rear | 9 → 9 | 61 → 61 each |
+| MER_AMGGTR_17 right mirror | 12 → 13 | 0 → 557 at full masks 4 and 8, 0 → 0 close |
+| MAZ_MX5_16 rear | 13 → 13 | 2,244 → 2,244 each |
+| OLD_442_69 | 8 → 8 | Identical drawn data, report corrected |
+
+No opposite-side response. Twelve more right-side views at 420 × 206
+find 4 and 6 responding pixels in two low front Elise views. The Civic
+mirror stays dark. The Alfa rear slots gain 66 triangles each with no
+measured increase in response. Visibility through the covers remains open.
+The MX-5 and Oldsmobile drawn digests match. The stock comparison tool
+looks for FH1/FM4 reference caches, unavailable for the Civic and AMG.
+Use the packed DSF views for those comparisons. Offline evidence in
+`out/926` includes `replay.log`, `plan.log`, `regions.log`, `lit.log`,
+`angles.log` and `indicators.jpg`. No runtime test in this round.

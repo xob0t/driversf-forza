@@ -17,7 +17,8 @@ EMISSIVE_ENABLED = 200487307
 # See research/fh4-emitters.md.
 GLASS_EMISSION_RGB_MAP = 4285001346  # [11].w / [12].y / [10].w
 GLASS_EMISSION_COLOUR = 2614023278  # [1].rgb
-GLASS_EMISSION_GAINS = (1866843633, 325377669)  # [8].w,[9].x or [8].z,[8].w
+EMISSION_GAIN = 1866843633  # also the sole int_m_ch2normglossalphaemissive gain, [6].z
+GLASS_EMISSION_GAINS = (EMISSION_GAIN, 325377669)  # [8].w,[9].x or [8].z,[8].w
 LIGHTING = {
     "lighting_ch1normlite_ch1mask",
     "lighting_ch1normlite_ch1mask_ch1opacity",
@@ -28,11 +29,13 @@ LIGHTING = {
     "lighting_ch2normlite_ch1mask_wrad",
     "lighting_nomaps",
 }
+INT_CH2 = "int_m_ch2normglossalphaemissive"
 EMISSIVE = {
     "lighting_ch1normlitertint",
     "lbk_ch1normal_ch1illumination",
     "lbk_ch1normal_ch3illumination",
     "int_m_ch1normglossalphaemissive",
+    INT_CH2,
     "m_ch1normglossalphaemissive",
     "m_ch2normglossalphaemissive",
 }
@@ -71,13 +74,20 @@ REAR = {
     48: "fogred",
     69: "taillight2S",
 }
-TURN = re.compile(r"(?:^|[_ (])(?:turn|turn_?signal|turnlight|indicators?)\)?$")
+# Material slots can name the bulb, side or finish after the function.
+# Reject the complete off variant even if another token names the turn.
+TURN = re.compile(
+    r"^(?!.*_off(?:[_ )]|$))(?:.*[_ (])?"
+    r"(?:(?:left|right)?turn(?:signal(?:bulb)?|light|bulb)?|turn(?:left|right|[lr])"
+    r"|indicator[slr]?|(?:left|right|side)?signal)"
+    r"(?=[_ )]|$)"
+)
 SIDED = re.compile(r"(?:headlight|taillight|foglight)([lr])(?:bulbs?\d*)?")
 # Non-light exterior attachments that carry dedicated turn or reverse housings.
-EXTERIOR_TURN_KINDS = frozenset({"bumperf", "fenders", "doors", "platform"})
+EXTERIOR_TURN_KINDS = frozenset({"bumperf", "fenders", "doors", "platform", "hood"})
 EXTERIOR_REVERSE_KINDS = frozenset({"bumperr", "platform"})
 EXTERIOR_SIDE = re.compile(
-    r"(?:(?:bumperf|fenders|body|wingmirror)?sidemarker(?:custom)?|wingmirror)([lr])(?:bulbs?\d*)?$"
+    r"(?:(?:bumperf|fenders|body|hood|wingmirror)?sidemarker(?:custom)?|wingmirror)([lr])(?:bulbs?\d*)?$"
 )
 EXTERIOR_TURNS = {
     (21, "l"): "indicator_left",
@@ -128,12 +138,12 @@ def plate_light(part, name, shader, fields):
     )
 
 
-def _scalar_emission_positive(fields):
+def _scalar_emission_positive(fields, gains=GLASS_EMISSION_GAINS):
     colour = getattr(fields.get(GLASS_EMISSION_COLOUR), "value", None)
     return bool(
         colour
         and any(channel > 0 for channel in colour[:3])
-        and all((getattr(fields.get(key), "value", None) or 0) > 0 for key in GLASS_EMISSION_GAINS)
+        and all((getattr(fields.get(key), "value", None) or 0) > 0 for key in gains)
     )
 
 
@@ -209,6 +219,12 @@ def _active_offset(part, params, *, allow_alt_turn=False):
             return None
         return _emissive_offset(fields, allow_alt_turn=allow_alt_turn)
     if shader in EMISSIVE and getattr(fields.get(EMISSIVE_ENABLED), "value", False):
+        if shader == INT_CH2:
+            # CarLightScenario PS gates [7].y by [9].z and scales [3].rgb
+            # by [6].z. Only the named Offset_Null turns are verified here.
+            if _emissive_offset(fields) == 70 and _scalar_emission_positive(fields, (EMISSION_GAIN,)):
+                return 70
+            return None
         # m_ch2normglossalphaemissiveCarLightScenario.pc.pso (L824-832) gates its
         # [12].x branch by 200487307 and multiplies by [9].w * [10].x * [3].rgb.
         return _emissive_offset(
@@ -238,12 +254,11 @@ def emitter(kind, part, name, params):
         return (FRONT if kind == "PrimaryLights" else REAR).get(offset)
     # Require controller side and part side suffix to agree (rejects
     # artist-swapped fenders such as DOD_ChargerRT_69 and BMW_MCoupe_02).
-    if (
-        klow in EXTERIOR_TURN_KINDS
-        and (side := EXTERIOR_SIDE.fullmatch(part))
-        and (turn := EXTERIOR_TURNS.get((offset, side[1])))
-    ):
-        return turn
+    if klow in EXTERIOR_TURN_KINDS and (side := EXTERIOR_SIDE.fullmatch(part)):
+        if offset == 70 and TURN.search(name):
+            return "indicator_left" if side[1] == "l" else "indicator_right"
+        if turn := EXTERIOR_TURNS.get((offset, side[1])):
+            return turn
     if klow in EXTERIOR_REVERSE_KINDS and offset == 1:
         return "reverse_light"
     return None
