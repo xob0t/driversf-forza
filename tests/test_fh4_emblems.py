@@ -171,6 +171,33 @@ def badge_diffuse_mat(name="wheel_badge", *, lerp=True, cutout=True):
     return Obj(name=name, params=Obj(shader_name="badge_ch1difnormglossao", parameters=fields))
 
 
+def constant_badge():
+    mat = badge_diffuse_mat()
+    fields = mat.params.parameters
+    fields[83425786].value = False
+    fields[4111874494] = Obj(type=1, value=(0.007, 0.25, 0.9, 1))
+    fields[1711498804] = Obj(type=11, value=(1, 1))
+    fields[2837404023] = Obj(path=PATH.replace("badge", "badge_glos"))
+    del fields[2165207588], fields[1972415244]
+    return mat
+
+
+def clc_badge():
+    fields = {
+        1661209993: Obj(type=1, value=(0.5776, 0, 0, 1)),
+        530277512: Obj(type=0, value=(0.55, 0.56, 0.55, 1)),
+        2434032491: Obj(type=0, value=(0.04, 0.04, 0.04, 1)),
+        734603102: Obj(type=11, value=(1, 1)),
+        2485952580: Obj(type=11, value=(1, 1)),
+        94634471: Obj(type=3, value=False),
+        145932671: Obj(type=3, value=True),
+        3417561480: Obj(type=3, value=True),
+        70589296: Obj(path=PATH.replace("badge", "badge_glos")),
+        4192733069: Obj(path=PATH.replace("badge", "badge_nrml")),
+    }
+    return Obj(name="wheel_badge", params=Obj(shader_name="badge_clc_diffusemetallerpch1masknorm", parameters=fields))
+
+
 def installed_uids(plan, key):
     bindings = [Obj(_lights_template=None, installed=Obj(materials={}, layout={})) for _ in range(2)]
     with (
@@ -1220,6 +1247,127 @@ class WheelEmblems(unittest.TestCase):
         self.assertTrue((pixels_op[:, :, 3] == 255).all())
         self.assertEqual(list(plan_op.textures), ["wheel_badge.0"])
         self.assertEqual(plan_op.materials["wheel_badge.0"][1].clip, -1.0)
+
+    def test_constant_badges_use_distinct_diffuse_weights_and_alpha(self):
+        nrm = rgba8_dds(alphas=np.array([64, 102, 153, 200] * 2))
+        self.ns["Texture"].from_path = lambda path: Obj(buffer=nrm if "nrml" in path else self.data)
+        dsf = decals.spec("wheel_emblem", {}).gloss[2]
+
+        def expected(colour, f0):
+            r = np.array(colour) * (1 - np.array(f0)) + f0
+            return np.rint(255 * fh4.paint.encode_srgb(np.clip((r - dsf) / (1 - dsf), 0, 1))).tolist()
+
+        # Include another emblem to exercise the Civic's layered dispatch.
+        with patch.object(fh4_emblems, "_srgb", wraps=fh4_emblems._srgb) as pack:
+            plan = wheel_plan(self.ns, [clc_badge(), material()])
+        self.assertEqual(set(plan.materials), {"wheel_emblem.0", "wheel_emblem.1"})
+        pixels = pack.call_args.args[0]
+        self.assertEqual(pixels[0, 0, :3].tolist(), expected((0, 0, 0), (0.55, 0.56, 0.55)))
+        self.assertEqual(pixels[0, 4, :3].tolist(), expected((0.5776, 0, 0), 0.04))
+        self.assertEqual(pixels[0, :4, 3].tolist(), [0, 64, 191, 255])
+        with patch.object(fh4_emblems, "_srgb", wraps=fh4_emblems._srgb) as pack:
+            wheel_plan(self.ns, [constant_badge()])
+        pixels = pack.call_args.args[0]
+        for x, f0 in ((0, 0.5), (4, 0.04)):
+            self.assertEqual(pixels[0, x, :3].tolist(), expected((0.007, 0.25, 0.9), f0))
+        self.assertEqual(pixels[0, :4, 3].tolist(), [64, 102, 153, 200])
+
+    def test_clc_mapped_diffuse_uses_unscaled_t17_and_its_alpha(self):
+        mat = clc_badge()
+        fields = mat.params.parameters
+        fields[94634471].value = True
+        fields[2165207588] = Obj(path=PATH)
+        del fields[1661209993], fields[70589296], fields[734603102]
+        nrm = rgba8_dds(alphas=255)
+        data = bc7(99, rgb=(254, 128, 0), alphas=(0, 128))
+        self.ns["Texture"].from_path = lambda path: Obj(buffer=nrm if "nrml" in path else data)
+        with patch.object(fh4_emblems, "_srgb", wraps=fh4_emblems._srgb) as pack:
+            wheel_plan(self.ns, [mat])
+        pixels = pack.call_args.args[0]
+        dsf = decals.spec("wheel_emblem", {}).gloss[2]
+        for x, weight in ((0, 0), (4, 128 / 255)):
+            diffuse = np.array([0.75, fh4.paint.srgb_to_linear(128 / 255), 0]) * weight
+            f0 = np.array([0.55, 0.56, 0.55]) * (1 - weight) + 0.04 * weight
+            albedo = (diffuse * (1 - f0) + f0 - dsf) / (1 - dsf)
+            self.assertEqual(pixels[0, x, :3].tolist(), np.rint(255 * fh4.paint.encode_srgb(albedo)).tolist())
+        # [7].y and .z off force w = 1 and coverage = 1, even on the alpha-zero block.
+        fields[145932671].value = fields[3417561480].value = False
+        del fields[4192733069], fields[530277512]
+        with patch.object(fh4_emblems, "_srgb", wraps=fh4_emblems._srgb) as pack:
+            plan = wheel_plan(self.ns, [mat])
+        self.assertEqual(plan.materials["wheel_badge.0"][1].clip, -1)
+        pixels = pack.call_args.args[0]
+        self.assertEqual(pixels[0, 0].tolist(), pixels[0, 4].tolist())
+        self.assertEqual(pixels[0, 0, 3], 255)
+        self.assertGreater(pixels[0, 0, 0], 0)
+        fields[2165207588].path = LOCAL
+        self.assertIsNone(fh4_emblems.wheel_badge(self.ns, mat))
+
+    def test_constant_badge_aftermarket_gloss_reads_linear_red(self):
+        mat = constant_badge()
+        fields = mat.params.parameters
+        for key in (2837404023, 4192733069):
+            fields[key].path = fields[key].path.replace("mfr", "amw_badges")
+        nrm = rgba8_dds(4, 4)
+        data = bc7(99, rgb=(128, 64, 0), alphas=(0, 254))
+        self.ns["Texture"].from_path = lambda path: Obj(buffer=nrm if "nrml" in path else data)
+        binding = fh4_emblems.wheel_badge(self.ns, mat)
+        _, weight, shape = fh4_emblems._badge_inputs(binding)
+        self.assertEqual(shape, (4, 4))
+        np.testing.assert_allclose(weight, fh4.paint.srgb_to_linear(128 / 255))
+
+    def test_clc_bc5_normal_has_no_alpha_channel(self):
+        mat = clc_badge()
+        normal = dds.dds_header(8, 4, 1, fourcc=b"DX10") + struct.pack("<5I", 83, 3, 0, 1, 0) + bytes(32)
+        self.ns["Texture"].from_path = lambda path: Obj(buffer=normal if "nrml" in path else self.data)
+        plan = wheel_plan(self.ns, [mat])
+        self.assertEqual(plan.materials["wheel_badge.0"][1].clip, -1)
+        normal = normal[:-1]
+        self.assertIsNone(fh4_emblems.wheel_badge(self.ns, mat))
+
+    def test_constant_badge_uses_only_enabled_maps(self):
+        mat = constant_badge()
+        mat.params.parameters[2797540840].value = False
+        del mat.params.parameters[4192733069]
+        plan = wheel_plan(self.ns, [mat])
+        self.assertEqual(plan.materials["wheel_badge.0"][1].clip, -1)
+        mat = constant_badge()
+        mat.params.parameters[1898331831].value = False
+        del mat.params.parameters[2837404023]
+        self.ns["Texture"].from_path = lambda _: Obj(buffer=rgba8_dds())
+        self.assertEqual(wheel_plan(self.ns, [mat]).materials["wheel_emblem.0"][1].clip, 0.5)
+
+    def test_new_badges_follow_existing_ch1_uids_in_either_order(self):
+        normal, diffuse_map = rgba8_dds(), bc7()
+        self.ns["Texture"].from_path = lambda path: Obj(
+            buffer=normal if "nrml" in path else self.data if "glos" in path else diffuse_map
+        )
+        existing = badge_diffuse_mat("wheel_emblem")
+        original = wheel_plan(self.ns, [existing]).textures["wheel_emblem.0"]
+        for new in (clc_badge(), constant_badge()):
+            for pair in ([new, existing], [existing, new]):
+                textures = wheel_plan(self.ns, pair).textures
+                self.assertEqual(textures["wheel_emblem.0"], original)
+                self.assertNotEqual(textures["wheel_emblem.1"], original)
+
+    def test_constant_badges_reject_unsupported_inputs(self):
+        self.ns["Texture"].from_path = lambda path: Obj(buffer=rgba8_dds() if "nrml" in path else self.data)
+        for make, switches, colour, tiling, mask in (
+            (clc_badge, (94634471, 145932671, 3417561480), 1661209993, 734603102, 70589296),
+            (constant_badge, (83425786, 259058124), 4111874494, 1711498804, 2837404023),
+        ):
+            for key in (*switches, colour, tiling, mask, 4192733069, 2434032491, 530277512):
+                mat = make()
+                del mat.params.parameters[key]
+                self.assertIsNone(fh4_emblems.wheel_badge(self.ns, mat), key)
+            for key, value in ((tiling, (2, 1)), (colour, (0, 0, np.nan)), (switches[0], 0)):
+                mat = make()
+                mat.params.parameters[key].value = value
+                self.assertIsNone(fh4_emblems.wheel_badge(self.ns, mat))
+            for path in (LOCAL, PATH.replace("badge", "badge_nrml")):
+                mat = make()
+                mat.params.parameters[mask].path = path
+                self.assertIsNone(fh4_emblems.wheel_badge(self.ns, mat))
 
     def test_badge_diffuse_rejects_invalid_switches_tiling_and_folders(self):
         diff = bc7(99)

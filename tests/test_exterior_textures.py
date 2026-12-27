@@ -403,6 +403,31 @@ class WheelAtlas(unittest.TestCase):
         self.assertEqual(texel(28, 20), (132, 37, 4))  # inner_rim (linear * 0.40 -> sRGB)
         self.assertEqual(texel(31, 0), (165, 48, 6))  # no triangle: the rim's scale
 
+    def test_scene_solid_scales_per_draw_before_deduplication(self):
+        # FH4 Sheets.solid points rim, hub and rim2 at one shared RGB.
+        uv = (0.25, 0, 0.25, 0)
+        rim = _Sub("rim", [(0, 1, 2)] * 2, uv)
+        hub = _Sub("hub", [(0, 1, 2)], uv)
+        inner = _Sub("inner_rim", [(0, 1, 2)], uv)
+        rim2 = _Sub("rim2", [(0, 1, 2)], uv)
+        front = _Section("wheel", self.wheel.vertices, [rim, hub])
+        rear = _Section("rear_wheel", self.wheel.vertices, [rim, inner, rim2])
+        raw = bytes((200, 60, 10, 123)) * (32 * 32)
+        with fm.scene_atlas(Path(), 32, 32, raw):
+            t = dm.Texturing(Path())
+            t.plan([], {1}, wheels=([front, rear], {1}), shared_rim=[front])
+        self.assertEqual(t.submaterial(front, rim).colour, (165, 48, 6, 123))
+        self.assertEqual(t.submaterial(rear, rim).colour, (165, 48, 6, 123))
+        self.assertEqual(t.submaterial(rear, inner).colour, (132, 37, 4, 123))
+        self.assertEqual(t.submaterial(front, hub).colour, (200, 60, 10, 123))
+        self.assertEqual(t.submaterial(rear, rim2).colour, (200, 60, 10, 123))
+        self.assertEqual(t.wheel_paint, {"rim": 0.65, "hub": 1, "inner_rim": 0.4, "rim2": 1})
+
+    def test_disc_texture_keeps_every_texel_and_alpha_outside_the_scene_path(self):
+        t = dm.Texturing(Path())
+        t.plan([], {1}, wheels=([self.wheel], {1}))
+        self.assertEqual(t.atlases.get(fm.WHEEL)[2], bytes((165, 48, 6, 0)) * (32 * 32))
+
     def test_shared_rim_with_front_rotor_keeps_its_paint_scale(self):
         # An overlapping swatch takes the less frequent technique. Counting
         # the same two rim faces again would outvote the three rotor faces.
