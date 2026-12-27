@@ -81,7 +81,7 @@ def _pipe_draw(model, mesh, mat, spec):
         if m.name == mesh.name
         and m.levels_of_detail == mesh.levels_of_detail
         and m.material_id >= 0
-        and m.render_pass & 16
+        and m.render_pass & 16  # Same visible pass bit as selection.selected_meshes.
     }
     return not {"wall", "bore"} <= surfaces
 
