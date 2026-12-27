@@ -56,9 +56,10 @@ bool cpu_has_avx2() {
         __cpuid(regs, 0);
         if (regs[0] < 7) return false;
         __cpuid(regs, 1);
+        const bool fma = (regs[2] & (1 << 12)) != 0;
         const bool osxsave = (regs[2] & (1 << 27)) != 0;
         const bool avx = (regs[2] & (1 << 28)) != 0;
-        if (!osxsave || !avx) return false;
+        if (!fma || !osxsave || !avx) return false;
         const uint64_t xcr0 = _xgetbv(0);
         if ((xcr0 & 0x6ULL) != 0x6ULL) return false;
         __cpuidex(regs, 7, 0);
@@ -72,7 +73,7 @@ bool cpu_has_avx2() {
             return false;
         }
         __builtin_cpu_init();
-        return __builtin_cpu_supports("avx2") != 0;
+        return __builtin_cpu_supports("avx2") != 0 && __builtin_cpu_supports("fma") != 0;
     }();
     return detected;
 #else
@@ -224,27 +225,6 @@ static int64_t* build_morton_order(const double* pts, const int64_t* idx_map, in
     }
     std::free(ord_a);
     return ord_b;
-}
-
-inline void build_coherent_ray_order_4(const double* hemi, int32_t n_rays, int32_t* order) {
-    for (int32_t i = 0; i < n_rays; ++i) order[i] = i;
-    if (n_rays <= 4) return;
-    std::sort(order, order + n_rays, [hemi](int32_t a, int32_t b) {
-        return hemi[a * 3 + 2] > hemi[b * 3 + 2];
-    });
-    auto az_cmp = [hemi](int32_t a, int32_t b) {
-        const double aa = std::atan2(hemi[a * 3 + 1], hemi[a * 3 + 0]);
-        const double ab = std::atan2(hemi[b * 3 + 1], hemi[b * 3 + 0]);
-        return aa < ab;
-    };
-    int32_t pos = 4;
-    int32_t band = 12;
-    while (pos < n_rays) {
-        const int32_t end = (pos + band < n_rays) ? (pos + band) : n_rays;
-        std::sort(order + pos, order + end, az_cmp);
-        pos = end;
-        band += 8;
-    }
 }
 
 struct FAabb {
@@ -975,9 +955,7 @@ struct SkyBvh {
         bool orig_ok_f32,
         double t_min,
         double& min_tf,
-        double& max_tb,
-        int32_t& last_front,
-        int32_t& last_back
+        double& max_tb
     ) const {
         if (start_node == QCHILD_EMPTY) return false;
         const QNode* qdata = qnodes.data;
@@ -985,6 +963,8 @@ struct SkyBvh {
         const LeafQuad* quaddata = quads.data;
         const CompactTri* tdata = tris.data;
 
+        const bool neg_x = (fix < 0.0f);
+        const bool neg_z = (fiz < 0.0f);
         const __m128 vix = _mm_set1_ps(fix);
         const __m128 viy = _mm_set1_ps(fiy);
         const __m128 viz = _mm_set1_ps(fiz);
@@ -1004,8 +984,6 @@ struct SkyBvh {
             if (cur < 0) {
                 const LeafSpan& lf = ldata[~cur];
                 if (orig_ok_f32 && lf.quad_idx >= 0) {
-                    const double prev_tf = min_tf;
-                    const double prev_tb = max_tb;
                     if (hit_leaf_quad_sse2(
                             quaddata[lf.quad_idx],
                             tdata,
@@ -1023,8 +1001,6 @@ struct SkyBvh {
                             min_tf,
                             max_tb
                         )) {
-                        (void)prev_tf;
-                        (void)prev_tb;
                         return true;
                     }
                     continue;
@@ -1037,13 +1013,11 @@ struct SkyBvh {
                         if (is_front) {
                             if (d < min_tf) {
                                 min_tf = d;
-                                last_front = i;
                                 if (min_tf < max_tb) return true;
                             }
                         } else {
                             if (d > max_tb) {
                                 max_tb = d;
-                                last_back = i;
                                 if (min_tf < max_tb) return true;
                             }
                         }
@@ -1052,20 +1026,15 @@ struct SkyBvh {
                 continue;
             }
             const QNode& qn = qdata[cur];
-            const __m128 tx0 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.lx), vox), vix);
-            const __m128 tx1 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.hx), vox), vix);
-            __m128 tmin = _mm_max_ps(vzero, _mm_min_ps(tx0, tx1));
-            __m128 tmax = _mm_max_ps(tx0, tx1);
+            const __m128 tx_n = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(neg_x ? qn.hx : qn.lx), vox), vix);
+            const __m128 tx_f = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(neg_x ? qn.lx : qn.hx), vox), vix);
+            const __m128 ty_n = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.ly), voy), viy);
+            const __m128 ty_f = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.hy), voy), viy);
+            const __m128 tz_n = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(neg_z ? qn.hz : qn.lz), voz), viz);
+            const __m128 tz_f = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(neg_z ? qn.lz : qn.hz), voz), viz);
 
-            const __m128 ty0 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.ly), voy), viy);
-            const __m128 ty1 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.hy), voy), viy);
-            tmin = _mm_max_ps(tmin, _mm_min_ps(ty0, ty1));
-            tmax = _mm_min_ps(tmax, _mm_max_ps(ty0, ty1));
-
-            const __m128 tz0 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.lz), voz), viz);
-            const __m128 tz1 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.hz), voz), viz);
-            tmin = _mm_max_ps(tmin, _mm_min_ps(tz0, tz1));
-            tmax = _mm_min_ps(tmax, _mm_max_ps(tz0, tz1));
+            const __m128 tmin = _mm_max_ps(_mm_max_ps(vzero, tx_n), _mm_max_ps(ty_n, tz_n));
+            const __m128 tmax = _mm_min_ps(tx_f, _mm_min_ps(ty_f, tz_f));
 
             const __m128 tmax_abs = _mm_andnot_ps(vsign, tmax);
             const __m128 tmax_pad = _mm_add_ps(_mm_add_ps(tmax, _mm_mul_ps(tmax_abs, v2e4)), vabs);
@@ -1119,8 +1088,11 @@ struct SkyBvh {
         __m128 voy,
         __m128 voz,
         __m128 vo_l1,
+        float o_l1_f,
         bool orig_ok_f32,
         double t_min,
+        bool neg_x,
+        bool neg_z,
         const Vec3* r_dir,
         const float* r_dx,
         const float* r_dy,
@@ -1128,21 +1100,17 @@ struct SkyBvh {
         const float* r_ix,
         const float* r_iy,
         const float* r_iz,
-        const int32_t* r_orig,
         double* r_min_tf,
         double* r_max_tb,
-        uint32_t& alive,
-        int32_t* last_front,
-        int32_t* last_back
+        uint32_t& alive
     ) const {
         if (root == QCHILD_EMPTY || !alive) return;
         if ((alive & (alive - 1u)) == 0u) {
             const int k = portable_ctz32(alive);
-            const int32_t ro = r_orig[k];
             if (solid_hit_one_from_sse2(
                     root, orig, r_dir[k], r_dx[k], r_dy[k], r_dz[k], r_ix[k], r_iy[k], r_iz[k],
                     vox, voy, voz, vo_l1, orig_ok_f32, t_min,
-                    r_min_tf[k], r_max_tb[k], last_front[ro], last_back[ro]
+                    r_min_tf[k], r_max_tb[k]
                 )) {
                 alive = 0u;
             }
@@ -1158,6 +1126,10 @@ struct SkyBvh {
         const __m128 vsign = _mm_set1_ps(-0.0f);
         const __m128 v1e11 = _mm_set1_ps(1e-11f);
 
+        const float base_eps_f = 1e-4f + 2e-5f * o_l1_f;
+        const __m128 vpos_pad = _mm_set1_ps(base_eps_f);
+        const __m128 vneg_pad = _mm_set1_ps(-base_eps_f);
+
         struct StackItem {
             int32_t node;
             uint32_t mask;
@@ -1172,11 +1144,10 @@ struct SkyBvh {
             if (!mask) continue;
             if ((mask & (mask - 1u)) == 0u) {
                 const int k = portable_ctz32(mask);
-                const int32_t ro = r_orig[k];
                 if (solid_hit_one_from_sse2(
                         item.node, orig, r_dir[k], r_dx[k], r_dy[k], r_dz[k], r_ix[k], r_iy[k], r_iz[k],
                         vox, voy, voz, vo_l1, orig_ok_f32, t_min,
-                        r_min_tf[k], r_max_tb[k], last_front[ro], last_back[ro]
+                        r_min_tf[k], r_max_tb[k]
                     )) {
                     alive &= ~(1u << k);
                 }
@@ -1301,7 +1272,6 @@ struct SkyBvh {
                             }
                             tm |= static_cast<uint32_t>(unc_tri_mask[k]);
                             unc_rays &= ~(1u << k);
-                            const int32_t ro = r_orig[k];
                             while (tm) {
                                 const int c = portable_ctz32(tm);
                                 tm &= tm - 1u;
@@ -1312,7 +1282,6 @@ struct SkyBvh {
                                     if (is_front) {
                                         if (d < r_min_tf[k]) {
                                             r_min_tf[k] = d;
-                                            last_front[ro] = ti;
                                             if (r_min_tf[k] < r_max_tb[k]) {
                                                 alive &= ~(1u << k);
                                                 break;
@@ -1321,7 +1290,6 @@ struct SkyBvh {
                                     } else {
                                         if (d > r_max_tb[k]) {
                                             r_max_tb[k] = d;
-                                            last_back[ro] = ti;
                                             if (r_min_tf[k] < r_max_tb[k]) {
                                                 alive &= ~(1u << k);
                                                 break;
@@ -1336,7 +1304,6 @@ struct SkyBvh {
                         const int k = portable_ctz32(unc_rays);
                         unc_rays &= unc_rays - 1u;
                         uint32_t tm = static_cast<uint32_t>(unc_tri_mask[k]);
-                        const int32_t ro = r_orig[k];
                         while (tm) {
                             const int c = portable_ctz32(tm);
                             tm &= tm - 1u;
@@ -1347,7 +1314,6 @@ struct SkyBvh {
                                 if (is_front) {
                                     if (d < r_min_tf[k]) {
                                         r_min_tf[k] = d;
-                                        last_front[ro] = ti;
                                         if (r_min_tf[k] < r_max_tb[k]) {
                                             alive &= ~(1u << k);
                                             break;
@@ -1356,7 +1322,6 @@ struct SkyBvh {
                                 } else {
                                     if (d > r_max_tb[k]) {
                                         r_max_tb[k] = d;
-                                        last_back[ro] = ti;
                                         if (r_min_tf[k] < r_max_tb[k]) {
                                             alive &= ~(1u << k);
                                             break;
@@ -1373,7 +1338,6 @@ struct SkyBvh {
                 while (rm) {
                     const int k = portable_ctz32(rm);
                     rm &= rm - 1u;
-                    const int32_t ro = r_orig[k];
                     for (int32_t i = lf.start; i < end; ++i) {
                         double d = 0.0;
                         bool is_front = false;
@@ -1381,7 +1345,6 @@ struct SkyBvh {
                             if (is_front) {
                                 if (d < r_min_tf[k]) {
                                     r_min_tf[k] = d;
-                                    last_front[ro] = i;
                                     if (r_min_tf[k] < r_max_tb[k]) {
                                         alive &= ~(1u << k);
                                         break;
@@ -1390,7 +1353,6 @@ struct SkyBvh {
                             } else {
                                 if (d > r_max_tb[k]) {
                                     r_max_tb[k] = d;
-                                    last_back[ro] = i;
                                     if (r_min_tf[k] < r_max_tb[k]) {
                                         alive &= ~(1u << k);
                                         break;
@@ -1404,15 +1366,24 @@ struct SkyBvh {
             }
             const QNode& qn = qdata[cur];
             const __m128 dhy = _mm_sub_ps(_mm_loadu_ps(qn.hy), voy);
-            const uint32_t vmask =
-                static_cast<uint32_t>(_mm_movemask_ps(_mm_cmpge_ps(dhy, _mm_set1_ps(-2e-4f)))) &
-                static_cast<uint32_t>(qn.valid_mask);
+            __m128 f_ok = _mm_cmpnlt_ps(dhy, vneg_pad);
+            uint32_t vmask = static_cast<uint32_t>(_mm_movemask_ps(f_ok)) & static_cast<uint32_t>(qn.valid_mask);
             if (!vmask) continue;
             const __m128 dlx = _mm_sub_ps(_mm_loadu_ps(qn.lx), vox);
             const __m128 dhx = _mm_sub_ps(_mm_loadu_ps(qn.hx), vox);
-            const __m128 dly = _mm_sub_ps(_mm_loadu_ps(qn.ly), voy);
             const __m128 dlz = _mm_sub_ps(_mm_loadu_ps(qn.lz), voz);
             const __m128 dhz = _mm_sub_ps(_mm_loadu_ps(qn.hz), voz);
+            if (orig_ok_f32) {
+                f_ok = _mm_and_ps(f_ok, neg_x ? _mm_cmpngt_ps(dlx, vpos_pad) : _mm_cmpnlt_ps(dhx, vneg_pad));
+                f_ok = _mm_and_ps(f_ok, neg_z ? _mm_cmpngt_ps(dlz, vpos_pad) : _mm_cmpnlt_ps(dhz, vneg_pad));
+                vmask = static_cast<uint32_t>(_mm_movemask_ps(f_ok)) & static_cast<uint32_t>(qn.valid_mask);
+                if (!vmask) continue;
+            }
+            const __m128 dly = _mm_sub_ps(_mm_loadu_ps(qn.ly), voy);
+            const __m128 dlx_n = neg_x ? dhx : dlx;
+            const __m128 dlx_f = neg_x ? dlx : dhx;
+            const __m128 dlz_n = neg_z ? dhz : dlz;
+            const __m128 dlz_f = neg_z ? dlz : dhz;
 
             uint32_t child_masks[4] = {0, 0, 0, 0};
             uint32_t any_child = 0u;
@@ -1423,18 +1394,14 @@ struct SkyBvh {
                 const __m128 vix = _mm_set1_ps(r_ix[k]);
                 const __m128 viy = _mm_set1_ps(r_iy[k]);
                 const __m128 viz = _mm_set1_ps(r_iz[k]);
-                const __m128 tx0 = _mm_mul_ps(dlx, vix);
-                const __m128 tx1 = _mm_mul_ps(dhx, vix);
-                __m128 tmin = _mm_max_ps(vzero, _mm_min_ps(tx0, tx1));
-                __m128 tmax = _mm_max_ps(tx0, tx1);
-                const __m128 ty0 = _mm_mul_ps(dly, viy);
-                const __m128 ty1 = _mm_mul_ps(dhy, viy);
-                tmin = _mm_max_ps(tmin, _mm_min_ps(ty0, ty1));
-                tmax = _mm_min_ps(tmax, _mm_max_ps(ty0, ty1));
-                const __m128 tz0 = _mm_mul_ps(dlz, viz);
-                const __m128 tz1 = _mm_mul_ps(dhz, viz);
-                tmin = _mm_max_ps(tmin, _mm_min_ps(tz0, tz1));
-                tmax = _mm_min_ps(tmax, _mm_max_ps(tz0, tz1));
+                const __m128 tmin = _mm_max_ps(
+                    _mm_max_ps(vzero, _mm_mul_ps(dlx_n, vix)),
+                    _mm_max_ps(_mm_mul_ps(dly, viy), _mm_mul_ps(dlz_n, viz))
+                );
+                const __m128 tmax = _mm_min_ps(
+                    _mm_mul_ps(dlx_f, vix),
+                    _mm_min_ps(_mm_mul_ps(dhy, viy), _mm_mul_ps(dlz_f, viz))
+                );
                 const __m128 tmax_abs = _mm_andnot_ps(vsign, tmax);
                 const __m128 tmax_pad = _mm_add_ps(_mm_add_ps(tmax, _mm_mul_ps(tmax_abs, v2e4)), vabs);
                 uint32_t cm = static_cast<uint32_t>(_mm_movemask_ps(_mm_cmpge_ps(tmax_pad, tmin))) & vmask;
@@ -1446,6 +1413,11 @@ struct SkyBvh {
                 if (cm & 8u) child_masks[3] |= bit;
             }
             if (!any_child) continue;
+            if ((any_child & (any_child - 1u)) == 0u) {
+                const int c0 = portable_ctz32(any_child);
+                stack[sp++] = {qn.child[c0], child_masks[c0]};
+                continue;
+            }
             const __m128 cx = _mm_add_ps(dlx, dhx);
             const __m128 cy = _mm_add_ps(dly, dhy);
             const __m128 cz = _mm_add_ps(dlz, dhz);
@@ -1941,40 +1913,11 @@ static int32_t body_sky_query_range_impl(
     constexpr double T_MIN = 1e-6;
     const double inf_d = std::numeric_limits<double>::infinity();
 
-    int32_t order_stack[256];
-    int32_t lf_stack[256], lb_stack[256], lf_e_stack[256], lb_e_stack[256];
-    size_t ray_bytes = 0;
-    if (n_rays > 256 && !dsff_mul_size(static_cast<uint64_t>(n_rays), sizeof(int32_t), ray_bytes)) {
-        return -1;
-    }
-    int32_t* ray_order = n_rays <= 256 ? order_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    int32_t* last_front = n_rays <= 256 ? lf_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    int32_t* last_back = n_rays <= 256 ? lb_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    int32_t* lf_e = n_rays <= 256 ? lf_e_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    int32_t* lb_e = n_rays <= 256 ? lb_e_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    if (!ray_order || !last_front || !last_back || !lf_e || !lb_e) {
-        if (ray_order != order_stack) std::free(ray_order);
-        if (last_front != lf_stack) std::free(last_front);
-        if (last_back != lb_stack) std::free(last_back);
-        if (lf_e != lf_e_stack) std::free(lf_e);
-        if (lb_e != lb_e_stack) std::free(lb_e);
-        return -1;
-    }
-    build_coherent_ray_order_4(hemi, n_rays, ray_order);
-    for (int32_t r = 0; r < n_rays; ++r) {
-        last_front[r] = -1;
-        last_back[r] = -1;
-        lf_e[r] = -1;
-        lb_e[r] = -1;
-    }
-
 #if DSFF_HAS_SSE2
-    Vec3 r_dir[32];
+    Vec3 q_dirs[4][256];
     float r_dx[32], r_dy[32], r_dz[32];
     float r_ix[32], r_iy[32], r_iz[32];
-    int32_t r_orig[32];
     double r_min_tf[32], r_max_tb[32];
-    const CompactTri* base_tdata = bvh.tris.data;
 #endif
 
     for (int64_t oi = v_begin; oi < v_end; ++oi) {
@@ -2017,78 +1960,62 @@ static int32_t body_sky_query_range_impl(
         const __m128 voy = _mm_set1_ps(oy);
         const __m128 voz = _mm_set1_ps(oz);
         const __m128 vo_l1 = _mm_set1_ps(o_l1);
-        int32_t na = 0;
-        auto flush_sse2 = [&]() {
-            if (na == 0) return;
-            uint32_t alive = (na == 32) ? 0xFFFFFFFFu : ((1u << na) - 1u);
-            if (extra_bvh) {
-                extra_bvh->solid_hit_packet_sse2(
-                    orig, vox, voy, voz, vo_l1, orig_ok_f32, T_MIN,
-                    r_dir, r_dx, r_dy, r_dz, r_ix, r_iy, r_iz, r_orig,
-                    r_min_tf, r_max_tb, alive, lf_e, lb_e
-                );
+        for (int32_t r0 = 0; r0 < n_rays; r0 += 256) {
+            const int32_t r1 = (r0 + 256 < n_rays) ? (r0 + 256) : n_rays;
+            int32_t q_cnt[4] = {};
+            for (int32_t r = r0; r < r1; ++r) {
+                const double hu = hemi[r * 3 + 0];
+                const double hv = hemi[r * 3 + 1];
+                const double hw = hemi[r * 3 + 2];
+                const double dy = (hu * ty + hv * bty) + hw * ny;
+                if (!(dy > 0.0)) continue;
+                const Vec3 d{
+                    (hu * tx + hv * btx) + hw * nx,
+                    dy,
+                    (hu * tz + hv * btz) + hw * nz,
+                };
+                const int q = (d.x < 0.0 ? 1 : 0) | (d.z < 0.0 ? 2 : 0);
+                q_dirs[q][q_cnt[q]++] = d;
             }
-            if (alive) {
-                bvh.solid_hit_packet_sse2(
-                    orig, vox, voy, voz, vo_l1, orig_ok_f32, T_MIN,
-                    r_dir, r_dx, r_dy, r_dz, r_ix, r_iy, r_iz, r_orig,
-                    r_min_tf, r_max_tb, alive, last_front, last_back
-                );
-            }
-            open_sky += portable_popcnt4(alive);
-            na = 0;
-        };
-        for (int32_t ri = 0; ri < n_rays; ++ri) {
-            const int32_t r = ray_order[ri];
-            const double hu = hemi[r * 3 + 0];
-            const double hv = hemi[r * 3 + 1];
-            const double hw = hemi[r * 3 + 2];
-            const double dy = (hu * ty + hv * bty) + hw * ny;
-            if (!(dy > 0.0)) continue;
-            const Vec3 dir{
-                (hu * tx + hv * btx) + hw * nx,
-                dy,
-                (hu * tz + hv * btz) + hw * nz,
-            };
-            double min_tf = inf_d;
-            double max_tb = -1.0;
-            if (!extra_bvh) {
-                const int32_t lf = last_front[r];
-                if (lf >= 0) {
-                    double d = 0.0;
-                    bool is_front = false;
-                    if (hit_tri_signed(base_tdata[lf], orig, dir, T_MIN, d, is_front)) {
-                        if (is_front) min_tf = d;
-                        else max_tb = d;
+
+            for (int q = 0; q < 4; ++q) {
+                const int32_t qn = q_cnt[q];
+                if (!qn) continue;
+                const bool neg_x = (q & 1) != 0;
+                const bool neg_z = ((q >> 1) & 1) != 0;
+                for (int32_t p0 = 0; p0 < qn; p0 += 32) {
+                    const int32_t na = (p0 + 32 < qn) ? 32 : (qn - p0);
+                    const Vec3* p_dir = q_dirs[q] + p0;
+                    for (int32_t k = 0; k < na; ++k) {
+                        const Vec3& d = p_dir[k];
+                        r_dx[k] = static_cast<float>(d.x);
+                        r_dy[k] = static_cast<float>(d.y);
+                        r_dz[k] = static_cast<float>(d.z);
+                        r_ix[k] = static_cast<float>(std::fabs(d.x) > 1e-18 ? 1.0 / d.x : (d.x < 0.0 ? -1e18 : 1e18));
+                        r_iy[k] = static_cast<float>(std::fabs(d.y) > 1e-18 ? 1.0 / d.y : 1e18);
+                        r_iz[k] = static_cast<float>(std::fabs(d.z) > 1e-18 ? 1.0 / d.z : (d.z < 0.0 ? -1e18 : 1e18));
+                        r_min_tf[k] = inf_d;
+                        r_max_tb[k] = -1.0;
                     }
-                }
-                const int32_t lb = last_back[r];
-                if (lb >= 0 && lb != lf) {
-                    double d = 0.0;
-                    bool is_front = false;
-                    if (hit_tri_signed(base_tdata[lb], orig, dir, T_MIN, d, is_front)) {
-                        if (is_front) {
-                            if (d < min_tf) min_tf = d;
-                        } else {
-                            if (d > max_tb) max_tb = d;
-                        }
+                    uint32_t alive = (na == 32) ? 0xFFFFFFFFu : ((1u << na) - 1u);
+                    if (extra_bvh) {
+                        extra_bvh->solid_hit_packet_sse2(
+                            orig, vox, voy, voz, vo_l1, o_l1, orig_ok_f32, T_MIN, neg_x, neg_z,
+                            p_dir, r_dx, r_dy, r_dz, r_ix, r_iy, r_iz,
+                            r_min_tf, r_max_tb, alive
+                        );
                     }
+                    if (alive) {
+                        bvh.solid_hit_packet_sse2(
+                            orig, vox, voy, voz, vo_l1, o_l1, orig_ok_f32, T_MIN, neg_x, neg_z,
+                            p_dir, r_dx, r_dy, r_dz, r_ix, r_iy, r_iz,
+                            r_min_tf, r_max_tb, alive
+                        );
+                    }
+                    open_sky += portable_popcnt4(alive);
                 }
-                if (min_tf < max_tb) continue;
             }
-            r_dir[na] = dir;
-            r_dx[na] = static_cast<float>(dir.x);
-            r_dy[na] = static_cast<float>(dir.y);
-            r_dz[na] = static_cast<float>(dir.z);
-            r_ix[na] = static_cast<float>(std::fabs(dir.x) > 1e-18 ? 1.0 / dir.x : (dir.x < 0.0 ? -1e18 : 1e18));
-            r_iy[na] = static_cast<float>(std::fabs(dir.y) > 1e-18 ? 1.0 / dir.y : (dir.y < 0.0 ? -1e18 : 1e18));
-            r_iz[na] = static_cast<float>(std::fabs(dir.z) > 1e-18 ? 1.0 / dir.z : (dir.z < 0.0 ? -1e18 : 1e18));
-            r_orig[na] = r;
-            r_min_tf[na] = min_tf;
-            r_max_tb[na] = max_tb;
-            if (++na == 32) flush_sse2();
         }
-        flush_sse2();
 #else
         (void)o_l1;
         (void)orig_ok_f32;
@@ -2111,9 +2038,8 @@ static int32_t body_sky_query_range_impl(
                 blocked = extra_bvh->solid_hit_scalar(orig, dir, ox, oy, oz, T_MIN, min_tf, max_tb, dlf, dlb);
             }
             if (!blocked) {
-                int32_t& lf = last_front[r];
-                int32_t& lb = last_back[r];
-                blocked = bvh.solid_hit_scalar(orig, dir, ox, oy, oz, T_MIN, min_tf, max_tb, lf, lb);
+                int32_t dlf = -1, dlb = -1;
+                blocked = bvh.solid_hit_scalar(orig, dir, ox, oy, oz, T_MIN, min_tf, max_tb, dlf, dlb);
             }
             if (!blocked) ++open_sky;
         }
@@ -2121,11 +2047,6 @@ static int32_t body_sky_query_range_impl(
         sky_out[vi] = static_cast<double>(open_sky) * inv_rays;
     }
 
-    if (ray_order != order_stack) std::free(ray_order);
-    if (last_front != lf_stack) std::free(last_front);
-    if (last_back != lb_stack) std::free(last_back);
-    if (lf_e != lf_e_stack) std::free(lf_e);
-    if (lb_e != lb_e_stack) std::free(lb_e);
     return 0;
 }
 

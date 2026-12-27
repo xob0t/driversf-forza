@@ -25,6 +25,16 @@ inline uint32_t ctz32(uint32_t x) {
 #endif
 }
 
+inline uint32_t ctz64(uint64_t x) {
+#if defined(_MSC_VER)
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, x);
+    return static_cast<uint32_t>(idx);
+#else
+    return static_cast<uint32_t>(__builtin_ctzll(x));
+#endif
+}
+
 inline uint32_t popcnt32(uint32_t x) {
 #if defined(_MSC_VER)
     return __popcnt(x);
@@ -33,30 +43,20 @@ inline uint32_t popcnt32(uint32_t x) {
 #endif
 }
 
-inline void build_coherent_ray_order(const double* hemi, int32_t n_rays, int32_t* order) {
-    for (int32_t i = 0; i < n_rays; ++i) order[i] = i;
-    if (n_rays <= 8) return;
-    std::sort(order, order + n_rays, [hemi](int32_t a, int32_t b) {
-        return hemi[a * 3 + 2] > hemi[b * 3 + 2];
-    });
-    auto az_cmp = [hemi](int32_t a, int32_t b) {
-        const double aa = std::atan2(hemi[a * 3 + 1], hemi[a * 3 + 0]);
-        const double ab = std::atan2(hemi[b * 3 + 1], hemi[b * 3 + 0]);
-        return aa < ab;
-    };
-    int32_t pos = 8;
-    int32_t band = 24;
-    while (pos < n_rays) {
-        const int32_t end = (pos + band < n_rays) ? (pos + band) : n_rays;
-        std::sort(order + pos, order + end, az_cmp);
-        pos = end;
-        band += 16;
-    }
+inline uint32_t popcnt64(uint64_t x) {
+#if defined(_MSC_VER)
+    return static_cast<uint32_t>(__popcnt64(x));
+#else
+    return static_cast<uint32_t>(__builtin_popcountll(x));
+#endif
+}
+
+inline __m256 dot3_avx2(__m256 ax, __m256 ay, __m256 az, __m256 bx, __m256 by, __m256 bz) {
+    return _mm256_fmadd_ps(az, bz, _mm256_fmadd_ps(ay, by, _mm256_mul_ps(ax, bx)));
 }
 
 inline bool hit_leaf_oct_cert_avx2(
     const LeafOct& lo,
-    int32_t oct_idx,
     const CompactTri* tdata,
     Vec3 orig,
     Vec3 dir,
@@ -72,9 +72,7 @@ inline bool hit_leaf_oct_cert_avx2(
     double& tf_lo,
     double& tf_hi,
     double& tb_lo,
-    double& tb_hi,
-    int32_t& last_front,
-    int32_t& last_back
+    double& tb_hi
 ) {
     const __m256 vzero = _mm256_setzero_ps();
     const __m256 vnx = _mm256_loadu_ps(lo.nx);
@@ -193,14 +191,12 @@ inline bool hit_leaf_oct_cert_avx2(
                 if (t_lo < tf_lo) tf_lo = t_lo;
                 if (t_hi < tf_hi) {
                     tf_hi = t_hi;
-                    last_front = oct_idx;
                     if (tf_hi < tb_lo) return true;
                 }
             } else {
                 if (t_hi > tb_hi) tb_hi = t_hi;
                 if (t_lo > tb_lo) {
                     tb_lo = t_lo;
-                    last_back = oct_idx;
                     if (tf_hi < tb_lo) return true;
                 }
             }
@@ -217,14 +213,12 @@ inline bool hit_leaf_oct_cert_avx2(
                 if (d < tf_lo) tf_lo = d;
                 if (d < tf_hi) {
                     tf_hi = d;
-                    last_front = oct_idx;
                     if (tf_hi < tb_lo) return true;
                 }
             } else {
                 if (d > tb_hi) tb_hi = d;
                 if (d > tb_lo) {
                     tb_lo = d;
-                    last_back = oct_idx;
                     if (tf_hi < tb_lo) return true;
                 }
             }
@@ -452,7 +446,7 @@ inline bool solid_hit_one_exact_avx2(
 }
 
 // 1-ray-vs-8-child ONode traversal starting from any subtree node `start_node`.
-// Uses known dy > 0 + sign-known x/z slab test and flips to farthest-first once tf_hi < 1e4!
+// Uses known dy > 0 + sign-known x/z slab test.
 inline bool solid_hit_one_from_avx2(
     const SkyBvhView& view,
     int32_t start_node,
@@ -473,9 +467,7 @@ inline bool solid_hit_one_from_avx2(
     double& tf_lo,
     double& tf_hi,
     double& tb_lo,
-    double& tb_hi,
-    int32_t& last_front,
-    int32_t& last_back
+    double& tb_hi
 ) {
     if (start_node == CHILD_EMPTY) return false;
     const ONode* odata = view.onodes;
@@ -509,9 +501,9 @@ inline bool solid_hit_one_from_avx2(
             const LeafSpan& lf = ldata[~cur];
             if (orig_ok_f32 && lf.quad_idx >= 0) {
                 if (hit_leaf_oct_cert_avx2(
-                        octdata[lf.quad_idx], lf.quad_idx, tdata, orig, dir,
+                        octdata[lf.quad_idx], tdata, orig, dir,
                         vox, voy, voz, vdx, vdy, vdz, vo_l1, vsign,
-                        t_min, tf_lo, tf_hi, tb_lo, tb_hi, last_front, last_back
+                        t_min, tf_lo, tf_hi, tb_lo, tb_hi
                     )) {
                     return true;
                 }
@@ -610,11 +602,11 @@ inline bool solid_hit_one_from_avx2(
     return false;
 }
 
-// Origin-Shared Multi-Ray Mask Traversal over 8-wide ONode + LeafOct:
-// - Keeps all <= 32 upward rays of vertex O in a SINGLE BVH traversal (visits upper nodes ONCE!)
-// - 1-instruction `dhy >= -2e-4` pre-cull kills all ONode children below orig.y before any slab test
-// - Branchless 8-rays-vs-1-child AVX2 slab test when active rays >= 4
-// - Certified float32 interior hits in LeafOct eliminate ~95% of CompactTri loads & double MT calls
+// Origin-Shared 64-Ray Quadrant Mask Traversal over 8-wide ONode + LeafOct:
+// - Keeps up to 64 upward rays of vertex O (sharing one XZ quadrant, preserving hemi order) in ONE traversal
+// - Uniform quadrant (neg_x, neg_z) enables quadrant half-space cull + branchless sign-known slab tests
+// - Adaptive 8-rays-vs-1-child / 8-rays-vs-1-tri transposition when SIMD work <= 1-ray-vs-8-lane work
+// - Pre-oriented 1-ray-vs-8-tri LeafOct eliminates det_sign XOR & dist checks per ray; exact double tie-break intact
 inline void solid_hit_packet_avx2(
     const SkyBvhView& view,
     Vec3 orig,
@@ -622,8 +614,11 @@ inline void solid_hit_packet_avx2(
     __m256 voy,
     __m256 voz,
     __m256 vo_l1,
+    float o_l1_f,
     bool orig_ok_f32,
     double t_min,
+    bool neg_x,
+    bool neg_z,
     const Vec3* r_dir,
     const float* r_dx,
     const float* r_dy,
@@ -631,27 +626,23 @@ inline void solid_hit_packet_avx2(
     const float* r_ix,
     const float* r_iy,
     const float* r_iz,
-    const int32_t* r_orig,
     double* r_tf_lo,
     double* r_tf_hi,
     double* r_tb_lo,
     double* r_tb_hi,
-    uint32_t& alive,
-    int32_t* last_front,
-    int32_t* last_back
+    uint64_t& alive
 ) {
     if (view.root == CHILD_EMPTY || !alive) return;
 
-    if ((alive & (alive - 1u)) == 0u) {
-        const uint32_t k = ctz32(alive);
-        const int32_t ro = r_orig[k];
+    if ((alive & (alive - 1ULL)) == 0ULL) {
+        const uint32_t k = ctz64(alive);
         if (solid_hit_one_from_avx2(
                 view, view.root, orig, r_dir[k],
                 r_dx[k], r_dy[k], r_dz[k], r_ix[k], r_iy[k], r_iz[k],
                 vox, voy, voz, vo_l1, orig_ok_f32, t_min,
-                r_tf_lo[k], r_tf_hi[k], r_tb_lo[k], r_tb_hi[k], last_front[ro], last_back[ro]
+                r_tf_lo[k], r_tf_hi[k], r_tb_lo[k], r_tb_hi[k]
             )) {
-            alive = 0u;
+            alive = 0ULL;
         }
         return;
     }
@@ -664,14 +655,21 @@ inline void solid_hit_packet_avx2(
     const __m256 vzero = _mm256_setzero_ps();
     const __m256 v2e4 = _mm256_set1_ps(2e-4f);
     const __m256 vabs = _mm256_set1_ps(1e-4f);
-    const __m256 vneg_pad = _mm256_set1_ps(-2e-4f);
     const __m256 vsign = _mm256_set1_ps(-0.0f);
     const __m256 v1e11 = _mm256_set1_ps(1e-11f);
     const __m256 vtmin_f = _mm256_set1_ps(1e-6f);
+    const __m256 v125 = _mm256_set1_ps(1.25f);
+
+    const float base_eps_f = 1e-4f + 2e-5f * o_l1_f;
+    const __m256 vpos_pad = _mm256_set1_ps(base_eps_f);
+    const __m256 vneg_pad = _mm256_set1_ps(-base_eps_f);
+    const float fox = static_cast<float>(orig.x);
+    const float foy = static_cast<float>(orig.y);
+    const float foz = static_cast<float>(orig.z);
 
     struct StackItem {
         int32_t node;
-        uint32_t mask;
+        uint64_t mask;
     };
     constexpr int OCT_STACK_CAP = 512;
     static_assert(OCT_STACK_CAP >= 1 + 7 * 56, "ONode stack must cover binary depth 56 worst case");
@@ -681,19 +679,18 @@ inline void solid_hit_packet_avx2(
 
     while (sp > 0 && alive) {
         const StackItem item = stack[--sp];
-        uint32_t mask = item.mask & alive;
+        uint64_t mask = item.mask & alive;
         if (!mask) continue;
 
-        if ((mask & (mask - 1u)) == 0u) {
-            const uint32_t k = ctz32(mask);
-            const int32_t ro = r_orig[k];
+        if ((mask & (mask - 1ULL)) == 0ULL) {
+            const uint32_t k = ctz64(mask);
             if (solid_hit_one_from_avx2(
                     view, item.node, orig, r_dir[k],
                     r_dx[k], r_dy[k], r_dz[k], r_ix[k], r_iy[k], r_iz[k],
                     vox, voy, voz, vo_l1, orig_ok_f32, t_min,
-                    r_tf_lo[k], r_tf_hi[k], r_tb_lo[k], r_tb_hi[k], last_front[ro], last_back[ro]
+                    r_tf_lo[k], r_tf_hi[k], r_tb_lo[k], r_tb_hi[k]
                 )) {
-                alive &= ~(1u << k);
+                alive &= ~(1ULL << k);
             }
             continue;
         }
@@ -702,164 +699,326 @@ inline void solid_hit_packet_avx2(
         if (cur < 0) {
             const LeafSpan& lf = ldata[~cur];
             if (orig_ok_f32 && lf.quad_idx >= 0) {
-                const int32_t oct_idx = lf.quad_idx;
-                const LeafOct& lo = octdata[oct_idx];
-                const __m256 vnx = _mm256_loadu_ps(lo.nx);
-                const __m256 vny = _mm256_loadu_ps(lo.ny);
-                const __m256 vnz = _mm256_loadu_ps(lo.nz);
+                const LeafOct& lo = octdata[lf.quad_idx];
+                const __m256 vnx_r = _mm256_loadu_ps(lo.nx);
+                const __m256 vny_r = _mm256_loadu_ps(lo.ny);
+                const __m256 vnz_r = _mm256_loadu_ps(lo.nz);
                 const __m256 det_tol = _mm256_loadu_ps(lo.det_tol);
                 const __m256 valid = _mm256_cmp_ps(det_tol, vzero, _CMP_GT_OQ);
                 const __m256 on_dot_m_d = _mm256_sub_ps(
-                    _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(vox, vnx), _mm256_mul_ps(voy, vny)), _mm256_mul_ps(voz, vnz)),
-                    _mm256_loadu_ps(lo.d_plane)
+                    dot3_avx2(vox, voy, voz, vnx_r, vny_r, vnz_r), _mm256_loadu_ps(lo.d_plane)
                 );
                 const __m256 oa_l1 = _mm256_add_ps(vo_l1, _mm256_set1_ps(lo.leaf_a_l1));
                 const __m256 pos_upper = _mm256_add_ps(oa_l1, oa_l1);
-                const __m256 t_tol = _mm256_add_ps(_mm256_mul_ps(pos_upper, det_tol), v1e11);
-                const __m256 neg_t_tol = _mm256_sub_ps(vzero, t_tol);
+                const __m256 t_tol = _mm256_fmadd_ps(pos_upper, det_tol, v1e11);
+                const __m256 uv_tol = _mm256_add_ps(
+                    _mm256_fmadd_ps(pos_upper, _mm256_loadu_ps(lo.uv_scale), det_tol), v1e11
+                );
+
+                int r_groups[8];
+                int nrg = 0;
+                for (int g = 0; g < 8; ++g) {
+                    if ((mask >> (g * 8)) & 0xFFULL) r_groups[nrg++] = g;
+                }
+                const int n_rays_leaf = static_cast<int>(popcnt64(mask));
+                const int n_tris_leaf = lf.count;
+
+                if (n_rays_leaf >= 4 && nrg * n_tris_leaf <= n_rays_leaf) {
+                    alignas(32) float on_a[8], ttol_a[8], uvtol_a[8];
+                    _mm256_store_ps(on_a, on_dot_m_d);
+                    _mm256_store_ps(ttol_a, t_tol);
+                    _mm256_store_ps(uvtol_a, uv_tol);
+
+                    for (int c = 0; c < n_tris_leaf; ++c) {
+                        const float dtf = lo.det_tol[c];
+                        if (!(dtf > 0.0f)) continue;
+                        const float on_c = on_a[c];
+                        const float ttf = ttol_a[c];
+                        const float uvf = uvtol_a[c];
+                        const bool near_plane = std::fabs(on_c) <= ttf;
+                        const float sgn = (on_c >= 0.0f) ? 1.0f : -1.0f;
+                        const __m256 tnx = _mm256_set1_ps(-sgn * lo.nx[c]);
+                        const __m256 tny = _mm256_set1_ps(-sgn * lo.ny[c]);
+                        const __m256 tnz = _mm256_set1_ps(-sgn * lo.nz[c]);
+                        const __m256 vdt = _mm256_set1_ps(dtf);
+                        const float abs_on = std::fabs(on_c);
+                        const bool is_front_tri = (on_c >= 0.0f);
+                        bool have_u = false;
+                        bool have_v = false;
+                        __m256 tux = vzero, tuy = vzero, tuz = vzero;
+                        __m256 tvx_b = vzero, tvy_b = vzero, tvz_b = vzero;
+                        float tvx_s = 0.0f, tvy_s = 0.0f, tvz_s = 0.0f;
+                        const __m256 vuv = _mm256_set1_ps(uvf);
+                        const __m256 vneg_uv = _mm256_set1_ps(-uvf);
+                        const __m256 vuv2 = _mm256_set1_ps(uvf + uvf);
+                        const float dtf_c = dtf * 1.25f;
+                        const float ttf_c = ttf * 1.25f;
+                        const float uvf_c = uvf * 1.25f;
+
+                        for (int gi = 0; gi < nrg; ++gi) {
+                            const int off = r_groups[gi] * 8;
+                            const uint32_t gmask = static_cast<uint32_t>((mask >> off) & 0xFFULL) &
+                                                   static_cast<uint32_t>((alive >> off) & 0xFFULL);
+                            if (!gmask) continue;
+                            const __m256 vdx = _mm256_loadu_ps(r_dx + off);
+                            const __m256 vdy = _mm256_loadu_ps(r_dy + off);
+                            const __m256 vdz = _mm256_loadu_ps(r_dz + off);
+                            const __m256 odet = dot3_avx2(vdx, vdy, vdz, tnx, tny, tnz);
+                            const __m256 abs_det = _mm256_andnot_ps(vsign, odet);
+                            uint32_t exact_rm = static_cast<uint32_t>(
+                                _mm256_movemask_ps(_mm256_cmp_ps(abs_det, vdt, _CMP_LE_OQ))
+                            ) & gmask;
+                            if (!near_plane) {
+                                const uint32_t pm = static_cast<uint32_t>(
+                                    _mm256_movemask_ps(_mm256_cmp_ps(odet, vdt, _CMP_GT_OQ))
+                                ) & gmask;
+                                if (pm) {
+                                    if (!have_u) {
+                                        tvx_s = fox - lo.ax[c];
+                                        tvy_s = foy - lo.ay[c];
+                                        tvz_s = foz - lo.az[c];
+                                        const float e2x = lo.e2x[c], e2y = lo.e2y[c], e2z = lo.e2z[c];
+                                        tux = _mm256_set1_ps(sgn * (e2y * tvz_s - e2z * tvy_s));
+                                        tuy = _mm256_set1_ps(sgn * (e2z * tvx_s - e2x * tvz_s));
+                                        tuz = _mm256_set1_ps(sgn * (e2x * tvy_s - e2y * tvx_s));
+                                        have_u = true;
+                                    }
+                                    const __m256 u = dot3_avx2(vdx, vdy, vdz, tux, tuy, tuz);
+                                    const __m256 mu = _mm256_and_ps(
+                                        _mm256_cmp_ps(u, vneg_uv, _CMP_GE_OQ),
+                                        _mm256_cmp_ps(u, _mm256_add_ps(odet, vuv), _CMP_LE_OQ)
+                                    );
+                                    uint32_t tm = static_cast<uint32_t>(_mm256_movemask_ps(mu)) & pm;
+                                    if (tm) {
+                                        if (!have_v) {
+                                            const float e1x = lo.e1x[c], e1y = lo.e1y[c], e1z = lo.e1z[c];
+                                            tvx_b = _mm256_set1_ps(sgn * (tvy_s * e1z - tvz_s * e1y));
+                                            tvy_b = _mm256_set1_ps(sgn * (tvz_s * e1x - tvx_s * e1z));
+                                            tvz_b = _mm256_set1_ps(sgn * (tvx_s * e1y - tvy_s * e1x));
+                                            have_v = true;
+                                        }
+                                        const __m256 v = dot3_avx2(vdx, vdy, vdz, tvx_b, tvy_b, tvz_b);
+                                        const __m256 uv_sum = _mm256_add_ps(u, v);
+                                        const __m256 mv = _mm256_and_ps(
+                                            _mm256_cmp_ps(v, vneg_uv, _CMP_GE_OQ),
+                                            _mm256_cmp_ps(uv_sum, _mm256_add_ps(odet, vuv2), _CMP_LE_OQ)
+                                        );
+                                        tm &= static_cast<uint32_t>(_mm256_movemask_ps(mv));
+                                        if (tm) {
+                                            const __m256 vdt_c = _mm256_set1_ps(dtf_c);
+                                            const __m256 vuv_c = _mm256_set1_ps(uvf_c);
+                                            const __m256 vuv2_c = _mm256_set1_ps(uvf_c + uvf_c);
+                                            const __m256 tmin_req = _mm256_fmadd_ps(
+                                                vtmin_f, _mm256_add_ps(odet, vdt_c), _mm256_set1_ps(ttf_c)
+                                            );
+                                            const __m256 mc = _mm256_and_ps(
+                                                _mm256_and_ps(
+                                                    _mm256_cmp_ps(odet, vdt_c, _CMP_GT_OQ),
+                                                    _mm256_cmp_ps(_mm256_set1_ps(abs_on), tmin_req, _CMP_GT_OQ)
+                                                ),
+                                                _mm256_and_ps(
+                                                    _mm256_and_ps(
+                                                        _mm256_cmp_ps(u, vuv_c, _CMP_GT_OQ),
+                                                        _mm256_cmp_ps(v, vuv_c, _CMP_GT_OQ)
+                                                    ),
+                                                    _mm256_cmp_ps(uv_sum, _mm256_sub_ps(odet, vuv2_c), _CMP_LT_OQ)
+                                                )
+                                            );
+                                            uint32_t cert_rm = tm & static_cast<uint32_t>(_mm256_movemask_ps(mc));
+                                            exact_rm |= (tm & ~cert_rm);
+                                            if (cert_rm) {
+                                                alignas(32) float odet_a[8];
+                                                _mm256_store_ps(odet_a, odet);
+                                                const double df = static_cast<double>(abs_on);
+                                                const double dtf_d = static_cast<double>(dtf);
+                                                const double ttf_d = static_cast<double>(ttf);
+                                                while (cert_rm) {
+                                                    const uint32_t rj = ctz32(cert_rm);
+                                                    cert_rm &= cert_rm - 1u;
+                                                    const uint32_t rk = static_cast<uint32_t>(off) + rj;
+                                                    const double adf = static_cast<double>(odet_a[rj]);
+                                                    const double t_lo = ((df - ttf_d) / (adf + dtf_d)) * (1.0 - 1e-5);
+                                                    const double t_hi = ((df + ttf_d) / (adf - dtf_d)) * (1.0 + 1e-5);
+                                                    if (is_front_tri) {
+                                                        if (t_lo < r_tf_lo[rk]) r_tf_lo[rk] = t_lo;
+                                                        if (t_hi < r_tf_hi[rk]) {
+                                                            r_tf_hi[rk] = t_hi;
+                                                            if (r_tf_hi[rk] < r_tb_lo[rk]) alive &= ~(1ULL << rk);
+                                                        }
+                                                    } else {
+                                                        if (t_hi > r_tb_hi[rk]) r_tb_hi[rk] = t_hi;
+                                                        if (t_lo > r_tb_lo[rk]) {
+                                                            r_tb_lo[rk] = t_lo;
+                                                            if (r_tf_hi[rk] < r_tb_lo[rk]) alive &= ~(1ULL << rk);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                exact_rm = gmask;
+                            }
+                            while (exact_rm) {
+                                const uint32_t rj = ctz32(exact_rm);
+                                exact_rm &= exact_rm - 1u;
+                                const uint32_t rk = static_cast<uint32_t>(off) + rj;
+                                if (!(alive & (1ULL << rk))) continue;
+                                double d = 0.0;
+                                bool is_front = false;
+                                if (hit_tri_signed(tdata[lo.start + c], orig, r_dir[rk], t_min, d, is_front)) {
+                                    if (is_front) {
+                                        if (d < r_tf_lo[rk]) r_tf_lo[rk] = d;
+                                        if (d < r_tf_hi[rk]) {
+                                            r_tf_hi[rk] = d;
+                                            if (r_tf_hi[rk] < r_tb_lo[rk]) alive &= ~(1ULL << rk);
+                                        }
+                                    } else {
+                                        if (d > r_tb_hi[rk]) r_tb_hi[rk] = d;
+                                        if (d > r_tb_lo[rk]) {
+                                            r_tb_lo[rk] = d;
+                                            if (r_tf_hi[rk] < r_tb_lo[rk]) alive &= ~(1ULL << rk);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (!(mask & alive)) break;
+                    }
+                    continue;
+                }
+
+                // Pre-orient all 8 triangles ONCE per leaf by sign(on_dot_m_d) so det_sign XOR
+                // and dist >= -t_tol disappear from the per-ray loop.
+                const __m256 on_sign = _mm256_and_ps(on_dot_m_d, vsign);
+                const __m256 abs_on_v = _mm256_andnot_ps(vsign, on_dot_m_d);
+                const __m256 near_plane_v = _mm256_and_ps(valid, _mm256_cmp_ps(abs_on_v, t_tol, _CMP_LE_OQ));
+                const uint32_t near_plane_m = static_cast<uint32_t>(_mm256_movemask_ps(near_plane_v));
+                const __m256 far_valid = _mm256_andnot_ps(near_plane_v, valid);
+                const __m256 neg_on_sign = _mm256_xor_ps(on_sign, vsign);
+                const __m256 vnx_o = _mm256_xor_ps(vnx_r, neg_on_sign);
+                const __m256 vny_o = _mm256_xor_ps(vny_r, neg_on_sign);
+                const __m256 vnz_o = _mm256_xor_ps(vnz_r, neg_on_sign);
+                const uint32_t front_tri_m = static_cast<uint32_t>(
+                    _mm256_movemask_ps(_mm256_cmp_ps(on_dot_m_d, vzero, _CMP_GE_OQ))
+                );
 
                 bool have_uvec = false;
                 bool have_vvec = false;
-                bool have_ttol = false;
+                bool have_cert_buf = false;
                 __m256 tvx = vzero, tvy = vzero, tvz = vzero;
                 __m256 ux = vzero, uy = vzero, uz = vzero;
                 __m256 vx = vzero, vy = vzero, vz = vzero;
-                __m256 uv_tol = vzero, neg_uv_tol = vzero, uv_tol2 = vzero;
+                __m256 neg_uv_tol = vzero, uv_tol2 = vzero;
                 __m256 uv_tol_c = vzero, uv_tol2_c = vzero, det_tol_c = vzero, t_tol_c = vzero;
-                alignas(32) float t_tol_a[8];
+                alignas(32) float abs_on_a[8], t_tol_a[8];
 
-                uint32_t rm = mask;
+                uint64_t rm = mask;
                 while (rm) {
-                    const uint32_t k = ctz32(rm);
-                    rm &= rm - 1u;
+                    const uint32_t k = ctz64(rm);
+                    rm &= rm - 1ULL;
                     const __m256 vdx = _mm256_set1_ps(r_dx[k]);
                     const __m256 vdy = _mm256_set1_ps(r_dy[k]);
                     const __m256 vdz = _mm256_set1_ps(r_dz[k]);
-                    const __m256 ndot = _mm256_add_ps(
-                        _mm256_add_ps(_mm256_mul_ps(vdx, vnx), _mm256_mul_ps(vdy, vny)),
-                        _mm256_mul_ps(vdz, vnz)
-                    );
-                    const __m256 det = _mm256_sub_ps(vzero, ndot);
-                    const __m256 abs_det = _mm256_andnot_ps(vsign, det);
-                    uint32_t exact_m = static_cast<uint32_t>(
-                        _mm256_movemask_ps(_mm256_and_ps(valid, _mm256_cmp_ps(abs_det, det_tol, _CMP_LE_OQ)))
+                    const __m256 odet = dot3_avx2(vdx, vdy, vdz, vnx_o, vny_o, vnz_o);
+                    const __m256 abs_det = _mm256_andnot_ps(vsign, odet);
+                    uint32_t exact_m = near_plane_m | static_cast<uint32_t>(
+                        _mm256_movemask_ps(_mm256_and_ps(far_valid, _mm256_cmp_ps(abs_det, det_tol, _CMP_LE_OQ)))
                     );
                     uint32_t cert_m = 0u;
-                    __m256 dist = vzero;
-
-                    __m256 m = _mm256_and_ps(valid, _mm256_cmp_ps(abs_det, det_tol, _CMP_GT_OQ));
-                    if (_mm256_movemask_ps(m)) {
-                        const __m256 det_sign = _mm256_and_ps(det, vsign);
-                        dist = _mm256_xor_ps(on_dot_m_d, det_sign);
-                        m = _mm256_and_ps(m, _mm256_cmp_ps(dist, neg_t_tol, _CMP_GE_OQ));
-                        const double cur_tf = r_tf_hi[k];
-                        if (cur_tf < 1e4) {
-                            const __m256 vf = _mm256_set1_ps(static_cast<float>(cur_tf));
-                            const __m256 f_lim = _mm256_add_ps(_mm256_mul_ps(vf, _mm256_add_ps(abs_det, det_tol)), t_tol);
-                            const __m256 is_front_m = _mm256_cmp_ps(det, vzero, _CMP_GT_OQ);
-                            m = _mm256_and_ps(m, _mm256_or_ps(_mm256_andnot_ps(is_front_m, m), _mm256_cmp_ps(dist, f_lim, _CMP_LE_OQ)));
+                    const uint32_t pm = static_cast<uint32_t>(
+                        _mm256_movemask_ps(_mm256_and_ps(far_valid, _mm256_cmp_ps(odet, det_tol, _CMP_GT_OQ)))
+                    );
+                    if (pm) {
+                        if (!have_uvec) {
+                            tvx = _mm256_sub_ps(vox, _mm256_loadu_ps(lo.ax));
+                            tvy = _mm256_sub_ps(voy, _mm256_loadu_ps(lo.ay));
+                            tvz = _mm256_sub_ps(voz, _mm256_loadu_ps(lo.az));
+                            const __m256 e2x = _mm256_loadu_ps(lo.e2x);
+                            const __m256 e2y = _mm256_loadu_ps(lo.e2y);
+                            const __m256 e2z = _mm256_loadu_ps(lo.e2z);
+                            ux = _mm256_xor_ps(_mm256_fmsub_ps(e2y, tvz, _mm256_mul_ps(e2z, tvy)), on_sign);
+                            uy = _mm256_xor_ps(_mm256_fmsub_ps(e2z, tvx, _mm256_mul_ps(e2x, tvz)), on_sign);
+                            uz = _mm256_xor_ps(_mm256_fmsub_ps(e2x, tvy, _mm256_mul_ps(e2y, tvx)), on_sign);
+                            neg_uv_tol = _mm256_sub_ps(vzero, uv_tol);
+                            uv_tol2 = _mm256_add_ps(uv_tol, uv_tol);
+                            uv_tol_c = _mm256_mul_ps(uv_tol, v125);
+                            uv_tol2_c = _mm256_add_ps(uv_tol_c, uv_tol_c);
+                            det_tol_c = _mm256_mul_ps(det_tol, v125);
+                            t_tol_c = _mm256_mul_ps(t_tol, v125);
+                            have_uvec = true;
                         }
-                        const double cur_tb = r_tb_lo[k];
-                        if (cur_tb > 0.0 && cur_tb < 1e4) {
-                            const __m256 vb = _mm256_set1_ps(static_cast<float>(cur_tb));
-                            const __m256 b_lim = _mm256_sub_ps(_mm256_mul_ps(vb, _mm256_sub_ps(abs_det, det_tol)), t_tol);
-                            const __m256 is_back_m = _mm256_cmp_ps(det, vzero, _CMP_LT_OQ);
-                            m = _mm256_and_ps(m, _mm256_or_ps(_mm256_andnot_ps(is_back_m, m), _mm256_cmp_ps(dist, b_lim, _CMP_GE_OQ)));
-                        }
-                        uint32_t pm = static_cast<uint32_t>(_mm256_movemask_ps(m));
-                        if (pm) {
-                            if (!have_uvec) {
-                                tvx = _mm256_sub_ps(vox, _mm256_loadu_ps(lo.ax));
-                                tvy = _mm256_sub_ps(voy, _mm256_loadu_ps(lo.ay));
-                                tvz = _mm256_sub_ps(voz, _mm256_loadu_ps(lo.az));
-                                const __m256 e2x = _mm256_loadu_ps(lo.e2x);
-                                const __m256 e2y = _mm256_loadu_ps(lo.e2y);
-                                const __m256 e2z = _mm256_loadu_ps(lo.e2z);
-                                ux = _mm256_sub_ps(_mm256_mul_ps(e2y, tvz), _mm256_mul_ps(e2z, tvy));
-                                uy = _mm256_sub_ps(_mm256_mul_ps(e2z, tvx), _mm256_mul_ps(e2x, tvz));
-                                uz = _mm256_sub_ps(_mm256_mul_ps(e2x, tvy), _mm256_mul_ps(e2y, tvx));
-                                uv_tol = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(pos_upper, _mm256_loadu_ps(lo.uv_scale)), det_tol), v1e11);
-                                neg_uv_tol = _mm256_sub_ps(vzero, uv_tol);
-                                uv_tol2 = _mm256_add_ps(uv_tol, uv_tol);
-                                const __m256 v125 = _mm256_set1_ps(1.25f);
-                                uv_tol_c = _mm256_mul_ps(uv_tol, v125);
-                                uv_tol2_c = _mm256_add_ps(uv_tol_c, uv_tol_c);
-                                det_tol_c = _mm256_mul_ps(det_tol, v125);
-                                t_tol_c = _mm256_mul_ps(t_tol, v125);
-                                have_uvec = true;
+                        const __m256 u = dot3_avx2(vdx, vdy, vdz, ux, uy, uz);
+                        const __m256 mu = _mm256_and_ps(
+                            _mm256_cmp_ps(u, neg_uv_tol, _CMP_GE_OQ),
+                            _mm256_cmp_ps(u, _mm256_add_ps(odet, uv_tol), _CMP_LE_OQ)
+                        );
+                        uint32_t tm = static_cast<uint32_t>(_mm256_movemask_ps(mu)) & pm;
+                        if (tm) {
+                            if (!have_vvec) {
+                                const __m256 e1x = _mm256_loadu_ps(lo.e1x);
+                                const __m256 e1y = _mm256_loadu_ps(lo.e1y);
+                                const __m256 e1z = _mm256_loadu_ps(lo.e1z);
+                                vx = _mm256_xor_ps(_mm256_fmsub_ps(tvy, e1z, _mm256_mul_ps(tvz, e1y)), on_sign);
+                                vy = _mm256_xor_ps(_mm256_fmsub_ps(tvz, e1x, _mm256_mul_ps(tvx, e1z)), on_sign);
+                                vz = _mm256_xor_ps(_mm256_fmsub_ps(tvx, e1y, _mm256_mul_ps(tvy, e1x)), on_sign);
+                                have_vvec = true;
                             }
-                            const __m256 u = _mm256_xor_ps(
-                                _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(vdx, ux), _mm256_mul_ps(vdy, uy)), _mm256_mul_ps(vdz, uz)),
-                                det_sign
+                            const __m256 v = dot3_avx2(vdx, vdy, vdz, vx, vy, vz);
+                            const __m256 uv_sum = _mm256_add_ps(u, v);
+                            const __m256 mv = _mm256_and_ps(
+                                _mm256_cmp_ps(v, neg_uv_tol, _CMP_GE_OQ),
+                                _mm256_cmp_ps(uv_sum, _mm256_add_ps(odet, uv_tol2), _CMP_LE_OQ)
                             );
-                            const __m256 mu = _mm256_and_ps(
-                                _mm256_cmp_ps(u, neg_uv_tol, _CMP_GE_OQ),
-                                _mm256_cmp_ps(u, _mm256_add_ps(abs_det, uv_tol), _CMP_LE_OQ)
-                            );
-                            uint32_t tm = static_cast<uint32_t>(_mm256_movemask_ps(mu)) & pm;
+                            tm &= static_cast<uint32_t>(_mm256_movemask_ps(mv));
                             if (tm) {
-                                if (!have_vvec) {
-                                    const __m256 e1x = _mm256_loadu_ps(lo.e1x);
-                                    const __m256 e1y = _mm256_loadu_ps(lo.e1y);
-                                    const __m256 e1z = _mm256_loadu_ps(lo.e1z);
-                                    vx = _mm256_sub_ps(_mm256_mul_ps(tvy, e1z), _mm256_mul_ps(tvz, e1y));
-                                    vy = _mm256_sub_ps(_mm256_mul_ps(tvz, e1x), _mm256_mul_ps(tvx, e1z));
-                                    vz = _mm256_sub_ps(_mm256_mul_ps(tvx, e1y), _mm256_mul_ps(tvy, e1x));
-                                    have_vvec = true;
-                                }
-                                const __m256 v = _mm256_xor_ps(
-                                    _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(vdx, vx), _mm256_mul_ps(vdy, vy)), _mm256_mul_ps(vdz, vz)),
-                                    det_sign
+                                const __m256 tmin_req = _mm256_fmadd_ps(
+                                    vtmin_f, _mm256_add_ps(odet, det_tol_c), t_tol_c
                                 );
-                                const __m256 uv_sum = _mm256_add_ps(u, v);
-                                const __m256 mv = _mm256_and_ps(
-                                    _mm256_cmp_ps(v, neg_uv_tol, _CMP_GE_OQ),
-                                    _mm256_cmp_ps(uv_sum, _mm256_add_ps(abs_det, uv_tol2), _CMP_LE_OQ)
-                                );
-                                tm &= static_cast<uint32_t>(_mm256_movemask_ps(mv));
-                                if (tm) {
-                                    const __m256 tmin_req = _mm256_add_ps(_mm256_mul_ps(vtmin_f, _mm256_add_ps(abs_det, det_tol_c)), t_tol_c);
-                                    const __m256 mc = _mm256_and_ps(
-                                        _mm256_and_ps(_mm256_cmp_ps(abs_det, det_tol_c, _CMP_GT_OQ), _mm256_cmp_ps(dist, tmin_req, _CMP_GT_OQ)),
+                                const __m256 mc = _mm256_and_ps(
+                                    _mm256_and_ps(
+                                        _mm256_cmp_ps(odet, det_tol_c, _CMP_GT_OQ),
+                                        _mm256_cmp_ps(abs_on_v, tmin_req, _CMP_GT_OQ)
+                                    ),
+                                    _mm256_and_ps(
                                         _mm256_and_ps(
-                                            _mm256_and_ps(_mm256_cmp_ps(u, uv_tol_c, _CMP_GT_OQ), _mm256_cmp_ps(v, uv_tol_c, _CMP_GT_OQ)),
-                                            _mm256_cmp_ps(uv_sum, _mm256_sub_ps(abs_det, uv_tol2_c), _CMP_LT_OQ)
-                                        )
-                                    );
-                                    cert_m = tm & static_cast<uint32_t>(_mm256_movemask_ps(mc));
-                                    exact_m |= (tm & ~cert_m);
-                                }
+                                            _mm256_cmp_ps(u, uv_tol_c, _CMP_GT_OQ),
+                                            _mm256_cmp_ps(v, uv_tol_c, _CMP_GT_OQ)
+                                        ),
+                                        _mm256_cmp_ps(uv_sum, _mm256_sub_ps(odet, uv_tol2_c), _CMP_LT_OQ)
+                                    )
+                                );
+                                cert_m = tm & static_cast<uint32_t>(_mm256_movemask_ps(mc));
+                                exact_m |= (tm & ~cert_m);
                             }
                         }
                     }
                     if (!cert_m && !exact_m) continue;
-                    const int32_t ro = r_orig[k];
                     bool killed = false;
                     if (cert_m) {
-                        if (!have_ttol) {
+                        if (!have_cert_buf) {
+                            _mm256_store_ps(abs_on_a, abs_on_v);
                             _mm256_store_ps(t_tol_a, t_tol);
-                            have_ttol = true;
+                            have_cert_buf = true;
                         }
-                        alignas(32) float dist_a[8], abs_det_a[8], det_a[8];
-                        _mm256_store_ps(dist_a, dist);
-                        _mm256_store_ps(abs_det_a, abs_det);
-                        _mm256_store_ps(det_a, det);
+                        alignas(32) float odet_a[8];
+                        _mm256_store_ps(odet_a, odet);
                         while (cert_m) {
                             const uint32_t c = ctz32(cert_m);
                             cert_m &= cert_m - 1u;
-                            const double df = static_cast<double>(dist_a[c]);
-                            const double adf = static_cast<double>(abs_det_a[c]);
+                            const double df = static_cast<double>(abs_on_a[c]);
+                            const double adf = static_cast<double>(odet_a[c]);
                             const double dtf = static_cast<double>(lo.det_tol[c]);
                             const double ttf = static_cast<double>(t_tol_a[c]);
                             const double t_lo = ((df - ttf) / (adf + dtf)) * (1.0 - 1e-5);
                             const double t_hi = ((df + ttf) / (adf - dtf)) * (1.0 + 1e-5);
-                            if (det_a[c] > 0.0f) {
+                            if (front_tri_m & (1u << c)) {
                                 if (t_lo < r_tf_lo[k]) r_tf_lo[k] = t_lo;
                                 if (t_hi < r_tf_hi[k]) {
                                     r_tf_hi[k] = t_hi;
-                                    last_front[ro] = oct_idx;
                                     if (r_tf_hi[k] < r_tb_lo[k]) {
-                                        alive &= ~(1u << k);
+                                        alive &= ~(1ULL << k);
                                         killed = true;
                                         break;
                                     }
@@ -868,9 +1027,8 @@ inline void solid_hit_packet_avx2(
                                 if (t_hi > r_tb_hi[k]) r_tb_hi[k] = t_hi;
                                 if (t_lo > r_tb_lo[k]) {
                                     r_tb_lo[k] = t_lo;
-                                    last_back[ro] = oct_idx;
                                     if (r_tf_hi[k] < r_tb_lo[k]) {
-                                        alive &= ~(1u << k);
+                                        alive &= ~(1ULL << k);
                                         killed = true;
                                         break;
                                     }
@@ -890,9 +1048,8 @@ inline void solid_hit_packet_avx2(
                                 if (d < r_tf_lo[k]) r_tf_lo[k] = d;
                                 if (d < r_tf_hi[k]) {
                                     r_tf_hi[k] = d;
-                                    last_front[ro] = oct_idx;
                                     if (r_tf_hi[k] < r_tb_lo[k]) {
-                                        alive &= ~(1u << k);
+                                        alive &= ~(1ULL << k);
                                         break;
                                     }
                                 }
@@ -900,9 +1057,8 @@ inline void solid_hit_packet_avx2(
                                 if (d > r_tb_hi[k]) r_tb_hi[k] = d;
                                 if (d > r_tb_lo[k]) {
                                     r_tb_lo[k] = d;
-                                    last_back[ro] = oct_idx;
                                     if (r_tf_hi[k] < r_tb_lo[k]) {
-                                        alive &= ~(1u << k);
+                                        alive &= ~(1ULL << k);
                                         break;
                                     }
                                 }
@@ -913,10 +1069,10 @@ inline void solid_hit_packet_avx2(
                 continue;
             }
             const int32_t end = lf.start + lf.count;
-            uint32_t rm = mask;
+            uint64_t rm = mask;
             while (rm) {
-                const uint32_t k = ctz32(rm);
-                rm &= rm - 1u;
+                const uint32_t k = ctz64(rm);
+                rm &= rm - 1ULL;
                 for (int32_t i = lf.start; i < end; ++i) {
                     double d = 0.0;
                     bool is_front = false;
@@ -926,7 +1082,7 @@ inline void solid_hit_packet_avx2(
                             if (d < r_tf_hi[k]) {
                                 r_tf_hi[k] = d;
                                 if (r_tf_hi[k] < r_tb_lo[k]) {
-                                    alive &= ~(1u << k);
+                                    alive &= ~(1ULL << k);
                                     break;
                                 }
                             }
@@ -935,7 +1091,7 @@ inline void solid_hit_packet_avx2(
                             if (d > r_tb_lo[k]) {
                                 r_tb_lo[k] = d;
                                 if (r_tf_hi[k] < r_tb_lo[k]) {
-                                    alive &= ~(1u << k);
+                                    alive &= ~(1ULL << k);
                                     break;
                                 }
                             }
@@ -946,70 +1102,87 @@ inline void solid_hit_packet_avx2(
             continue;
         }
 
-        // Internal ONode: shift child AABBs by origin O ONCE, then 1-instruction dy>0 pre-cull!
+        // Internal ONode: shift child AABBs by origin O ONCE, then conservative 8-child
+        // quadrant half-space cull before sign-known slab tests.
         const ONode& on = odata[cur];
         const __m256 dhy = _mm256_sub_ps(_mm256_loadu_ps(on.hy), voy);
-        const uint32_t y_vmask =
-            static_cast<uint32_t>(_mm256_movemask_ps(_mm256_cmp_ps(dhy, vneg_pad, _CMP_GE_OQ))) &
-            static_cast<uint32_t>(on.valid_mask);
-        if (!y_vmask) continue;
+        __m256 f_ok = _mm256_cmp_ps(dhy, vneg_pad, _CMP_NLT_UQ);
+        uint32_t cand_mask = static_cast<uint32_t>(_mm256_movemask_ps(f_ok)) & static_cast<uint32_t>(on.valid_mask);
+        if (!cand_mask) continue;
 
         const __m256 dlx = _mm256_sub_ps(_mm256_loadu_ps(on.lx), vox);
         const __m256 dhx = _mm256_sub_ps(_mm256_loadu_ps(on.hx), vox);
-        const __m256 dly = _mm256_sub_ps(_mm256_loadu_ps(on.ly), voy);
         const __m256 dlz = _mm256_sub_ps(_mm256_loadu_ps(on.lz), voz);
         const __m256 dhz = _mm256_sub_ps(_mm256_loadu_ps(on.hz), voz);
 
-        uint32_t child_masks[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (orig_ok_f32) {
+            f_ok = _mm256_and_ps(
+                f_ok,
+                neg_x ? _mm256_cmp_ps(dlx, vpos_pad, _CMP_NGT_UQ) : _mm256_cmp_ps(dhx, vneg_pad, _CMP_NLT_UQ)
+            );
+            f_ok = _mm256_and_ps(
+                f_ok,
+                neg_z ? _mm256_cmp_ps(dlz, vpos_pad, _CMP_NGT_UQ) : _mm256_cmp_ps(dhz, vneg_pad, _CMP_NLT_UQ)
+            );
+            cand_mask = static_cast<uint32_t>(_mm256_movemask_ps(f_ok)) & static_cast<uint32_t>(on.valid_mask);
+            if (!cand_mask) continue;
+        }
+
+        const __m256 dly = _mm256_sub_ps(_mm256_loadu_ps(on.ly), voy);
+        const __m256 dlx_n = neg_x ? dhx : dlx;
+        const __m256 dlx_f = neg_x ? dlx : dhx;
+        const __m256 dlz_n = neg_z ? dhz : dlz;
+        const __m256 dlz_f = neg_z ? dlz : dhz;
+
+        uint64_t child_masks[8] = {};
         uint32_t any_child = 0u;
-        const int n_active = static_cast<int>(popcnt32(mask));
-        int active_g[4];
+        const int n_active = static_cast<int>(popcnt64(mask));
+        int active_g[8];
         int ng = 0;
         if (n_active >= 4) {
-            if (mask & 0x000000FFu) active_g[ng++] = 0;
-            if (mask & 0x0000FF00u) active_g[ng++] = 1;
-            if (mask & 0x00FF0000u) active_g[ng++] = 2;
-            if (mask & 0xFF000000u) active_g[ng++] = 3;
+            for (int g = 0; g < 8; ++g) {
+                if ((mask >> (g * 8)) & 0xFFULL) active_g[ng++] = g;
+            }
         }
-        const int n_cand = static_cast<int>(popcnt32(y_vmask));
-        if (n_active >= 4 && ng * n_cand <= n_active * 2) {
-            alignas(32) float dlx_a[8], dhx_a[8], dly_a[8], dhy_a[8], dlz_a[8], dhz_a[8];
-            _mm256_store_ps(dlx_a, dlx);
-            _mm256_store_ps(dhx_a, dhx);
+        const int n_cand = static_cast<int>(popcnt32(cand_mask));
+        if (n_active >= 4 && ng * n_cand <= n_active) {
+            alignas(32) float nx_a[8], fx_a[8], dly_a[8], dhy_a[8], nz_a[8], fz_a[8];
+            _mm256_store_ps(nx_a, dlx_n);
+            _mm256_store_ps(fx_a, dlx_f);
             _mm256_store_ps(dly_a, dly);
             _mm256_store_ps(dhy_a, dhy);
-            _mm256_store_ps(dlz_a, dlz);
-            _mm256_store_ps(dhz_a, dhz);
-            uint32_t ym = y_vmask;
+            _mm256_store_ps(nz_a, dlz_n);
+            _mm256_store_ps(fz_a, dlz_f);
+            uint32_t ym = cand_mask;
             while (ym) {
                 const uint32_t c = ctz32(ym);
                 ym &= ym - 1u;
-                const __m256 clx = _mm256_set1_ps(dlx_a[c]);
-                const __m256 chx = _mm256_set1_ps(dhx_a[c]);
+                const __m256 cnx = _mm256_set1_ps(nx_a[c]);
+                const __m256 cfx = _mm256_set1_ps(fx_a[c]);
                 const __m256 cly = _mm256_set1_ps(dly_a[c]);
                 const __m256 chy = _mm256_set1_ps(dhy_a[c]);
-                const __m256 clz = _mm256_set1_ps(dlz_a[c]);
-                const __m256 chz = _mm256_set1_ps(dhz_a[c]);
-                uint32_t cm = 0u;
+                const __m256 cnz = _mm256_set1_ps(nz_a[c]);
+                const __m256 cfz = _mm256_set1_ps(fz_a[c]);
+                uint64_t cm = 0ULL;
                 for (int gi = 0; gi < ng; ++gi) {
                     const int off = active_g[gi] * 8;
                     const __m256 vix = _mm256_loadu_ps(r_ix + off);
                     const __m256 viy = _mm256_loadu_ps(r_iy + off);
                     const __m256 viz = _mm256_loadu_ps(r_iz + off);
-                    const __m256 tx0 = _mm256_mul_ps(clx, vix);
-                    const __m256 tx1 = _mm256_mul_ps(chx, vix);
-                    __m256 tmin = _mm256_max_ps(vzero, _mm256_min_ps(tx0, tx1));
-                    __m256 tmax = _mm256_max_ps(tx0, tx1);
-                    // dy > 0 always -> ty_n = cly * viy, ty_f = chy * viy (no min/max!)
-                    tmin = _mm256_max_ps(tmin, _mm256_mul_ps(cly, viy));
-                    tmax = _mm256_min_ps(tmax, _mm256_mul_ps(chy, viy));
-                    const __m256 tz0 = _mm256_mul_ps(clz, viz);
-                    const __m256 tz1 = _mm256_mul_ps(chz, viz);
-                    tmin = _mm256_max_ps(tmin, _mm256_min_ps(tz0, tz1));
-                    tmax = _mm256_min_ps(tmax, _mm256_max_ps(tz0, tz1));
-                    const __m256 tmax_abs = _mm256_andnot_ps(vsign, tmax);
-                    const __m256 tmax_pad = _mm256_add_ps(_mm256_add_ps(tmax, _mm256_mul_ps(tmax_abs, v2e4)), vabs);
-                    const uint32_t mm = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_cmp_ps(tmax_pad, tmin, _CMP_GE_OQ)));
+                    const __m256 tmin = _mm256_max_ps(
+                        _mm256_max_ps(vzero, _mm256_mul_ps(cnx, vix)),
+                        _mm256_max_ps(_mm256_mul_ps(cly, viy), _mm256_mul_ps(cnz, viz))
+                    );
+                    const __m256 tmax = _mm256_min_ps(
+                        _mm256_mul_ps(cfx, vix),
+                        _mm256_min_ps(_mm256_mul_ps(chy, viy), _mm256_mul_ps(cfz, viz))
+                    );
+                    const __m256 tmax_pad = _mm256_add_ps(
+                        _mm256_fmadd_ps(_mm256_andnot_ps(vsign, tmax), v2e4, tmax), vabs
+                    );
+                    const uint64_t mm = static_cast<uint64_t>(
+                        static_cast<uint32_t>(_mm256_movemask_ps(_mm256_cmp_ps(tmax_pad, tmin, _CMP_GE_OQ)))
+                    );
                     cm |= (mm << off);
                 }
                 cm &= mask;
@@ -1019,28 +1192,27 @@ inline void solid_hit_packet_avx2(
                 }
             }
         } else {
-            uint32_t rm = mask;
+            uint64_t rm = mask;
             while (rm) {
-                const uint32_t k = ctz32(rm);
-                rm &= rm - 1u;
+                const uint32_t k = ctz64(rm);
+                rm &= rm - 1ULL;
                 const __m256 vix = _mm256_set1_ps(r_ix[k]);
                 const __m256 viy = _mm256_set1_ps(r_iy[k]);
                 const __m256 viz = _mm256_set1_ps(r_iz[k]);
-                const __m256 tx0 = _mm256_mul_ps(dlx, vix);
-                const __m256 tx1 = _mm256_mul_ps(dhx, vix);
-                __m256 tmin = _mm256_max_ps(vzero, _mm256_min_ps(tx0, tx1));
-                __m256 tmax = _mm256_max_ps(tx0, tx1);
-                tmin = _mm256_max_ps(tmin, _mm256_mul_ps(dly, viy));
-                tmax = _mm256_min_ps(tmax, _mm256_mul_ps(dhy, viy));
-                const __m256 tz0 = _mm256_mul_ps(dlz, viz);
-                const __m256 tz1 = _mm256_mul_ps(dhz, viz);
-                tmin = _mm256_max_ps(tmin, _mm256_min_ps(tz0, tz1));
-                tmax = _mm256_min_ps(tmax, _mm256_max_ps(tz0, tz1));
-                const __m256 tmax_abs = _mm256_andnot_ps(vsign, tmax);
-                const __m256 tmax_pad = _mm256_add_ps(_mm256_add_ps(tmax, _mm256_mul_ps(tmax_abs, v2e4)), vabs);
-                uint32_t cm = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_cmp_ps(tmax_pad, tmin, _CMP_GE_OQ))) & y_vmask;
+                const __m256 tmin = _mm256_max_ps(
+                    _mm256_max_ps(vzero, _mm256_mul_ps(dlx_n, vix)),
+                    _mm256_max_ps(_mm256_mul_ps(dly, viy), _mm256_mul_ps(dlz_n, viz))
+                );
+                const __m256 tmax = _mm256_min_ps(
+                    _mm256_mul_ps(dlx_f, vix),
+                    _mm256_min_ps(_mm256_mul_ps(dhy, viy), _mm256_mul_ps(dlz_f, viz))
+                );
+                const __m256 tmax_pad = _mm256_add_ps(
+                    _mm256_fmadd_ps(_mm256_andnot_ps(vsign, tmax), v2e4, tmax), vabs
+                );
+                uint32_t cm = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_cmp_ps(tmax_pad, tmin, _CMP_GE_OQ))) & cand_mask;
                 any_child |= cm;
-                const uint32_t bit = 1u << k;
+                const uint64_t bit = 1ULL << k;
                 while (cm) {
                     const uint32_t c = ctz32(cm);
                     cm &= cm - 1u;
@@ -1049,16 +1221,21 @@ inline void solid_hit_packet_avx2(
             }
         }
         if (!any_child) continue;
+        if ((any_child & (any_child - 1u)) == 0u) {
+            const uint32_t c0 = ctz32(any_child);
+            stack[sp++] = {on.child[c0], child_masks[c0]};
+            continue;
+        }
 
-        // Order hit children nearest-first from origin O (front+back of thin panels live adjacent!).
+        // Order hit children nearest-first from origin O (front+back of thin panels live adjacent).
         const __m256 cx = _mm256_add_ps(dlx, dhx);
         const __m256 cy = _mm256_add_ps(dly, dhy);
         const __m256 cz = _mm256_add_ps(dlz, dhz);
         alignas(32) float cdist2[8];
-        _mm256_store_ps(cdist2, _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(cx, cx), _mm256_mul_ps(cy, cy)), _mm256_mul_ps(cz, cz)));
+        _mm256_store_ps(cdist2, _mm256_fmadd_ps(cz, cz, _mm256_fmadd_ps(cy, cy, _mm256_mul_ps(cx, cx))));
 
         int32_t hch[8];
-        uint32_t hm[8];
+        uint64_t hm[8];
         float hd[8];
         int nh = 0;
         while (any_child) {
@@ -1066,7 +1243,7 @@ inline void solid_hit_packet_avx2(
             any_child &= any_child - 1u;
             const float dc = cdist2[c];
             const int32_t ch = on.child[c];
-            const uint32_t cm = child_masks[c];
+            const uint64_t cm = child_masks[c];
             int j = nh++;
             while (j > 0 && hd[j - 1] < dc) {
                 hd[j] = hd[j - 1];
@@ -1422,10 +1599,10 @@ inline bool any_hit_ray_avx2_impl(
     return false;
 }
 
-}  // namespace
-
-int32_t query_range_avx2(
-    const SkyBvhView& view,
+template <bool HAS_EXTRA>
+int32_t query_range_avx2_impl(
+    const SkyBvhView& base_view,
+    const SkyBvhView* extra_view,
     const double* pts,
     const double* nrm,
     const int64_t* idx_map,
@@ -1440,35 +1617,12 @@ int32_t query_range_avx2(
     constexpr double T_MIN = 1e-6;
     const double inf_d = std::numeric_limits<double>::infinity();
     const double inv_rays = 1.0 / static_cast<double>(n_rays);
-    const CompactTri* tdata = view.tris;
 
-    int32_t order_stack[256];
-    int32_t lf_stack[256];
-    int32_t lb_stack[256];
-    size_t ray_bytes = 0;
-    if (n_rays > 256 && !dsff_mul_size(static_cast<uint64_t>(n_rays), sizeof(int32_t), ray_bytes)) {
-        return -1;
-    }
-    int32_t* ray_order = n_rays <= 256 ? order_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    int32_t* last_front = n_rays <= 256 ? lf_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    int32_t* last_back = n_rays <= 256 ? lb_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    if (!ray_order || !last_front || !last_back) {
-        if (ray_order != order_stack) std::free(ray_order);
-        if (last_front != lf_stack) std::free(last_front);
-        if (last_back != lb_stack) std::free(last_back);
-        return -1;
-    }
-    build_coherent_ray_order(hemi, n_rays, ray_order);
-    for (int32_t r = 0; r < n_rays; ++r) {
-        last_front[r] = -1;
-        last_back[r] = -1;
-    }
+    Vec3 q_dirs[4][256];
 
-    Vec3 r_dir[32];
-    alignas(32) float r_dx[32], r_dy[32], r_dz[32];
-    alignas(32) float r_ix[32], r_iy[32], r_iz[32];
-    int32_t r_orig[32];
-    double r_tf_lo[32], r_tf_hi[32], r_tb_lo[32], r_tb_hi[32];
+    alignas(32) float r_dx[64], r_dy[64], r_dz[64];
+    alignas(32) float r_ix[64], r_iy[64], r_iz[64];
+    double r_tf_lo[64], r_tf_hi[64], r_tb_lo[64], r_tb_hi[64];
 
     for (int64_t oi = v_begin; oi < v_end; ++oi) {
         const int64_t vi = order ? order[oi] : oi;
@@ -1496,121 +1650,133 @@ int32_t query_range_avx2(
         const Vec3 orig{px + nx * normal_eps, py + ny * normal_eps, pz + nz * normal_eps};
         const double o_l1_d = std::fabs(orig.x) + std::fabs(orig.y) + std::fabs(orig.z);
         const bool orig_ok_f32 = o_l1_d < 1e4;
+        const float o_l1_f = static_cast<float>(o_l1_d);
         const __m256 vox = _mm256_set1_ps(static_cast<float>(orig.x));
         const __m256 voy = _mm256_set1_ps(static_cast<float>(orig.y));
         const __m256 voz = _mm256_set1_ps(static_cast<float>(orig.z));
-        const __m256 vo_l1 = _mm256_set1_ps(static_cast<float>(o_l1_d));
+        const __m256 vo_l1 = _mm256_set1_ps(o_l1_f);
 
         double tx, ty, tz, btx, bty, btz;
         build_tangent_basis(nx, ny, nz, tx, ty, tz, btx, bty, btz);
 
         int32_t open_sky = 0;
-        int32_t na = 0;
 
-        auto flush_packet = [&]() {
-            if (na == 0) return;
-            const int32_t pad_end = (na + 7) & ~7;
-            for (int32_t p = na; p < pad_end; ++p) {
-                r_ix[p] = 1.0f;
-                r_iy[p] = 1.0f;
-                r_iz[p] = 1.0f;
+        for (int32_t r0 = 0; r0 < n_rays; r0 += 256) {
+            const int32_t r1 = (r0 + 256 < n_rays) ? (r0 + 256) : n_rays;
+            int32_t q_cnt[4] = {};
+            for (int32_t r = r0; r < r1; ++r) {
+                const double hu = hemi[r * 3 + 0];
+                const double hv = hemi[r * 3 + 1];
+                const double hw = hemi[r * 3 + 2];
+                const double dy = (hu * ty + hv * bty) + hw * ny;
+                if (!(dy > 0.0)) continue;
+                const Vec3 d{
+                    (hu * tx + hv * btx) + hw * nx,
+                    dy,
+                    (hu * tz + hv * btz) + hw * nz,
+                };
+                const int q = (d.x < 0.0 ? 1 : 0) | (d.z < 0.0 ? 2 : 0);
+                q_dirs[q][q_cnt[q]++] = d;
             }
-            uint32_t alive = (na == 32) ? 0xFFFFFFFFu : ((1u << na) - 1u);
-            solid_hit_packet_avx2(
-                view, orig, vox, voy, voz, vo_l1, orig_ok_f32, T_MIN,
-                r_dir, r_dx, r_dy, r_dz, r_ix, r_iy, r_iz, r_orig,
-                r_tf_lo, r_tf_hi, r_tb_lo, r_tb_hi, alive, last_front, last_back
-            );
-            uint32_t chk = alive;
-            while (chk) {
-                const uint32_t k = ctz32(chk);
-                chk &= chk - 1u;
-                if (r_tf_lo[k] < r_tb_hi[k]) {
-                    double mtf = inf_d, mtb = -1.0;
-                    if (solid_hit_one_exact_avx2(
-                            view, orig, r_dir[k], r_dx[k], r_dy[k], r_dz[k],
-                            r_ix[k], r_iy[k], r_iz[k], vox, voy, voz, vo_l1,
-                            orig_ok_f32, T_MIN, mtf, mtb
-                        )) {
-                        alive &= ~(1u << k);
+
+            // Flush <= 64-ray packets directly per XZ quadrant, preserving hemi's coherent 2D ordering.
+            for (int q = 0; q < 4; ++q) {
+                const int32_t qn = q_cnt[q];
+                if (!qn) continue;
+                const bool neg_x = (q & 1) != 0;
+                const bool neg_z = ((q >> 1) & 1) != 0;
+                for (int32_t p0 = 0; p0 < qn; p0 += 64) {
+                    const int32_t na = (p0 + 64 < qn) ? 64 : (qn - p0);
+                    const Vec3* p_dir = q_dirs[q] + p0;
+                    for (int32_t k = 0; k < na; ++k) {
+                        const Vec3& d = p_dir[k];
+                        r_dx[k] = static_cast<float>(d.x);
+                        r_dy[k] = static_cast<float>(d.y);
+                        r_dz[k] = static_cast<float>(d.z);
+                        r_ix[k] = static_cast<float>(std::fabs(d.x) > 1e-18 ? 1.0 / d.x : (d.x < 0.0 ? -1e18 : 1e18));
+                        r_iy[k] = static_cast<float>(std::fabs(d.y) > 1e-18 ? 1.0 / d.y : 1e18);
+                        r_iz[k] = static_cast<float>(std::fabs(d.z) > 1e-18 ? 1.0 / d.z : (d.z < 0.0 ? -1e18 : 1e18));
+                        r_tf_lo[k] = inf_d;
+                        r_tf_hi[k] = inf_d;
+                        r_tb_lo[k] = -1.0;
+                        r_tb_hi[k] = -1.0;
                     }
-                }
-            }
-            open_sky += static_cast<int32_t>(popcnt32(alive));
-            na = 0;
-        };
-
-        for (int32_t ri = 0; ri < n_rays; ++ri) {
-            const int32_t r = ray_order[ri];
-            const double hu = hemi[r * 3 + 0];
-            const double hv = hemi[r * 3 + 1];
-            const double hw = hemi[r * 3 + 2];
-            const double dy = (hu * ty + hv * bty) + hw * ny;
-            if (!(dy > 0.0)) continue;
-            const Vec3 dir{
-                (hu * tx + hv * btx) + hw * nx,
-                dy,
-                (hu * tz + hv * btz) + hw * nz,
-            };
-
-            double tf_lo_i = inf_d, tf_hi_i = inf_d;
-            double tb_lo_i = -1.0, tb_hi_i = -1.0;
-            const float fdx = static_cast<float>(dir.x);
-            const float fdy = static_cast<float>(dir.y);
-            const float fdz = static_cast<float>(dir.z);
-            const int32_t lf = last_front[r];
-            const int32_t lb = last_back[r];
-            if (orig_ok_f32 && lf >= 0 && lb >= 0) {
-                const __m256 vdx = _mm256_set1_ps(fdx);
-                const __m256 vdy = _mm256_set1_ps(fdy);
-                const __m256 vdz = _mm256_set1_ps(fdz);
-                const __m256 vsign = _mm256_set1_ps(-0.0f);
-                int32_t dummy_f = lf, dummy_b = lb;
-                if (hit_leaf_oct_cert_avx2(
-                        view.octs[lf], lf, tdata, orig, dir,
-                        vox, voy, voz, vdx, vdy, vdz, vo_l1, vsign,
-                        T_MIN, tf_lo_i, tf_hi_i, tb_lo_i, tb_hi_i, dummy_f, dummy_b
-                    )) {
-                    continue;
-                }
-                if (tf_hi_i < inf_d) {
-                    if (lb != lf) {
-                        if (hit_leaf_oct_cert_avx2(
-                                view.octs[lb], lb, tdata, orig, dir,
-                                vox, voy, voz, vdx, vdy, vdz, vo_l1, vsign,
-                                T_MIN, tf_lo_i, tf_hi_i, tb_lo_i, tb_hi_i, dummy_f, dummy_b
-                            )) {
-                            continue;
+                    const int32_t pad_end = (na + 7) & ~7;
+                    for (int32_t p = na; p < pad_end; ++p) {
+                        r_dx[p] = 0.0f;
+                        r_dy[p] = 1.0f;
+                        r_dz[p] = 0.0f;
+                        r_ix[p] = neg_x ? -1.0f : 1.0f;
+                        r_iy[p] = 1.0f;
+                        r_iz[p] = neg_z ? -1.0f : 1.0f;
+                    }
+                    uint64_t alive = (na == 64) ? ~0ULL : ((1ULL << na) - 1ULL);
+                    if constexpr (HAS_EXTRA) {
+                        solid_hit_packet_avx2(
+                            *extra_view, orig, vox, voy, voz, vo_l1, o_l1_f, orig_ok_f32, T_MIN,
+                            neg_x, neg_z, p_dir, r_dx, r_dy, r_dz, r_ix, r_iy, r_iz,
+                            r_tf_lo, r_tf_hi, r_tb_lo, r_tb_hi, alive
+                        );
+                    }
+                    if (alive) {
+                        solid_hit_packet_avx2(
+                            base_view, orig, vox, voy, voz, vo_l1, o_l1_f, orig_ok_f32, T_MIN,
+                            neg_x, neg_z, p_dir, r_dx, r_dy, r_dz, r_ix, r_iy, r_iz,
+                            r_tf_lo, r_tf_hi, r_tb_lo, r_tb_hi, alive
+                        );
+                    }
+                    uint64_t chk = alive;
+                    while (chk) {
+                        const uint32_t k = ctz64(chk);
+                        chk &= chk - 1ULL;
+                        if (r_tf_lo[k] < r_tb_hi[k]) {
+                            double mtf = inf_d, mtb = -1.0;
+                            bool blk = false;
+                            if constexpr (HAS_EXTRA) {
+                                blk = solid_hit_one_exact_avx2(
+                                    *extra_view, orig, p_dir[k], r_dx[k], r_dy[k], r_dz[k],
+                                    r_ix[k], r_iy[k], r_iz[k], vox, voy, voz, vo_l1,
+                                    orig_ok_f32, T_MIN, mtf, mtb
+                                );
+                            }
+                            if (!blk) {
+                                blk = solid_hit_one_exact_avx2(
+                                    base_view, orig, p_dir[k], r_dx[k], r_dy[k], r_dz[k],
+                                    r_ix[k], r_iy[k], r_iz[k], vox, voy, voz, vo_l1,
+                                    orig_ok_f32, T_MIN, mtf, mtb
+                                );
+                            }
+                            if (blk) alive &= ~(1ULL << k);
                         }
-                        if (tb_lo_i < 0.0) last_back[r] = -1;
                     }
-                } else {
-                    last_front[r] = -1;
+                    open_sky += static_cast<int32_t>(popcnt64(alive));
                 }
             }
-
-            r_dir[na] = dir;
-            r_dx[na] = fdx;
-            r_dy[na] = fdy;
-            r_dz[na] = fdz;
-            r_ix[na] = static_cast<float>(std::fabs(dir.x) > 1e-18 ? 1.0 / dir.x : (dir.x < 0.0 ? -1e18 : 1e18));
-            r_iy[na] = static_cast<float>(std::fabs(dir.y) > 1e-18 ? 1.0 / dir.y : 1e18);
-            r_iz[na] = static_cast<float>(std::fabs(dir.z) > 1e-18 ? 1.0 / dir.z : (dir.z < 0.0 ? -1e18 : 1e18));
-            r_orig[na] = r;
-            r_tf_lo[na] = tf_lo_i;
-            r_tf_hi[na] = tf_hi_i;
-            r_tb_lo[na] = tb_lo_i;
-            r_tb_hi[na] = tb_hi_i;
-            if (++na == 32) flush_packet();
         }
-        flush_packet();
         sky_out[vi] = static_cast<double>(open_sky) * inv_rays;
     }
 
-    if (ray_order != order_stack) std::free(ray_order);
-    if (last_front != lf_stack) std::free(last_front);
-    if (last_back != lb_stack) std::free(last_back);
     return 0;
+}
+
+}  // namespace
+
+int32_t query_range_avx2(
+    const SkyBvhView& view,
+    const double* pts,
+    const double* nrm,
+    const int64_t* idx_map,
+    const int64_t* order,
+    int64_t v_begin,
+    int64_t v_end,
+    const double* hemi,
+    int32_t n_rays,
+    double normal_eps,
+    double* sky_out
+) {
+    return query_range_avx2_impl<false>(
+        view, nullptr, pts, nrm, idx_map, order, v_begin, v_end, hemi, n_rays, normal_eps, sky_out
+    );
 }
 
 int32_t query_range_union_avx2(
@@ -1624,208 +1790,9 @@ int32_t query_range_union_avx2(
     double normal_eps,
     double* sky_out
 ) {
-    constexpr double T_MIN = 1e-6;
-    const double inf_d = std::numeric_limits<double>::infinity();
-    const double inv_rays = 1.0 / static_cast<double>(n_rays);
-    int32_t order_stack[256];
-    int32_t lf_b_stack[256], lb_b_stack[256];
-    int32_t lf_e_stack[256], lb_e_stack[256];
-    size_t ray_bytes = 0;
-    if (n_rays > 256 && !dsff_mul_size(static_cast<uint64_t>(n_rays), sizeof(int32_t), ray_bytes)) {
-        return -1;
-    }
-    int32_t* ray_order = n_rays <= 256 ? order_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    int32_t* lf_b = n_rays <= 256 ? lf_b_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    int32_t* lb_b = n_rays <= 256 ? lb_b_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    int32_t* lf_e = n_rays <= 256 ? lf_e_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    int32_t* lb_e = n_rays <= 256 ? lb_e_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    if (!ray_order || !lf_b || !lb_b || !lf_e || !lb_e) {
-        if (ray_order != order_stack) std::free(ray_order);
-        if (lf_b != lf_b_stack) std::free(lf_b);
-        if (lb_b != lb_b_stack) std::free(lb_b);
-        if (lf_e != lf_e_stack) std::free(lf_e);
-        if (lb_e != lb_e_stack) std::free(lb_e);
-        return -1;
-    }
-    build_coherent_ray_order(hemi, n_rays, ray_order);
-    for (int32_t r = 0; r < n_rays; ++r) {
-        lf_b[r] = -1; lb_b[r] = -1;
-        lf_e[r] = -1; lb_e[r] = -1;
-    }
-
-    Vec3 r_dir[32];
-    alignas(32) float r_dx[32], r_dy[32], r_dz[32];
-    alignas(32) float r_ix[32], r_iy[32], r_iz[32];
-    int32_t r_orig[32];
-    double r_tf_lo[32], r_tf_hi[32], r_tb_lo[32], r_tb_hi[32];
-
-    for (int64_t v = 0; v < n_pts; ++v) {
-        const double px = pts[v * 3 + 0];
-        const double py = pts[v * 3 + 1];
-        const double pz = pts[v * 3 + 2];
-        double nx = nrm[v * 3 + 0];
-        double ny = nrm[v * 3 + 1];
-        double nz = nrm[v * 3 + 2];
-        if (!(std::isfinite(px) && std::isfinite(py) && std::isfinite(pz) &&
-              std::isfinite(nx) && std::isfinite(ny) && std::isfinite(nz))) {
-            sky_out[v] = 0.0;
-            continue;
-        }
-        const double nl = std::sqrt(nx * nx + ny * ny + nz * nz);
-        if (!(nl > 0.0)) {
-            sky_out[v] = 0.0;
-            continue;
-        }
-        nx /= nl;
-        ny /= nl;
-        nz /= nl;
-
-        const Vec3 orig{px + nx * normal_eps, py + ny * normal_eps, pz + nz * normal_eps};
-        const double o_l1_d = std::fabs(orig.x) + std::fabs(orig.y) + std::fabs(orig.z);
-        const bool orig_ok_f32 = o_l1_d < 1e4;
-        const __m256 vox = _mm256_set1_ps(static_cast<float>(orig.x));
-        const __m256 voy = _mm256_set1_ps(static_cast<float>(orig.y));
-        const __m256 voz = _mm256_set1_ps(static_cast<float>(orig.z));
-        const __m256 vo_l1 = _mm256_set1_ps(static_cast<float>(o_l1_d));
-
-        double tx, ty, tz, btx, bty, btz;
-        build_tangent_basis(nx, ny, nz, tx, ty, tz, btx, bty, btz);
-
-        int32_t open_sky = 0;
-        int32_t na = 0;
-
-        auto flush_union = [&]() {
-            if (na == 0) return;
-            const int32_t pad_end = (na + 7) & ~7;
-            for (int32_t p = na; p < pad_end; ++p) {
-                r_ix[p] = 1.0f;
-                r_iy[p] = 1.0f;
-                r_iz[p] = 1.0f;
-            }
-            uint32_t alive = (na == 32) ? 0xFFFFFFFFu : ((1u << na) - 1u);
-            solid_hit_packet_avx2(
-                extra_view, orig, vox, voy, voz, vo_l1, orig_ok_f32, T_MIN,
-                r_dir, r_dx, r_dy, r_dz, r_ix, r_iy, r_iz, r_orig,
-                r_tf_lo, r_tf_hi, r_tb_lo, r_tb_hi, alive, lf_e, lb_e
-            );
-            if (alive) {
-                solid_hit_packet_avx2(
-                    base_view, orig, vox, voy, voz, vo_l1, orig_ok_f32, T_MIN,
-                    r_dir, r_dx, r_dy, r_dz, r_ix, r_iy, r_iz, r_orig,
-                    r_tf_lo, r_tf_hi, r_tb_lo, r_tb_hi, alive, lf_b, lb_b
-                );
-            }
-            uint32_t chk = alive;
-            while (chk) {
-                const uint32_t k = ctz32(chk);
-                chk &= chk - 1u;
-                if (r_tf_lo[k] < r_tb_hi[k]) {
-                    double mtf = inf_d, mtb = -1.0;
-                    bool blk = solid_hit_one_exact_avx2(
-                        extra_view, orig, r_dir[k], r_dx[k], r_dy[k], r_dz[k],
-                        r_ix[k], r_iy[k], r_iz[k], vox, voy, voz, vo_l1,
-                        orig_ok_f32, T_MIN, mtf, mtb
-                    );
-                    if (!blk) {
-                        blk = solid_hit_one_exact_avx2(
-                            base_view, orig, r_dir[k], r_dx[k], r_dy[k], r_dz[k],
-                            r_ix[k], r_iy[k], r_iz[k], vox, voy, voz, vo_l1,
-                            orig_ok_f32, T_MIN, mtf, mtb
-                        );
-                    }
-                    if (blk) alive &= ~(1u << k);
-                }
-            }
-            open_sky += static_cast<int32_t>(popcnt32(alive));
-            na = 0;
-        };
-
-        for (int32_t ri = 0; ri < n_rays; ++ri) {
-            const int32_t r = ray_order[ri];
-            const double hu = hemi[r * 3 + 0];
-            const double hv = hemi[r * 3 + 1];
-            const double hw = hemi[r * 3 + 2];
-            const double dy = (hu * ty + hv * bty) + hw * ny;
-            if (!(dy > 0.0)) continue;
-            const Vec3 dir{
-                (hu * tx + hv * btx) + hw * nx,
-                dy,
-                (hu * tz + hv * btz) + hw * nz,
-            };
-            double tf_lo_i = inf_d, tf_hi_i = inf_d;
-            double tb_lo_i = -1.0, tb_hi_i = -1.0;
-            const float fdx = static_cast<float>(dir.x);
-            const float fdy = static_cast<float>(dir.y);
-            const float fdz = static_cast<float>(dir.z);
-            const int32_t lfe = lf_e[r], lbe = lb_e[r];
-            const int32_t lfb = lf_b[r], lbb = lb_b[r];
-            if (orig_ok_f32 && ((lfe >= 0 && lbe >= 0) || (lfb >= 0 && lbb >= 0))) {
-                const __m256 vdx = _mm256_set1_ps(fdx);
-                const __m256 vdy = _mm256_set1_ps(fdy);
-                const __m256 vdz = _mm256_set1_ps(fdz);
-                const __m256 vsign = _mm256_set1_ps(-0.0f);
-                if (lfe >= 0 && lbe >= 0) {
-                    int32_t df = lfe, db = lbe;
-                    if (hit_leaf_oct_cert_avx2(extra_view.octs[lfe], lfe, extra_view.tris, orig, dir,
-                            vox, voy, voz, vdx, vdy, vdz, vo_l1, vsign,
-                            T_MIN, tf_lo_i, tf_hi_i, tb_lo_i, tb_hi_i, df, db)) {
-                        continue;
-                    }
-                    if (tf_hi_i < inf_d) {
-                        if (lbe != lfe && hit_leaf_oct_cert_avx2(extra_view.octs[lbe], lbe, extra_view.tris, orig, dir,
-                                vox, voy, voz, vdx, vdy, vdz, vo_l1, vsign,
-                                T_MIN, tf_lo_i, tf_hi_i, tb_lo_i, tb_hi_i, df, db)) {
-                            continue;
-                        }
-                        if (lbe != lfe && tb_lo_i < 0.0) lb_e[r] = -1;
-                    } else {
-                        lf_e[r] = -1;
-                    }
-                }
-                if (lfb >= 0 && lbb >= 0) {
-                    int32_t df = lfb, db = lbb;
-                    const double prev_tf = tf_hi_i;
-                    if (hit_leaf_oct_cert_avx2(base_view.octs[lfb], lfb, base_view.tris, orig, dir,
-                            vox, voy, voz, vdx, vdy, vdz, vo_l1, vsign,
-                            T_MIN, tf_lo_i, tf_hi_i, tb_lo_i, tb_hi_i, df, db)) {
-                        continue;
-                    }
-                    if (tf_hi_i < prev_tf || tf_hi_i < inf_d) {
-                        if (lbb != lfb && hit_leaf_oct_cert_avx2(base_view.octs[lbb], lbb, base_view.tris, orig, dir,
-                                vox, voy, voz, vdx, vdy, vdz, vo_l1, vsign,
-                                T_MIN, tf_lo_i, tf_hi_i, tb_lo_i, tb_hi_i, df, db)) {
-                            continue;
-                        }
-                        if (lbb != lfb && tb_lo_i < 0.0) lb_b[r] = -1;
-                    } else {
-                        lf_b[r] = -1;
-                    }
-                }
-            }
-            r_dir[na] = dir;
-            r_dx[na] = fdx;
-            r_dy[na] = fdy;
-            r_dz[na] = fdz;
-            r_ix[na] = static_cast<float>(std::fabs(dir.x) > 1e-18 ? 1.0 / dir.x : (dir.x < 0.0 ? -1e18 : 1e18));
-            r_iy[na] = static_cast<float>(std::fabs(dir.y) > 1e-18 ? 1.0 / dir.y : 1e18);
-            r_iz[na] = static_cast<float>(std::fabs(dir.z) > 1e-18 ? 1.0 / dir.z : (dir.z < 0.0 ? -1e18 : 1e18));
-            r_orig[na] = r;
-            r_tf_lo[na] = tf_lo_i;
-            r_tf_hi[na] = tf_hi_i;
-            r_tb_lo[na] = tb_lo_i;
-            r_tb_hi[na] = tb_hi_i;
-            if (++na == 32) flush_union();
-        }
-        flush_union();
-        sky_out[v] = static_cast<double>(open_sky) * inv_rays;
-    }
-
-    if (ray_order != order_stack) std::free(ray_order);
-    if (lf_b != lf_b_stack) std::free(lf_b);
-    if (lb_b != lb_b_stack) std::free(lb_b);
-    if (lf_e != lf_e_stack) std::free(lf_e);
-    if (lb_e != lb_e_stack) std::free(lb_e);
-    return 0;
+    return query_range_avx2_impl<true>(
+        base_view, &extra_view, pts, nrm, nullptr, nullptr, 0, n_pts, hemi, n_rays, normal_eps, sky_out
+    );
 }
 
 bool any_hit_ray_avx2(

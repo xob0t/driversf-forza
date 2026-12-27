@@ -239,6 +239,195 @@ class AccelParityPerf3aTest(unittest.TestCase):
             self.assertIsNotNone(got_both_empty)
             self.assertTrue(np.array_equal(got_both_empty, want_empty))
 
+    def test_body_sky_octant_frustum_edge_cases_parity(self):
+        """World-space octant ordering + 6-plane frustum cull match Python and SSE2 bit-for-bit
+        across vertical/horizontal panels, quadrant seams, >256 rays, and large coordinates."""
+        import hashlib
+
+        from dsfforza.convert.forza2dsf import wheels as f2d_wheels
+
+        rng = np.random.default_rng(4101)
+        # Build 180 solid occluder triangles spanning all 4 XZ quadrants and multiple heights,
+        # including triangles straddling x=0, z=0, and thin double-sided panels.
+        centers = rng.uniform(-1.5, 1.5, (90, 3))
+        offs = rng.uniform(-0.35, 0.35, (90, 3, 3))
+        front = centers[:, None, :] + offs
+        back = front[:, ::-1, :] + np.array([0.0, 0.015, 0.0])
+        tris = np.concatenate([front, back], axis=0)
+
+        # Include vertical, horizontal, tilted, near-horizon, and quadrant-seam receiver points.
+        pts = np.vstack(
+            [
+                rng.uniform(-1.2, 1.2, (80, 3)),
+                np.array(
+                    [
+                        [0.0, 0.0, 0.0],
+                        [0.0, 0.25, 0.0],
+                        [0.5, -0.1, 0.0],
+                        [0.0, -0.1, 0.5],
+                        [2e4, 0.0, 0.0],  # triggers !orig_ok_f32 fallback
+                    ],
+                    dtype=np.float64,
+                ),
+            ]
+        )
+        nrm_rand = rng.normal(size=(80, 3))
+        nrm_rand /= np.linalg.norm(nrm_rand, axis=1, keepdims=True)
+        nrm_special = np.array(
+            [
+                [1.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.02, -0.9998],
+            ],
+            dtype=np.float64,
+        )
+        nrm = np.vstack([nrm_rand, nrm_special])
+
+        for n_rays in (64, 256, 300):
+            sky_avx2 = f2d_vert.body_sky(pts, nrm, tris, rays=n_rays)
+            with _no_accel():
+                sky_py = f2d_vert.body_sky(pts, nrm, tris, rays=n_rays)
+            self.assertEqual(sky_avx2, sky_py, f"body_sky mismatch for rays={n_rays}")
+
+        # Union BVH parity (base + extra split across quadrants).
+        hemi = f2d_vert._body_hemisphere(256)
+        eps = f2d_vert.BODY_SKY_EPS
+        with (
+            _accel.body_sky_bvh_create(tris[:90]) as b_base,
+            _accel.body_sky_bvh_create(tris[90:]) as b_extra,
+        ):
+            union_avx2 = _accel.body_sky_bvh_query_union(b_base, b_extra, pts, nrm, hemi, eps)
+        with _no_accel():
+            union_py = np.asarray(f2d_vert.body_sky(pts, nrm, tris, rays=256), dtype=np.float64)
+        self.assertTrue(np.array_equal(union_avx2, union_py))
+
+        # Verify SSE2 fallback (DSFF_ACCEL_NO_AVX2=1) matches AVX2 & Python bit-for-bit.
+        code = (
+            "import hashlib, numpy as np\n"
+            "from dsfforza import _accel\n"
+            "from dsfforza.convert.forza2dsf import vertices as v\n"
+            "rng = np.random.default_rng(4101)\n"
+            "centers = rng.uniform(-1.5, 1.5, (90, 3))\n"
+            "offs = rng.uniform(-0.35, 0.35, (90, 3, 3))\n"
+            "front = centers[:, None, :] + offs\n"
+            "back = front[:, ::-1, :] + np.array([0.0, 0.015, 0.0])\n"
+            "tris = np.concatenate([front, back], axis=0)\n"
+            "pts = np.vstack([rng.uniform(-1.2, 1.2, (80, 3)), np.array([[0,0,0],[0,0.25,0],[0.5,-0.1,0],[0,-0.1,0.5],[2e4,0,0]], dtype=np.float64)])\n"
+            "nr = rng.normal(size=(80, 3)); nr /= np.linalg.norm(nr, axis=1, keepdims=True)\n"
+            "nrm = np.vstack([nr, np.array([[1,0,0],[-1,0,0],[0,0,1],[0,1,0],[0,0.02,-0.9998]], dtype=np.float64)])\n"
+            "s256 = np.asarray(v.body_sky(pts, nrm, tris, rays=256), dtype=np.float64)\n"
+            "s300 = np.asarray(v.body_sky(pts, nrm, tris, rays=300), dtype=np.float64)\n"
+            "with _accel.body_sky_bvh_create(tris[:90]) as b0, _accel.body_sky_bvh_create(tris[90:]) as b1:\n"
+            "    su = _accel.body_sky_bvh_query_union(b0, b1, pts, nrm, v._body_hemisphere(256), v.BODY_SKY_EPS)\n"
+            "print(hashlib.sha256(s256.tobytes() + s300.tobytes() + su.tobytes()).hexdigest())\n"
+        )
+        want = hashlib.sha256(
+            np.asarray(f2d_vert.body_sky(pts, nrm, tris, rays=256), dtype=np.float64).tobytes()
+            + np.asarray(f2d_vert.body_sky(pts, nrm, tris, rays=300), dtype=np.float64).tobytes()
+            + union_avx2.tobytes()
+        ).hexdigest()
+        env = dict(os.environ)
+        env["DSFF_ACCEL_NO_AVX2"] = "1"
+        proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+        self.assertEqual(proc.stdout.strip(), want)
+        _ = f2d_wheels  # keep import check clean
+
+    def test_wheel_turn_bvh_hi_y_and_sse2_filter_parity(self):
+        """TurnBvh (n >= 32) GapList + 4D SAH + SSE2 rotated-arc cull match exact reference bit-for-bit."""
+        from dsfforza.convert.forza2dsf import wheels as f2d_wheels
+
+        rng = np.random.default_rng(4102)
+        # 260 body arch triangles spanning below hub (y < -0.2), around hub, and above hub (y > 0.1).
+        centers = np.column_stack(
+            [
+                rng.uniform(-0.3, 0.8, 260),
+                np.concatenate([rng.uniform(-0.6, -0.15, 110), rng.uniform(-0.15, 0.65, 150)]),
+                rng.uniform(-0.6, 0.6, 260),
+            ]
+        )
+        body = centers[:, None, :] + rng.uniform(-0.12, 0.12, (260, 3, 3))
+        # Add a triangle right on the grazing boundary and a huge-coordinate triangle.
+        body[0] = [[0.1, 0.15, -0.3], [0.4, 0.15, 0.3], [0.25, 0.35, 0.0]]
+        body[1] = [[1e7, 1e7, 0.0], [1e7 + 1.0, 1e7, 0.0], [1e7, 1e7 + 1.0, 1.0]]
+        # Multi-triangle full-cover ring around a ray at (0.05, 0.15, 0.02) so GapList reaches n_gaps == 0
+        # only via union of multiple partial triangles (never a single full-cover triangle).
+        for j in range(12):
+            a0 = -0.5 * np.pi + j * (np.pi / 12.0) - 0.05
+            a1 = -0.5 * np.pi + (j + 1) * (np.pi / 12.0) + 0.05
+            r = 0.25
+            body[2 + j] = [
+                [0.02, r * np.cos(a0), r * np.sin(a0)],
+                [0.45, r * np.cos(a0), r * np.sin(a0)],
+                [0.24, r * np.cos(a1), r * np.sin(a1)],
+            ]
+
+        # Rays covering y >= 0, y < 0, dx == 0, dx > 0, dx < 0, z == 0, and huge ray_mag fallback.
+        rays = rng.uniform(-0.35, 0.35, (180, 5))
+        rays[:, 4] = np.abs(rays[:, 4]) + 0.05  # dy > 0 as in _shade_escapes
+        rays[0] = [0.0, 0.2, 0.0, 0.0, 1.0]
+        rays[1] = [0.0, -0.2, 0.1, 0.0, 1.0]
+        rays[2] = [0.05, 0.15, 0.02, 0.3, 0.9]
+        rays[3] = [0.05, -0.15, -0.02, -0.3, 0.9]
+        rays[4] = [2e4, 0.1, 0.1, 0.5, 0.5]  # triggers !(ray_mag < 1e4) fallback
+
+        bounds, faces = f2d_wheels._arch_tree(body)
+        got = f2d_wheels._blocked_turn(rays, (bounds, faces))
+        with _no_accel():
+            want = f2d_wheels._blocked_turn(rays, (bounds, faces))
+        # NumPy 2.x SIMD arctan on Linux may differ by 1 ULP (~1.1e-16) from scalar std::atan.
+        np.testing.assert_allclose(got, want, atol=1e-14, rtol=0.0)
+
+        # Exact bit-for-bit C++ parity: TurnBvh (n=36) vs linear visit_turn (n=18 + 18 disjoint halves? No,
+        # pad with 20 far-away degenerate/unhit triangles at x=-100 so n >= 32 uses TurnBvh while n=20 uses visit_turn!).
+        body_20 = body[2:22].copy()
+        far = np.zeros((20, 3, 3), dtype=np.float64)
+        far[:, :, 0] = -100.0
+        far[:, 1, 1] = 0.01
+        far[:, 2, 2] = 0.01
+        body_40 = np.concatenate([body_20, far], axis=0)
+        b20, f20 = f2d_wheels._arch_tree(body_20)
+        b40, f40 = f2d_wheels._arch_tree(body_40)
+        got_linear = f2d_wheels._blocked_turn(rays[:60], (b20, f20))
+        got_bvh = f2d_wheels._blocked_turn(rays[:60], (b40, f40))
+        self.assertTrue(np.array_equal(got_bvh, got_linear))
+
+        # GapList >64 disjoint-slit overflow fallback parity (72 thin radial strips across [-pi/2, +pi/2]).
+        strips = np.zeros((72, 3, 3), dtype=np.float64)
+        for j in range(72):
+            ang = -0.48 * np.pi + j * (0.96 * np.pi / 72.0)
+            da = 0.004
+            r = 0.30
+            strips[j] = [
+                [0.05, r * np.cos(ang), r * np.sin(ang)],
+                [0.40, r * np.cos(ang), r * np.sin(ang)],
+                [0.22, r * np.cos(ang + da), r * np.sin(ang + da)],
+            ]
+        bs, fs = f2d_wheels._arch_tree(strips)
+        slit_rays = np.array([[0.10, 0.25, 0.0, 0.2, 0.9], [0.10, 0.30, 0.0, 0.0, 1.0]], dtype=np.float64)
+        got_slit = f2d_wheels._blocked_turn(slit_rays, (bs, fs))
+        with _no_accel():
+            want_slit = f2d_wheels._blocked_turn(slit_rays, (bs, fs))
+        np.testing.assert_allclose(got_slit, want_slit, atol=1e-14, rtol=0.0)
+
+        # Full wheel_sky end-to-end with n >= 32 arch triangles (triggers TurnBvh cache + traversal).
+        pts = rng.uniform(-0.22, 0.22, (160, 3))
+        normals = rng.normal(size=pts.shape)
+        wheel_tris = pts[:60].reshape(-1, 3, 3)
+        sky_acc = f2d_wheels.wheel_sky(pts, normals, wheel_tris, arches=(body,))
+        with _no_accel():
+            sky_py = f2d_wheels.wheel_sky(pts, normals, wheel_tris, arches=(body,))
+        self.assertEqual(sky_acc, sky_py)
+
+        # Synthetic shifted plane point (violates A == tri[21..23]): recover_tri_yz must fall back to [-1e30, +1e30].
+        bad_faces = faces.copy()
+        bad_faces[:, 3, 3:] += 5.0  # shift plane reference point away from vertex A without changing c0..c2
+        got_bad = f2d_wheels._blocked_turn(rays[:40], (bounds, bad_faces))
+        with _no_accel():
+            want_bad = f2d_wheels._blocked_turn(rays[:40], (bounds, bad_faces))
+        np.testing.assert_allclose(got_bad, want_bad, atol=1e-14, rtol=0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
