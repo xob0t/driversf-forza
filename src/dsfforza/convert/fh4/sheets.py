@@ -10,7 +10,7 @@ from collections import defaultdict
 import numpy as np
 from PIL import Image
 
-from dsfforza.convert import fh4_forzavista, fh4_lamps, paint
+from dsfforza.convert import fh4_ext_badges, fh4_forzavista, fh4_lamps, paint
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.fh4_dials import PrivateGauge, joint_gauge_window
 
@@ -291,12 +291,13 @@ class Sheets:
         self.surfaces = {}
         self.surface_solids = {}
         self.private_gauge = None
+        self.badges = None
 
     @property
     def printed_gauge(self):
         return next(iter(self.printed_gauges.values())) if len(self.printed_gauges) == 1 else None
 
-    def plan(self, parts, panes):
+    def plan(self, parts, panes, *, badge_draws=None):
         # Count actual source images before allocating any UVs. A family owns
         # its ART rectangle, divided into independent cells when needed.
         paths = defaultdict(set)
@@ -312,7 +313,9 @@ class Sheets:
         other_gayge = False
         other_mats = set()
         for kind, model, mask, *_ in parts:
-            for mesh, part, mat, _, driver in selected_meshes(kind, model, mask, panes):
+            for mesh, part, mat, lods, driver in selected_meshes(kind, model, mask, panes):
+                if lods and badge_draws is not None and fh4_ext_badges.is_exterior_badge(kind, part, mat):
+                    badge_draws.append(fh4_ext_badges.BadgeDraw(kind, part, model, mesh, mat))
                 if path := shift_pattern_path(mesh, mat):
                     patterns[path].append((model, mesh))
                 shader = getattr(mat.params, "shader_name", None)
@@ -771,9 +774,14 @@ class Sheets:
             x, y = i % 16 * SIZE // 16, (56 + i // 16) * SIZE // 64
             self.sheet.paste((*rgb, 255), (x, y, x + SIZE // 16, y + SIZE // 64))
         self.raw = self.sheet.tobytes()
+        lights = self.raw
         if self.lamp_images:
             lights = self.sheet.copy()
             for pos, image in self.lamp_images.items():
                 lights.paste(image, pos)
-            self.raw = fm.SceneSheets(self.raw, lights.tobytes(), tuple(self.backings))
+            lights = lights.tobytes()
+        if self.badges is not None:
+            self.raw = fh4_ext_badges.BadgeSheets(self.raw, lights, tuple(self.backings), self.badges)
+        elif self.lamp_images:
+            self.raw = fm.SceneSheets(self.raw, lights, tuple(self.backings))
         print("Unresolved swatches:", sorted(self.unresolved))

@@ -9,7 +9,16 @@ from pathlib import PureWindowsPath
 
 import numpy as np
 
-from dsfforza.convert import fh4_aero, fh4_backing, fh4_doors, fh4_emblems, fh4_forzavista, fh4_glass, fh4_paint
+from dsfforza.convert import (
+    fh4_aero,
+    fh4_backing,
+    fh4_doors,
+    fh4_emblems,
+    fh4_ext_badges,
+    fh4_forzavista,
+    fh4_glass,
+    fh4_paint,
+)
 from dsfforza.convert.fh4_dials import DialSection, GaugeCover
 from dsfforza.formats import carbin
 
@@ -327,6 +336,36 @@ def _emit_deferred_cockpit(deferred_cockpit, driver_meshes, sheets, hubs, bindin
         driver_meshes.add(section, material, model, mesh, vertices, indices, origin=origin)
 
 
+def _plan_badges(lib, sheets, parts, panes):
+    draws = []
+    sheets.plan(parts, panes, badge_draws=draws)
+    plan = fh4_ext_badges.plan_exterior_badges(draws, lib, sheets.ns)
+    sheets.badges = plan.texture()
+    return plan.routes
+
+
+def _exterior_draw(tech, vertices, route):
+    if route is None:
+        return tech, vertices
+    # Keep UV0 for existing swatch consumers. Only the exterior decal reads UV1.
+    xyz, nrm, uv, _, _ = carbin.pool_arrays(vertices)
+    types = vertices.numpy_uv.copy()
+    types[:, 1] = True
+    return route.material, _MeshPool((xyz, nrm, uv, route.uv, None), types)
+
+
+def _view_roles(kind, part, mesh, mat, lods, driver, inserts, sheets, routes):
+    tech, exterior, deferred = _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets)
+    # A baked badge shader outranks a DCC slot name on the exterior only
+    # (research/fh4-badges.md). Never restore a suppressed driver draw.
+    route = routes.get(id(mesh))
+    cockpit = tech if deferred else None
+    if deferred or not tech:
+        tech = route.material if route is not None else None
+        exterior, driver = lods, False
+    return tech, exterior, driver, cockpit, route
+
+
 def read_parts(
     lib,
     scene,
@@ -357,7 +396,7 @@ def read_parts(
     panes = inner_panes(parts)
     panels, inserts, bindings = _window_panels(parts, panes, archive, door_panes, door_bones)
     pivots.update(dial_bindings(parts, inputs))
-    sheets.plan(parts, panes)
+    routes = _plan_badges(lib, sheets, parts, panes)
     shared = _shared_rim(scene, tyres)
     parts.reverse()
     while parts:
@@ -368,14 +407,15 @@ def read_parts(
         _fork_rear_wheel(sections, shared=shared, kind=kind)
         for mesh, part, mat, lods, driver in selected_meshes(kind, model, mask, panes):
             name = "rear_wheel" if rear else section_for_mesh(kind, part, model, mesh, pivots, articulated=has_clips)
-            tech, lods, deferred = _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets)
+            tech, lods, driver, deferred, route = _view_roles(
+                kind, part, mesh, mat, lods, driver, inserts, sheets, routes
+            )
             if panels and kind in ("Windows", "InteriorWindows") and tech == "window":
                 name = panels.get(pane_position(part, mat.params.shader_name), name)
-            if not tech or tech.startswith("blur"):
-                continue
             if deferred:
                 # Emit after exterior draws so exterior swatch cell indices stay byte-identical.
-                deferred_cockpit.append((kind, part, mat, name, tech, model, mesh, shift))
+                deferred_cockpit.append((kind, part, mat, name, deferred, model, mesh, shift))
+            if not tech or tech.startswith("blur"):
                 continue
             # Save UV0 before the sheet maps it to a generic interior swatch.
             # Admit stock Gauges and rigid chassis-root Dash display draws (#935 Part 8A).
@@ -415,15 +455,16 @@ def read_parts(
             if tech.startswith("indicator_") and "|" in mesh.name:
                 _add_indicators(sections, ext_name, lods, xyz, vertices, indices, origin)
                 continue
-            lid_bind = _lid_bind(kind, ext_name, tech, model, mesh, part=part, aero=aero) if lods else None
+            ext_tech, ext_vertices = _exterior_draw(tech, vertices, route)
+            lid_bind = _lid_bind(kind, ext_name, ext_tech, model, mesh, part=part, aero=aero) if lods else None
             exhaust = ext_name != "exhaust" and _pipe_draw(model, mesh, mat, spec)
             for lod in lods:
                 _add_mesh(
                     sections,
                     ext_name,
                     lod,
-                    tech,
-                    vertices,
+                    ext_tech,
+                    ext_vertices,
                     indices,
                     emblem=getattr(mat, "wheel_emblem", None),
                     assembly=assembly,
