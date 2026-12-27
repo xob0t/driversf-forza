@@ -13,8 +13,140 @@ from .clips import pivot
 from .materials import LENS_TILING, OPACITY, SIZE, WINDSCREEN_LIVERY, lens_key, masked_lens, section_name
 from .selection import HEATER_TILING, banner_colour, cutout_heater, heater_mask, opaque_banner
 
+# ForzaTech d126767b, carbin_importer.py: Modelbin.process_mesh and BinaryStream.read_*.
+# Every layout element advances its own input slot, including unused tangents.
+_ELEMENT_BYTES = {6: 12, 10: 8, 13: 8, 24: 4, 28: 4, 35: 4, 37: 4}
+_ATTRIBUTES = {
+    "POSITION0": {13: ("<i2", 4), 6: ("<f4", 3)},
+    "NORMAL0": {37: ("<i2", 2), 10: ("<f2", 3)},
+    "COLOR0": {28: ("u1", 4)},
+    **{f"TEXCOORD{i}": {35: ("<u2", 2)} for i in range(5)},
+}
+
+
+def _elements(model, mesh, start, count):
+    offsets = [0] * mesh.vertex_buffer_indices_length
+    fields = {}
+    for name, desc in model.vertex_layouts[mesh.vertex_layout_id].elements.items():
+        slot = desc.input_slot
+        binding = mesh.vertex_buffer_indices[slot]
+        buf = model.vertex_buffers[binding.id]
+        offset = binding.offset + (start + mesh.base_vertex_location) * buf.stride + offsets[slot]
+        offsets[slot] += _ELEMENT_BYTES[desc.format]
+        if name in _ATTRIBUTES:
+            dtype, size = _ATTRIBUTES[name][desc.format]
+            fields[name] = np.ndarray(
+                (count, size), dtype, buf.stream, offset, (buf.stride, np.dtype(dtype).itemsize)
+            ).astype(float)
+    return fields
+
+
+def _transform(values, matrix, *, point):
+    # Keep the reader's sequential binary64 additions (including the initial +0).
+    # A matrix product can fuse multiply-adds or reassociate the two transforms.
+    result = np.zeros_like(values)
+    for k in range(3):
+        result += values[:, k, None] * matrix[k, :3]
+    if point:
+        result += matrix[3, :3]
+    return result
+
+
+def _geometry(fields, mesh, local, bone, shift):
+    xyz, nrm = fields["POSITION0"], fields["NORMAL0"]
+    if xyz.shape[1] == 4:
+        xyz /= 32767
+        if nrm.shape[1] == 2:
+            nrm = np.column_stack((xyz[:, 3], nrm / 32767))
+        xyz = xyz[:, :3] * mesh.scale[:3] + mesh.translate[:3]
+    for matrix in (local, bone):
+        xyz = _transform(xyz, matrix, point=True)
+        nrm = _transform(nrm, matrix, point=False)
+    x, y, z = nrm.T
+    with np.errstate(invalid="raise", divide="raise"):
+        nrm /= np.sqrt(x * x + y * y + z * z)[:, None]
+    # Reader (-x,-z,y) then DSF (-X,Z,Y), research/fh4-native.md, Geometry.
+    xyz[:, 2] *= -1
+    nrm[:, 2] *= -1
+    xyz[:, 0] += shift
+    return xyz, nrm
+
+
+def _channels(fields, mesh):
+    uvs = []
+    for i in range(5):
+        uv = fields.get(f"TEXCOORD{i}")
+        if uv is not None:
+            (u0, du), (v0, dv) = mesh.uv_transforms[i]
+            uv /= 65535
+            uv[:, 0] = uv[:, 0] * du + u0
+            uv[:, 1] = 1 - (uv[:, 1] * dv + v0)
+        uvs.append(uv)
+    colors = fields.get("COLOR0")
+    if colors is not None:
+        colors /= 255
+    return uvs, colors
+
+
+def _decode_buffers(model, mesh, shift, local, bone):
+    buf = model.index_buffer
+    raw = np.frombuffer(
+        buf.stream, {2: "<u2", 4: "<u4"}[buf.stride], mesh.index_count, mesh.start_index_location * buf.stride
+    )
+    start, end = int(raw.min()), int(raw.max()) + 1
+    indices = raw.reshape(-1, 3)[:, [0, 2, 1]].astype(np.int64).ravel()
+    indices -= start
+    fields = _elements(model, mesh, start, end - start)
+    xyz, nrm = _geometry(fields, mesh, local, bone, shift)
+    if not np.isfinite(xyz).all() or not np.isfinite(nrm).all():
+        raise ValueError(mesh.name)
+    uvs, colors = _channels(fields, mesh)
+    for array in (xyz, nrm, indices, *uvs, colors):
+        if array is not None:
+            array.setflags(write=False)
+    return (xyz, nrm, start, indices), uvs, colors
+
+
+def _channel(values, start, length, width, default):
+    # Callers slice model.uvs with absolute vertex IDs. Keep only the active
+    # range in the cache and expose the reader's defaults outside that range.
+    if values is None:
+        return np.broadcast_to(default, (length, width))
+    if start == 0 and len(values) == length:
+        return values
+    result = np.full((length, width), default)
+    result[start : start + len(values)] = values
+    result.setflags(write=False)
+    return result
+
 
 def decode(model, mesh, shift=0):
+    # scene.reader creates a fresh Modelbin class for each namespace.
+    # scale_x is only applied inside the reader's weighted morph branch.
+    if type(model).__name__ != "Modelbin" or not hasattr(mesh, "morph_weights_count"):
+        return _reference_decode(model, mesh, shift)
+    if mesh.morph_weights_count > 0 and getattr(model, "weights", True):
+        return _reference_decode(model, mesh, shift)
+    try:
+        local = np.asarray(model.transform, dtype=float)
+        bone = np.asarray(model.skeleton.bones[mesh.bone_index].transform, dtype=float)
+        # Mesh metadata and buffers are fixed after deserialization. The local
+        # transform and bone pose can change in place between draws.
+        key = mesh, shift, local.tobytes(), bone.tobytes()
+        length = next(iter(model.vertex_buffers.values())).length
+        cache = vars(model).setdefault("_dsff_decoded", {})
+        if key not in cache:
+            cache[key] = _decode_buffers(model, mesh, shift, local, bone)
+        result, uvs, colors = cache[key]
+        start = result[2]
+        model.uvs = [_channel(uv, start, length, 2, 0.0) for uv in uvs]
+        model.colors = _channel(colors, start, length, 4, 1.0)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, StopIteration, FloatingPointError):
+        return _reference_decode(model, mesh, shift)
+    return result
+
+
+def _reference_decode(model, mesh, shift):
     _, faces, points, normals, start, _ = model.process_mesh(mesh)
     if np.shape(points) != (len(points), 3) or np.shape(normals) != np.shape(points) or not len(points):
         raise ValueError(f"Invalid positions or normals in {mesh.name}")
