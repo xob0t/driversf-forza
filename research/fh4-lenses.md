@@ -534,6 +534,58 @@ cockpit. Local evidence under `out/` includes `survey.jsonl`,
 | VW_Baja_70 | Dash/dashStructure_a_LODS0 | int_simpleglass | 192 |
 | VW_KarmannGhia_67 | Dash/dashStructureBezels_a_LODS0 | int_simpleglass | 18 |
 
+## Shared `FORZA_LensMultiply` pass and `MODL T < 16` headroom (#1270, confirmed-static)
+
+`FORZA_LensMultiply` (`UID_LENS_MUL`, `DESTCOLOR, ZERO` blend in `lamp_shaders.py`)
+depends solely on vertex attributes (`UV0`, `UV1`, panel/damage `s9`, `s12`),
+`g_texDiffuseMap` (the vehicle's `Lights` atlas), `g_texDecalNormalMap`, and
+`g_v4LensFilterScale`/`g_v4LensFilterBias`. All FH4 passive `detail_glass_fh4`
+lenses and all FH4 v5 emitting lenses (`#1263`) evaluate the identical identity
+filter `lens_mul_spec("detail_glass_fh4", {})` (`scale = (1, 1, 1)`,
+`bias = (0, 0, 0)`) on the same vehicle texture, independent of which
+`BackingSpec` or light function pass 1 (`FORZA_EmissiveLensReflect`, `ONE, ONE`)
+draws afterward. Because every `mul` submodel draws at pass rank 0 strictly
+before every `refl` submodel at pass rank 1, sharing one `FORZA_LensMultiply`
+MACO and merging identical-material `FORZA_LensMultiply` transparent submodels
+on each `(part, LOD)` is algebraically invariant and frees transparent submodel
+slots under DSF's hard engine limit `T < 16` (`Driver.exe 0x006C1EC0`,
+`MAX_TRANSPARENT_SUBS = 15`).
+
+Implementation:
+- `dsf_materials/binding.py` (`_shared_fh4_mul`, `_install_emitting_lens`):
+  reuses an already-installed passive `detail_glass_fh4` `FORZA_LensMultiply`
+  MACO when its MARP list matches byte-for-byte, or installs one
+  `FORZA_LensMultiply_FH4` MACO once, binding each emitting lens `BackingSpec`
+  directly to its own `FORZA_EmissiveLensReflect` MACO (`mul_to_refl[refl] = shared_mul`).
+- `forza2dsf/entry.py` (`rebuild_drsp`, `rebuild_modl`): expands twin
+  `FORZA_LensMultiply` slices for emitting lenses and merges identical shared
+  `FORZA_LensMultiply` transparent submodels per `(part, mask)` within DSF's
+  16-bit vertex-span (`0xFFFF`) and primitive-count (`3 * 0xFFFF`) limits,
+  dropping unreferenced pre-merge `SBMC` entries from `DRSP`. FM4 and FH1 cars
+  have no `mul` values in `mul_to_refl` and take the untouched 1-to-1 path.
+- `formats/upvh.py` (`_check_optics_lod`): validates exact `(vb_uid, v0, v1, v2)`
+  triangle multiset equality between `mul` and `refl` passes (in addition to
+  strict `mul <= refl` pass ordering and duplicate-slice rejection) when `mul`
+  slices are merged.
+
+Across all 759 playable stock FH4 scenes (0 read errors), 521 cars have
+emitting lenses and 518 have >= 2 FH4 `mul` passes (267 at 2, 140 at 3, 67 at
+4, 33 at 5, and 11 at 6), saving 935 duplicate `FORZA_LensMultiply` MACOs /
+transparent submodel slots roster-wide. Paired host-free builds against
+`bf850f12` verify:
+
+| Car | `mul` MACOs | Exterior `part 0 mask 2` transparent subs | Full `part 0 mask 4` transparent subs | `upvh` lint | `car_render` pixel diffs (5 views x `day`/`day_lit` + garage) |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| `TVR_Sagaris_05` | `6 -> 1` | `14 -> 9` | `10 -> 7` | `0 problem(s)` | `0` (`max_diff = 0`) |
+| `TVR_Sagaris_HE_05` | `6 -> 1` | `14 -> 9` | `10 -> 7` | `0 problem(s)` | `0` (`max_diff = 0`) |
+| `POR_996GT3_04` | `6 -> 1` | `14 -> 9` | `14 -> 9` | `0 problem(s)` | `0` (`max_diff = 0`) |
+| `FOR_MustangGT_18` | `3 -> 1` | `7 -> 5` | `7 -> 5` | `0 problem(s)` | `0` (`max_diff = 0`) |
+| `ALF_GTA_65` | `4 -> 1` | `9 -> 6` | `9 -> 6` | `0 problem(s)` | `0` (`max_diff = 0`) |
+
+The FH1 control (`BMW_M3E92_08@fh1`, `port_batch build --no-store`) produced a
+byte-identical `dngvehicles.sp` archive (matching SHA-256) and `0 changed` in
+`render_compare diff`.
+
 ## Remaining work
 
 FH4 normal maps, other shader layers and view-dependent coefficients

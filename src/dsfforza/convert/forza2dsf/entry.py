@@ -34,6 +34,118 @@ def entry_like(template: Entry, payload_bytes: bytes | None = None, children: li
     return e
 
 
+class _TwinMap(dict[bytes, NewSub]):
+    """`{source_sub_uid: twin_NewSub}` returned by `rebuild_drsp`, carrying the
+    in-memory DRSP state needed by `rebuild_modl` to merge identical shared
+    `FORZA_LensMultiply` transparent submodels on each `(part, mask)`."""
+
+    def __init__(self, pairs: dict[bytes, NewSub], builder: Builder, shared_mul_mats: frozenset[bytes], sync_drsp):
+        super().__init__(pairs)
+        self.builder = builder
+        self.shared_mul_mats = shared_mul_mats
+        self.sync_drsp = sync_drsp
+
+
+def _mul_material_uids(stream, tex_mat: list[Entry]) -> set[bytes]:
+    """Material UIDs of `FORZA_LensMultiply_*` MACOs present in `tex_mat`."""
+    from dsfforza.convert.lamp_shaders import MAT_PREFIX_MUL
+
+    out: set[bytes] = set()
+    for e in tex_mat:
+        if e.tag != "MACO":
+            continue
+        matx = leaf_bytes(stream, child(e, "MATX")).split(b"\0", 1)[0].decode("latin-1", "replace")
+        if matx.rsplit("\\", 1)[-1].startswith(MAT_PREFIX_MUL):
+            out.add(leaf_bytes(stream, child(e, "MAHE"))[:8])
+    return out
+
+
+def _pack_sbmc(sbmc_t: Entry, sub: NewSub, vb_uid: dict[int, bytes], ib_uid: bytes) -> Entry:
+    sbbh = struct.pack(
+        "<8s8s8s8sI12s8sII8s",
+        sub.uid,
+        sub.material,
+        vb_uid[sub.stride],
+        bytes(8),
+        sub.base_vertex,
+        bytes(12),
+        ib_uid,
+        sub.first_index,
+        sub.index_count,
+        bytes(8),
+    )
+    return entry_like(sbmc_t, children=[entry_like(sbmc_t.children[0], sbbh)])
+
+
+def _build_twin_map(
+    stream,
+    drsp: Entry,
+    builder: Builder,
+    sub_twins: dict[bytes, NewSub],
+    mul_to_refl: dict[bytes, bytes],
+    tex_mat: list[Entry],
+    sbmc_t: Entry,
+    vxck_by_stride: dict[int, Entry],
+    ixck_entry: Entry,
+    mdid_entry: Entry,
+    template_ixhd: bytes,
+    vb_uid: dict[int, bytes],
+    ib_uid: bytes,
+    texture_uids: list[bytes],
+    material_uids: list[bytes],
+) -> dict[bytes, NewSub]:
+    """Wrap `sub_twins` in `_TwinMap` when emitting lenses share a `FORZA_LensMultiply` MACO."""
+    mul_mats = _mul_material_uids(stream, tex_mat)
+    shared_mul_mats = frozenset(v for v in mul_to_refl.values() if v in mul_mats)
+    if not shared_mul_mats:
+        return sub_twins
+
+    def _sync_drsp() -> None:
+        cur_sbmcs = [_pack_sbmc(sbmc_t, sub, vb_uid, ib_uid) for sub in builder.subs]
+        for st, vxck in vxck_by_stride.items():
+            users = [s.uid for s in builder.subs if s.stride == st]
+            child(vxck, "VXDP").payload = b"".join(users) + bytes(len(users))
+        child(ixck_entry, "IXHD").payload = ib_uid + struct.pack("<II", len(builder.indices), 2) + template_ixhd[16:]
+        child(ixck_entry, "IXDP").payload = b"".join(s.uid for s in builder.subs)
+        child(ixck_entry, "IXDT").payload = struct.pack(f"<{len(builder.indices)}H", *builder.indices)
+        cur_mdid = (
+            texture_uids
+            + material_uids
+            + [s.uid for s in builder.subs]
+            + [vb_uid[s] for s in builder.buffers]
+            + [ib_uid]
+        )
+        mdid_entry.payload = b"".join(cur_mdid)
+        drsp.children = [*tex_mat, *cur_sbmcs, *vxck_by_stride.values(), ixck_entry, mdid_entry]
+
+    return _TwinMap(sub_twins, builder, shared_mul_mats, _sync_drsp)
+
+
+def _expand_builder_twins(builder: Builder, mul_to_refl: dict[bytes, bytes] | None) -> dict[bytes, NewSub]:
+    """Create twin submodels for `mul_to_refl` entries sharing the exact same VB/IB slice."""
+    sub_twins: dict[bytes, NewSub] = {}
+    if not mul_to_refl:
+        return sub_twins
+    twins: list[NewSub] = []
+    for sub in list(builder.subs):
+        refl_mat = mul_to_refl.get(sub.material)
+        if refl_mat is not None:
+            twin = NewSub(
+                uid=builder.new_uid(),
+                material=refl_mat,
+                stride=sub.stride,
+                base_vertex=sub.base_vertex,
+                first_index=sub.first_index,
+                index_count=sub.index_count,
+                flag=7,
+            )
+            twins.append(twin)
+            sub_twins[sub.uid] = twin
+    if twins:
+        builder.subs.extend(twins)
+    return sub_twins
+
+
 def rebuild_drsp(
     stream,
     drsp: Entry,
@@ -47,29 +159,10 @@ def rebuild_drsp(
     host's own textures and materials are dropped unless keep_host_materials.
     `templates` (stride -> VXCK) sets the vertex declaration of that stride's
     buffer whatever the host has.
-    `mul_to_refl` (mul material UID -> refl material UID): duplicates every
-    FORZA_LensMultiply submodel into its twin FORZA_LensReflect submodel sharing
-    the exact same VB/IB slice (zero extra vertex/index bytes), returning
-    {mul_sub_uid: refl_twin_NewSub}."""
-    sub_twins: dict[bytes, NewSub] = {}
-    if mul_to_refl:
-        twins: list[NewSub] = []
-        for sub in list(builder.subs):
-            refl_mat = mul_to_refl.get(sub.material)
-            if refl_mat is not None:
-                twin = NewSub(
-                    uid=builder.new_uid(),
-                    material=refl_mat,
-                    stride=sub.stride,
-                    base_vertex=sub.base_vertex,
-                    first_index=sub.first_index,
-                    index_count=sub.index_count,
-                    flag=7,
-                )
-                twins.append(twin)
-                sub_twins[sub.uid] = twin
-        if twins:
-            builder.subs.extend(twins)
+    `mul_to_refl` (mul material UID -> refl material UID, or emitting refl UID ->
+    shared mul UID): creates twin submodels sharing the exact same VB/IB slice
+    (zero extra vertex/index bytes), returning {source_sub_uid: twin_NewSub}."""
+    sub_twins = _expand_builder_twins(builder, mul_to_refl)
     old = drsp.children
     keep_tags = {"TEXC", "MACO"} if keep_host_materials else set()
     tex_mat = [e for e in old if e.tag in keep_tags]
@@ -105,22 +198,8 @@ def rebuild_drsp(
     vb_uid = {stride: builder.new_uid() for stride in builder.buffers}
     ib_uid = builder.new_uid()
 
-    new_children = list(tex_mat)
-    for sub in builder.subs:
-        sbbh = struct.pack(
-            "<8s8s8s8sI12s8sII8s",
-            sub.uid,
-            sub.material,
-            vb_uid[sub.stride],
-            bytes(8),
-            sub.base_vertex,
-            bytes(12),
-            ib_uid,
-            sub.first_index,
-            sub.index_count,
-            bytes(8),
-        )
-        new_children.append(entry_like(sbmc_t, children=[entry_like(sbmc_t.children[0], sbbh)]))
+    sbmcs = [_pack_sbmc(sbmc_t, sub, vb_uid, ib_uid) for sub in builder.subs]
+    vxck_by_stride: dict[int, Entry] = {}
     for stride, data in builder.buffers.items():
         t = template[stride]
         users = [s.uid for s in builder.subs if s.stride == stride]
@@ -130,26 +209,129 @@ def rebuild_drsp(
         for c in t.children:
             body = {"VXHD": hd, "VXDP": dp, "VXDT": bytes(data)}.get(c.tag)
             kids.append(entry_like(c, body if body is not None else payload(stream, c)))
-        new_children.append(entry_like(t, children=kids))
+        vxck_by_stride[stride] = entry_like(t, children=kids)
     template_ixhd = payload(stream, child(ixck_t, "IXHD"))
     ixhd = ib_uid + struct.pack("<II", len(builder.indices), 2) + template_ixhd[16:]
     ixdp = b"".join(s.uid for s in builder.subs)
     ixdt = struct.pack(f"<{len(builder.indices)}H", *builder.indices)
     kids = [entry_like(c, {"IXHD": ixhd, "IXDP": ixdp, "IXDT": ixdt}[c.tag]) for c in ixck_t.children]
-    new_children.append(entry_like(ixck_t, children=kids))
+    ixck_entry = entry_like(ixck_t, children=kids)
 
     texture_uids = [leaf_bytes(stream, child(e, "UIDC"))[:8] for e in tex_mat if e.tag == "TEXC"]
     material_uids = [leaf_bytes(stream, child(e, "MAHE"))[:8] for e in tex_mat if e.tag == "MACO"]
     mdid_uids = (
         texture_uids + material_uids + [s.uid for s in builder.subs] + [vb_uid[s] for s in builder.buffers] + [ib_uid]
     )
-    new_children.append(entry_like(mdid_t, b"".join(mdid_uids)))
-    drsp.children = new_children
-    return sub_twins
+    mdid_entry = entry_like(mdid_t, b"".join(mdid_uids))
+    drsp.children = [*tex_mat, *sbmcs, *vxck_by_stride.values(), ixck_entry, mdid_entry]
+
+    if not (mul_to_refl and sub_twins):
+        return sub_twins
+    return _build_twin_map(
+        stream,
+        drsp,
+        builder,
+        sub_twins,
+        mul_to_refl,
+        tex_mat,
+        sbmc_t,
+        vxck_by_stride,
+        ixck_entry,
+        mdid_entry,
+        template_ixhd,
+        vb_uid,
+        ib_uid,
+        texture_uids,
+        material_uids,
+    )
 
 
 # Engine transparent submodel limit per MODL LOD (Driver.exe 0x006C1EC0; forza-lenses-re.md section 8).
 MAX_TRANSPARENT_SUBS = 15
+_MAX_DRAW_INDICES = 3 * 0xFFFF
+
+
+def _pack_mul_groups(spans: list[tuple[NewSub, int, int]]) -> list[tuple[int, list[NewSub]]]:
+    """Group `(sub, lo_vertex, hi_vertex)` spans within DSF's 16-bit vertex and primitive limits."""
+    all_lo = min(lo for _, lo, _ in spans)
+    all_hi = max(hi for _, _, hi in spans)
+    if all_hi - all_lo <= 0xFFFF and sum(s.index_count for s, _, _ in spans) <= _MAX_DRAW_INDICES:
+        return [(all_lo, [s for s, _, _ in spans])]
+    groups: list[tuple[int, list[NewSub]]] = []
+    cur: list[NewSub] = []
+    lo = hi = count = 0
+    for s, s_lo, s_hi in sorted(spans, key=lambda item: (item[1], item[2])):
+        if cur and (max(hi, s_hi) - min(lo, s_lo) > 0xFFFF or count + s.index_count > _MAX_DRAW_INDICES):
+            groups.append((lo, cur))
+            cur = []
+        if not cur:
+            lo, hi, count = s_lo, s_hi, s.index_count
+        else:
+            lo, hi, count = min(lo, s_lo), max(hi, s_hi), count + s.index_count
+        cur.append(s)
+    if cur:
+        groups.append((lo, cur))
+    return groups
+
+
+def _merge_mul_group(builder: Builder, subs: list[NewSub], replaced: set[bytes]) -> list[NewSub]:
+    """Merge identical-material `FORZA_LensMultiply` submodels into minimal draw calls."""
+    spans: list[tuple[NewSub, int, int]] = []
+    empties: list[NewSub] = []
+    b_idx = builder.indices
+    for s in subs:
+        if s.index_count <= 0:
+            empties.append(s)
+            continue
+        sl = b_idx[s.first_index : s.first_index + s.index_count]
+        spans.append((s, s.base_vertex + min(sl), s.base_vertex + max(sl)))
+    if len(spans) <= 1:
+        return subs
+    out: list[NewSub] = list(empties)
+    for base, grp in _pack_mul_groups(spans):
+        if len(grp) == 1:
+            out.append(grp[0])
+            continue
+        first = len(b_idx)
+        for s in grp:
+            delta = s.base_vertex - base
+            sl = b_idx[s.first_index : s.first_index + s.index_count]
+            b_idx.extend(sl if delta == 0 else [i + delta for i in sl])
+        merged = NewSub(
+            builder.new_uid(),
+            grp[0].material,
+            grp[0].stride,
+            base,
+            first,
+            len(b_idx) - first,
+            grp[0].flag,
+        )
+        builder.subs.append(merged)
+        replaced.update(s.uid for s in grp)
+        out.append(merged)
+    return out
+
+
+def _merge_lod_muls(expanded: list[NewSub], twin_map: _TwinMap, replaced: set[bytes]) -> list[NewSub]:
+    """Collapse multiple shared `FORZA_LensMultiply` submodels in one `(part, mask)` LOD."""
+    by_key: dict[tuple[bytes, int, int], list[NewSub]] = {}
+    for s in expanded:
+        if s.material in twin_map.shared_mul_mats:
+            by_key.setdefault((s.material, s.stride, s.flag), []).append(s)
+    merges = {k: _merge_mul_group(twin_map.builder, grp, replaced) for k, grp in by_key.items() if len(grp) > 1}
+    if not merges:
+        return expanded
+    out: list[NewSub] = []
+    emitted: set[tuple[bytes, int, int]] = set()
+    for s in expanded:
+        key = (s.material, s.stride, s.flag)
+        if key in merges:
+            if key not in emitted:
+                out.extend(merges[key])
+                emitted.add(key)
+        else:
+            out.append(s)
+    return out
 
 
 def rebuild_modl(
@@ -163,15 +345,18 @@ def rebuild_modl(
     """Keep the part records; rewrite the LOD tables. part_lods maps part index
     -> {mask: submodels}. Other LOD entries are emptied.
 
-    When `sub_twins` or `optics_order` is given, twin FORZA_LensReflect submodels
-    are expanded alongside their FORZA_LensMultiply sources and all transparent
-    submodels (flag == 7) are ordered strictly at 0..T-1 (mul -> refl -> cover ->
-    GLOBAL_Glass) before opaque submodels, asserting T < 16 per LOD."""
+    When `sub_twins` or `optics_order` is given, twin FORZA_LensReflect/Multiply
+    submodels are expanded alongside their sources, identical shared
+    FORZA_LensMultiply submodels on the same `(part, mask)` are merged, and all
+    transparent submodels (flag == 7) are ordered strictly at 0..T-1 (mul -> refl
+    -> cover -> GLOBAL_Glass) before opaque submodels, asserting T < 16 per LOD."""
     part_count, _lod_count, lod_offset, _ = struct.unpack_from("<4I", template)
     out = bytearray(template[:lod_offset])
     lods = []  # (mask, [(uid, flag)])
     sort_transparent = transparent_first or bool(sub_twins or optics_order)
     order_map = optics_order or {}
+    twin_map = sub_twins if isinstance(sub_twins, _TwinMap) else None
+    replaced_muls: set[bytes] = set()
 
     def _sub_key(s: NewSub) -> int:
         o = order_map.get(s.material)
@@ -193,6 +378,8 @@ def rebuild_modl(
                         tw = sub_twins.get(s.uid)
                         if tw is not None:
                             expanded.append(tw)
+                if twin_map is not None:
+                    expanded = _merge_lod_muls(expanded, twin_map, replaced_muls)
                 expanded.sort(key=_sub_key)
                 n_trans = sum(1 for s in expanded if s.flag == 7)
                 if n_trans > MAX_TRANSPARENT_SUBS:
@@ -207,6 +394,10 @@ def rebuild_modl(
         struct.pack_into("<II", out, r + 0x48, len(masks), lod_offset + len(lods) * 16)
         for mask in masks:
             lods.append((mask, wanted.get(mask, [])))
+    if twin_map is not None and replaced_muls:
+        referenced = {uid for _, subs in lods for uid, _ in subs}
+        twin_map.builder.subs = [s for s in twin_map.builder.subs if s.uid not in replaced_muls or s.uid in referenced]
+        twin_map.sync_drsp()
     struct.pack_into("<I", out, 4, len(lods))
     uid_list = lod_offset + len(lods) * 16
     extra_list = uid_list + sum(len(s) for _, s in lods) * 8

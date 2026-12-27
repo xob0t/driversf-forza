@@ -43,6 +43,7 @@ from __future__ import annotations
 import argparse
 import struct
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -1549,6 +1550,43 @@ def _shared_transparent_role(mat_uid: bytes) -> str:
     return "glass"
 
 
+def _slice_triangles(
+    slices: list[tuple], ix_data: dict[bytes, tuple[object, int, int]]
+) -> Counter[tuple[bytes, int, int, int]] | None:
+    """Decode `(vb_uid, v0, v1, v2)` triangle multiset covered by `slices`, or None if missing/invalid."""
+    tris: Counter[tuple[bytes, int, int, int]] = Counter()
+    for vb_uid, ib_uid, first, count, base_v in slices:
+        if count % 3 != 0:
+            return None
+        ix = ix_data.get(ib_uid)
+        if ix is None:
+            return None
+        ibuf, ioff, ilen = ix
+        byte_start = first * 2
+        if byte_start + count * 2 > ilen:
+            return None
+        vals = struct.unpack_from(f"<{count}H", ibuf, ioff + byte_start)
+        for j in range(0, count, 3):
+            tris[(vb_uid, base_v + vals[j], base_v + vals[j + 1], base_v + vals[j + 2])] += 1
+    return tris
+
+
+def _mul_refl_match(
+    mul_slices: list[tuple],
+    refl_slices: list[tuple],
+    ix_data: dict[bytes, tuple[object, int, int]] | None,
+) -> bool:
+    """True when `mul_slices` and `refl_slices` cover the exact same triangle multiset without duplicate slices."""
+    if len(mul_slices) != len(set(mul_slices)) or len(refl_slices) != len(set(refl_slices)):
+        return False
+    if sorted(mul_slices) == sorted(refl_slices):
+        return True
+    if not ix_data or sum(s[3] for s in mul_slices) != sum(s[3] for s in refl_slices):
+        return False
+    mul_tris = _slice_triangles(mul_slices, ix_data)
+    return mul_tris is not None and mul_tris == _slice_triangles(refl_slices, ix_data)
+
+
 def _check_optics_lod(
     kind: int,
     p: int,
@@ -1559,6 +1597,7 @@ def _check_optics_lod(
     modl: bytes,
     uid_role: dict[bytes, str],
     sub_by_uid: dict[bytes, tuple[bytes, tuple]],
+    ix_data: dict[bytes, tuple[object, int, int]] | None = None,
 ) -> list[str]:
     bad: list[str] = []
     roles: list[str] = []
@@ -1588,15 +1627,11 @@ def _check_optics_lod(
             refl_slices.append(sl)
     if not _valid_transparent_role_order(roles):
         bad.append(f"kind {kind} part {p} mask {mask}: transparent pass roles {roles} out of order")
-    if (
-        len(mul_slices) != len(set(mul_slices))
-        or len(refl_slices) != len(set(refl_slices))
-        or sorted(mul_slices) != sorted(refl_slices)
-    ):
+    if not _mul_refl_match(mul_slices, refl_slices, ix_data):
         bad.append(
-            f"kind {kind} part {p} mask {mask}: mul/refl slices must be 1-to-1 bijection "
-            f"({len(mul_slices)} mul [{len(set(mul_slices))} unique] vs "
-            f"{len(refl_slices)} refl [{len(set(refl_slices))} unique])"
+            f"kind {kind} part {p} mask {mask}: mul/refl triangle coverage mismatch "
+            f"({len(mul_slices)} mul [{sum(s[3] for s in mul_slices) // 3} tris] vs "
+            f"{len(refl_slices)} refl [{sum(s[3] for s in refl_slices) // 3} tris])"
         )
     return bad
 
@@ -1606,9 +1641,10 @@ def _check_optics_modl(
     modl: bytes,
     uid_role: dict[bytes, str] | None = None,
     sub_by_uid: dict[bytes, tuple[bytes, tuple]] | None = None,
+    ix_data: dict[bytes, tuple[object, int, int]] | None = None,
 ) -> list[str]:
     """Validate MODL transparent submodel ordering (0..T-1, T < 16), strict pass ordering
-    (inner cover/lamp_glass <= mul <= refl <= outer lamp_glass/cover <= glass), and twin mul/refl slices."""
+    (inner cover/lamp_glass <= mul <= refl <= outer lamp_glass/cover <= glass), and matching mul/refl coverage."""
     bad: list[str] = []
     part_count = struct.unpack_from("<I", modl)[0]
     for p in range(part_count):
@@ -1622,7 +1658,9 @@ def _check_optics_modl(
             elif trans and trans != list(range(len(trans))):
                 bad.append(f"kind {kind} part {p} mask {mask}: transparent indices {trans} not 0..T-1")
             if uid_role and sub_by_uid:
-                bad.extend(_check_optics_lod(kind, p, mask, n_subs, uid_off, flags, modl, uid_role, sub_by_uid))
+                bad.extend(
+                    _check_optics_lod(kind, p, mask, n_subs, uid_off, flags, modl, uid_role, sub_by_uid, ix_data)
+                )
     return bad
 
 
@@ -1668,9 +1706,51 @@ def _check_custom_maco(stream, kind: int, name: str, role: str, entry: Entry, gp
     return check(stream, kind, name, entry, gpch_uids, mdid_uids, get_view)
 
 
+def _scan_optics_drsp(stream, kind: int, drsp: Entry, gpch_uids, mdid_uids, get_view, ls):
+    """Collect custom FORZA_* MACO roles, SBMC slices, VB strides, and IXDT views from one DRSP."""
+    unpack_u32 = struct.Struct("<I").unpack_from
+    unpack_2u32 = struct.Struct("<II").unpack_from
+    uid_role: dict[bytes, str] = {}
+    sub_by_uid: dict[bytes, tuple[bytes, tuple]] = {}
+    vb_stride: dict[bytes, int] = {}
+    ix_data: dict[bytes, tuple[object, int, int]] = {}
+    missing_gpch: list[str] = []
+    bad_marps: list[str] = []
+    custom_count = 0
+    for entry in drsp.children:
+        if entry.tag == "VXCK":
+            vbuf, voff, _ = get_view(child(entry, "VXHD"))
+            vb_stride[bytes(vbuf[voff : voff + 8])] = unpack_u32(vbuf, voff + 12)[0]
+        elif entry.tag == "IXCK":
+            ibuf, ioff, _ = get_view(child(entry, "IXHD"))
+            ix_data[bytes(ibuf[ioff : ioff + 8])] = get_view(child(entry, "IXDT"))
+        elif entry.tag == "SBMC":
+            dbuf, doff, _ = get_view(child(entry, "SBBH"))
+            (base_v,) = unpack_u32(dbuf, doff + 0x20)
+            first, count = unpack_2u32(dbuf, doff + 0x38)
+            sub_by_uid[bytes(dbuf[doff : doff + 8])] = (
+                bytes(dbuf[doff + 8 : doff + 16]),
+                (bytes(dbuf[doff + 16 : doff + 24]), bytes(dbuf[doff + 0x30 : doff + 0x38]), first, count, base_v),
+            )
+        elif entry.tag == "MACO":
+            mbuf, moff, mlen = get_view(child(entry, "MATX"))
+            matx = bytes(mbuf[moff : moff + mlen]).split(b"\0", 1)[0].decode("latin-1", "replace")
+            name = matx.rsplit("\\", 1)[-1]
+            role = _optics_role(name, ls)
+            if role is None:
+                continue
+            custom_count += 1
+            hbuf, hoff, _ = get_view(child(entry, "MAHE"))
+            uid_role[bytes(hbuf[hoff : hoff + 8])] = role
+            miss, bad = _check_custom_maco(stream, kind, name, role, entry, gpch_uids, mdid_uids, get_view)
+            missing_gpch.extend(miss)
+            bad_marps.extend(bad)
+    return custom_count, uid_role, sub_by_uid, vb_stride, ix_data, missing_gpch, bad_marps
+
+
 def _lint_lamp_optics(ctx: LintContext, kinds: dict[int, Entry], modls: dict[int, bytes], report) -> None:
     """Validate custom FORZA_* lamp-optics MACOs (GPCH bindings, shader-specific MARP states)
-    and MODL transparent submodel ordering (0..T-1, T < 16, pass order, twin mul/refl slices)."""
+    and MODL transparent submodel ordering (0..T-1, T < 16, pass order, matching mul/refl coverage)."""
     from dsfforza.convert import lamp_shaders as ls
 
     stream = ctx.stream
@@ -1681,8 +1761,6 @@ def _lint_lamp_optics(ctx: LintContext, kinds: dict[int, Entry], modls: dict[int
     custom_count = 0
 
     view_fn = getattr(stream, "view_part", None)
-    unpack_u32 = struct.Struct("<I").unpack_from
-    unpack_2u32 = struct.Struct("<II").unpack_from
     for kind in (0, 2):
         vehc = kinds.get(kind)
         if vehc is None:
@@ -1702,39 +1780,16 @@ def _lint_lamp_optics(ctx: LintContext, kinds: dict[int, Entry], modls: dict[int
             raw = leaf_bytes(stream, entry)
             return raw, 0, len(raw)
 
-        uid_role: dict[bytes, str] = {}
-        sub_by_uid: dict[bytes, tuple[bytes, tuple]] = {}
-        vb_stride: dict[bytes, int] = {}
-        for entry in drsp.children:
-            if entry.tag == "VXCK":
-                vbuf, voff, _ = _get_view(child(entry, "VXHD"))
-                vb_stride[bytes(vbuf[voff : voff + 8])] = unpack_u32(vbuf, voff + 12)[0]
-            elif entry.tag == "SBMC":
-                dbuf, doff, _ = _get_view(child(entry, "SBBH"))
-                (base_v,) = unpack_u32(dbuf, doff + 0x20)
-                first, count = unpack_2u32(dbuf, doff + 0x38)
-                sub_by_uid[bytes(dbuf[doff : doff + 8])] = (
-                    bytes(dbuf[doff + 8 : doff + 16]),
-                    (bytes(dbuf[doff + 16 : doff + 24]), bytes(dbuf[doff + 0x30 : doff + 0x38]), first, count, base_v),
-                )
-            elif entry.tag == "MACO":
-                mbuf, moff, mlen = _get_view(child(entry, "MATX"))
-                matx_raw = bytes(mbuf[moff : moff + mlen])
-                matx = matx_raw.split(b"\0", 1)[0].decode("latin-1", "replace")
-                name = matx.rsplit("\\", 1)[-1]
-                role = _optics_role(name, ls)
-                if role is None:
-                    continue
-                custom_count += 1
-                hbuf, hoff, _ = _get_view(child(entry, "MAHE"))
-                uid_role[bytes(hbuf[hoff : hoff + 8])] = role
-                miss, bad = _check_custom_maco(stream, kind, name, role, entry, gpch_uids, mdid_uids, _get_view)
-                missing_gpch.extend(miss)
-                bad_marps.extend(bad)
+        cnt, uid_role, sub_by_uid, vb_stride, ix_data, miss, bad = _scan_optics_drsp(
+            stream, kind, drsp, gpch_uids, mdid_uids, _get_view, ls
+        )
+        custom_count += cnt
+        missing_gpch.extend(miss)
+        bad_marps.extend(bad)
         if uid_role:
             bad_modl.extend(_check_optics_strides(kind, uid_role, sub_by_uid, vb_stride))
             if kind in modls:
-                bad_modl.extend(_check_optics_modl(kind, modls[kind], uid_role, sub_by_uid))
+                bad_modl.extend(_check_optics_modl(kind, modls[kind], uid_role, sub_by_uid, ix_data))
 
     if custom_count:
         report(
