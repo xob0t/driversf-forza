@@ -205,6 +205,10 @@ class Reflectors(unittest.TestCase):
                     3272132913: Obj(value=(1.0, 0.0, 0.0, 1.0)),
                 }
                 self.assertEqual(fh4.swatch({}, mat), expected)
+                for key in (237580586, materials.LBK_SCALES.get(shader)):
+                    if key is not None:
+                        with patch.dict(fields, {key: Obj()}):
+                            self.assertIsNone(materials.reflector_f0(shader, fields))
                 fields[259058124].value = True
                 self.assertIsNone(materials.reflector_f0(shader, fields))
                 del fields[259058124]
@@ -303,6 +307,46 @@ class LampLenses(unittest.TestCase):
         sheet = planned_sheet(periodic, inset, offsets=[0, 0.5 / 32])
         self.assertEqual(sheet.wrapped_lenses, {fh4.lens_key(periodic.params.parameters)})
         self.assertEqual(sheet.variable_lenses, sheet.wrapped_lenses)
+
+    def test_named_variable_covers_validate_every_draw_sharing_a_filter(self):
+        for name in ("gls_patternch1_003", "clear_glass"):
+            with self.subTest(name=name):
+                named, inset = variable_glass(), variable_glass()
+                named.name = name
+                solo = planned_sheet(named)
+                self.assertEqual(fh4.role("SecondaryLights", "glassrtl", named, sheets=solo), "detail_glass_fh4")
+                shared = planned_sheet(inset, named, offsets=[0.5 / 32, -1.0])
+                self.assertFalse(shared.variable_lenses)
+                self.assertEqual(fh4.role("SecondaryLights", "glassrtl", named, sheets=shared), fh4.ROLES[name])
+                self.assertEqual(fh4.role("SecondaryLights", "glassrtl", inset, sheets=shared), "dsf_trim_art")
+
+    def test_named_masks_preserve_trim_filters_when_the_strip_cannot_fit_both(self):
+        named = variable_glass("named")
+        named.name = "gls_windsheild"
+        trim = [variable_glass(path) for path in ("a", "b", "c")]
+        for mat in [named, *trim]:
+            mat.params.parameters[1227912096].value = 70
+            mat.params.parameters[2614023278].value = (1.0,) * 4
+        # Diablo GTR has periodic trim and an inset window slot. The Tiger
+        # already uses the entire strip for inset trim.
+        for offset in (0, 0.5 / 32):
+            with self.subTest(offset=offset):
+                sheet = planned_sheet(named, *trim, offsets=[0.5 / 32, offset, offset, offset])
+                self.assertEqual(sheet.variable_lenses, {fh4.lens_key(mat.params.parameters) for mat in trim})
+                self.assertEqual(fh4.role("SecondaryLights", "glassrtl", named, sheets=sheet), "window")
+
+    def test_backfacing_and_emitter_draws_do_not_participate_in_mask_planning(self):
+        back = black_emission_glass()
+        back.name = "backfacingGeo|inside"
+        self.assertIsNone(fh4.role("SecondaryLights", "glassrtl", back))
+        for name, expected in (("backfacingGeo", None), ("reverse", "reverse_light")):
+            with self.subTest(name=name):
+                ignored, inset = variable_glass(), variable_glass()
+                ignored.name = name
+                self.assertFalse(planned_sheet(ignored).variable_lenses)
+                shared = planned_sheet(inset, ignored, offsets=[0.5 / 32, -1.0])
+                self.assertEqual(fh4.role("SecondaryLights", "glassrtl", inset, sheets=shared), "detail_glass_fh4")
+                self.assertEqual(fh4.role("SecondaryLights", "glassrtl", ignored, sheets=shared), expected)
 
     def test_unplanned_black_emission_mask_must_be_constant(self):
         mat = black_emission_glass()

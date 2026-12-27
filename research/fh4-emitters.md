@@ -908,13 +908,14 @@ LOD meshes and attachments outside the two light groups.
 | Reflector swatches changed to F0 | 0 | 44,902 / 755 |
 | Of these, IsMetal true | 0 | 40,266 / 752 |
 | Illuminating covers at 70 passing the zero-emission test | 903 / 53 | 5,072 / 227 |
-| Of these, assigned to the passive filter | 519 / 39 | 3,211 / 186 |
-| All passive illuminating-glass filters | 605 / 48 | 3,302 / 193 |
+| Of these, assigned to the passive filter | 519 / 39 | 3,214 / 185 |
+| All passive illuminating-glass filters | 605 / 48 | 3,315 / 192 |
 | Non-cover illuminating glass with a live controller and emitter role | 36 / 4 | 747 / 71 |
 
-2,697 draws on 154 cars gain a passive filter, including 102 omitted
-`gls_clear` draws. Five are black at index 0 on ALF_155_92. The rest
-use 70. No previous passive filter is lost. 711 draws on 68 cars gain
+2,710 draws on 154 cars gain a passive filter, including 102 omitted
+`gls_clear` draws. Five are black at index 0 on ALF_155_92 and ten at
+69 on ALF_33Stradale_68. The other 2,695 use 70. No passive filter
+from master is lost. 711 draws on 68 cars gain
 an emitter, including a BumperR reverse on AST_One77_10. No outer cover
 gains one. All 288 index-72 roles in the surveyed shader families stay
 unchanged, including 54 illuminating-glass draws. Independently, the F0
@@ -939,3 +940,29 @@ archive and vehicle chunk are byte-identical. The disc reference for
 the GTA flags bright front lamps (L* 5.6 to 51.3 against 26.7). It is
 a different source model. The other three lack disc caches. Direct
 packed comparisons cover all four. No runtime capture in this round.
+
+### Named slots sharing a transmission mask
+
+Sheet planning must validate every draw that can use a given path, tint
+and minimum. Resolve windows, artwork, emitters and omitted backfaces
+before testing passive glass in both passes. A fallback slot name cannot
+establish whether a mesh has valid UVs. Validate the whole binding, then
+preserve the black scalar filters and trim/omitted allocations when
+adding named slots would evict them. This keeps 40 periodic draws on
+LAM_DiabloGTR_99 and three inset masks (30 draws) on SUN_Tiger_67.
+
+Replay all 759 scenes before and after this correction on 45d5e0cc.
+ALF_33Stradale_68, FOR_HooniganF150_77 and MAS_MC12Corsa_06 gain 10,
+10 and 5 named filters respectively. POR_CarreraGT_03 returns to the
+master roles for 12 draws. Its two LOD1 `gls_ridgesch1_003` draws use
+the same 256-square mask as ten inset `gls_red` draws, but U starts at
+-10.1023 and spans 21.2801 repeats. A periodic border cannot fit in
+one 256-square cell. The earlier PR build promoted both without checking
+the ridged draws. Clamping them into the cell loses the source wrapping.
+
+All 12 packages pass lint. The Diablo and Tiger drawn digests match.
+In a 1000 by 460 left rear view of the Carrera GT, target (.677, .003,
+-1.842), eye offset (.24, .09, -1.08), horizontal FOV 38°, the unchecked
+build shows 16,349 brake and 7,801 left indicator pixels. Master and
+the corrected build both show zero. Proper repeat support remains open
+in #1243. See `out/lamps/review` for the replay and packed comparisons.

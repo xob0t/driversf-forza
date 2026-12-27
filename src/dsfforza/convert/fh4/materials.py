@@ -438,9 +438,11 @@ def window_role(kind, shader, part):
     return None
 
 
-def role(kind, part, mat, *, sheets=None):
-    kind = part_type(kind)
-    name = mat.name.lower().split("|")[0]
+# None is a final decision to omit the draw, distinct from checking its lens.
+CHECK_LENS = object()
+
+
+def _pre_lens_role(kind, part, name, mat, sheets=None):
     if kind == "TireCompound":
         return "tire"
     if kind == "Brakes":
@@ -460,17 +462,34 @@ def role(kind, part, mat, *, sheets=None):
         return "cockpit_badge"
     if lamp := emitter_role(kind, part, name, mat.params):
         return lamp
-    if zero_emission_lens(kind, part, mat, sheets) or (
+    if name == "backfacinggeo":
+        return None
+    if (
         shader in LENS_SHADERS
         and (lamp_cover(kind, part) or (sidemarker_cover(kind, part) and not masked_lens(mat)))
         and GLASS_TINT in mat.params.parameters
     ):
         return "detail_glass_fh4"
-    if name in {"gls_clear", "backfacinggeo"}:
+    return CHECK_LENS
+
+
+def _slot_role(kind, part, name, mat):
+    if name == "gls_clear":
         return None
     if name == "gls_winddow" and part == "glassf":
         return "frontwindow"
     return ROLES.get(name) or fallback_role(kind, part, mat)
+
+
+def role(kind, part, mat, *, sheets=None):
+    kind = part_type(kind)
+    name = mat.name.lower().split("|")[0]
+    tech = _pre_lens_role(kind, part, name, mat, sheets)
+    if tech is not CHECK_LENS:
+        return tech
+    if zero_emission_lens(kind, part, mat, sheets):
+        return "detail_glass_fh4"
+    return _slot_role(kind, part, name, mat)
 
 
 # FH4 specificuse/ and interior_donotuse/ cavity-backing library materials
@@ -532,7 +551,6 @@ def fallback_role(kind, part, mat):
 # CarLightScenario.pc.pso material constants. See fh4-emitters.md, #1244.
 LIGHTING_METAL_F0 = 2475239088
 LIGHTING_IS_METAL = 2560295535
-LIGHTING_GLOSS = 1610174055
 RTNT_F0 = 237580586
 RTNT_SW = 259058124
 LBK_CH3_F0 = 530277512
@@ -551,13 +569,14 @@ def reflector_f0(shader, params):
         return getattr(params.get(LIGHTING_METAL_F0), "value", None)
     if shader != "lighting_ch1normlitertint" and shader not in LBK_SCALES:
         return None
-    if getattr(params.get(RTNT_SW), "value", None) is not False or RTNT_F0 not in params:
+    colour = getattr(params.get(RTNT_F0), "value", None)
+    if getattr(params.get(RTNT_SW), "value", None) is not False or colour is None:
         return None
-    colour = params[RTNT_F0].value
     if shader == "lighting_ch1normlitertint":
         return colour
-    if (scale := LBK_SCALES[shader]) in params:
-        return tuple(c * s for c, s in zip(colour[:3], params[scale].value[:3], strict=True))
+    scale = getattr(params.get(LBK_SCALES[shader]), "value", None)
+    if scale is not None:
+        return tuple(c * s for c, s in zip(colour[:3], scale[:3], strict=True))
     return None
 
 
