@@ -153,6 +153,33 @@ def test_scene_needle_keeps_crop_edges_hub_and_orientation():
         assert frame.getpixel((50, 10)) == (0, 0, 0)
 
 
+def test_needle_uses_the_pivot_face_across_recesses_and_beyond_the_display():
+    from dsfforza.convert.cockpit import displays
+
+    # The empty bottom-right corner sits on a recessed triangle. The
+    # diagonal shaft lies entirely on the front face (Shelby Omni pattern).
+    p = _patch()
+    p.points[0][1] = (0.2, 0, -0.71)
+    image = np.zeros((8, 8, 4), np.uint8)
+    for y in range(6):
+        image[y, 5 - y] = (255, 0, 0, 255)
+    rt = [(100, 200), (900, 200), (900, 600), (100, 600)]
+    assert p.point(*rt[2])[2] == -0.71
+    corners = dd._needle_corners(p, (300, 300), rt)
+    np.testing.assert_allclose(corners[2], (0.2, 0, -0.7 + dd.NEEDLE_LIFT), atol=1e-15)
+    assert dd._needle_corners(p, (901, 300), rt) is None
+    section = displays._needle_section({"family": "speed", "patch": p, "rgba": image, "corners": corners}, 3)
+    for vertex in section.lod0_vertices:
+        u, v = vertex.uv0
+        np.testing.assert_allclose(vertex.position, (0.2 * u, 0.1 * (1 - v), -0.7 + dd.NEEDLE_LIFT), atol=1e-15)
+
+    # A tip outside the patch follows the same tangent frame. Even a
+    # tilted pivot triangle cannot tilt the sprite out of its sweep plane.
+    pivot = (700, 550)
+    beyond = dd._needle_corners(p, pivot, [(1000, 700)])
+    np.testing.assert_allclose(beyond[0], (0.225, -0.025, p.point(*pivot)[2] + dd.NEEDLE_LIFT))
+
+
 def test_needle_geometry_covers_exact_texels_and_splits_shared_edges():
     # A ring with a hole, taper, disconnected pixels, a one-pixel diagonal
     # and both sides of the minimum-error coverage boundary.
@@ -187,7 +214,7 @@ def test_needle_geometry_covers_exact_texels_and_splits_shared_edges():
     assert math.isclose(area, filled.sum())
 
 
-def test_needle_texture_keeps_alpha_and_separates_mips():
+def test_needle_texture_writes_only_rgb_and_separates_mips():
     from dsfforza.convert.cockpit.interior import _needle_atlas
     from dsfforza.formats import dds, xds
 
@@ -195,44 +222,45 @@ def test_needle_texture_keeps_alpha_and_separates_mips():
     red[:8, :] = (255, 0, 0, 255)
     green = np.full((16, 32, 4), (0, 255, 0, 255), np.uint8)
     blue = (0, 0, 255, 255)
-    template = dds.dds_header(512, 512, 10, fourcc=b"DXT1")
+    template = dds.dds_header(512, 512, 10, fourcc=b"DXT5")
     blob, uv = _needle_atlas({1: red, 2: green}, {3: blue}, template)
-    assert blob[84:88] == b"DXT5"
+    assert blob[84:88] == b"DXT1"
+    assert int.from_bytes(blob[28:32], "little") == dds.DEFAULT_MIPS
+    assert int.from_bytes(blob[20:24], "little") == 128 * 128 // 2
     width, height, _ = dds.decode_dds(blob)
     offset = dds.DDS_HEADER_SIZE
     for _ in range(dds.DEFAULT_MIPS):
-        end = offset + width * height
-        raw = xds.decode_rgba(blob[offset:end], width, height, b"DXT5")
+        end = offset + width * height // 2
+        raw = xds.decode_rgba(blob[offset:end], width, height, b"DXT1")
         a = np.frombuffer(raw, np.uint8).reshape(height, width, 4)
         for key, colour in [(1, (255, 0, 0, 255)), (2, (0, 255, 0, 255)), (3, blue)]:
-            u, v, du, dv = uv[key]
+            u, v, du, _ = uv[key]
             x, y = int(u * width), int(v * height)
             assert tuple(a[y, x]) == colour
             if du:
-                assert not a[y - 1, x, 3] and not a[y, x - 1, 3]
-                assert not a[int((v + dv) * height), x, 3]
+                assert tuple(a[y - 1, x]) == tuple(a[y, x - 1]) == colour
         offset, width, height = end, width // 2, height // 2
     assert offset == len(blob)
 
 
-def test_thin_needle_keeps_rgb_in_faint_edges_and_partial_bc3_blocks():
+def test_thin_needle_keeps_rgb_in_faint_edges_and_partial_bc1_blocks():
     from dsfforza.convert.cockpit.interior import _needle_atlas, _needle_mip
     from dsfforza.formats import dds, xds
 
-    # A single covered column touches both a partial BC3 block and a
+    # A single covered column touches both a partial BC1 block and a
     # fully transparent neighbouring block. Neither may pull in black.
     image = np.full((32, 1, 4), (255, 0, 0, 255), np.uint8)
     blob, uv = _needle_atlas({1: image}, {}, b"")
     width, height, _ = dds.decode_dds(blob)
     offset = dds.DDS_HEADER_SIZE
-    for level in range(dds.DEFAULT_MIPS):
-        end = offset + width * height
-        raw = xds.decode_rgba(blob[offset:end], width, height, b"DXT5")
+    for _ in range(dds.DEFAULT_MIPS):
+        end = offset + width * height // 2
+        raw = xds.decode_rgba(blob[offset:end], width, height, b"DXT1")
         a = np.frombuffer(raw, np.uint8).reshape(height, width, 4)
         u, v, _, _ = uv[1]
         x, y = int(u * width), int(v * height)
         assert np.all(a[y, x - 1 : x + 2, :3] == (255, 0, 0))
-        assert list(a[y, x - 1 : x + 2, 3]) == [0, round(255 / (1 << level)), 0]
+        assert np.all(a[..., 3] == 255)
         offset, width, height = end, width // 2, height // 2
     for alpha in range(1, 9):
         sums = np.zeros((4, 4, 4), np.uint32)
@@ -271,6 +299,7 @@ def test_needle_material_retargets_only_for_sprites_and_keeps_rotated_companion(
     normal = (0, 0, 1)
     quad = ([(1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 0)], normal)
     rest = displays._dial_section("tach_min", 3, {"plastic": [quad]})
+    rest.lod0_vertices[0].uv0 = (math.nan, math.inf)  # unused for a flat swatch
     native = SimpleNamespace(rest=rest, normal=normal, pivot=(0, 0, 0))
     gauges = {"tach": native}
     colour = (0, 0, 255, 255)

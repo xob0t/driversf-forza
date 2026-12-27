@@ -522,7 +522,7 @@ def _needle_mip(weighted, side):
     near = rows[:, :-2] + rows[:, 1:-1] + rows[:, 2:]
     np.copyto(sums, near, where=sums[..., 3:] == 0)
 
-    # BC3 fits colour endpoints to *all* 16 texels, regardless of alpha.
+    # BC1 fits colour endpoints to *all* 16 texels, regardless of alpha.
     # Fill the rest of each touched block (including neighbour-only blocks)
     # with its weighted colour so transparent black cannot pull endpoints in.
     blocks = sums.reshape(h // 4, 4, w // 4, 4, 4)
@@ -534,16 +534,16 @@ def _needle_mip(weighted, side):
 
 
 def _needle_atlas(images: dict, solids: dict, template: bytes) -> tuple[bytes, dict]:
-    """One BC3 texture for the host's _Dials, including any analogue companion.
-    Preserve RGBA at source resolution for filtering and avoid the deep
-    cabin mip chain mixing trim into the needle. GPCH 151 reads only RGB."""
+    """One BC1 texture for the host's _Dials, including any analogue companion.
+    Filter source RGBA independently of cabin trim. GPCH 151 reads only
+    RGB, so store just the colour blocks after filtering (see #1203)."""
     import numpy as np
 
     from dsfforza.formats import dds
 
-    # As for cockpit decals, use the converter's standard BC3 chain. One
+    # As for cockpit decals, use the converter's standard mip count. One
     # transparent bilinear neighbour at its last level, and a whole aligned
-    # BC3 block per flat swatch even there (no shared colour endpoints).
+    # BC1 block per flat swatch even there (no shared colour endpoints).
     pad = 1 << (dds.DEFAULT_MIPS - 1)
     block = 4 * pad
     width = max(len(solids) * block, max(a.shape[1] for a in images.values()) + 2 * pad)
@@ -563,14 +563,14 @@ def _needle_atlas(images: dict, solids: dict, template: bytes) -> tuple[bytes, d
 
     weighted = pixels.astype(np.uint32)
     weighted[..., :3] *= weighted[..., 3:]
-    data = bytearray(dds.dds_header(width, height, dds.DEFAULT_MIPS, template))
+    data = bytearray(dds.dds_header(width, height, dds.DEFAULT_MIPS, template, fourcc=b"DXT1"))
     for level in range(dds.DEFAULT_MIPS):
         mip = _needle_mip(weighted, 1 << level)
         # Add flat cells last so the RGB extension never picks up their colour.
         side = block >> level
         for i, colour in enumerate(solids.values()):
             mip[:side, i * side : (i + 1) * side] = colour
-        data.extend(dds.encode_dxt5(mip.tobytes(), width >> level, height >> level))
+        data.extend(dds.encode_dxt1(mip.tobytes(), width >> level, height >> level))
     return bytes(data), uvs
 
 
@@ -609,12 +609,13 @@ def _needle_mesh(family, g, cal, place, stride, texturing, atlases, needle_uvs):
     for sub in g.rest.subsections:
         if needle_uvs:
             u, v0, du, dv = needle_uvs[id(sub)]
+            uv = (u, v0)
         else:
             uv = texturing.solid_uv(("needle",) + _needle_colour(atlases, g.rest, sub))
         for tri in sub.triangles():
             out = []
             for i in tri:
-                if needle_uvs:
+                if needle_uvs and du:
                     uv = (u + du * pool[i].uv0[0], v0 + dv * pool[i].uv0[1])
                 if (i, uv) not in remap:
                     remap[(i, uv)] = len(verts)

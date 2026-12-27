@@ -1054,9 +1054,10 @@ def _needle_section(n, version):
     image = n["rgba"]
     uv, indices = dd.needle_geometry(image)
     u, v = uv.T[..., None]
-    # Interpolate the original TL-TR-BR and TL-BR-BL rest triangles.
-    tl, tr, br, bl = np.asarray(n["corners"])
-    positions = tl + (tr - tl) * u + (bl - tl) * v + (br - tr - bl + tl) * np.minimum(u, v)
+    # Both the pivot triangle (Anark) and the planar WPF fit (FH4)
+    # give a single affine mapping over the entire rotating image.
+    tl, tr, _, bl = np.asarray(n["corners"])
+    positions = tl + (tr - tl) * u + (bl - tl) * v
     normal = n["patch"].towards_eye
     pool = [
         carbin.Vertex(tuple(p), tuple(t), (0, 0), normal, bytes(8))

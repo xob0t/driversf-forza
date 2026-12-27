@@ -423,9 +423,8 @@ class DisplayPatch:
         pts = [self.rt(uv) for tri in self.uv0 for uv in tri]
         return (min(p[0] for p in pts), max(p[0] for p in pts), min(p[1] for p in pts), max(p[1] for p in pts))
 
-    def point(self, x: float, y: float, lift: float = 0.0):
-        """The Forza-space point showing render-target pixel (x, y): barycentric in the
-        frontmost triangle holding it (else the nearest, extrapolated), `lift` towards the eye."""
+    def _locate(self, x: float, y: float):
+        """Triangle and barycentric coordinates of the frontmost hit or nearest extrapolation."""
         best, best_d, best_z = None, None, None
         points = self.points
         te0, te1, te2 = self.towards_eye
@@ -444,8 +443,13 @@ class DisplayPatch:
                     best, best_d, best_z = (k, l1, l2, l3), 0.0, z_eye
             elif best_d is None or miss < best_d:
                 best, best_d = (k, l1, l2, l3), miss
-        k, l1, l2, l3 = best
-        p = points[k]
+        return best
+
+    def point(self, x: float, y: float, lift: float = 0.0):
+        """The Forza-space point showing render-target pixel (x, y): barycentric in the
+        frontmost triangle holding it (else the nearest, extrapolated), `lift` towards the eye."""
+        k, l1, l2, l3 = self._locate(x, y)
+        p = self.points[k]
         out = tuple(l1 * p[0][i] + l2 * p[1][i] + l3 * p[2][i] for i in range(3))
         return tuple(out[i] + self.towards_eye[i] * lift for i in range(3))
 
@@ -1269,7 +1273,7 @@ def needle_geometry(image):
             for a, b, c in zipper(top, bottom):
                 indices.extend((ids[a], ids[b], ids[c], ids[a], ids[c], ids[b]))
 
-    return np.asarray(list(points), dtype=float) / (w, h), indices
+    return np.asarray(list(points), dtype=float).reshape(-1, 2) / (w, h), indices
 
 
 def _turning(dash) -> dict:
@@ -1352,6 +1356,25 @@ def _fit_needle_turn(pose0, poses, values, top: float):
     return pivot, rate, rest, rate * top
 
 
+def _needle_corners(patch, pivot, rt):
+    """Extend the pivot triangle's RT-to-3D map over one rigid sweep plane.
+
+    The pivot is the only point fixed throughout the sweep. Other faces
+    under a moving crop can be recessed or absent (Omni, Aventador, #1203).
+    Project displacements perpendicular to DSF's existing rotation axis.
+    """
+    k, *weights = patch._locate(*pivot)
+    if min(weights) < 0:
+        return None
+    xy = np.array([patch.rt(uv) for uv in patch.uv0[k]])
+    xyz = np.array(patch.points[k])
+    basis = np.linalg.solve(xy[1:] - xy[0], xyz[1:] - xyz[0])
+    offset = (np.asarray(rt) - pivot) @ basis
+    normal = np.asarray(patch.towards_eye)
+    offset -= (offset @ normal)[:, None] * normal
+    return (np.asarray(patch.point(*pivot, NEEDLE_LIFT)) + offset).tolist()
+
+
 def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list, set]:
     """Needles the scene turns with rpm or speed, as DSF needles: artwork mapped
     over the needle's rest pose, turned by the engine (gauge id 1 or 2) about the pivot
@@ -1420,7 +1443,9 @@ def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list
             )
             for e in ends
         ]
-        corners = [p.point(float(x), float(y), NEEDLE_LIFT) for x, y in ends]
+        corners = _needle_corners(p, pivot, ends)
+        if corners is None:
+            continue
         # The scene turns counter-clockwise for positive angles (y up); seen on the
         # display the same, so a negative angle is clockwise for the driver.
         found.append(
