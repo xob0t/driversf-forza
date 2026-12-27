@@ -53,11 +53,16 @@ BASE_RGB_TRIMS = fm.TEXEL_PAINT_SCALE.keys() | {
     "cage",
     "rotor",
 }
-# TODO(fit, #508): keep the existing mean body colour as a gloss swatch until
-# DiffuseColor and BumperFrameSampler can be drawn with gloss. Shared trim loses
-# the specular term (rubber_trim 0x89034, bumper_frame 0xd9050). Neither shader
-# reads body RGB, so variation under those UVs cannot justify a picture.
-GLOSS_ATLAS_FALLBACK = frozenset({"rubber_trim", "rubber_trim_2", "bumper_frame"})
+# Confirmed-static (FH1/FM4 media/shaders/cars/shaders_v16.fxobj + Shared.zip):
+# non-baseSampler trims with procedural/shared-map diffuse inputs and Phong specular:
+# `rubber_trim` (FH1 0x89034, FM4 0x1c1a0) and `rubber_trim_2` (FH1 0x897a8) read
+# `DiffuseColor` (Normal.xml 0.15 -> sRGB (38, 38, 38)); `bumper_frame` (FH1 0xd9050,
+# FM4 0x3ad10) reads `BumperFrameSampler` (`bumper_frame.xds` Xenos PWL linear mean ->
+# sRGB (97, 97, 97)). Complete builds render them via native exterior shaders (`trims.py` /
+# `decals.py`); when shared trim media is absent in a cache-only build (`port_car.py`),
+# emit a solid swatch in their derived Forza colour so exterior gloss is preserved without
+# reading `nodamage.xds`.
+PROCEDURAL_TRIMS = frozenset({"rubber_trim", "rubber_trim_2", "bumper_frame"})
 # formats.dds._colour_blocks_chunk writes RGB565 endpoints for DXT1 and DXT5.
 # For a uniform block the inset is zero, so the rounded channel codes below are
 # exactly what the encoder writes. Compare *scaled* texels before pooling colours.
@@ -242,10 +247,42 @@ def has_gloss(settings, technique: str) -> bool:
     return g is not None and dsf_materials.gloss_material(g, 255) is not None
 
 
-def keeps_trim(technique: str) -> bool:
-    """Leave non-RGB techniques on shared trim except the legacy gloss fallback."""
+def procedural_trim_colour(
+    technique: str,
+    settings: dict[str, dict[str, float]],
+) -> tuple[int, int, int, int]:
+    """Derived sRGB RGBA for a `PROCEDURAL_TRIMS` shader (never samples `nodamage.xds`)."""
+    from dsfforza.convert.cockpit.geometry import BUMPER_FRAME_COLOR, RUBBER_TRIM_COLOR
+
     name = technique.lower()
-    return name not in BASE_RGB_TRIMS and name not in GLOSS_ATLAS_FALLBACK
+    if name == "bumper_frame":
+        return BUMPER_FRAME_COLOR
+    params = settings.get(name, {})
+    rgb = tuple(params.get(f"DiffuseColor.{c}", d) for c, d in zip("rgb", RUBBER_TRIM_COLOR, strict=True))
+    return tuple(max(0, min(255, round(c * 255))) for c in rgb) + (255,)
+
+
+def _procedural_entry(section, sub, settings):
+    t_arr = carbin.sub_tri_array(sub)
+    if not len(t_arr):
+        return None
+    colour = procedural_trim_colour(sub.material, settings)
+    cell = dxt_cell(colour[:3])
+    if cell != TRIM_CELL:
+        kind = GREY
+    elif has_gloss(settings, sub.material):
+        kind = GLOSS
+    else:
+        return None
+    pos_arr = carbin.pool_arrays(section.vertices_for(sub))[0]
+    k_keep = list(range(len(t_arr)))
+    return (fm.NODAMAGE, 1.0, k_keep, pos_arr[t_arr], dict.fromkeys(k_keep, (kind, cell)), colour)
+
+
+def keeps_trim(technique: str) -> bool:
+    """Leave non-RGB techniques on shared trim, except derived procedural trims."""
+    name = technique.lower()
+    return name not in BASE_RGB_TRIMS and name not in PROCEDURAL_TRIMS
 
 
 def _view_directions():
@@ -868,7 +905,8 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
     named with the technique's texel scale (fm.with_scale; `settings`: the car's
     ShaderSettings, read from the atlases' folder when None) and its source technique
     (fm.with_source). The other triangles keep theirs. Only the textured and swatch
-    subsections of BASE_RGB_TRIMS and GLOSS_ATLAS_FALLBACK on nodamage at `lods` (None: all).
+    subsections of BASE_RGB_TRIMS (and PROCEDURAL_TRIMS, using their derived Forza colour
+    without reading nodamage) on nodamage at `lods` (None: all).
     Unchanged sections are returned as they are. Report: per section/technique, the
     triangles moved, how many of them as detail, grey and gloss, and their area (m2)."""
     import numpy as np
@@ -890,11 +928,11 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
     fm4 = car_dir is not None and dsf_materials.fm4_car(car_dir)
     if settings is None:
         try:
-            settings = fm.shader_settings(car_dir) if car_dir is not None else {}
+            settings = fm.shader_settings(car_dir, colours=True) if car_dir is not None else {}
         except OSError:
             settings = {}
     images = {}
-    # (section index, subsection index) -> (family, scale, [triangle index], np.ndarray (M,3,3), {triangle index: class})
+    # (section index, subsection index) -> (family, scale, [triangle index], np.ndarray (M,3,3), {triangle index: class}, colour|None)
     found: dict = {}
     for si, section in enumerate(sections):
         for ui, sub in enumerate(section.subsections):
@@ -902,7 +940,13 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
                 continue
             # Test the shader binding before resolving UV footprints. Chrome,
             # plate faces and lamp strips never sample the body atlas here.
-            if sub.material.lower() in native or keeps_trim(sub.material):
+            low = sub.material.lower()
+            if low in native or keeps_trim(sub.material):
+                continue
+            if low in PROCEDURAL_TRIMS:
+                entry = _procedural_entry(section, sub, settings)
+                if entry is not None:
+                    found[(si, ui)] = entry
                 continue
             m = fm.resolve(section, sub)
             if m.role != fm.TRIM or m.kind not in ("textured", "swatch") or m.family != fm.NODAMAGE:
@@ -922,8 +966,8 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
             pool = section.vertices_for(sub)
             t_arr = carbin.sub_tri_array(sub)
             every, offsets = triangles_texels(image, texel_points(m, pool, t_arr, width, height))
-            # One colour per source swatch or deferred gloss subsection.
-            swatch = m.kind == "swatch" or sub.material.lower() in GLOSS_ATLAS_FALLBACK
+            # One colour per source swatch.
+            swatch = m.kind == "swatch"
             charts = [list(range(len(t_arr)))] if swatch else uv_charts(pool, t_arr)
             classes = classify_charts(
                 charts, every, offsets, scale, flat=swatch, glossy=has_gloss(settings, sub.material)
@@ -937,6 +981,7 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
                     k_keep,
                     pos_arr[t_arr[np.asarray(k_keep, dtype=np.intp)]],
                     {k: classes[k] for k in k_keep},
+                    None,
                 )
     if not found:
         res_out, res_rep = list(sections), {}
@@ -969,7 +1014,7 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
             if not picked:
                 subs.append(sub)
                 continue
-            family, scale, _, _, kinds = found[(si, ui)]
+            family, scale, _, _, kinds, colour = found[(si, ui)]
             keep, parts = [], {}
             pool = section.vertices_for(sub)
             for k, tri in enumerate(sub.triangles()):
@@ -990,8 +1035,18 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
             names = {
                 ART: fm.with_source(fm.with_scale(ART_TECHNIQUE[family], scale), sub.material),
                 DETAIL: fm.with_source(fm.with_scale(DETAIL_TECHNIQUE, scale), sub.material),
-                GREY: fm.with_source(fm.with_scale(GREY_TECHNIQUE, scale), sub.material),
-                GLOSS: fm.with_source(fm.with_scale(GLOSS_TECHNIQUE, scale), sub.material),
+                GREY: fm.with_source(
+                    fm.with_colour(GREY_TECHNIQUE, colour)
+                    if colour is not None
+                    else fm.with_scale(GREY_TECHNIQUE, scale),
+                    sub.material,
+                ),
+                GLOSS: fm.with_source(
+                    fm.with_colour(GLOSS_TECHNIQUE, colour)
+                    if colour is not None
+                    else fm.with_scale(GLOSS_TECHNIQUE, scale),
+                    sub.material,
+                ),
             }
             counts = dict.fromkeys(names, 0)
             for kind, name in names.items():

@@ -214,12 +214,35 @@ def with_grey(technique: str, grey: int) -> str:
     return f"{technique}{GREY_SUFFIX}{grey}"
 
 
+def with_colour(technique: str, rgba: tuple[int, int, int, int]) -> str:
+    """Encode a derived procedural sRGB swatch colour into a dsf_* technique name:
+    `dsf_trim_grey#616161` (with source: `dsf_trim_grey#616161~bumper_frame`)."""
+    r, g, b = (max(0, min(255, int(c))) for c in rgba[:3])
+    return f"{technique}{GREY_SUFFIX}{r:02x}{g:02x}{b:02x}"
+
+
+def technique_colour(name: str) -> tuple[int, int, int, int] | None:
+    """(97, 97, 97, 255) for `dsf_trim_grey#616161~bumper_frame`; None without a 6-hex RGB tag."""
+    if not name.startswith("dsf_") or GREY_SUFFIX not in name:
+        return None
+    tag = name.partition(GREY_SUFFIX)[2].partition(SOURCE_SUFFIX)[0]
+    if len(tag) != 6:
+        return None
+    try:
+        return (int(tag[0:2], 16), int(tag[2:4], 16), int(tag[4:6], 16), 255)
+    except ValueError:
+        return None
+
+
 def technique_grey(name: str) -> int | None:
     """156 for "dsf_trim_metal#156"; None without a grey."""
     if not name.startswith("dsf_") or GREY_SUFFIX not in name:
         return None
+    tag = name.partition(GREY_SUFFIX)[2].partition(SOURCE_SUFFIX)[0]
+    if len(tag) > 3:
+        return None
     try:
-        return int(name.partition(GREY_SUFFIX)[2].partition(SOURCE_SUFFIX)[0])
+        return int(tag)
     except ValueError:
         return None
 
@@ -774,6 +797,9 @@ def resolve(section: carbin.Section, sub: carbin.SubSection, classifier=classify
     u0, u1 = u_min_raw * x_scale + x_off, u_max_raw * x_scale + x_off
     v0, v1 = v_min_raw * y_scale + y_off, v_max_raw * y_scale + y_off
     bounds = (u0 if u0 <= u1 else u1, v0 if v0 <= v1 else v1, u1 if u0 <= u1 else u0, v1 if v0 <= v1 else v0)
+    colour = technique_colour(sub.material)
+    if colour is not None:
+        return SubMaterial(sub.material, role, family, "swatch", transform, bounds, colour=colour)
     if technique_scale(sub.material)[0] in (
         "dsf_trim_art",
         "dsf_trim_detail",
@@ -877,8 +903,6 @@ TEXEL_PAINT_SCALE = {
 # dullplastic (0xb425c) scales only the paint behind the RGBA texel. The other
 # three read tf0.w alone to mix paint and stripe, with no RGB texel to scale.
 TEXEL_UNSCALED = frozenset({"dullplastic", "mottled", "cloth", "cloth2"})
-# TODO(fit, #508): the existing upper clamp has no verified shader limit.
-TEXEL_SCALE_MAX = 4.0
 
 
 def texel_scale(settings: dict[str, dict[str, float]], technique: str, *, fm4: bool = False) -> float:
@@ -887,7 +911,8 @@ def texel_scale(settings: dict[str, dict[str, float]], technique: str, *, fm4: b
     PaintScale for the shaders that scale the texel by it (TEXEL_PAINT_SCALE,
     TRIM_PAINT_SCALE, wheel_paint_scale), 1 for the paint shaders without a texel scale
     (TEXEL_UNSCALED), PristinePaintScale for the others (the paint shaders with it:
-    race_kit_red, engine, cage, weatherstrip; frame, defrost_lines); 1 when nothing applies."""
+    race_kit_red, engine, cage, weatherstrip; frame, defrost_lines); 1 when nothing applies.
+    Unclamped above (shaders multiply directly; linear_to_srgb clamps output to [0, 1])."""
     n = technique.lower()
     params = settings.get(n, {})
     if n in TEXEL_UNSCALED:
@@ -901,7 +926,7 @@ def texel_scale(settings: dict[str, dict[str, float]], technique: str, *, fm4: b
         value = params.get("PaintScale", TRIM_PAINT_SCALE[n])
     else:
         value = params.get("PristinePaintScale", 1.0)
-    return min(TEXEL_SCALE_MAX, max(0.0, value))
+    return max(0.0, value)
 
 
 # --- the trim and rim shaders' specular and reflection -------------------------------

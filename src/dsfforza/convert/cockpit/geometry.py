@@ -173,6 +173,12 @@ CARBON_NO_ENV_LINEAR = (0.20, 0.20, 0.20)  # cockpit_carbon_fiber_no_env CTAB (F
 HEADLINER_COLOR = (0.24, 0.24, 0.24)  # cockpit_headliner (FH1 0xa9530, FM4 0x2ca5c)
 BLACK_COLOR = (0.20, 0.20, 0.20)  # black (FH1 0x8adf4, FM4 0x1c9cc)
 RUBBER_TRIM_COLOR = (0.15, 0.15, 0.15)  # rubber_trim (FH1 0x89034, FM4 0x1c1a0)
+# Confirmed-static (FH1 PS 0xd9050, FM4 PS 0x3ad10 + Shared.zip/textures.xml +
+# bumper_frame.xds: 512x512 DXT1, fetch dword 0x840000FE = Xenos PWL gamma RGB,
+# byte-identical in FH1 and FM4, SHA-256 e015fc86...): BumperFrameSampler linear
+# mean [0.119136, 0.119537, 0.119382] -> sRGB (97, 97, 97, 255); Normal.xml and
+# all car ShaderSettings.xml supply no diffuse colour or scale parameter.
+BUMPER_FRAME_COLOR = (97, 97, 97, 255)
 GRILLE_COLOR = (0.80, 0.80, 0.80)  # grille{1,2}{,_alpha} (Normal.xml, sRGB)
 # Confirmed-static (FH1 & FM4 Shared.zip/textures.xml): Grille1Sampler -> grille1_alpha.xds,
 # Grille2Sampler -> grille2_alpha.xds (64x64 DXT5, fetch dword 0x810000FE: Xenos PWL gamma RGB
@@ -407,6 +413,8 @@ def _procedural_flat_colour(
     if tech.startswith("rubber_trim"):
         rgb = _rgb_param(cc, (tech,), "DiffuseColor", RUBBER_TRIM_COLOR)
         return tuple(max(0, min(255, round(c * 255))) for c in rgb) + (255,)
+    if tech == "bumper_frame":
+        return BUMPER_FRAME_COLOR
     if tech in GRILLE_TEXEL_LIN:
         gcol = _rgb_param(cc, (tech,), "GrilleColor", GRILLE_COLOR)
         t_lin = GRILLE_TEXEL_LIN[tech]

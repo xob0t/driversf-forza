@@ -144,15 +144,20 @@ def _rows(n: int, rgb, alpha: int = 255) -> np.ndarray:
 
 
 def test_base_sampler_techniques_keep_or_judge():
-    # Shaders that don't fetch RGB, except for the deferred gloss approximation.
+    # Shaders that don't fetch baseSampler RGB stay on shared trim, except derived
+    # procedural trims (`PROCEDURAL_TRIMS`) which emit their Forza shader colour when
+    # native shared trim media is absent.
     for name in ("black", "black_glass", "black_glass_breakable", "bottom", "bottom_2", "undercarriage"):
         assert trim_art.keeps_trim(name), name
     for name in ("numberplate", "numplate", "mirrorLeft", "smooth_metal", "mottled", "cloth", "cloth2"):
         assert trim_art.keeps_trim(name), name
     assert trim_art.keeps_trim("grille1") and trim_art.keeps_trim("carbon_fiber")
     assert trim_art.keeps_trim("not_a_forza_technique")  # no verified atlas binding
-    # The ones that do are judged by their texels, the engine bay's and the cage's too.
+    # Base-RGB shaders and derived procedural trims are handled by split_trim_art.
     for name in ("misc", "MISC", "frame", "matte_colors", "plastic2", "weatherstrip", "engine", "cage", "dullplastic"):
+        assert not trim_art.keeps_trim(name), name
+    for name in ("rubber_trim", "rubber_trim_2", "bumper_frame"):
+        assert name not in trim_art.BASE_RGB_TRIMS
         assert not trim_art.keeps_trim(name), name
 
 
@@ -217,6 +222,13 @@ def test_shader_scale_defaults():
     assert fm.texel_scale({}, "rotor", fm4=True) == 1.0
     assert fm.texel_scale({"rotor": {"PaintScale": 0.4}}, "rotor", fm4=True) == 0.4
     assert fm.texel_scale({"matte_colors": {"PaintScale": 0.1}}, "matte_colors") == 0.1
+    # Shaders multiply by PaintScale / PristinePaintScale with no 4.0 upper clamp;
+    # linear_to_srgb clamps the resulting output to [0, 1].
+    assert fm.texel_scale({"misc": {"PaintScale": 4.821}}, "misc") == 4.821
+    assert fm.texel_scale({"rotor": {"PaintScale": 5.0}}, "rotor", fm4=True) == 5.0
+    assert fm.texel_scale({"frame": {"PristinePaintScale": 6.5}}, "frame") == 6.5
+    assert fm.texel_scale({"misc": {"PaintScale": -1.0}}, "misc") == 0.0
+    assert fm.scale_texels(np.array([0, 100, 255]), 5.0).tolist() == [0, 209, 255]
     assert "misc" not in fm.PAINT_TECHNIQUES
 
 
@@ -234,7 +246,7 @@ def test_chart_scale_matches_the_serialized_atlas():
     assert result == [(trim_art.ART, None)]
 
 
-def _planned_trim(image, names, uvs, settings=None):
+def _planned_trim(image, names, uvs, settings=None, *, native=()):
     from pathlib import Path
     from unittest.mock import patch
 
@@ -252,7 +264,7 @@ def _planned_trim(image, names, uvs, settings=None):
             verts.append(carbin.Vertex(pos, uv, (0, 0), (0, 1, 0)))
         subs.append(carbin.SubSection(name, 1, 4, (0, 1, 0, 1), list(range(start, len(verts)))))
     section = carbin.Section("body", (0, 0, 0), (0, 0, 0), (1, 1, 1), verts, [], subs)
-    (out,), _ = trim_art.split_trim_art([section], cache, settings=settings or {})
+    (out,), _ = trim_art.split_trim_art([section], cache, settings=settings or {}, native=native)
     with (
         patch.object(fm, "AtlasCache", return_value=cache),
         patch.object(fm, "shader_settings", return_value=settings or {}),
@@ -261,22 +273,40 @@ def _planned_trim(image, names, uvs, settings=None):
     return out, plan
 
 
-def test_specular_fallback_keeps_source_gloss():
+def test_procedural_trims_preserve_gloss_with_derived_colour_when_media_missing():
+    # When shared trim media is absent in a cache-only build (native does not include them),
+    # rubber_trim* (DiffuseColor) and bumper_frame (bumper_frame.xds PWL mean (97, 97, 97))
+    # emit solid swatches in their derived Forza colours and keep exterior gloss without
+    # sampling nodamage.xds (even when nodamage.xds holds bright red or alpha-0 filler).
     names = ["rubber_trim", "rubber_trim_2", "bumper_frame"]
-    image = np.full((32, 32, 4), 255, np.uint8)
-    image[..., :3] = 24
-    # Body artwork under these UVs must not compete for picture space.
-    image[8:, :, :3] = 128
-    # Override SpecularAmount above GLOSS_MIN after sRGB->linear SpecularColor (0.5 -> 0.214, #796).
-    settings = {"rubber_trim": {"SpecularAmount": 3.0}, "rubber_trim_2": {"SpecularAmount": 3.0}}
+    image = np.zeros((32, 32, 4), np.uint8)
+    image[..., :3] = (240, 10, 10)  # alpha 0 + bright red: must never be sampled
+    settings = {
+        "rubber_trim": {"SpecularAmount": 3.0},
+        "rubber_trim_2": {"SpecularAmount": 3.0, "DiffuseColor.r": 0.2, "DiffuseColor.g": 0.2, "DiffuseColor.b": 0.2},
+    }
     section, plan = _planned_trim(image, names, [(0.1, 0.1), (0.8, 0.1), (0.1, 0.8)], settings=settings)
     assert set(plan.gloss_report) == set(names)
+    want_colours = {
+        "rubber_trim": (38, 38, 38, 255),
+        "rubber_trim_2": (51, 51, 51, 255),
+        "bumper_frame": (97, 97, 97, 255),
+    }
     for name, sub in zip(names, section.subsections, strict=True):
         assert name not in trim_art.BASE_RGB_TRIMS
         assert fm.technique_source(sub.material) == name
+        assert fm.technique_colour(sub.material) == want_colours[name]
+        assert fm.technique_grey(sub.material) is None
         assert id(sub) in plan.gloss
         assert id(sub) not in plan.art_flat
-        assert plan.submaterial(section, sub).kind == "swatch"
+        subm = plan.submaterial(section, sub)
+        assert subm.kind == "swatch"
+        assert subm.colour == want_colours[name]
+    # When native shared trim media IS present, split_trim_art skips them untouched.
+    section_native, _ = _planned_trim(
+        image, names, [(0.1, 0.1), (0.8, 0.1), (0.1, 0.8)], settings=settings, native=frozenset(names)
+    )
+    assert [s.material for s in section_native.subsections] == names
 
 
 def test_stripe_masks_do_not_use_body_rgb():
