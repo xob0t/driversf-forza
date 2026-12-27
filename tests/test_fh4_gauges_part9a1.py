@@ -765,15 +765,25 @@ class ReviewRegressionTests(unittest.TestCase):
             '<Rectangle x:Name="Shift_Off_2" Fill="#FF202020" Canvas.Left="740" Canvas.Top="1" Width="40" Height="41"/>'
             '<Rectangle x:Name="Shift_On_2" Fill="#FF20FF20" Canvas.Left="745" Canvas.Top="6" Width="30" Height="30" Visibility="Hidden"/>'
         )
-        panel = _find(_page(children, resources=sb, max_rpm=8000), sub, uv, ix, fonts=self.fonts)
+        page_led = _page(children, resources=sb, max_rpm=8000)
+        panel = _find(page_led, sub, uv, ix, fonts=self.fonts)
         self.assertIsNotNone(panel)
         # Both shift-light LED islands MUST be preserved!
         self.assertIsNotNone(panel.tach)
         self.assertEqual(len(panel.tach.islands), 2)
-        # Tight-gear composite retries at comp_scale=0.5 so both LEDs and live gear coexist cleanly.
+        # Part 9A-2 escalates to 2048x2048 FORZA_Dashboard2K so composite fits at native 1.0x with both LEDs.
+        self.assertEqual((panel.atlas_w, panel.atlas_h), (2048, 2048))
         self.assertEqual(len(panel.composites), 1)
-        self.assertEqual(panel.composites[0].comp_scale, 0.5)
+        self.assertEqual(panel.composites[0].comp_scale, 1.0)
         self.assertIsNotNone(panel.composites[0].gear)
+        # On a single 512x512 tier, tight-gear composite still retries at comp_scale=0.5 preserving both LEDs.
+        res_512, _ = gauges._find_islands_at(
+            page_led, lambda _: None, None, self.fonts, self.fonts, [("dash", sub, uv, ix)], atlas_w=512, atlas_h=512
+        )
+        self.assertIsNotNone(res_512[5])
+        self.assertEqual(len(res_512[5].islands), 2)
+        self.assertEqual(len(res_512[6]), 1)
+        self.assertEqual(res_512[6][0].comp_scale, 0.5)
 
     def test_atlas_strip_columns_never_overwrite_occupied_backing_tiles(self):
         # Exact repro: gear island (68, 128)-(532, 592) + speed island (640, 120)-(1060, 300).
@@ -818,7 +828,7 @@ class ReviewRegressionTests(unittest.TestCase):
                 )
             )
             for col in panel.speed.columns:
-                boxes.append((col.col_x, 0, col.col_x + col.col_w, 512))
+                boxes.append((col.col_x, 0, col.col_x + col.col_w, panel.atlas_h))
         for comp in panel.composites:
             ch, cw = comp.comp_pixels.shape[:2]
             boxes.append(
@@ -830,10 +840,10 @@ class ReviewRegressionTests(unittest.TestCase):
                 )
             )
             if comp.gear is not None:
-                boxes.append((comp.gear.col_x, 0, comp.gear.col_x + comp.gear.col_w, 512))
+                boxes.append((comp.gear.col_x, 0, comp.gear.col_x + comp.gear.col_w, panel.atlas_h))
             if comp.speed is not None:
                 for col in comp.speed.columns:
-                    boxes.append((col.col_x, 0, col.col_x + col.col_w, 512))
+                    boxes.append((col.col_x, 0, col.col_x + col.col_w, panel.atlas_h))
         for i in range(len(boxes)):
             for j in range(i + 1, len(boxes)):
                 a, b = boxes[i], boxes[j]
@@ -1019,22 +1029,26 @@ class ReviewRegressionTests(unittest.TestCase):
             '<Rectangle x:Name="Shift_Off_2" Fill="#FF202020" Canvas.Left="740" Canvas.Top="1" Width="40" Height="41"/>'
             '<Rectangle x:Name="Shift_On_2" Fill="#FF20FF20" Canvas.Left="745" Canvas.Top="6" Width="30" Height="30" Visibility="Hidden"/>'
         )
-        panel = _find(
-            _page(children, resources=sb, use_mph=True, max_speed=200, max_rpm=8000),
-            sub,
-            uv,
-            ix,
-            fonts=self.fonts,
-            images={"needle.png": needle_img},
-        )
+        page1 = _page(children, resources=sb, use_mph=True, max_speed=200, max_rpm=8000)
+        panel = _find(page1, sub, uv, ix, fonts=self.fonts, images={"needle.png": needle_img})
         self.assertIsNotNone(panel)
         self.assertIsNotNone(panel.tach)
         self.assertEqual(len(panel.tach.islands), 2)
         self.assertIsNotNone(panel.speed_needle)
-        self.assertEqual(panel.speed_needle.scale, 0.5)
+        # Escalates to 2048x2048 FORZA_Dashboard2K so speed needle fits at native 1.0x with both LEDs.
+        self.assertEqual((panel.atlas_w, panel.atlas_h), (2048, 2048))
+        self.assertEqual(panel.speed_needle.scale, 1.0)
+        # On a single 512x512 tier, speed_needle still retries at 0.5x preserving both LEDs.
+        res1_512, _ = gauges._find_islands_at(
+            page1, lambda _: needle_img, None, self.fonts, self.fonts, [("dash", sub, uv, ix)], atlas_w=512, atlas_h=512
+        )
+        self.assertIsNotNone(res1_512[5])
+        self.assertEqual(len(res1_512[5].islands), 2)
+        self.assertIsNotNone(res1_512[3])
+        self.assertEqual(res1_512[3].scale, 0.5)
 
-        # If a Speed island consumes rows [0, 240) so even 0.5x speed_needle would leave < 44 rows
-        # and drop the y=1.5 LED, the final fallback MUST omit the optional speed_needle and keep ALL 2 LEDs!
+        # If a Speed island consumes rows [0, 240) so 512x512 must drop optional speed_needle to keep
+        # both LEDs, single-tier 512x512 still drops speed_needle while full find() escalates to 2048x2048.
         xy_tight = np.vstack(
             [
                 xy,
@@ -1048,18 +1062,27 @@ class ReviewRegressionTests(unittest.TestCase):
             '<f:FastTextBlock x:Name="Text_Speed" Text="{Binding Speed}" FontFamily="DG1_Arial" '
             'Foreground="White" TextAlignment="Right" Canvas.Left="960" Canvas.Top="340" Width="120" FontSize="36"/>'
         )
-        panel2 = _find(
-            _page(children + extra_speed, resources=sb, use_mph=True, max_speed=200, max_rpm=8000),
-            sub2,
-            uv2,
-            ix_tight,
-            fonts=self.fonts,
-            images={"needle.png": needle_img},
+        page2 = _page(children + extra_speed, resources=sb, use_mph=True, max_speed=200, max_rpm=8000)
+        res2_512, _ = gauges._find_islands_at(
+            page2,
+            lambda _: needle_img,
+            None,
+            self.fonts,
+            self.fonts,
+            [("dash", sub2, uv2, ix_tight)],
+            atlas_w=512,
+            atlas_h=512,
         )
+        self.assertIsNotNone(res2_512[5])
+        self.assertEqual(len(res2_512[5].islands), 2)
+        self.assertIsNone(res2_512[3])
+        panel2 = _find(page2, sub2, uv2, ix_tight, fonts=self.fonts, images={"needle.png": needle_img})
         self.assertIsNotNone(panel2)
+        self.assertEqual((panel2.atlas_w, panel2.atlas_h), (2048, 2048))
         self.assertIsNotNone(panel2.tach)
         self.assertEqual(len(panel2.tach.islands), 2)
-        self.assertIsNone(panel2.speed_needle)
+        self.assertIsNotNone(panel2.speed_needle)
+        self.assertEqual(panel2.speed_needle.scale, 1.0)
 
 
 if __name__ == "__main__":

@@ -2299,6 +2299,133 @@ post-Part-8A `Dash` car `MER_AMGGTR_17`) plus 2 untouched controls
   `6,731 px`, `POR_Panamera_17` `3,693 px`, `ben_bentayga_16` `6,778 px`,
   `MER_AMGGTR_17` `6,689 px`, `MAZ_MX5_16` `0 px`, `FER_F12_13` `0 px`.
 
-Remaining open in #935: Part 9A-2 (`1024×512` / `2048×2048` atlas packing for
-larger clusters), Part 9A-3 (`ScaleY`, `TachText`, and `Center`-aligned
-`Speed`), and Part 9A-4 / 9B (Mustang-class animated tach bars).
+## Parameterized multi-size atlas packing (Part 9A-2, #935, confirmed-static)
+
+`convert.fh4_gauges` parameterizes atlas coordinates, cell layouts, and 2D
+packing across `(atlas_w, atlas_h)` instead of hardcoding `512 × 512`, using
+all four compiled/shipped shader and atlas tiers already wired in
+`interior.py`, `dash_shader.py`, and `dsfcar.py` (with zero edits outside
+`fh4_gauges/`).
+
+### Derived tier geometry and escalation rules (zero fitting)
+
+Every dimension, pitch limit, and shader constraint comes directly from DSF's
+Volt shader (`GPCH 163`), `FORZA_Dashboard` (`v1`, `512 × 512` square),
+`FORZA_Dashboard2K` (`v2`, `2048 × 2048` square), and FH4's `.vfont` DXBC
+shader (`PS 0x56c9970`):
+
+1. **Separate `(u / atlas_w, v / atlas_h)` normalization and derived cell
+   height limits (`resources.py`, `digits.py`, `geometry.py`, `needle.py`)**:
+   - `GPCH 163` and `digital_dash.dxt5_dds(w, h, rgba)` support arbitrary
+     power-of-two (including non-square `1024 × 512`) textures with normalized
+     `(u / atlas_w, v / atlas_h + g_fDigiData[ch])` whenever `tracks` is empty
+     (no custom dash-shader capability required).
+   - Gear cell height limit at DSF's `1 / 7` pitch (`_gear_max_cell_px`):
+     `((atlas_h // 7) // 4 - 2) * 4` = **`64 px`** (`512`), **`136 px`**
+     (`1024`), **`284 px`** (`2048`) — preserving 1 BC3 block for phase and
+     1 block for `±1` bilinear padding across all 7 states.
+   - Speed cell ink limit at DSF's `DIGIT_PITCH = 23 / 256`
+     (`_speed_max_ink_px`): `floor(DIGIT_PITCH * atlas_h / 4) * 4 - 5` =
+     **`39 px`** (`512`), **`87 px`** (`1024`), **`179 px`** (`2048`). At
+     `atlas_h in (1024, 2048)`, `23/256 * atlas_h` is an exact multiple of 4
+     BC3 rows (`92 px` and `184 px`).
+   - `_speed_slot_glyphs_fit` checks the exact `d >= 0` glyph interior contour
+     (`_glyph_contour_xy`, matching `PS 0x56c9970`'s `0.5 px` AA falloff)
+     instead of raw `d < 0` exterior AA skirt triangle vertices, which extend
+     `> 2 px` outside ink on large `1.0×` native digits (`RAM_RebelTRX_17`,
+     `TOY_GT86_13`, `MCL_650SSpider_14`, `FER_F12_13`).
+2. **2D obstacle-aware BC3 shelf packing for `FORZA_Dashboard2K` (`tach.py`)**:
+   - `FORZA_Dashboard` (`512 × 512`) and `FORZA_Dashboard2K` (`2048 × 2048`)
+     are square-only shaders (`atlas_w == atlas_h and atlas_w in (512, 2048)`).
+   - On `2048 × 2048`, control rows occupy `[0, 512) × [0, 4 * ceil(N / 2))`
+     in the alpha channel (`<= 512 × 256`), leaving `x in [512, 2048)` free
+     beside the control rows. `_pack_rects_2d` packs BC3-aligned tach layer
+     and composite base rectangles around both the control-row obstacle and
+     occupied non-tach boxes while preserving `_shelf_pack_rects` on
+     `512 × 512` for exact byte-identity.
+   - `fh4_gauges` passes `filter_cells={}` (so `pos.w = 4096` / `i.track.x =
+     -4096`), bypassing the Dashboard2K 4 × 4 `o.bounds` clamp branch without
+     altering multi-island `STATIC` or 1-px-margin speed cells.
+3. **Deterministic native-fit tier escalation (`__init__.py`)**:
+   - Always runs `512 × 512` first; cars already fitting `512 × 512` at
+     `1.0×` native scale with no missed features exit immediately and remain
+     **100% byte-identical**.
+   - Escalation ladders (accepting a larger tier only when
+     `_result_strictly_better` confirms strictly more features or strictly
+     higher native resolution with zero feature or LED regressions):
+     - Volt (no tracks): `512 × 512` (`256 KiB`) → `1024 × 512` (`512 KiB`) →
+       `1024 × 1024` (`1.0 MiB`) → `2048 × 2048` (`4.0 MiB`); if the page has
+       a `TachPlan` that failed to fit on `512 × 512`, `2048 × 2048` also
+       evaluates `FORZA_Dashboard2K` (unlocking `FER_F12_13` / `FER_F12tdf_15`'s
+       `1256 × 164` passenger display).
+     - `FORZA_Dashboard` (tracks present on `512 × 512`): `512 × 512` →
+       `2048 × 2048` (`FORZA_Dashboard2K`, `4.0 MiB`, square-only).
+   - On taller tiers (`atlas_h >= 1024`), whole-island gears that still drop
+     below `1.0×` (`h_nat > 136 px`) are deferred so tight-slicing can place
+     them at `1.0×` on `1024 × 1024` (`1.0 MiB`) instead of escalating to
+     `2048 × 2048` (`4.0 MiB`), while keeping all `<= 136 px` whole-island
+     `1.0×` gears unsliced and `512 × 512` byte-identical.
+
+### 485-XAML roster replay (Part 9A-2)
+
+Full replay across all 485 single-XAML FH4 archives (`976b1692` before vs
+Part 9A-2 after, `0` errors, `0` BC3 4 × 4 block overlaps, `0` cross-cell
+gear/speed bleed, `0` lost shift-light LED islands/layers):
+
+- **Coverage**: **132 -> 133** panel cars (**+1 new**: `RAM_RebelTRX_17` on
+  `1024 × 1024` Volt at `1.0×` native `comp + gear + speed`; **0 lost**).
+- **Byte-identical `512 × 512`**: **62 / 132** (`40` `FORZA_Dashboard` + `22`
+  Volt); **`0` changed while staying `512 × 512`**.
+- **Escalated to larger tier**: **70 cars** (every car strictly improved):
+  - `1024 × 512` Volt (`512 KiB`): **4** (`ARM_GurkhaFF_14`,
+    `FOR_RangerRaptor_19`, `POR_Panamera_17`, `VW_TouaregR50_08`).
+  - `1024 × 1024` Volt (`1.0 MiB`): **58** (`57` upgraded + `1` new
+    `RAM_RebelTRX_17`), upgrading `0.5×` / analytical-scale gears, speed
+    digits, needles, and composites to `1.0×` native (including
+    `BEN_TurboR_92`, `DOD_Durango_18`, `FER_458Speciale_15`,
+    `FER_488Pista_19`, `INF_Q50ER_14`, `MCL_650SSpider_14`,
+    `MER_AMGGTR_17`, `MER_AMGGT_15`, `MER_C63AMG_12`, `MER_XClass_18`,
+    `TOY_GT86_13`, `ben_bentayga_16`, `por_caymangt4_16`, etc.).
+  - `2048 × 2048` Volt (`4.0 MiB`): **2** (`MER_C63AMGCoupe_16` `0.093 → 1.0`,
+    `SUB_BRZ_13` `0.339 → 1.0`).
+  - `2048 × 2048` `FORZA_Dashboard2K` (`4.0 MiB`): **7** (`FER_F12_13`,
+    `FER_F12tdf_15`, `FOR_FiestaSTRX43_15`, `HON_CivicTypeR_07`,
+    `JEE_DebertiWrangler_13`, `MER_E63AMG_13`, `NIS_118_240SXFD_95`),
+    unlocking `FER_F12_13` / `FER_F12tdf_15`'s `1256 × 164` passenger display
+    (`20` live RPM layers + live `Moire` gear + live `Moire` speed at `1.0×`)
+    and `MER_E63AMG_13`'s `Gauges` `AnalogGear` display at `1.0×` alongside
+    its `1.0×` 16 shift-light LEDs.
+
+### Paired 7-car `fh4 fleet --host-free` builds and `render_compare diff`
+
+Matched 7-car paired builds on `ocean` (`976b1692` before vs Part 9A-2 after)
+covering 1 new unlock (`RAM_RebelTRX_17`), 4 tier upgrades
+(`POR_Panamera_17` `1024 × 512` Volt, `ben_bentayga_16` `1024 × 1024` Volt,
+`MER_E63AMG_13` `2048 × 2048` `FORZA_Dashboard2K`, `FER_F12_13` Volt →
+`2048 × 2048` `FORZA_Dashboard2K`), and 2 untouched `512 × 512` controls
+(`FER_575_02` Volt, `FIA_695Abarth_16` `FORZA_Dashboard`):
+
+- `port_car.run_lint`: **`14 / 14` pass (`0` new lint failures; all before/after
+  outputs identical)**.
+- `.dsfcar`, VEHC kind `0 / 1 / 2`, and `car.json` `requires` audit:
+  - Both untouched controls (`FER_575_02`, `FIA_695Abarth_16`) are **100%
+    byte-identical** across all 6 `.dsfcar` members and all 3 VEHC kinds
+    (`0` DriverEye changed pixels).
+  - All 5 upgraded/unlocked cars leave VEHC kinds `0` and `2` byte-identical
+    and modify only VEHC kind `1` (`RAM_RebelTRX_17` `+1,060,864 B`,
+    `POR_Panamera_17` `+262,144 B`, `ben_bentayga_16` `+786,432 B`,
+    `MER_E63AMG_13` `+3,932,160 B`, `FER_F12_13` `+3,940,352 B`).
+  - Capabilities: `MER_E63AMG_13` upgrades `archive.dash_shaders_v1` →
+    `archive.dash_shaders_v2`, `FER_F12_13` adds `archive.dash_shaders_v2`,
+    and Volt tiers (`1024 × 512` / `1024 × 1024`) require no dash-shader
+    capability.
+- `render_compare diff` (merge plan IDs `304–310`): **`5 changed (0 drawn
+  differently, 0 alike), 2 unchanged`**.
+- Offline 1280 × 720 physical `DAY` DriverEye cockpit renders:
+  `RAM_RebelTRX_17` `6,841 px`, `POR_Panamera_17` `2,119 px`,
+  `ben_bentayga_16` `4,197 px`, `MER_E63AMG_13` `3,481 px`, `FER_F12_13`
+  `1,772 px` (driver) + `1,995 px` (passenger display), `FER_575_02` `0 px`,
+  `FIA_695Abarth_16` `0 px`.
+
+Remaining open in #935: Part 9A-3 (`ScaleY`, `TachText`, and `Center`-aligned
+`Speed`), Part 9A-4 / 9B (Mustang-class animated tach bars).

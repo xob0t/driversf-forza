@@ -385,6 +385,9 @@ def _emit_sliced_quad(
     uv_oy: int,
     dst_x: int,
     dst_y: int,
+    *,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> tuple[digital_dash.Quad | None, int]:
     corners: list[tuple[float, float, float]] = []
     uvs: list[tuple[float, float]] = []
@@ -397,8 +400,8 @@ def _emit_sliced_quad(
             corners.append((float(v[2]), float(v[3]), float(v[4])))
             uvs.append(
                 (
-                    (float(v[0]) * uv_scale - uv_ox + dst_x) / _SIZE,
-                    (float(v[1]) * uv_scale - uv_oy + dst_y) / _SIZE,
+                    (float(v[0]) * uv_scale - uv_ox + dst_x) / atlas_w,
+                    (float(v[1]) * uv_scale - uv_oy + dst_y) / atlas_h,
                 )
             )
         for j in range(1, len(poly) - 1):
@@ -416,6 +419,9 @@ def _emit_sliced_quad_uv4(
     uv_oy: int,
     dst_x: int,
     dst_y: int,
+    *,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> tuple[digital_dash.Quad | None, int]:
     """Emit a FORZA_Dashboard Quad with 4-component (u_base, v_base, page_x - 640, page_y - 360)."""
     corners: list[tuple[float, float, float]] = []
@@ -430,8 +436,8 @@ def _emit_sliced_quad_uv4(
             corners.append((float(v[2]), float(v[3]), float(v[4])))
             uvs.append(
                 (
-                    (float(v[0]) * uv_scale - uv_ox + dst_x) / _SIZE,
-                    (float(v[1]) * uv_scale - uv_oy + dst_y) / _SIZE,
+                    (float(v[0]) * uv_scale - uv_ox + dst_x) / atlas_w,
+                    (float(v[1]) * uv_scale - uv_oy + dst_y) / atlas_h,
                     float(v[0]) - hx,
                     float(v[1]) - hy,
                 )
