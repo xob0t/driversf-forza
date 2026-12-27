@@ -1926,6 +1926,7 @@ def convert_interior(
                 classifier=classifier,
                 outside=outside,
                 settings=car_settings,
+                factory_livery=car.factory_livery,
                 lod0=cf.lod0_atlases,
                 main_nodamage_family=MAIN_NODAMAGE,
             )

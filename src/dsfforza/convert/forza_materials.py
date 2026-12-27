@@ -42,8 +42,9 @@ from __future__ import annotations
 import argparse
 import math
 import re
+import sqlite3
 import sys
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -265,13 +266,8 @@ _add(
     "missing blur_lip blur_lip_V2 blur_rim blur_rim_V2 "
     "chrome_blur_lip chrome_blur_lip_V2 chrome_blur_rim chrome_blur_rim_V2",
 )
-# Livery decal slots: their raw UV0 spans the whole unit square, i.e. a texture of
-# their own (the player's livery), squeezed by m_UVOffsetScale onto an arbitrary patch
-# of the car atlases. The KOE_Agera_11's rear-wing pair lands on a 3-texel column at the
-# seat artwork's edge in nodamage (blue and white, half of it opaque), its cockpit
-# carbin's dash-top strip on interior_LOD0's yellow and blue stitching bands; drawn from
-# the atlas they showed as bright yellow/blue streaks on the dashboard and blue patches
-# behind the windscreen. No livery: nothing to draw.
+# No unconditional binding. Only the native decal planners have the stock livery
+# flag and atlas from the source car. Never read a cabin slot from interior_LOD0.
 _add(SKIP, None, "liveryBadge")
 _add(
     TYRE,
@@ -297,6 +293,27 @@ ALPHA_TESTED = {
     "grille2_alpha",
     "z_gauge_emissive_alpha",
 }
+
+
+def has_factory_livery(gamedb: Path | None, media: str) -> bool:
+    """Can one nodamage atlas supply the stock livery for every factory colour?
+
+    FM4 0x82407bbc..0x82407c0c loads HasRaceLivery == 1. The same flag
+    also covers colour-dependent artwork, but the port has only one base
+    texture. See research/forza-decal-re.md §10 for the shader and variants.
+    """
+    if gamedb is None:
+        return False
+    try:
+        with closing(sqlite3.connect(Path(gamedb).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            bases = db.execute(
+                "SELECT DISTINCT lower(c.BaseTexture) FROM Data_Car d JOIN Combo_Colors c ON c.Ordinal = d.Id "
+                "WHERE d.MediaName = ? COLLATE NOCASE AND d.HasRaceLivery = 1",
+                (media,),
+            ).fetchall()
+    except sqlite3.Error:
+        return False
+    return bases == [("nodamage.tga",)]
 
 
 def triangle_max_alpha(atlas: tuple[int, int, bytearray], uvs) -> int:
@@ -828,7 +845,6 @@ PAINT_TECHNIQUES = frozenset(
         "engine_reflective",
         "headlight_paint",
         "lights_body",
-        "liverybadge",
         "mottled",
         "plastic_simple",
         "race_kit_red",
@@ -926,6 +942,7 @@ GLOSS_DEFAULTS = {
     "rotor": (2.0, 10.0, 0.0, 1.0, 1.65),
     "caliper": (0.0, 128.0, 0.0, 1.0, 1.65),
     "badge": (4.0, 128.0, 1.0, 1.0, 1.65),
+    "liverybadge": (0.0, 128.0, 0.3, 1.0, 1.55),  # FH1/FM4 Shared.zip Normal.xml
     "badge2": (4.0, 128.0, 1.0, 1.0, 1.65),
     "brake_badge": (4.0, 128.0, 0.0, 1.0, 1.65),
     "emblem": (0.0, 75.0, 1.0, 0.8, 1.65),

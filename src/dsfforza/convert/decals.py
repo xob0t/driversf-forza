@@ -22,7 +22,7 @@ _TEXC_OVERHEAD_BYTES = 80
 
 BODY = frozenset({"body", "body_2", "body_3"})
 TRIMS = frozenset({"weatherstrip", "race_kit_red", "cage", "engine", "dullplastic"})
-CUTOUT = frozenset({"badge", "badge2", "emblem", "stripe_badge", "brake_badge", "defrost_lines"})
+CUTOUT = frozenset({"badge", "badge2", "emblem", "stripe_badge", "brake_badge", "defrost_lines", "liverybadge"})
 COCKPIT_CUTOUT = frozenset(
     {"badge", "badge2", "cockpit_badge", "emblem", "stripe_badge", "brake_badge", "z_gauge_emissive_alpha"}
 )
@@ -49,7 +49,9 @@ def spec(tech: str, settings: dict) -> Spec:
 
     p = settings.get(tech, {})
     paint = p.get("PaintScale", 1.0)
-    ink = p.get("PristinePaintScale", 1.0) if tech in TRIMS or tech == "defrost_lines" else 1.0
+    # Stock liveryBadge skips both alpha multiplication and the paint add
+    # (FM4 PS 0x3bf5c CF11/14, FH1 0xda0bc CF12/15). Alpha only clips.
+    ink = p.get("PristinePaintScale", 1.0) if tech in TRIMS or tech in {"defrost_lines", "liverybadge"} else 1.0
     if tech in {"badge", "brake_badge"}:
         ink = p.get("PaintScale", 0.5 if tech == "badge" else 1.0)
     elif tech == "emblem":
@@ -741,7 +743,7 @@ def _pack_family(result, folder, family, groups, image, routes):
         result.textures[family] = pack(path, image, routes, repeat=family in groups)
 
 
-def plan(folder, sections, lods, wheels, *, encode=True):
+def plan(folder, sections, lods, wheels, *, factory_livery=False, encode=True):
     result = Plan()
     atlases = fm.AtlasCache(folder, read_only=True)
     body_settings = fm.shader_settings(folder)
@@ -751,6 +753,8 @@ def plan(folder, sections, lods, wheels, *, encode=True):
     for tech in native.keys() - trims.RGB:
         groups.setdefault(trims.SHARED.get(tech, "solid"), set()).add(tech)
     body_techs = (EXTERIOR - {"badge2"}) | (trims.RGB & native.keys())
+    if not factory_livery:
+        body_techs -= {"liverybadge"}
     for family, parts, levels, techniques, settings in (
         (fm.NODAMAGE, sections, lods, body_techs, body_settings),
         *((family, sections, lods, groups[family], body_settings) for family in sorted(groups)),
@@ -1216,7 +1220,7 @@ def _cockpit_family_image(atlases, images: dict, family: str):
     return cached
 
 
-def _iter_cockpit_cutouts(sections, *, classifier, outside):
+def _iter_cockpit_cutouts(sections, *, classifier, outside, factory_livery):
     from dsfforza.convert.cockpit.geometry import FORCE_FLAT
 
     seen: set[int] = set()
@@ -1230,9 +1234,12 @@ def _iter_cockpit_cutouts(sections, *, classifier, outside):
                 continue
             seen.add(sid)
             tech = sub.material.lower()
-            if tech not in COCKPIT_CUTOUT or FORCE_FLAT.match(sub.material):
+            # Only exterior sections retain this technique. Resolve its baseSampler
+            # like badge, including the promoted main-carbin atlas (see §10).
+            livery = factory_livery and is_out and tech == "liverybadge"
+            if (tech not in COCKPIT_CUTOUT and not livery) or FORCE_FLAT.match(sub.material):
                 continue
-            role, family = _classify_cockpit_sub(classifier, sub.material, section.name)
+            role, family = _classify_cockpit_sub(classifier, "badge" if livery else sub.material, section.name)
             if role == fm.SKIP or family is None or not len(carbin.sub_tri_array(sub)):
                 continue
             uv = source_uv(section, sub)
@@ -1248,6 +1255,7 @@ def plan_cockpit(
     classifier,
     outside,
     settings: dict,
+    factory_livery: bool = False,
     lod0: bool = True,
     main_nodamage_family: str | None = None,
     encode: bool = True,
@@ -1258,7 +1266,7 @@ def plan_cockpit(
     images: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     fam_uvs: dict[str, list[np.ndarray]] = {}
     for section, _sub, sid, tech, family, is_out, uv in _iter_cockpit_cutouts(
-        sections, classifier=classifier, outside=outside
+        sections, classifier=classifier, outside=outside, factory_livery=factory_livery
     ):
         cached = _cockpit_family_image(atlases, images, family)
         if cached is None:

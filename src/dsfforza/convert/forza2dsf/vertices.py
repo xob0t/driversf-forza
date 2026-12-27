@@ -779,7 +779,11 @@ def _collect_sky_pools(sec_tuple: tuple, lod_set: tuple[int, ...]):
     used: dict[int, list] = {}
     for sec in sec_tuple:
         for sub in sec.subsections:
-            if sub.lod not in lod_set or fm.classify(sub.material)[0] == fm.SKIP:
+            # Native factory decals bypass the generic SKIP binding. Include their
+            # vertices as sky receivers, never as occluders (as for other badges).
+            if sub.lod not in lod_set or (
+                fm.classify(sub.material)[0] == fm.SKIP and sub.material.lower() != "liverybadge"
+            ):
                 continue
             pool = sec.vertices_for(sub)
             if not pool:

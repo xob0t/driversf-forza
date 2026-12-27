@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from dsfforza.convert import forza_materials
 from dsfforza.convert.forza2dsf.materials import vanilla_sections
 from dsfforza.convert.forza2dsf.wheels import ROTOR_CARBINS
 from dsfforza.formats import carbin
@@ -95,6 +96,7 @@ class ForzaCar:
     rotors: dict = field(default_factory=dict)
 
     scene: SceneInputs | None = None
+    factory_livery: bool = False
 
     @property
     def game(self) -> str:
@@ -153,6 +155,7 @@ def load_car(folder: Path, name: str, gamedb: Path | None = None) -> ForzaCar:
         [s for s in vanilla if s.name != "wheel" and id(s) not in taken],
         wheel,
         load_rotors(folder),
+        factory_livery=forza_materials.has_factory_livery(db, name),
     )
     try:
         st = path.stat()
