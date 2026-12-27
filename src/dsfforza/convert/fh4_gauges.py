@@ -57,8 +57,6 @@ _SPEED_SLOTS = 3  # units, tens, hundreds (VO3D p605 = 255 mph / 410 km/h)
 _MPH_PER_MS = 3.6 / digital_dash.KMH_PER_MPH
 # Max collinearity deviation (deg) across intermediate AnalogSpeed RotateTransform.Angle keyframes.
 _NEEDLE_LINEAR_TOL_DEG = 1e-3
-# Exact D3D9/WPF half-alpha (0.5) coverage boundary for opaque sprite pixels (128 / 255).
-_NEEDLE_ALPHA_CUTOFF = 128
 _NEEDLE_SOURCE = "FH4 AnalogSpeed 2D needle"
 # Max point-to-plane deviation for planar UV->3D slicing (m): FH4 16-bit cabin
 # vertex quantization is ~0.02-0.03 mm; curved screens and 3D bezels exceed 0.2 mm.
@@ -4576,7 +4574,7 @@ def _speed_needle_island_inner(
         if len(st.speed_needle_hits or ()) != 1 or st.gear_blocks or st.speed_blocks:
             continue
         rx, ry, rw, rh, rto_x, rto_y, sx, sy, tx, ty, sprite = st.speed_needle_hits[0]
-        ys, xs = np.nonzero(sprite[..., 3] >= _NEEDLE_ALPHA_CUTOFF)
+        ys, xs = np.nonzero(digital_dash.needle_mask(sprite))
         if not len(xs):
             continue
         sh, sw = sprite.shape[:2]
@@ -4595,7 +4593,7 @@ def _speed_needle_island_inner(
             continue
         # _eval_speed_needle_image validates premultiplied sRGB. Map the
         # entire image, including sub-threshold edges, through the same WPF
-        # transform. _Dials expects straight RGB and tests alpha itself.
+        # transform. _Dials reads straight RGB. The mesh supplies coverage.
         rt_corners = (map_pt(0, 0), map_pt(sw, 0), map_pt(sw, sh), map_pt(0, sh))
         rgba = sprite.copy()
         rgba[..., :3] = np.rint(sprite[..., :3].astype(float) * 255 / np.maximum(sprite[..., 3:], 1))

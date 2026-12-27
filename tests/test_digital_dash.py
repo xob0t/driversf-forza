@@ -133,18 +133,19 @@ def test_scene_needle_keeps_crop_edges_hub_and_orientation():
     [(gauge, cal)] = displays.dash_needles(plan, 3)
     assert gauge.pivot == p.point(500, 400) and cal.rest_deg == 0
     assert gauge.rest.subsections[0].needle_image is image
-    assert [v.uv0 for v in gauge.rest.lod0_vertices] == [(0, 0), (1, 0), (1, 1), (0, 1)]
+    expected = set()
+    for vertex in gauge.rest.lod0_vertices:
+        u, v = vertex.uv0
+        np.testing.assert_allclose(vertex.position, p.point(498 + 4 * v, 402 - 24 * u, dd.NEEDLE_LIFT))
+        expected.add(struct.pack("<4e", 0.125 + 0.5 * u, 0.25 + 0.125 * v, 2, 0))
+    assert max(v.uv0[1] for v in gauge.rest.lod0_vertices) == 7 / 8
     place = SimpleNamespace(point=tuple, normal=tuple)
     uv = {id(gauge.rest.subsections[0]): (0.125, 0.25, 0.5, 0.125)}
     for stride in (16, 20):
         vertices, triangles = interior._needle_mesh("speed", gauge, cal, place, stride, None, None, uv)
-        assert len(vertices) == len(triangles) == 4
-        assert [struct.unpack_from("<4e", v, 8) for v in vertices] == [
-            (0.125, 0.25, 2, 0),
-            (0.625, 0.25, 2, 0),
-            (0.625, 0.375, 2, 0),
-            (0.125, 0.375, 2, 0),
-        ]
+        assert len(vertices) == len(expected)
+        assert {v[8:16] for v in vertices} == expected
+        assert len(triangles) == len(list(gauge.rest.subsections[0].triangles()))
     for mph, tip in [(0, (48, 8)), (90, (88, 48))]:
         frame = dd.preview(plan, mph, 0, 1, 8000, (476, 524, 376, 424), scale=2, label=False)
         assert frame.getpixel(tip) == (255, 0, 0)
@@ -152,36 +153,38 @@ def test_scene_needle_keeps_crop_edges_hub_and_orientation():
         assert frame.getpixel((50, 10)) == (0, 0, 0)
 
 
-def test_needle_alpha_test_does_not_cut_out_the_volt_display():
-    from types import SimpleNamespace
-    from unittest.mock import patch
-
-    from dsfforza.convert import dsf_materials as dm
-    from dsfforza.convert.cockpit import previews
-    from dsfforza.game import car_render
-
-    # The red needle draws first. A discarded fragment must leave the depth
-    # buffer untouched so the green dial face behind it remains visible.
-    red, green = (255, 0, 0), (0, 255, 0)
-    for name, cutout in [("Desanne_Dials.matxml", True), ("Volt_Digital_Dials.matxml", False)]:
-        info = {"path": name, "params": {"g_hAlphaTestRefValue"}, "textures": {b"atlas"}}
-        mat = SimpleNamespace(alpha_test=False)
-        car_render._configure_vehicle_material(mat, b"id", info, name.lower(), None, None, physical=False)
-        assert mat.alpha_test == cutout
-        for alpha in (127, 128):
-            tex = dm.preview_texture({b"atlas": (1, 1, bytes((*red, alpha)))}, info)
-            tris = [
-                ([(-1, -1, 1), (1, -1, 1), (0, 1, 1)], [(0, 0)] * 3, tex, None),
-                ([(-1, -1, 2), (1, -1, 2), (0, 1, 2)], None, None, green),
-            ]
-            pixels, _ = previews.render_eye_view(tris, (0, 0, 0), None, 8, 8, pitch_deg=0, unshaded=True)
-            centre = (4 * 8 + 4) * 3
-            expected = green if cutout and alpha == 127 else red
-            assert tuple(pixels[centre : centre + 3]) == expected
-            with patch("dsfforza.formats.vehicle_mesh.write_png") as write:
-                dm._render(tris, None, 8, [dm.VIEWS["front"]])
-            rgb = write.call_args.args[-1][centre : centre + 3]
-            assert tuple(c > 0 for c in rgb) == tuple(c > 0 for c in expected)
+def test_needle_geometry_covers_exact_texels_and_splits_shared_edges():
+    # A ring with a hole, taper, disconnected pixels, a one-pixel diagonal
+    # and both sides of the minimum-error coverage boundary.
+    image = np.zeros((10, 12, 4), np.uint8)
+    alpha = image[..., 3]
+    alpha[:5, :5] = 255
+    alpha[1:4, 1:4] = 0
+    alpha[1:4, 5:8] = 128
+    alpha[2, 8:] = 255
+    alpha[5] = 127
+    np.fill_diagonal(alpha[6:, 6:], 255)
+    alpha[-1, 1] = 128
+    uv, indices = dd.needle_geometry(image)
+    points = uv * (12, 10)
+    yy, xx = np.indices(alpha.shape) + 0.5
+    centres = np.stack((xx, yy), axis=-1)
+    filled = np.zeros(alpha.shape, dtype=bool)
+    area = 0
+    for a, b, c, ar, cr, br in np.reshape(indices, (-1, 6)):
+        assert (a, b, c) == (ar, br, cr)
+        p, q, r = points[[a, b, c]]
+        basis = np.array([q - p, r - p])
+        area += np.linalg.det(basis) / 2
+        u, v = np.moveaxis((centres - p) @ np.linalg.inv(basis), -1, 0)
+        filled |= (u >= 0) & (v >= 0) & (u + v <= 1)
+        for start, end in ((p, q), (q, r), (r, p)):
+            delta = end - start
+            on_line = (points - start) @ (delta[1], -delta[0]) == 0
+            between = ((points - start) * (points - end)).sum(axis=1) < 0
+            assert not (on_line & between).any()
+    np.testing.assert_array_equal(filled, alpha >= 128)
+    assert math.isclose(area, filled.sum())
 
 
 def test_needle_texture_keeps_alpha_and_separates_mips():

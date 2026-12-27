@@ -1241,6 +1241,37 @@ NEEDLE_LIFT = 0.0025  # m towards the eye: a converted needle over the display
 NEEDLE_METERS = {"METER_TACH": "tach", "METER_SPEED": "speed"}
 
 
+def needle_mask(image):
+    """The opaque _Dials shader needs a binary silhouette (research/cockpit.md, #1203).
+    A unit texel of coverage a loses area a when empty, 1-a when filled.
+    Minimise mismatched area: fill at a >= 1/2, i.e. 128..255 in RGBA8."""
+    return image[..., 3] >= 128
+
+
+def needle_geometry(image):
+    """UVs and double-sided triangle indices over the covered source texels.
+    Both callers reject empty masks before removing the sprite from its scene."""
+    h, w = image.shape[:2]
+    mask = np.pad(needle_mask(image), ((0, 0), (1, 1)))
+    edges = mask[:, 1:] != mask[:, :-1]
+    # Coalesce identical consecutive rows, including empty gaps.
+    starts = np.r_[0, np.flatnonzero(np.any(edges[1:] != edges[:-1], axis=1)) + 1, h]
+    rows = [np.flatnonzero(edges[y]).reshape(-1, 2).tolist() for y in starts[:-1]]
+    points, indices = {}, []
+    for i, runs in enumerate(rows):
+        for run in runs:
+            top, bottom = run_outline(rows, i, run)
+            ids = []
+            for y, chain in ((starts[i], top), (starts[i + 1], bottom)):
+                for x in chain:
+                    key = (x, int(y))
+                    ids.append(points.setdefault(key, len(points)))
+            for a, b, c in zipper(top, bottom):
+                indices.extend((ids[a], ids[b], ids[c], ids[a], ids[c], ids[b]))
+
+    return np.asarray(list(points), dtype=float) / (w, h), indices
+
+
 def _turning(dash) -> dict:
     """Elements an rpm or speed meter turns: {element: family} for those with a
     rotation track on the meter's PROGRESS slide."""
@@ -1322,7 +1353,7 @@ def _fit_needle_turn(pose0, poses, values, top: float):
 
 
 def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list, set]:
-    """Needles the scene turns with the rpm or the speed, as DSF needles: a flat quad
+    """Needles the scene turns with rpm or speed, as DSF needles: artwork mapped
     over the needle's rest pose, turned by the engine (gauge id 1 or 2) about the pivot
     the scene turns it about, at the scene's degrees per rpm or speed unit (mph or km/h:
     build_plan turns them into the gauge's, gauge_scale). Returns ([needle dicts], the
@@ -1345,7 +1376,7 @@ def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list
             continue
         alpha = img[..., 3] / 255.0
         ys, xs = np.nonzero(alpha > 0.3)
-        if len(xs) < 6:
+        if len(xs) < 6 or not needle_mask(img).any():
             continue
         pts = np.stack([xs + nbox[0], ys + nbox[2]], 1).astype(np.float64) / SCALE + (view[0], view[2])
         centre = pts.mean(0)
@@ -3032,13 +3063,14 @@ def _preview_needle(out, n, value, x0, y0, scale):
         dx, dy = x - px, -(y - py)
         poly.append(((px + dx * c - dy * sn - x0) * scale, (py - (dx * sn + dy * c) - y0) * scale))
     # Invert the rotated crop's two screen-space axes for Pillow's
-    # output -> input transform. _Dials tests alpha at 0.5.
+    # output -> input transform. The mesh follows whole source texels.
     art = Image.fromarray(n["rgba"])
     origin, right, _, bottom = np.asarray(poly)
     inv = np.diag(art.size) @ np.linalg.inv(np.column_stack((right - origin, bottom - origin)))
     transform = np.column_stack((inv, -inv @ origin))
     layer = np.asarray(art.transform((w, h), Image.Transform.AFFINE, transform.ravel(), Image.Resampling.BILINEAR))
-    visible = layer[..., 3] >= 128
+    mask = Image.fromarray(needle_mask(n["rgba"]))
+    visible = np.asarray(mask.transform((w, h), Image.Transform.AFFINE, transform.ravel()))
     out[visible] = layer[visible, :3]
 
 

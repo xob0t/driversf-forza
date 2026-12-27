@@ -1444,7 +1444,7 @@ regressions across all 60 prior cars):
      left + (1 + sx) * span + pad_x]` using `.vfont` glyph advances and
      `_BINDING_MAX_CHARS`.
 3. **Live `AnalogSpeed` 2D rotating speedo needles (`_parse_analog_speed`,
-   `_extract_needle_sprite_quads`, `_speed_needle_island`, `Panel.bind_gauges`,
+   `digital_dash.needle_geometry`, `_speed_needle_island`, `Panel.bind_gauges`,
    confirmed-runtime)**:
    - **`MaxSpeed` units & linear sweep**: `DigitalGaugeConfig.MaxSpeed` is in
      **m/s** across all 50 `AnalogSpeed` cars (`100 m/s = 360.0 km/h = 223.6936
@@ -1463,10 +1463,10 @@ regressions across all 60 prior cars):
      `digitalGaugeCapture.swatchbin` at `speed = 0`. The original results below
      used 19 silhouette quads with a mean colour of (187, 181, 185) on the F12.
      Since #1203 the four corners of the full sprite go through the same
-     mapping and the unpremultiplied image goes on one double-sided quad
+     mapping and the unpremultiplied image maps to the clipped double-sided quad
      ([moving needle artwork](cockpit.md#moving-needle-artwork-1203)).
      The swept disk uses the farthest corner of any covered texel
-     (`alpha >= 128`, the `_Dials` half-alpha test) after stretch and scale.
+     (`alpha >= 128`, minimum mismatched area for binary coverage) after stretch and scale.
      Rotation about the pivot preserves that distance. Post-needle overlays
      inside the swept disk are rejected
      (`_swept_disk_unchanged`), and `<Image.OpacityMask>` / non-`RenderTransform`

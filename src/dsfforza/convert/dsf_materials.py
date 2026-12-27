@@ -41,7 +41,6 @@ import struct
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import NamedTuple
 
 import numpy as np
 
@@ -5188,32 +5187,6 @@ FLAT = {  # shared materials (forza2dsf constants), preview colours
 VIEWS = {"side": (2, 1, 0, 1, 1), "top": (0, 2, 1, -1, 1), "front": (0, 1, 2, 1, 1), "rear": (0, 1, 2, -1, -1)}
 
 
-def alpha_tested_needle(info: dict) -> bool:
-    """_Dials tests alpha at 0.5. The Volt's _Digital_Dials declares the same
-    parameter but its shader does not test it (research/cockpit.md, Digital displays)."""
-    path = info.get("path", "").lower()
-    return (
-        path.endswith("_dials.matxml")
-        and not path.endswith("_digital_dials.matxml")
-        and "g_hAlphaTestRefValue" in info.get("params", ())
-    )
-
-
-class AlphaTestTexture(NamedTuple):
-    """Same tuple as decode_dds, sampled with _Dials' alpha test."""
-
-    width: int
-    height: int
-    rgba: bytearray
-
-
-def preview_texture(textures, info):
-    tex = textures.get(next(iter(info["textures"]))) if info and info["textures"] else None
-    if tex and alpha_tested_needle(info):
-        tex = AlphaTestTexture(*tex)
-    return tex
-
-
 def preview(
     archive: Path,
     vehc_index: int,
@@ -5250,9 +5223,11 @@ def preview(
     tris = []
     for sub in subs:
         info = materials.get(sub.material)
-        tex = preview_texture(textures, info)
-        if info and info["textures"] and tex is None:
-            stats["missing_texture"] += 1
+        tex = None
+        if info and info["textures"]:
+            tex = textures.get(next(iter(info["textures"])))
+            if tex is None:
+                stats["missing_texture"] += 1
         flat = FLAT.get(sub.material.hex(), (200, 0, 200))
         for vb, tri in vm.triangles(mesh, sub):
             uv_el = vb.element(8)
@@ -5276,14 +5251,10 @@ def _render(tris, path: Path, size: int, views: list) -> None:
             return bytes(min(255, int(c * shade)) for c in flat)
         tw, th, trgba = tex
 
-        alpha_test = isinstance(tex, AlphaTestTexture)
-
-        def pixel(w0: float, w1: float, w2: float) -> bytes | None:
+        def pixel(w0: float, w1: float, w2: float) -> bytes:
             u = w0 * uvs[0][0] + w1 * uvs[1][0] + w2 * uvs[2][0]
             t = w0 * uvs[0][1] + w1 * uvs[1][1] + w2 * uvs[2][1]
             o = ((min(th - 1, max(0, int(t * th)))) * tw + min(tw - 1, max(0, int(u * tw)))) * 4
-            if alpha_test and trgba[o + 3] < 128:
-                return None
             return bytes(min(255, int(c * shade)) for c in trgba[o : o + 3])
 
         return pixel

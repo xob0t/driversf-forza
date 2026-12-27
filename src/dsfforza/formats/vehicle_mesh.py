@@ -264,8 +264,7 @@ def render_orthographic(tris, views: list[tuple[int, int, int, int, int]], path:
     """Flat/textured z-buffered orthographic software renderer shared by mesh preview CLIs.
     `tris`: items whose first element is 3 (x, y, z) points.
     `views`: list of `(h, flip, v, d, sign)` tuples.
-    `shader(item, ndl)` returns a 3-byte constant RGB color or a callable
-    `(w0, w1, w2) -> bytes | None`. None discards the fragment before the depth write."""
+    `shader(item, ndl)` returns either a 3-byte constant RGB color or a callable `(w0, w1, w2) -> bytes`."""
     xs = [p[0] for t in tris for p in t[0]]
     ys = [p[1] for t in tris for p in t[0]]
     zs = [p[2] for t in tris for p in t[0]]
@@ -309,12 +308,9 @@ def render_orthographic(tris, views: list[tuple[int, int, int, int, int]], path:
                     z = w0 * pz + w1 * qz + w2 * rz
                     k = y * size + x
                     if z < depth[k]:
-                        colour = paint if is_flat else paint(w0, w1, w2)
-                        if colour is None:
-                            continue
                         depth[k] = z
                         o = (y * width + view * size + x) * 3
-                        pixels[o : o + 3] = colour
+                        pixels[o : o + 3] = paint if is_flat else paint(w0, w1, w2)
     write_png(path, width, size, pixels)
 
 

@@ -50,7 +50,7 @@ from dsfforza.formats.vehicle_spool import STATIC_READ_BUFFER, read_size
 @dataclass
 class InteriorMaterials:
     textured: bytes  # local "Interior" material (samples the interior TEXC)
-    needles: bytes | None  # local "Dials" material, stride 20, alpha-tested
+    needles: bytes | None  # local "Dials" material, stride 20, opaque (GPCH 151)
     texture: bytes  # interior TEXC UID
     shared: dict  # role -> material UID (paint, glass, trim)
     layout: dict  # material -> (stride, MODL flag), from the host
@@ -535,8 +535,8 @@ def _needle_mip(weighted, side):
 
 def _needle_atlas(images: dict, solids: dict, template: bytes) -> tuple[bytes, dict]:
     """One BC3 texture for the host's _Dials, including any analogue companion.
-    Keep the dash crops at source resolution. The usual cockpit DXT1 encoding
-    discards alpha, and its deep mip chain would mix in unrelated cabin trim."""
+    Preserve RGBA at source resolution for filtering and avoid the deep
+    cabin mip chain mixing trim into the needle. GPCH 151 reads only RGB."""
     import numpy as np
 
     from dsfforza.formats import dds

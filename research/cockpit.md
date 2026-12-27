@@ -122,7 +122,7 @@ mirrors sat, proving the exterior entry is not rendered in cockpit view.
 | Material | UID / scope | Stride | MODL flag | Notes |
 | --- | --- | ---: | ---: | --- |
 | `_Interior` | local MACO | 28 | 5 | Samples kind-1 TEXC (512² DXT5, 10 mips; 8 vanilla interiors use DXT1). `rs_cullmode` 1 (`D3DCULL_NONE`). `g_hSpecularIntensity` 0.03, power 24, no reflection. |
-| `_Dials` | local MACO | 20 | 1 | `g_hAlphaTestRefValue` 0.5; samples kind-1 TEXC. |
+| `_Dials` | local MACO | 20 | 1 | GPCH 151 samples kind-1 TEXC RGB only (see #1203). |
 | `GLOBAL_Chassis_LOD1` | `10122b9653b14e2a` | 32 | — | Shared clean-exterior paint (`lights.md`, "Paint"); specular power 1500, second specular, sky + cubemap reflection. |
 | `GLOBAL_Glass_LOD5` | `0012cc8576953429` | — | 7 | Shared glass, reflects (`vehicle-model.md`, "Interior glass"). |
 | `GLOBAL_Chassis_Simple` | `0012833b12fe1027` | — | — | Shared trim. |
@@ -998,11 +998,28 @@ shaft wider on the 458, 458 Spider, FF and Aventador.
   unpremultiply the WPF sprite and map the four image edges through the
   authored stretch, scale, rotation origin, rest rotation and translation.
 - `DashboardInstrument` semantic 8 carries `(u, v, gauge_id, 0)`.
-  Changing only the first two components and the rest mesh leaves
-  `FUN_00891670` / `FUN_008A2610` above in charge of the sweep. All 145
-  vanilla `_Dials` MACOs share the cabin diffuse texture and test alpha
-  at 0.5. All 14 `_Digital_Dials` MACOs declare the same parameter with
-  a separate texture. The Volt program ignores it (disassembly below).
+  Changing the first two components and the rest mesh leaves
+  `FUN_00891670` / `FUN_008A2610` above in charge of the sweep.
+- **Why the mesh supplies coverage.** All 145 vanilla `_Dials` materials
+  (including the Desanne donor) use GPCH 151/157/151/157. Their
+  `g_hAlphaTestRefValue = 0.5` is misleading. In `tools/re/gpch.py dis 151`,
+  pixel shader E57F1EA5 at 0x1c74, the preshader computes
+  `c0.x = 1 - g_hAlphaTestRefValue`. PixelShader.hlsl:274 executes
+  `mov_pp r0,c0.x`, `texkill r0` **before** `texld_pp r1,v0,s0`.
+  The diffuse sample enters `mul_pp r2.xyz,r0,r1` as RGB only.
+  `oC0.w` holds depth. GPCH 157 (37133069 at 0x1038) samples no
+  texture in the depth pass. Thus transparent padding on a full quad
+  occludes the face, as observed in VM1 20261227-045554. The 14
+  `_Digital_Dials` use a different program (Volt disassembly below).
+- **Lossy silhouette.** A unit texel of fractional coverage a loses a
+  in mismatched area if omitted and 1 − a if drawn. The smaller error
+  selects filled for a ≥ 1/2 (128..255 in RGBA8). This is a binary
+  approximation for opaque geometry. Keep the complete image in the DDS.
+  Merge identical consecutive mask rows, splitting each horizontal span
+  at every adjacent endpoint before triangulation (`run_outline`, `zipper`).
+  This preserves holes and shares quantised edges across forks. Each
+  vertex gets its original texel-edge UV and the corresponding point on
+  the mapped quad. No depth or preview shader changes are needed.
 - The ordinary DXT1 cabin atlas discards coverage. Retarget only the host
   needle material's diffuse map to a kind-1 BC3 texture, preserving the
   host DDS flags. A moving image keeps its source resolution. For the

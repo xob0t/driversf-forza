@@ -3243,13 +3243,17 @@ class Fh4AnalogSpeedNeedleTests(unittest.TestCase):
         needle_sec = fit.gauges["speed"].rest
         self.assertEqual(len(needle_sec.subsections), 1)
         self.assertIs(needle_sec.subsections[0].needle_image, panel.speed_needle.needle_rgba)
-        self.assertEqual([v.uv0 for v in needle_sec.lod0_vertices], [(0, 0), (1, 0), (1, 1), (0, 1)])
+        xy = np.array([v.uv0 for v in needle_sec.lod0_vertices]) * (32, 128)
+        y, x = np.nonzero(needle_spr[..., 3] >= 128)
+        np.testing.assert_allclose(xy.min(axis=0), (x.min(), y.min()))
+        np.testing.assert_allclose(xy.max(axis=0), (x.max() + 1, y.max() + 1))
         for v in needle_sec.lod0_vertices:
             self.assertAlmostEqual(v.position[2], 0.5 + digital_dash.NEEDLE_LIFT, places=5)
 
         sections = cull_sections([sec], {(0, 0): {0, 1, 2, 3}})
         fit = panel.bind(fit, sections, vo3d_data=_fake_vo3d(6))
         self.assertEqual(fit.digital_displays["gear"], 1)
+        self.assertIs(fit.digital_plan.needles[0]["rgba"], panel.speed_needle.needle_rgba)
         self.assertEqual(fit.digital_displays["speed_needle_island"]["target"], "Speedo_Needle")
         self.assertEqual(fit.digital_displays["needles"], ["speed"])
         self.assertIn("speed", fit.digital_displays["provides"])
