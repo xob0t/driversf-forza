@@ -47,12 +47,40 @@ def reader():
     exec(compile(tree, str(path), "exec"), ns)
     # The importer keeps views into parent BytesIO streams. Keep the backing bytes alive instead.
     ns["BinaryStream"].__getitem__ = lambda self, key: memoryview(self._stream.getvalue())[key]
+    _retain_skin_buffers(ns)
     fh4_lamps.bind(ns)
     fh4_emblems.bind(ns)
     fh4_forzavista.bind(ns)
     fh4_paint.bind(ns)
     fh4_calipers.bind(ns)
     return ns
+
+
+def _retain_skin_buffers(ns):
+    """Keep the model bundle's Skin v1.0 bytes, without reparsing it or touching nested materials."""
+    read_bundle = ns["Bundle"].deserialize
+    read_model = ns["Modelbin"].deserialize
+    tag = ns["Tag"]
+
+    def bundle(self, stream):
+        read_bundle(self, stream)
+        if tag.Modl not in self.blobs:
+            return
+        buffers = stream.skin_buffers = {}
+        for blob in self.blobs.get(0x536B696E, ()):  # Skin, absent from the pinned Tag enum
+            key = blob.metadata.get(tag.Id)
+            if key is None or key.version or len(key.stream[:]) != 4:
+                continue
+            index = key.read_s32()
+            # Ambiguous IDs and other layouts cannot establish ownership.
+            buffers[index] = blob.stream[:] if index not in buffers and blob.version.is_equal(1, 0) else None
+
+    def model(self, stream):
+        read_model(self, stream)
+        self.skin_buffers = stream.skin_buffers
+
+    ns["Bundle"].deserialize = bundle
+    ns["Modelbin"].deserialize = model
 
 
 def stock(scene):

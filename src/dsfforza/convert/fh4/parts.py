@@ -235,7 +235,7 @@ def read_parts(
                     for lod in lods:
                         add(sections, ext_name, lod, side, subset, local, origin=origin)
                 continue
-            lid_bind = _lid_bind(kind, ext_name, tech, model, mesh) if lods else None
+            lid_bind = _lid_bind(kind, ext_name, tech, model, mesh, part=part, aero=aero) if lods else None
             for lod in lods:
                 add(
                     sections,
