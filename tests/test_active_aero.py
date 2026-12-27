@@ -70,9 +70,14 @@ def section(name, pts=None):
 
 def donor(*tracks):
     data = bytearray(test_panel_animation.fixture())
-    struct.pack_into("<HH", data, 0x68, 1, 124)
-    struct.pack_into("<h", data, 0x7C, 0 if tracks else -1)
-    return pa.write(data, pa.Animation(tracks, {0: range(len(tracks))} if tracks else {}))
+    # Record 0: chassis (type 1, role 38, subtree=2) parenting record 1 (type 1, role 124).
+    struct.pack_into("<HH", data, 0x68, 1, 38)
+    struct.pack_into("<H", data, 0x74, 2)
+    struct.pack_into("<h", data, 0x7C, -1)
+    struct.pack_into("<HH", data, 0xB8, 1, 124)
+    struct.pack_into("<H", data, 0xC4, 1)
+    struct.pack_into("<h", data, 0xCC, 0 if tracks else -1)
+    return pa.write(data, pa.Animation(tracks, {1: range(len(tracks))} if tracks else {}))
 
 
 def constant(value):
@@ -356,6 +361,89 @@ class TestAero(unittest.TestCase):
         data_ramp = pa.write(tree.encode(), pa.Animation((ramp,), {6: range(1)}))
         (g_ramp,) = aero.groups(source, body_trunk, PLACE, data_ramp)
         assert g_ramp.owner_role == 38 and not g_ramp.reuse_owner
+
+    @staticmethod
+    def _bumper_spoiler_donor(*, with_light: bool = False, dup_role124: bool = False):
+        from tests.test_independent_panels import _fixture
+        from tests.test_upvh_writer import _model, _node
+
+        tree, _ = _fixture()
+        chassis = tree.root.children[0]
+        chassis.entries["bodies"] = bytes(176)
+        chassis.collision = _model(0)
+        boot = chassis.children[-2]
+        boot.record = replace(boot.record, role=5)
+        boot.entries["hinges"] = bytes(48)
+        bumper = chassis.children[-1]
+        # Host 163/244 shape: unique trackless role-124 spoiler parented under rear bumper (role 36).
+        spoiler = _node(1, 124, 5, 5, bodies=bytes(176))
+        spoiler.collision = _model(3)
+        if with_light:
+            spoiler.children.append(_node(17, 0, lights=bytes(64)))
+        bumper.children.append(spoiler)
+        if dup_role124:
+            extra = _node(1, 124, 6, 6, bodies=bytes(176))
+            extra.collision = _model(4)
+            chassis.children.append(extra)
+        ids = [b"mainpart"]
+        for n in tree.root.walk():
+            if n.record.uid:
+                n.record.uid = len(ids).to_bytes(8, "little")
+                ids.append(n.record.uid)
+        modl = bytearray(16 + 96 * len(ids))
+        struct.pack_into("<3I", modl, 0, len(ids), 0, len(modl))
+        for i, uid in enumerate(ids):
+            struct.pack_into("<8sII", modl, 16 + 96 * i + 64, uid, 0, len(modl))
+        return tree.encode(), bytes(modl)
+
+    def test_bumper_parented_role124_structural_fallback_and_rejections(self):
+        source = linkage()
+        wing_pts = [(0.0, 0.80, 1.90), (0.10, 0.80, 1.90), (0.0, 0.80, 2.00)]
+        near_pts = [(0.0, 0.79, 1.90), (0.10, 0.79, 1.90), (0.0, 0.79, 2.00)]
+        far_pts = [(0.0, 0.50, 1.50), (0.10, 0.50, 1.50), (0.0, 0.50, 1.60)]
+        body_chassis = [section("wing", wing_pts), section("trunk", far_pts), section("body", near_pts)]
+        body_trunk = [section("wing", wing_pts), section("trunk", near_pts), section("body", far_pts)]
+
+        # 1. Chassis-mounted fallback (e.g. POR_718CaymanGTS_18, POR_992_19, fer_488gtb_16):
+        #    bumper-parented trackless role-124 stays stationary; active wing mounts under role 38.
+        data_244, modl_244 = self._bumper_spoiler_donor(with_light=True)
+        (g38,) = aero.groups(source, body_chassis, PLACE, data_244)
+        assert g38.owner_role == 38 and not g38.reuse_owner
+        assert g38.tracks[0].tail == b"\x00" * 6 and len(g38.tracks[0].translation) == 121
+        a38 = ind.allocate(data_244, modl_244, (g38,), b"seed")
+        assert a38.owner == (0, 0) and a38.reserved_owners == frozenset()
+        h38 = upvh.parse(a38.finish(a38.hierarchy))
+        r124_38 = [r for r in h38.records if r.type == 1 and r.role == 124]
+        assert len(r124_38) == 1 and r124_38[0].index not in pa.read(a38.hierarchy).bindings
+        assert h38.records[upvh.parents(h38)[r124_38[0].index]].role == 36
+
+        # 2. Boot-mounted fallback (e.g. koe_regera_16): wing mounts under role 5, sharing boot's model.
+        (g5,) = aero.groups(source, body_trunk, PLACE, data_244)
+        assert g5.owner_role == 5 and not g5.reuse_owner
+        a5 = ind.allocate(data_244, modl_244, (g5,), b"seed")
+        assert a5.owner == (3, 3) and a5.sections == {"wing": (4, 3)}
+        assert a5.reserved_owners == frozenset()
+        h5 = upvh.parse(a5.finish(a5.hierarchy))
+        r124_5 = [r for r in h5.records if r.type == 1 and r.role == 124]
+        assert len(r124_5) == 1 and r124_5[0].index not in pa.read(a5.hierarchy).bindings
+        assert h5.records[upvh.parents(h5)[r124_5[0].index]].role == 36
+
+        # 3. Animated role-124 under rear bumper (incompatible native controller) must reject.
+        h_raw = upvh.parse(data_244)
+        r124_idx = next(r.index for r in h_raw.records if r.type == 1 and r.role == 124)
+        for bad_track in (test_panel_animation.TRACK, replace(test_panel_animation.TRACK, kind=3)):
+            data_anim = pa.write(data_244, pa.Animation((bad_track,), {r124_idx: range(1)}))
+            assert not aero.groups(source, body_chassis, PLACE, data_anim)
+            assert not aero.groups(source, body_trunk, PLACE, data_anim)
+
+        # 4. Duplicate role-124 owners (e.g. host 217) stay rejected even when one is under bumper 36.
+        data_dup, _ = self._bumper_spoiler_donor(dup_role124=True)
+        assert not aero.groups(source, body_chassis, PLACE, data_dup)
+        assert not aero.groups(source, body_trunk, PLACE, data_dup)
+
+        # 5. Fixed-wing source (no RearWing stages) produces no groups on bumper-parented donors.
+        fixed_source = replace(source, events=fa.read_events(EVENTS.replace(b"RearWing", b"FixedWing")))
+        assert not aero.groups(fixed_source, body_chassis, PLACE, data_244)
 
     def _make_8part_wing(self, *, hierarchical: bool):
         identity = [0, 0, 0, 1]

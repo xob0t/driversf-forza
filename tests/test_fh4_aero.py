@@ -8,6 +8,7 @@ import struct
 import unittest
 import zipfile
 import zlib
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -571,3 +572,77 @@ class TestFh4AeroKinematics(unittest.TestCase):
         # Empty and disjoint cases
         self.assertEqual(active_aero._contact_score(np.empty((0, 3)), np.ones((5, 3))), (0, -math.inf))
         self.assertEqual(active_aero._contact_score(np.zeros((5, 3)), np.ones((5, 3)) * 5.0), (0, -math.inf))
+
+    def test_legacy_bumper_parented_role124_fallback_chassis_and_boot(self):
+        # Legacy donors 163/244 parent a unique trackless role-124 record under rear bumper role 36.
+        # FH4 active wings must fall back to structural chassis (role 38) or boot (role 5) owners
+        # while keeping the bumper-parented role-124 record stationary, and rejecting duplicate or
+        # animated role-124 owners cleanly.
+        def make_legacy_donor(*, dup_role124: bool = False):
+            tree, _ = _fixture()
+            chassis = tree.root.children[0]
+            chassis.entries["bodies"] = bytes(176)
+            chassis.collision = _model(0)
+            boot = chassis.children[-2]
+            boot.record = replace(boot.record, role=5)
+            boot.entries["hinges"] = bytes(48)
+            bumper = chassis.children[-1]
+            spoiler = _node(1, 124, 5, 5, bodies=bytes(176))
+            spoiler.collision = _model(3)
+            bumper.children.append(spoiler)
+            if dup_role124:
+                extra = _node(1, 124, 6, 6, bodies=bytes(176))
+                extra.collision = _model(4)
+                chassis.children.append(extra)
+            ids = [b"mainpart"]
+            for n in tree.root.walk():
+                if n.record.uid:
+                    n.record.uid = len(ids).to_bytes(8, "little")
+                    ids.append(n.record.uid)
+            modl = bytearray(16 + 96 * len(ids))
+            struct.pack_into("<3I", modl, 0, len(ids), 0, len(modl))
+            for i, uid in enumerate(ids):
+                struct.pack_into("<8sII", modl, 16 + 96 * i + 64, uid, 0, len(modl))
+            return tree.encode(), bytes(modl)
+
+        plan = self._make_plan(z_sign=1.0)
+        plan.drawn_bones.update({"bonePiston", "boneWing", "boneCap"})
+        place = Placement(-0.4, 0.15)
+        wing_secs = [
+            _section("wing_fh4_bonePiston", [(0.0, 0.5, 1.8), (0.1, 0.5, 1.8), (0.0, 0.6, 1.8)]),
+            _section("wing_fh4_boneWing", [(0.0, 0.7, 1.9), (0.5, 0.7, 1.9), (0.0, 0.7, 2.0)]),
+            _section("wing_fh4_boneCap", [(0.0, 0.75, 1.9), (0.2, 0.75, 1.9), (0.0, 0.75, 1.95)]),
+        ]
+        near_pts = [(0.0, 0.51, 1.8), (0.1, 0.51, 1.8), (0.0, 0.61, 1.8)]
+        far_pts = [(0.0, 0.1, 0.0), (0.1, 0.1, 0.0), (0.0, 0.2, 0.0)]
+        body_chassis = [*wing_secs, _section("trunk", far_pts), _section("body", near_pts)]
+        body_boot = [*wing_secs, _section("trunk", near_pts), _section("body", far_pts)]
+
+        donor, modl = make_legacy_donor()
+        for body, exp_role, exp_owner in ((body_chassis, 38, (0, 0)), (body_boot, 5, (3, 3))):
+            with self.subTest(owner_role=exp_role):
+                grps = fh4_aero.groups(plan, None, body, place, donor)
+                self.assertEqual(len(grps), 3)
+                self.assertTrue(all(g.owner_role == exp_role and not g.reuse_owner for g in grps))
+                self.assertTrue(all(g.tracks[0].tail == active_aero._ZERO_TAIL for g in grps))
+                alloc = independent.allocate(donor, modl, grps, b"seed")
+                self.assertEqual(alloc.owner, exp_owner)
+                self.assertEqual(alloc.reserved_owners, frozenset())
+                final = alloc.finish(alloc.hierarchy)
+                h = upvh.parse(final)
+                anim = panel_animation.read(final)
+                r124 = [r for r in h.records if r.type == 1 and r.role == 124]
+                self.assertEqual(len(r124), 1)
+                self.assertNotIn(r124[0].index, anim.bindings)
+                self.assertEqual(h.records[upvh.parents(h)[r124[0].index]].role, 36)
+
+        # Duplicate role-124 and animated bumper-parented role-124 stay rejected; fixed-wing (plan=None) is empty.
+        dup_donor, _ = make_legacy_donor(dup_role124=True)
+        self.assertEqual(fh4_aero.groups(plan, None, body_chassis, place, dup_donor), ())
+        r124_idx = next(r.index for r in upvh.parse(donor).records if r.type == 1 and r.role == 124)
+        k = (panel_animation.Key(0, 0, 0, 0), panel_animation.Key(0, 0, 0, 1))
+        anim_donor = panel_animation.write(
+            donor, panel_animation.Animation((panel_animation.Track(1, k, k, b"opaque"),), {r124_idx: range(1)})
+        )
+        self.assertEqual(fh4_aero.groups(plan, None, body_chassis, place, anim_donor), ())
+        self.assertEqual(fh4_aero.groups(None, None, body_chassis, place, donor), ())

@@ -13,6 +13,7 @@ from dsfforza.formats import panel_animation, upvh
 from dsfforza.formats.upvh_writer import Node, Tree
 
 _OWNER_ROLES = frozenset({124, 37, 5, 38})
+_SPOILER_PARENT_ROLES = frozenset({5, 38})
 _SPOILER_KINDS = frozenset({(1,), (0,), (1, 0)})
 _HEADLAMP_KINDS = frozenset({(panel_animation.POPUP_HEADLAMP,), (panel_animation.POPUP_SWAP,)})
 
@@ -132,19 +133,30 @@ def _check_animation(expected: upvh.Hierarchy, actual: upvh.Hierarchy) -> None:
         raise ValueError("panel animation changed after allocation; plan lamps after bind_panels")
 
 
-def native_spoiler_record(h: upvh.Hierarchy, anim: panel_animation.Animation) -> upvh.Record | None:
-    """Resolve the host's native active-aero owner record, or None if absent/ambiguous.
+def is_spoiler_parent(parent: upvh.Record | None) -> bool:
+    """Whether `parent` is an eligible structural parent (boot role 5 or chassis role 38)
+    for a native active-aero spoiler owner record."""
+    return parent is not None and parent.type == 1 and parent.role in _SPOILER_PARENT_ROLES
 
-    Primary: unique type-1 role-124 record (47/150 vanilla hosts).
+
+def native_spoiler_record(h: upvh.Hierarchy, anim: panel_animation.Animation) -> upvh.Record | None:
+    """Resolve the host's native active-aero owner record, or None if absent/ineligible/ambiguous.
+
+    Primary: unique type-1 role-124 record with an eligible boot (5) or chassis (38) parent
+    (43/150 vanilla hosts; the other 4 single-124 hosts 163/181/244/265 parent their
+    trackless role-124 record under role 36 or 0, which `_spoiler` rejects).
     Secondary (only when no role-124 record exists): unique type-1 record with non-empty
     bound kind 0/1 descriptors, own slot/body/collision/hinge, no lod_link, vmask 0xFFFF,
-    boot or chassis parent, and only type-17 light children (uniquely matches vanilla 224
-    record 3 across all 150 hosts).
+    eligible boot/chassis parent, and only type-17 light children (uniquely matches vanilla
+    224 record 3 across all 150 hosts).
     """
+    parents = upvh.parents(h)
     r124 = [r for r in h.records if r.type == 1 and r.role == 124]
     if r124:
-        return r124[0] if len(r124) == 1 else None
-    parents = upvh.parents(h)
+        if len(r124) != 1:
+            return None
+        par = parents[r124[0].index]
+        return r124[0] if is_spoiler_parent(h.records[par] if par is not None else None) else None
     children: list[list[upvh.Record]] = [[] for _ in h.records]
     for idx, par in enumerate(parents):
         if par is not None:
@@ -158,9 +170,7 @@ def native_spoiler_record(h: upvh.Hierarchy, anim: panel_animation.Animation) ->
             continue
         par = parents[r.index]
         if (
-            par is None
-            or h.records[par].type != 1
-            or h.records[par].role not in (5, 38)
+            not is_spoiler_parent(h.records[par] if par is not None else None)
             or r.slot <= 0
             or r.body < 0
             or r.collision < 0
@@ -224,7 +234,7 @@ def _spoiler(tree: Tree, anim: panel_animation.Animation) -> Node:
             ):
                 continue
             par = next((x for x in nodes if n in x.children), None)
-            if par is not None and par.record.type == 1 and par.record.role in (5, 38):
+            if is_spoiler_parent(par.record if par is not None else None):
                 candidates.append(n)
         if len(candidates) != 1:
             raise ValueError("expected one spoiler")
@@ -242,8 +252,8 @@ def _spoiler(tree: Tree, anim: panel_animation.Animation) -> Node:
         n is not node and (n.record.uid == r.uid or (n.record.type == 1 and n.record.model == r.model)) for n in nodes
     ):
         raise ValueError("shared spoiler part or damage index")
-    parent = next(n for n in nodes if node in n.children)
-    if parent.record.type != 1 or parent.record.role not in (5, 38):
+    parent = next((n for n in nodes if node in n.children), None)
+    if not is_spoiler_parent(parent.record if parent is not None else None):
         raise ValueError("unsupported spoiler parent")
     return node
 

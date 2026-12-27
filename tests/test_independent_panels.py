@@ -15,6 +15,8 @@ from dsfforza.convert.damage.independent import (
     PanelGroup,
     _renumber_with_new,
     allocate,
+    is_spoiler_parent,
+    native_spoiler_record,
     rebind_fields,
     validate_groups,
 )
@@ -517,3 +519,58 @@ class IndependentPanels(unittest.TestCase):
         body.children.append(_node(1, 36, 25, 31))
         with self.assertRaisesRegex(ValueError, "limit"):
             allocate(tree.encode(), bytes(modl), (root_g, *child_gs), b"seed")
+
+    def test_spoiler_parent_predicate_and_bumper_parented_role124_coexistence(self):
+        # Shared predicate accepts only type-1 boot (role 5) and chassis (role 38).
+        self.assertFalse(is_spoiler_parent(None))
+        self.assertTrue(is_spoiler_parent(_node(1, 5, 1, 1).record))
+        self.assertTrue(is_spoiler_parent(_node(1, 38, 0, 0).record))
+        for bad_type, bad_role in ((1, 36), (1, 0), (1, 124), (4, 38), (3, 5)):
+            self.assertFalse(is_spoiler_parent(_node(bad_type, bad_role, 1, 1).record))
+
+        # Donor with role-124 parented under rear bumper (role 36, hosts 163/244/265) or role 0 (host 181):
+        # native_spoiler_record agrees with _spoiler that role 124 is ineligible, while structural owners
+        # (role 5 boot and role 38 chassis) allocate cleanly leaving role 124 stationary and remapped.
+        for parent_role in (36, 0):
+            with self.subTest(parent_role=parent_role):
+                tree, _ = _fixture()
+                chassis = tree.root.children[0]
+                chassis.entries["bodies"] = bytes(176)
+                chassis.collision = _model(0)
+                boot = chassis.children[-2]
+                boot.record = replace(boot.record, role=5)
+                boot.entries["hinges"] = bytes(48)
+                holder = chassis.children[-1]
+                holder.record = replace(holder.record, role=parent_role)
+                spoiler = _node(1, 124, 5, 5, bodies=bytes(176))
+                spoiler.collision = _model(3)
+                holder.children.append(spoiler)
+                ids = [b"mainpart"]
+                for n in tree.root.walk():
+                    if n.record.uid:
+                        n.record.uid = len(ids).to_bytes(8, "little")
+                        ids.append(n.record.uid)
+                modl = bytearray(16 + 96 * len(ids))
+                struct.pack_into("<3I", modl, 0, len(ids), 0, len(modl))
+                for i, uid in enumerate(ids):
+                    struct.pack_into("<8sII", modl, 16 + 96 * i + 64, uid, 0, len(modl))
+                data = tree.encode()
+
+                h = upvh.parse(data)
+                anim = pa.read(data)
+                self.assertIsNone(native_spoiler_record(h, anim))
+                with self.assertRaisesRegex(ValueError, "unsupported spoiler parent"):
+                    allocate(data, bytes(modl), (_GROUP,), b"seed")
+
+                # Structural chassis (38) and boot (5) allocations both succeed and preserve stationary role 124.
+                for role, exp_owner in ((38, (0, 0)), (5, (3, 3))):
+                    grp = replace(_GROUP, owner_role=role, reuse_owner=False)
+                    alloc = allocate(data, bytes(modl), (grp,), b"seed")
+                    self.assertEqual(alloc.owner, exp_owner)
+                    self.assertEqual(alloc.reserved_owners, frozenset())
+                    h_after = upvh.parse(alloc.finish(alloc.hierarchy))
+                    r124 = [r for r in h_after.records if r.type == 1 and r.role == 124]
+                    self.assertEqual(len(r124), 1)
+                    self.assertNotIn(r124[0].index, pa.read(alloc.hierarchy).bindings)
+                    self.assertEqual(h_after.records[upvh.parents(h_after)[r124[0].index]].role, parent_role)
+                    self.assertEqual((r124[0].slot, r124[0].model), (int(alloc.moved[0, 5]), int(alloc.moved[1, 5])))

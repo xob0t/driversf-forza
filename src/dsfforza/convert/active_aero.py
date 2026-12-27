@@ -295,11 +295,16 @@ def _mount_role(body, wing_sections: frozenset[str], donor: bytes) -> int | None
 def _wing_owner(donor: bytes, body, wing_sections: frozenset[str]) -> tuple[int, dict[int, Timing]] | None:
     """Resolve `(owner_role, native_timings)` for a RearWing assembly on `donor`.
 
-    - Unique role-124 or unique native non-124 aero record (e.g. host 224 rec[3]) ->
-      `owner_role=124` (rejecting invalid/unrelated track bindings on that record).
-    - Multiple role-124 records (e.g. host 217) -> rejected (`None`).
-    - No spoiler record (101 trackless no-124 hosts) -> structural owner (`role=5`
-      boot or `role=38` chassis) derived from Forza `MOUNT_TOUCH` contact.
+    - Unique role-124 with an eligible boot (5) or chassis (38) parent, or unique
+      native non-124 aero record (e.g. host 224 rec[3]) -> `owner_role=124`
+      (rejecting invalid/unrelated track bindings on that record).
+    - Multiple role-124 records (e.g. host 217), or an animated role-124 record on
+      an ineligible parent -> rejected (`None`).
+    - No spoiler record (101 trackless no-124 hosts), or a unique trackless role-124
+      record parented under an ineligible role such as rear bumper role 36 (hosts
+      163, 181, 244, 265) -> structural owner (`role=5` boot or `role=38` chassis)
+      derived from Forza `MOUNT_TOUCH` contact, preserving the donor's role-124 as
+      a stationary damage record.
     """
     h = upvh.parse(donor)
     anim = panel_animation.read(donor)
@@ -307,7 +312,8 @@ def _wing_owner(donor: bytes, body, wing_sections: frozenset[str]) -> tuple[int,
     if spoiler is not None:
         timings = _controller(donor)
         return (124, timings) if timings is not None else None
-    if any(r.type == 1 and r.role == 124 for r in h.records):
+    r124 = [r for r in h.records if r.type == 1 and r.role == 124]
+    if len(r124) > 1 or (len(r124) == 1 and anim.bindings.get(r124[0].index)):
         return None
     # Reject ambiguous hosts with multiple non-124 kind-0/1 aero records.
     if (

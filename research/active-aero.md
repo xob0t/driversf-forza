@@ -179,7 +179,7 @@ full `NONR/UPVH` + `NONR/MODL`):
 
 | Category | Hosts | Details |
 | --- | ---: | --- |
-| Unique `role=124` spoiler | 47 | `43` allocate cleanly (`4` hosts `163, 181, 244, 265` have non-5/38 parent, unchanged); `94/94` (1-part & 2-part) byte-identical to prior path |
+| Unique `role=124` spoiler | 47 | `43` allocate directly on `role=124` (`94/94` 1-part & 2-part byte-identical); `4` hosts (`163, 244, 265` under rear bumper `role=36`; `181` under `role=0`) are trackless and fall back to structural `role=5`/`38` owners via `is_spoiler_parent` |
 | Multiple `role=124` spoilers | 1 | Host `217` (two `role=124` records) — rejected cleanly as ambiguous |
 | No `role=124`, unique native non-124 aero record | 1 | Host `224` `rec[3]` (`role=0`, `anim=[0]`, `slot=1`, `model=1`, `hinge=0`, `body=1`, `vmask=0xFFFF`, parent `role=38`, `0` children, native `40`-tick timing `0.33333334 s` preserved) |
 | No `role=124`, trackless hosts | 101 | `100/101` allocate cleanly under structural owners (`74` boot `role=5` + `26` chassis `role=38` fallback under trunk-contact; `100/101` under chassis-contact); only fire truck `186` (`max_vis=31`, no `role=5`) is rejected on the 32-bit visible model limit |
@@ -510,3 +510,58 @@ panels), and fixed-wing control `aud_r8v10plus_16`:
   * `MCL_Wellington_18` (ID 5, pure `kind 0`): flat cruise trim in `d2brake`
     and `n0idle`, steeply pitched into air-brake in `n2brake`, and returned
     flat in `n5idle`.
+
+### Legacy-host fallback for bumper-parented `role=124` spoilers (confirmed-static)
+
+In the 150-host vanilla survey, four hosts (`163`, `244`, `265` under rear
+bumper `role=36`, and `181` under `role=0`) carry a unique trackless
+`role=124` record (`hinge == -1`, no `panel_animation` bindings) whose parent
+is outside `{5 (boot), 38 (chassis)}`. Previously `active_aero._wing_owner`
+accepted any unique `role=124` record as `owner_role=124`, while
+`damage/independent._spoiler` rejected non-`{5, 38}` parents with
+`unsupported spoiler parent`, atomically dropping the entire active rear-wing
+assembly on four `--legacy-host` FH4 cars (`POR_718CaymanGTS_18` and
+`POR_992_19` on host `244`; `fer_488gtb_16` and `koe_regera_16` on host
+`163`).
+
+* **Shared parent predicate (`damage/independent.is_spoiler_parent`)**: both
+  `native_spoiler_record` and `_spoiler` now check the same predicate
+  (`parent is not None and parent.type == 1 and parent.role in (5, 38)`),
+  eliminating any disagreement between native-owner discovery and allocation.
+* **Structural fallback (`active_aero._wing_owner`)**: when a donor has a
+  unique trackless `role=124` record under an ineligible parent, `_wing_owner`
+  falls back to `_mount_role` (`role=38` chassis or `role=5` boot from Forza
+  `MOUNT_TOUCH` contact), leaving the donor's `role=124` intact as a
+  stationary damage record under its original parent and emitting bodyless
+  hinged children with source-derived track timings (`_ZERO_TAIL`). Duplicate
+  `role=124` hosts (e.g. `217`), animated `role=124` records on ineligible
+  parents, incompatible native controllers, and skinned/non-rigid geometry
+  (`MCL_Speedtail_19`) stay cleanly rejected.
+* **Full-roster audit (759 FH4 player cars + 728 FM4/FH1 Xbox cars)**:
+  * Legacy FH4 active wings increase from **`41 → 45` cars**
+    (**`102 → 111` moving panels**, **`125 → 134` tracks**, `0` failures —
+    100% parity with host-free):
+    * `POR_718CaymanGTS_18` (host `244`): `role=38` chassis, `1` panel, `1` track (`kind 1`, `120` ticks).
+    * `POR_992_19` (host `244`): `role=38` chassis, `5` panels, `5` tracks (`kind 1`, `120` ticks).
+    * `fer_488gtb_16` (host `163`): `role=38` chassis, `1` panel, `1` track (`kind 1`, `120` ticks).
+    * `koe_regera_16` (host `163`): `role=5` boot, `2` panels sharing boot model, `2` tracks (`kind 1`, `120` ticks).
+  * All `41` previously working legacy FH4 active-aero cars, all `45/45`
+    host-free FH4 cars, and all `26/26` FM4/FH1 Xbox active-aero cars
+    (legacy + host-free, `81` panels, `93` tracks) show **`0` diffs**
+    (SHA-256 byte-identical `UPVH` + `MODL`).
+* **Paired 6-car `--legacy-host` builds (`POR_718CaymanGTS_18`, `POR_992_19`,
+  `fer_488gtb_16`, `koe_regera_16`, plus controls `POR_911TurboS_14` and
+  `aud_r8v10plus_16`)**:
+  * `port_car.run_lint`: `0 problem(s)` on all `12/12` legacy builds.
+  * Both controls (`POR_911TurboS_14` on `240` and `aud_r8v10plus_16` on
+    `139`) are SHA-256 byte-identical (`car.sp` unchanged).
+  * On all `4/4` restored cars, serialized `s9` triangle counts (full +
+    exterior, `0` mixed triangles) and decoded hinge tracks match the
+    host-free active wing assemblies identically, while each donor's original
+    `role=124` record stays un-animated under rear bumper `role=36`.
+  * Rest-pose verification confirms `0` changed exterior triangles across
+    `921,810` `kind=2` exterior triangles (`POR_718CaymanGTS_18` `224,966`,
+    `POR_992_19` `227,211`, `fer_488gtb_16` `226,275`, `koe_regera_16`
+    `243,358`) and `0 / 1,800,000` changed pixels per car (`max_abs_u8 = 0`)
+    across all 5 standard `car_render` views (`front3q`, `rear3q`, `side`,
+    `front`, `rear`).
