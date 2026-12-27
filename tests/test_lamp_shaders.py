@@ -918,7 +918,7 @@ class TestLampOpticsReflAndDamage(unittest.TestCase):
         occ = np.array([1.0, 1.0], np.float32)
         # Extreme HDR env=10.0 must clamp to 1.0 so facing = 0.1^2 = 0.01, grazing = 0.4^2 = 0.16
         hdr_lt = cr.Lighting(key=0.0, ambient=0.0, env=10.0)
-        with mock.patch.object(cr, "_environment", return_value=np.ones((2, 3), np.float32)):
+        with mock.patch.object(cr.optics, "_environment", return_value=np.ones((2, 3), np.float32)):
             out_r = cr._shade_optics_refl(m_refl, n, ray, occ, hdr_lt)
         np.testing.assert_allclose(out_r[0], 0.01, atol=1e-5)
         np.testing.assert_allclose(out_r[1], 0.16, atol=1e-5)
@@ -940,7 +940,7 @@ class TestLampOpticsReflAndDamage(unittest.TestCase):
         )
         light = np.array([0.0, 0.0, 1.0], np.float32)
         uv = np.zeros((2, 2), np.float32)
-        with mock.patch.object(cr, "_environment", return_value=np.ones((2, 3), np.float32)):
+        with mock.patch.object(cr.optics, "_environment", return_value=np.ones((2, 3), np.float32)):
             add_c, _ = cr._shade_optics_cover(m_cov, light, n, uv, ray, occ, hdr_lt)
         np.testing.assert_allclose(add_c, 1.0, atol=1e-5)
 
