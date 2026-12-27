@@ -767,6 +767,38 @@ were unchanged. `VW_94_IDR_18` had none in either replay. The separate
 `taillightchmsl` fallback selected 66 null-index draws on 15 cars
 in both runs (tracked in #1281).
 
+### Packed verification
+
+Build the 123 changed cars against the same stock database with
+`fh4.run` in host-free mode, linting the chunks in memory. All 246
+lints passed. Reading the MODL flags back with `modl_part_lods` found
+the same peak transparent count per car, at most 10 of 15 on the two
+Sagaris variants. Every car kept its headlight sides. No other lamp
+function changed side, switch or triangle count.
+
+On nine cars the smaller headlight area changes the existing
+`LampPlan.set_daytime` decision. Their own front running lamps now
+reach `DAYTIME_SHARE` of the headlight area, so the heads use type
+0x01 instead of 0x1D. These are `AUD_TTS_15`, `BEN_ContinentalGTS_13`,
+`BEN_ContinentalGTS_HE_13`, `BEN_ContinentalSS_17`, `FER_F12_13`,
+`MCL_650S_15`, `MER_E63SAMG_18`, `NIS_GTR_12` and `SUB_BRZ_13`.
+
+For the paired `fh4 fleet --host-free` packages, `render_compare diff`
+with FH4 source scenes found only GT-R front lamps changed under
+DaytimeRunning (mask 4). The F-Pace and 1997 RX-7 vehicle chunks are
+byte-identical. Separately compare the three changed cars with mask 1
+(Headlights) against off. Count differing RGB pixels in a 960 × 480
+physical exterior crop (`car_render.DARK`, 12 layers). Each camera
+looks at the target from the offset in DSF metres. All three off crops
+match exactly. The outer MX-5 bucket, upper GT-R reflector and M5
+strip lose their white glow while the main lamps remain lit.
+
+| Car | Target | Eye offset | Horizontal FOV | Before | After |
+| --- | --- | --- | ---: | ---: | ---: |
+| MAZ_MX5_16 | .612, −.088, 1.675 | .52, .22, .97 | 34° | 12,778 | 7,962 |
+| NIS_GTR_12 | .697, −.034, 1.978 | .56, .32, .94 | 31° | 16,252 | 12,133 |
+| BMW_M5_18 | .687, −.052, 2.096 | .48, .14, 1.02 | 37° | 14,971 | 10,313 |
+
 ## Remaining work
 
 FH4 normal maps, other shader layers and view-dependent coefficients
