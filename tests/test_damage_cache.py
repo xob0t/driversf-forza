@@ -216,7 +216,9 @@ def _make_retry_plan(f: damage.HostField, box: damage.Box, host_cache: dict) -> 
 def test_retry_cache_does_not_collide_when_host_field_id_reused():
     """#1058: persistent retry_cache dicts must not return stale/swapped hits when
     a caliper retry drops ('damage_host', ...) and CPython reuses freed id(HostField)."""
-    from dsfforza.convert.damage import plan
+    from contextlib import ExitStack
+
+    from dsfforza.convert.damage import assign_map, assignment, motion, plan_uv, votes
 
     box = damage.Box((-1.0, -1.0, -1.0), (1.0, 1.0, 1.0))
     retry_cache: dict = {}
@@ -228,7 +230,9 @@ def test_retry_cache_does_not_collide_when_host_field_id_reused():
     def reused_id(obj):
         return id(first) if obj is replacement else id(obj)
 
-    with mock.patch.object(plan, "id", reused_id, create=True):
+    with ExitStack() as patches:
+        for module in (assign_map, assignment, motion, plan_uv, votes):
+            patches.enter_context(mock.patch.object(module, "id", reused_id, create=True))
         p1 = _make_retry_plan(first, box, retry_cache)
         again = _make_retry_plan(first, box, retry_cache)
         pair, origin, nearby = (0, 0), (0.0, 0.0, 0.0), (0.05, 0.0, 0.0)

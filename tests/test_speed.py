@@ -12,7 +12,7 @@ import math
 import random
 
 from dsfforza.convert import cockpit, damage
-from dsfforza.convert.damage import plan as damage_plan
+from dsfforza.convert.damage import votes
 from dsfforza.formats import carbin
 
 # --- damage.Grid.nearest ------------------------------------------------------------
@@ -193,7 +193,7 @@ def test_batched_panel_votes_match_the_ring_search():
     from collections import defaultdict
 
     rng = random.Random(31)
-    saved = damage_plan.VOTE_RINGS, damage_plan.VOTE_CHUNK
+    saved = votes.VOTE_RINGS, votes.VOTE_CHUNK
     try:
         for scene in range(6):
             f = _vote_scene(rng)
@@ -238,10 +238,10 @@ def test_batched_panel_votes_match_the_ring_search():
                 for reach in (None, 0.12):
                     want = [_vote_reference(cells, 0.08, f, q, n, reach) for q, n in zip(qs, normals, strict=True)]
                     for rings, chunk in (((1, 2, 3, 5, 7), 400_000), ((7,), 50), ((2, 4), 1000), ((1,), 400_000)):
-                        damage_plan.VOTE_RINGS, damage_plan.VOTE_CHUNK = rings, chunk
+                        votes.VOTE_RINGS, votes.VOTE_CHUNK = rings, chunk
                         assert plan._votes(index, f, qs, normals, reach) == want, (scene, paint, reach, rings)
     finally:
-        damage_plan.VOTE_RINGS, damage_plan.VOTE_CHUNK = saved
+        votes.VOTE_RINGS, votes.VOTE_CHUNK = saved
 
 
 def test_batched_panel_vote_stops_on_an_exact_ring_score():
