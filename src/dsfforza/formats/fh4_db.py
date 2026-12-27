@@ -94,8 +94,11 @@ class Strings:
 @contextlib.contextmanager
 def connect(path: Path):
     with path.open("rb") as stream:
-        if stream.read(16) != b"SQLite format 3\0":
-            raise ValueError(f"{path.name}: expected a readable SQLite 3 export")
+        head = stream.read(16)
+    if head != b"SQLite format 3\0":
+        from dsfforza.formats import fh4_gamedb_crypto
+
+        path = fh4_gamedb_crypto.ensure_decrypted(path)
     with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA trusted_schema=OFF")
