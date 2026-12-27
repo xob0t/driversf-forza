@@ -715,3 +715,93 @@ Scanning all 784 FH4 archives (`485` XAMLs) on `61614324` before vs after:
   `CHE_CorvetteZ06_15` `117.4` vs `53.0`, `aud_r8v10plus_16` `167.8` vs
   `135.7`, `AUD_TTS_15` `129.2` vs `105.3`, `AC_Class10_15` `184.7` vs
   `170.6`), and `base_ang == a0` to `0.1°` on all 16 tested cars.
+
+## Rectangular Tach wipes (#935 Part 9B, confirmed-static)
+
+The two newly supported pages drive a rectangle's geometry directly with
+`{Binding Tach}`. The old parser discarded a storyboard with no surviving
+opacity/visibility tracks. Both pages use the same normalized time as Part 5B
+of [fh4-digital-gauges.md](fh4-digital-gauges.md), `t = clamp(rpm / MaxRpm, 0, 1)`.
+The config and binding are registered at FH4 RVAs 0x50607ac and 0x5060837.
+
+### From keyframes to a reveal time
+
+`storyboards.py` checks that the target is one Rectangle, resolves the indexed
+TransformGroup child and reads strictly increasing finite linear keys. A Blend
+`EasingDoubleKeyFrame` with no easing function interpolates linearly. An omitted
+key at zero starts at the property's authored value. No other controller may
+seek that storyboard or change the rectangle. The existing LED tracks remain
+separate. The standalone painter requires one moving rectangle in the crop and
+rejects other live paint, including animated foreground colour, moving highlights,
+needles, and overlapping Boost or Fuel controllers.
+
+For layout position L, origin fraction o, size W, scale S and translation X,
+the two edges after scaling about oW and translating are
+
+```
+left  = L + X + o W (1 - S)
+right = L + X + W (o + (1 - o) S)
+```
+
+The vertical case exchanges axes. On the union of key times, W, S and X are
+affine in each interval's local coordinate u, from 0 to 1. For each outward
+edge p (negative left or positive right), the quadratic coefficient q is
+`o ΔW ΔS` or `(1 - o) ΔW ΔS`, respectively. Both endpoint derivatives
+`Δp ± q` must be nonnegative. This proves nested coverage throughout the
+interval, including holds. For an outward distance d from its start, the first
+crossing solves `bu + qu² = d` with `b = Δp - q`. The rationalized root
+`2d / (b + sqrt(b² + 4qd))` also covers linear intervals.
+
+At column x in scaled pixels, FH4 VS 0x5a688c0 gives
+`clamp(min(x + 1 - left, right - x), 0, 1)`. A collapsed rectangle paints
+nothing. The crossing of the midpoint of the two endpoint coverages is the
+later of the two edge crossings. The transverse AA factor is constant.
+The painter composites the entire crop at both endpoints in stable Canvas
+Z order with the same sRGB source-over and fractional edges as the static
+painter (PS 0x56f9cf0). Only changed pixels contribute thresholds.
+
+* `FER_F40Competizione_89` has `Fill_Tach.Width = 593.154` before the
+  first width key (585 at 0.2). Width dips to 580 at 0.3 but ScaleX rises
+  from 0.135 to 0.185. The minimum right-edge derivative over all intervals
+  is **280.75 px/unit**. The right edge at 0.5 is **556.76607857**.
+  The 38 static hatch rectangles stay above the fill. The independently
+  controlled boost bar lies on a different UV island.
+* `QDA_VTech_77` has `Tach_Fill.Width = 5.334` and ScaleX keys
+  1, 36.223, 69.217 at 0, 0.5, 1. Its right edge moves from **843.333**
+  through **1031.212482** to **1207.202478**. The initial 5.334 px remain
+  painted in the base. `StaticTach_2` and `StaticTach` contain 2 and 29
+  disjoint closed rectangular subpaths. For each axis `Stretch="Fill"`
+  maps the union bounds [a,b] to `layout + (v-a) size / (b-a)`. The
+  curved `Static_0` is strictly outside the crop after its render transform.
+  Intersecting curves, open paths, strokes and overlapping subpaths fail closed.
+
+### Packed verification on ocean
+
+The existing v3 wipe shader takes the square root of the sampled linear RGB,
+blends in E space, then squares the result. Supply `255 sqrt(linear(full))`
+to `_filtered_wipe_tile`, which writes sRGB(E²) and the existing 1..253
+reveal levels. Preserve the whole padded allocation while the control UVs
+address only the inner artwork. Neither 1024 tier has a wipe shader.
+
+| Car | Atlas and UID | Decoded bytes 60..63 | Changed Canvas box (x, y) | Kind 1 growth |
+| --- | --- | --- | --- | ---: |
+| F40 | 2048² `0xF024A063` | `00 80 10 27` | [305,899) × [490,510) | 4,198,400 B |
+| Quadra | 512² `0xF024A062` | `00 80 40 1f` | [843,1208) × [48,75) | 266,240 B |
+
+The 485-page stock `read_parts` / `find` replay against `af7c27df` found
+470 cars with selected meshes and **133 → 135** live panels. All 133 previous
+serialized panel hashes matched. Of 67 pages with scale, translation or clip
+Tach targets, the other 65 were unchanged. No replay errors.
+
+Paired `fh4 fleet --host-free` builds in `out/before` and `out/after`
+passed archive lint on all ten packages. Only the two interiors changed.
+All six package members and all three VEHC payloads matched for each of
+`JEE_DebertiWrangler_13`, `FOR_HooniganFiestaWRC_17` and `MCL_P1_13`.
+`render_compare diff` in `out/rc/935` (merge IDs 304–308) reported two
+changed, three unchanged, F40 32.269 → 32.269 with no listed regions, and
+no Quadra reference cache. Direct 1280 × 720 physical DAY DriverEye comparisons
+changed **824** and **2,795** pixels respectively, all on the tach strips,
+and zero on controls. The offline v3 preview decoded the packed BC3 control
+rows and rendered the bars at 0, ¼, ½, ¾ and full MaxRpm. These are shader
+input checks, independent of the DSF vehicle's engine redline. No in-game
+capture was used.

@@ -12,6 +12,7 @@ import numpy as np
 from dsfforza.convert import dash_tracks, digital_dash
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.fh4_gauge_layers import _over
+from dsfforza.convert.fh4_gauges import wipe
 from dsfforza.convert.fh4_gauges.canvas import (
     _UNSUPPORTED_ELEM_ATTRS,
     _UNSUPPORTED_TEXT_ATTRS,
@@ -110,9 +111,10 @@ def _curve_to_slide(curve: tuple[tuple[float, float, float], ...]) -> dash_track
 
 @dataclass
 class _TachOp:
-    kind: str  # "static" | "live"
+    kind: str  # "static" | "live" | "wipe"
     # For static: ("fill", col) | ("rect", col, bounds, op) | ("img", img, bounds, op) | ("text", ...)
     # For live: (py0, py1, px0, px1, rgba_sub, curve)
+    # For wipe: (geometry, canvas_offset, col, opacity)
     payload: tuple
 
 
@@ -198,6 +200,26 @@ def _eval_tach_rect_geom(
     if rad_x != 0.0 or rad_y != 0.0:
         return None
     return bounds, col, has_stroke
+
+
+def _eval_wipe(node, px, py, name, vis, op, anc_chain, tst):
+    st = tst.base_st
+    if _rect_or_image_outside(node, "Rectangle", px, py, name, st):
+        return True
+    col = _xaml_colour(node.get("Fill"))
+    if (
+        tst.composite
+        or anc_chain
+        or not tst.has_base
+        or vis != "Visible"
+        or col is None
+        or node.attrib.keys() & (_UNSUPPORTED_ELEM_ATTRS | {"Stroke", "ClipToBounds"})
+        or any(child.tag != _UI + "Rectangle.RenderTransform" for child in node)
+        or any(float(node.get(k, 0)) != 0 for k in ("RadiusX", "RadiusY"))
+    ):
+        return False
+    tst.ops.append(_TachOp("wipe", (tst.plan.wipes[name], (px, py), col, op)))
+    return True
 
 
 def _eval_tach_rect(
@@ -572,6 +594,39 @@ def _eval_tach_canvas(
     )
 
 
+def _eval_tach_path(node, name, px, py, anc_chain, tst):
+    st = tst.base_st
+    if _is_empty_path(node, name, st):
+        return True
+    if (
+        not tst.plan.wipes
+        or tst.composite
+        or anc_chain
+        or _subtree_has_target(node, st.all_targets)
+        or node.get("Stretch") != "Fill"
+        or node.attrib.keys() & (_UNSUPPORTED_ELEM_ATTRS | {"Stroke"})
+    ):
+        return False
+    x, y = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
+    w, h = float(node.get("Width", 0)), float(node.get("Height", 0))
+    bounds = _elem_transformed_bounds(node, "Path", x, y, w, h)
+    if bounds is None or min(w, h) <= 0 or not all(map(math.isfinite, bounds)):
+        return False
+    a, b, c, d = st.box_n
+    if bounds[2] < a or bounds[3] < b or bounds[0] > c or bounds[1] > d:
+        return True
+    col = _xaml_colour(node.get("Fill"))
+    op = float(node.get("Opacity", 1))
+    rects = wipe.path_rects(node.get("Data", ""), bounds)
+    if not rects or col is None or not 0 <= op <= 1 or node.get("Visibility", "Visible") != "Visible":
+        return False
+    for rect in rects:
+        clipped = (max(a, rect[0]), max(b, rect[1]), min(c, rect[2]), min(d, rect[3]))
+        if clipped[0] < clipped[2] and clipped[1] < clipped[3]:
+            tst.ops.append(_TachOp("static", ("rect", col, rect, clipped, op)))
+    return True
+
+
 def _eval_tach_node(
     node: ET.Element,
     root: ET.Element,
@@ -582,6 +637,10 @@ def _eval_tach_node(
 ) -> bool:
     tag = node.tag.split("}")[-1]
     name = _node_name(node, tag) if tst.composite else node.get(_NAME, tag)
+    if tst.plan.wipes:
+        name = _node_name(node)
+    if tst.plan.wipes and node.attrib.keys() & {"OpacityMask", "Effect"}:
+        return False
     if tag == "StoryboardController":
         return True
     if tag == "VisualStateManager.VisualStateGroups":
@@ -591,7 +650,7 @@ def _eval_tach_node(
             if e is not node
         )
     if tag == "Path":
-        return _is_empty_path(node, name, tst.base_st)
+        return _eval_tach_path(node, name, px, py, anc_chain, tst)
     if tag == "Canvas":
         return _eval_tach_canvas(node, root, px, py, name, anc_chain, tst)
     vis = node.get("Visibility", "Visible")
@@ -599,6 +658,8 @@ def _eval_tach_node(
     if not (math.isfinite(op) and 0.0 <= op <= 1.0):
         return False
     if tag == "Rectangle":
+        if name in tst.plan.wipes:
+            return _eval_wipe(node, px, py, name, vis, op, anc_chain, tst)
         return _eval_tach_rect(node, px, py, name, vis, op, anc_chain, tst)
     if tag == "Image":
         return _eval_tach_image(node, px, py, name, vis, op, anc_chain, tst)
@@ -729,6 +790,69 @@ def _merge_identical_live_ops(ops: list[_TachOp]) -> list[_TachOp]:
     return out
 
 
+@dataclass
+class _PaddedWipe:
+    # Keep the logical shader footprint separate from the BC3 allocation.
+    width: int
+    height: int
+    pixels: np.ndarray
+
+
+type _Layer = tuple[tuple[int, int, int, int], dash_tracks.Track, np.ndarray | _PaddedWipe]
+
+
+def _tile_data(tile: np.ndarray | _PaddedWipe) -> tuple[int, int, np.ndarray]:
+    if isinstance(tile, _PaddedWipe):
+        return tile.width, tile.height, tile.pixels
+    return tile.shape[1], tile.shape[0], tile
+
+
+def _layer_key(layer: _Layer) -> tuple:
+    box, track, tile = layer
+    w, h, pixels = _tile_data(tile)
+    return box, track.pack(), w, h, pixels.tobytes()
+
+
+def _build_wipe(ops, plan, crop_s, box_n, scale, tri_mask):
+    # Exactly one moving rectangle. Paint every static op in order on BOTH
+    # endpoints so opaque hatches and their partially covered edges survive.
+    dynamic = [op for op in ops if op.kind != "static"]
+    if len(dynamic) != 1 or dynamic[0].kind != "wipe":
+        return None
+    bar, offset, col, opacity = dynamic[0].payload
+    ox, oy, xe, ye = crop_s
+    base = np.zeros((ye - oy, xe - ox, 3), np.uint8)
+    full = np.zeros_like(base)
+    for op in ops:
+        for rgb, index in ((base, 0), (full, -1)):
+            if op.kind == "wipe":
+                rect = bar.bounds(offset, index)
+                if rect[2] > rect[0] and rect[3] > rect[1]:
+                    _composite_dx11_rect(rgb, col, rect, crop_s, scale, opacity)
+            elif not _apply_static_op_srgb(rgb, op.payload, crop_s, box_n, scale):
+                return None
+    changed = np.any(base != full, axis=2)
+    if not np.any(changed & tri_mask):
+        return None
+    yy, xx = np.nonzero(changed)
+    x, y = int(xx.min()), int(yy.min())
+    w, h = int(xx.max()) + 1 - x, int(yy.max()) + 1 - y
+    sl = np.s_[y : y + h, x : x + w]
+    box = tuple(round(v / scale) for v in (ox + x, ox + x + w, oy + y, oy + y + h))
+    axis = bar.axis
+    start = (ox + x, oy + y)[axis]
+    times = bar.thresholds(start + np.arange((w, h)[axis]), offset[axis], scale)
+    thresholds = np.broadcast_to(times[:, None] if axis else times, (h, w)).astype(np.float32)
+    # The v3 shader lerps in E = sqrt(linear) and squares once at output.
+    # _filtered_wipe_tile expects E in byte units and encodes sRGB(E²).
+    e = 255 * np.sqrt(fm.srgb_to_linear(full[sl].astype(np.float32) / 255))
+    padded = dash_tracks._filtered_wipe_tile(e, thresholds, changed[sl], box, (0, w, 0, h), [])
+    slide = _curve_to_slide(((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)))
+    assert slide is not None
+    track = dash_tracks.Track(slide, None, plan.max_rpm, wipe=True)
+    return base, [(box, track, _PaddedWipe(w, h, padded))]
+
+
 def _build_tach_island_layers(
     ops: list[_TachOp],
     plan: _TachPlan,
@@ -738,15 +862,18 @@ def _build_tach_island_layers(
     tri_mask: np.ndarray,
     *,
     allow_empty_live: bool = False,
-) -> tuple[np.ndarray, list[tuple[tuple[int, int, int, int], dash_tracks.Track, np.ndarray]]] | None:
+) -> tuple[np.ndarray, list[_Layer]] | None:
     ox, oy, x_end, y_end = crop_s
     tw, th = x_end - ox, y_end - oy
-    base_rgb = np.zeros((th, tw, 3), dtype=np.uint8)
     last_fill = -1
     for idx, op in enumerate(ops):
         if op.kind == "static" and op.payload[0] == "fill":
             last_fill = idx
-    active_ops = _merge_identical_live_ops(ops[last_fill:] if last_fill >= 0 else ops)
+    active_ops = ops[last_fill:] if last_fill >= 0 else ops
+    if any(op.kind == "wipe" for op in active_ops):
+        return _build_wipe(active_ops, plan, crop_s, box_n, scale, tri_mask)
+    base_rgb = np.zeros((th, tw, 3), dtype=np.uint8)
+    active_ops = _merge_identical_live_ops(active_ops)
     if not allow_empty_live and not any(o.kind == "live" for o in active_ops):
         return None
     for op in active_ops:
@@ -871,7 +998,7 @@ class _TachBaseTile:
 class _TachLayerRecord:
     box: tuple[int, int, int, int]  # (x0, x1, y0, y1) in 1280x720 Canvas
     track: dash_tracks.Track
-    tile: np.ndarray  # (th, tw, 4) uint8 sRGB-EDRAM premul
+    tile: np.ndarray  # RGBA8, includes the complete BC3 padding for wipes only
     uv_rect: tuple[int, int, int, int]  # (a, b, c, d) inside 512x512 atlas
 
 
@@ -1004,12 +1131,12 @@ def _pack_tach_group(
     if atlas_w != atlas_h or atlas_w not in (_SIZE, _HD_SIZE):
         return None
     # Deduplicate layer sequences so symmetric/shared-UV LED islands share identical layer ranges.
-    global_layers: list[tuple[tuple[int, int, int, int], dash_tracks.Track, np.ndarray]] = []
+    global_layers: list[_Layer] = []
     seq_to_range: dict[tuple, tuple[int, int]] = {}
     island_ranges: list[tuple[int, int]] = []
     all_layer_seqs = [layers for _, (_, _, _, layers) in matched] + list(extra_layers or ())
     for layers in all_layer_seqs:
-        seq_key = tuple((box, track.pack(), tile.shape, tile.tobytes()) for box, track, tile in layers)
+        seq_key = tuple(map(_layer_key, layers))
         rng = seq_to_range.get(seq_key)
         if rng is None:
             first = len(global_layers)
@@ -1045,7 +1172,7 @@ def _pack_tach_group(
         bh, bw = rgb.shape[:2]
         rects.append((i, ((bw + 5) // 4) * 4, ((bh + 5) // 4) * 4))
     for j, (_, _, tile) in enumerate(global_layers):
-        th, tw = tile.shape[:2]
+        tw, th, _ = _tile_data(tile)
         rects.append((nb + j, ((tw + 5) // 4) * 4, ((th + 5) // 4) * 4))
     if atlas_w == _SIZE:
         y_start = max(ctrl_h, reserved_y)
@@ -1062,8 +1189,8 @@ def _pack_tach_group(
     layer_recs: list[_TachLayerRecord] = []
     for j, (box, track, tile) in enumerate(global_layers):
         px, py = placed[nb + j]
-        th, tw = tile.shape[:2]
-        layer_recs.append(_TachLayerRecord(box, track, tile, (px + 1, px + 1 + tw, py + 1, py + 1 + th)))
+        tw, th, pixels = _tile_data(tile)
+        layer_recs.append(_TachLayerRecord(box, track, pixels, (px + 1, px + 1 + tw, py + 1, py + 1 + th)))
 
     n_std = len(matched)
     islands: list[_TachIsland] = []
@@ -1131,7 +1258,11 @@ def _bind_tach(
     layers_meta: list[tuple] = []
     for i, rec in enumerate(tach.layers):
         a, _, c, _ = rec.uv_rect
-        _blit_padded_rgba(rgba, a, c, rec.tile)
+        if rec.track.wipe:
+            h, w = rec.tile.shape[:2]
+            rgba[c - 1 : c - 1 + h, a - 1 : a - 1 + w] = rec.tile
+        else:
+            _blit_padded_rgba(rgba, a, c, rec.tile)
         if rec.track not in tracks:
             tracks.append(rec.track)
         tidx = tracks.index(rec.track)
