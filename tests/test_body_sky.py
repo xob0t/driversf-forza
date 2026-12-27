@@ -582,6 +582,13 @@ def test_body_occluders_exclude_black_glass_and_trim_art_renamed():
         assert float(np.mean(sk[id(floor.lod_vertices)])) < 0.25, mat
 
 
+def test_livery_badges_receive_sky_even_with_no_generic_material():
+    for lod in (0, 1):
+        panel = _make_floor_section("hooda", "liveryBadge", lod=lod)
+        pool = panel.vertices_for(panel.subsections[0])
+        np.testing.assert_allclose(v.body_skies([panel], lod)[id(pool)], 1.0)
+
+
 def test_body_occluders_exclude_alpha_tested_and_floating_badges():
     """#1026: alpha-tested overlays and Forza's floating badge/decal group do not occlude paint."""
     floor = _make_floor_section("trunka", "body", lod=1)

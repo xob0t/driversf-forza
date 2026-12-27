@@ -326,7 +326,7 @@ class CockpitBinding:
             suv = self.texturing.solid_uv(key)
             return lambda _k, raw, _suv=suv, _key=key: ([_suv] * len(raw), _key)
         if self.decal_plan is not None and (info := self.decal_plan.sub_info.get(id(sub))) is not None:
-            lay = self.decal_plan.layouts[info[1]]
+            lay = self.decal_plan.layout_for(info)
             xf = sub.uv_transform
             return lambda _k, raw, _lay=lay, _xf=xf: _lay.map_single(raw, _xf)
         if self.texturing.material(section, sub) == fm.TRIM and not self._chrome(section, sub):
@@ -343,7 +343,7 @@ class CockpitBinding:
             key = ("flat",) + self._flat_colour(section, sub)
             return None, self.texturing.solid_uv(key), None, (key,)
         if self.decal_plan is not None and (info := self.decal_plan.sub_info.get(id(sub))) is not None:
-            return self.decal_plan.layouts[info[1]].map_batch(raw_uv0, sub.uv_transform)
+            return self.decal_plan.layout_for(info).map_batch(raw_uv0, sub.uv_transform)
         if self.texturing.material(section, sub) == fm.TRIM and not self._chrome(section, sub):
             key = ("flat",) + self._flat_colour(section, sub)
             return None, self.texturing.solid_uv(key), None, (key,)
@@ -357,7 +357,7 @@ class CockpitBinding:
             key = ("flat",) + self._flat_colour(section, sub)
             return [self.texturing.solid_uv(key)] * len(raw_uvs), key
         if self.decal_plan is not None and (info := self.decal_plan.sub_info.get(id(sub))) is not None:
-            return self.decal_plan.layouts[info[1]].map_single(raw_uvs, sub.uv_transform)
+            return self.decal_plan.layout_for(info).map_single(raw_uvs, sub.uv_transform)
         if self.texturing.material(section, sub) == fm.TRIM and not self._chrome(section, sub):
             key = ("flat",) + self._flat_colour(section, sub)
             return [self.texturing.solid_uv(key)] * len(raw_uvs), key
@@ -1926,7 +1926,7 @@ def convert_interior(
                 classifier=classifier,
                 outside=outside,
                 settings=car_settings,
-                factory_livery=car.factory_livery,
+                factory_livery=getattr(car, "factory_livery", False),
                 lod0=cf.lod0_atlases,
                 main_nodamage_family=MAIN_NODAMAGE,
             )

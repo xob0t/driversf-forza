@@ -1039,7 +1039,7 @@ def _gloss_shading(gloss, base: cr.Shading | None = None) -> cr.Shading:
     )
 
 
-def _reference_decal(m, t, own, gloss, paint, *, wheel):
+def _reference_decal(m, t, own, gloss, paint, *, wheel, factory_livery=False):
     from dsfforza.convert import decals
 
     # The reference reads Xenos PWL source bytes, independently of the DSF DDS.
@@ -1047,9 +1047,11 @@ def _reference_decal(m, t, own, gloss, paint, *, wheel):
     m.decal = True
     m.alpha_test = t in decals.CUTOUT | decals.WHEEL
     m.paint = paint
-    m.paint_blend = t in decals.BODY | decals.TRIMS | {"badge2", "emblem", "stripe_badge"}
+    m.paint_blend = t in decals.BODY | decals.TRIMS | {"badge2", "emblem", "stripe_badge"} and not (
+        factory_livery and t in decals.STOCK_RGB
+    )
     m.paint_scale = own.get("PaintScale", 1.0)
-    if t in decals.BODY:
+    if t in decals.STOCK_PAINT:
         m.program = "paint"
         m.shading = cr.dsf_shading("paint")
     elif t == "stripe_badge":
@@ -1092,6 +1094,7 @@ class _Materials:
         paint_trims: bool = True,
         *,
         fm4: bool | None = None,
+        factory_livery: bool = False,
     ):
         """paint_trims: the paint shows through the low-alpha texels of paint-blending
         techniques (PAINT_TECHNIQUES, e.g. liveries, trim_decal); not in the cockpit, whose
@@ -1102,6 +1105,7 @@ class _Materials:
         self.trim_settings = {}
         self.trim_root = None
         self.paint_trims = paint_trims
+        self.factory_livery = factory_livery
         self.atlases = _Atlases(folder, lod0)
         self.settings = _settings(folder)
         self.lamp_settings = parse_forza_lamp_settings(folder)
@@ -1140,6 +1144,13 @@ class _Materials:
 
         classifier = fm.classify_wheel if wheel else self.classifier
         sm = fm.resolve(section, sub, classifier)
+        if (
+            self.factory_livery
+            and not wheel
+            and sm.technique == "liveryBadge"
+            and (classifier is fm.classify or fm.is_cockpit_exterior(section.name))
+        ):
+            sm.role, sm.family = fm.classify(sm.technique, factory_livery=True)
         if sm.role == fm.SKIP or sm.kind == "none":
             return None, sm.role, sm.family
         tech = sm.technique
@@ -1159,7 +1170,9 @@ class _Materials:
 
         # These programs always read UV0, including repeated tiles and
         # small footprints. The chassis atlas swatch heuristics don't apply.
-        direct = self.paint_trims and tech.lower() in decals.EXTERIOR | decals.WHEEL
+        direct = (self.factory_livery and tech.lower() in decals.STOCK_RGB) or (
+            self.paint_trims and tech.lower() in decals.EXTERIOR | decals.WHEEL
+        )
         swatch = None
         if not direct and sm.kind == "swatch" and sm.family:
             atlas = self.atlases.raw.get(sm.family) if self.atlases.get(sm.family) is not None else None
@@ -1175,7 +1188,7 @@ class _Materials:
         key = (tech, sm.role, sm.family, sm.kind if sm.kind != "tiling" else ("flat" if flat else "wrap"), swatch)
         if key not in self.index:
             self.index[key] = len(self.materials)
-            self.materials.append(self._make(tech, sm, swatch, flat, wheel))
+            self.materials.append(self._make(tech, sm, swatch, flat, wheel, direct=direct))
         return self.index[key], sm.role, sm.family
 
     def _trim(self, t):
@@ -1203,7 +1216,7 @@ class _Materials:
             m.weave = trims.normal_image(self.trim_root / trims.NORMAL).astype(np.float32) / 255
         return m
 
-    def _make(self, tech: str, sm, swatch, flat: bool, wheel: bool) -> cr.Material:
+    def _make(self, tech: str, sm, swatch, flat: bool, wheel: bool, *, direct: bool) -> cr.Material:
         from dsfforza.convert import forza_materials as fm
 
         t = tech.lower()
@@ -1230,10 +1243,8 @@ class _Materials:
         if t in FORZA_LAMP_DEFAULTS:
             return self._make_forza_lamp(tech, t, tex)
         gloss = fm.gloss_params(settings, tech)
-        from dsfforza.convert import decals
-
-        if tex is not None and self.paint_trims and t in decals.EXTERIOR | decals.WHEEL:
-            return _reference_decal(m, t, own, gloss, self.paint, wheel=wheel)
+        if tex is not None and direct:
+            return _reference_decal(m, t, own, gloss, self.paint, wheel=wheel, factory_livery=self.factory_livery)
         if sm.role == fm.PAINT:
             # The built car's palette entry through DSF's paint program, as ours: the shared
             # atlas's paint texel is (255, 198, 255), so the albedo is the palette colour
@@ -1381,7 +1392,7 @@ def body_scene(
     place = _placement(placement)
     from dsfforza.convert import trims
 
-    mats = _Materials(Path(folder), paint, fm4=car.game == "FM4")
+    mats = _Materials(Path(folder), paint, fm4=car.game == "FM4", factory_livery=car.factory_livery)
     mats.trim_settings = trims.settings(Path(folder))
     mats.trim_root = Path(folder).parent / trims.FOLDER
     fibres = {}
@@ -1597,10 +1608,12 @@ def cockpit_scene(
             role, family = fm.classify_cockpit(name)
             return role, fm.NODAMAGE if family == fm.INTERIOR else family
 
-    mats = _Materials(folder, paint, lod0=cf.lod0_atlases, classifier=classifier, paint_trims=False)
+    mats = _Materials(
+        folder, paint, lod0=cf.lod0_atlases, classifier=classifier, paint_trims=False, factory_livery=car.factory_livery
+    )
     skip = {n.lower() for n in cf.static} | {n.lower() for n in cf.shell_skip} | {n.lower() for n in static}
     shell = [s for s in car.body if s.name.lower() not in skip and not cockpit.SHELL_SKIP.match(s.name)]
-    shell_mats = _Materials(folder, paint)
+    shell_mats = _Materials(folder, paint, factory_livery=car.factory_livery)
     lods = sorted({sub.lod for s in shell for sub in s.subsections if sub.lod > 0})
     lod = max((x for x in lods if x <= shell_lod), default=lods[0] if lods else 1)
     groups = [(list(static.values()), 0, mats, cockpit_region), (shell, lod, shell_mats, region_of)]

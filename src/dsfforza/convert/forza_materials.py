@@ -403,9 +403,11 @@ def glass_name(name: str) -> str:
     return "glass" + n[5:] if n.startswith("lexan") else n
 
 
-def classify(name: str) -> tuple[str, str | None]:
+def classify(name: str, *, factory_livery: bool = False) -> tuple[str, str | None]:
     """(role, texture family) for a technique name. Exact names first, then
     the prefix conventions of the technique list and CustomCarShaders.xml."""
+    if factory_livery and name == "liveryBadge":
+        return TEXTURED, NODAMAGE
     if name in TECHNIQUES:
         return TECHNIQUES[name]
     if name.startswith("dsf_") and any(s in name for s in (SCALE_SUFFIX, SOURCE_SUFFIX, GREY_SUFFIX)):  # trim_art's
