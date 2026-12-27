@@ -5,17 +5,27 @@ export function unpackModel(bytes) {
   const start = 4 + length;
   const { bounds, vertexCount, materials, palette = [] } = JSON.parse(new TextDecoder().decode(bytes.subarray(4, start)));
   const payload = bytes.subarray(start);
-  const vertexBytes = vertexCount * 9 * 4;
+  let vertexBytes = vertexCount * 9 * 4;
   if (!vertexCount || vertexBytes > payload.length || !bounds.flat().every(Number.isFinite)) {
     throw new Error("The model has no usable geometry.");
   }
-  for (const { first, count, texture } of materials) {
+  for (const draw of materials) {
+    const { first, count, texture, weave, trim } = draw;
     if (first < 0 || count <= 0 || (first + count) > vertexCount || count % 3) {
       throw new Error("Incomplete model triangles.");
     }
-    if (texture && (texture.offset < vertexBytes ||
-        texture.offset + texture.width * texture.height * 4 > payload.length)) {
-      throw new Error("Incomplete model texture.");
+    if (weave) {
+      if (!texture || !trim?.mode[3]) throw new Error("Incomplete carbon material.");
+      draw.fibreOffset = vertexBytes;
+      vertexBytes += count * 3 * 4;
+      if (vertexBytes > payload.length) throw new Error("Incomplete carbon tangents.");
+    }
+  }
+  for (const { texture, weave } of materials) {
+    for (const map of [texture, weave]) {
+      if (map && (map.offset < vertexBytes || map.offset + map.width * map.height * 4 > payload.length)) {
+        throw new Error("Incomplete model texture.");
+      }
     }
   }
   return { bounds, vertexCount, materials, palette, vertices: payload.subarray(0, vertexBytes), payload };
@@ -62,11 +72,12 @@ layout(location=0) in vec3 position;
 layout(location=1) in vec3 normal;
 layout(location=2) in vec2 uv;
 layout(location=3) in float sky;
+layout(location=4) in vec3 tangent;
 uniform vec3 centre, right, up, eye;
 uniform float distanceToCar;
 uniform vec4 projection;
 uniform vec2 pan;
-out vec3 N, ray, bary;
+out vec3 N, ray, bary, fibre;
 out vec2 texcoord;
 out float ao;
 void main() {
@@ -76,6 +87,7 @@ void main() {
   vec2 xy = vec2(dot(right,p), dot(up,p)) * projection.xy + pan * depth;
   gl_Position = vec4(xy, projection.z * depth + projection.w, depth);
   N = normal;
+  fibre = tangent;
   texcoord = uv;
   ao = sky;
   bary = vec3(0);
@@ -84,13 +96,24 @@ void main() {
 
 // car_render.py: Paint.at, _studio_base, _shade_studio, _environment,
 // _light and display(GARAGE_STUDIO). This is the garage lighting rig.
-// Animated lamps, carbon fibres and game post-processing are not simulated.
+// Animated lamps and game post-processing are not simulated.
+const SRGB = `
+vec3 srgb(vec3 x) {
+  return mix(1.055*pow(x,vec3(1.0/2.4))-0.055,12.92*x,lessThanEqual(x,vec3(0.0031308)));
+}`;
+
 const FRAGMENT = `#version 300 es
 precision highp float;
-in vec3 N, ray, bary;
+in vec3 N, ray, bary, fibre;
 in vec2 texcoord;
 in float ao;
-uniform sampler2D atlas;
+uniform sampler2D atlas, weaveMap;
+uniform bool trim, carbon, ambientOnly, glassTexkill, glassFilter;
+uniform bool paintInk, physicalInk;
+uniform vec2 coat;
+uniform float cubeTint, paintReflection;
+uniform vec4 thread, gloss;
+uniform float reflection, mipBias;
 uniform vec3 right, eye, colour, tint2, tint3, inkTint;
 uniform vec4 response; // diffuse, f0, reflection, gloss
 uniform vec2 specular, pigment, decalScale;
@@ -100,18 +123,18 @@ uniform int lens;
 uniform vec3 lensScale, lensBias;
 uniform vec4 lensFresnel;
 uniform vec2 lensStrength;
+uniform vec4 glassColour;
+uniform vec3 lampAmbient, lampSpec;
+uniform vec2 lampHighlight;
+uniform float lampScale, maxOpacity, cubeScale, envDampner;
+uniform bool lampGlass, fm4, coverTexture;
 uniform float clipAlpha;
 out vec4 pixel;
 
 vec3 linearRGB(vec3 s) {
   return mix(pow((s+0.055)/1.055,vec3(2.4)),s/12.92,lessThanEqual(s,vec3(0.04045)));
 }
-vec3 srgb(vec3 x) {
-  return mix(1.055*pow(x,vec3(1.0/2.4))-0.055,12.92*x,lessThanEqual(x,vec3(0.0031308)));
-}
-vec3 display(vec3 rgb) {
-  return srgb(pow(clamp(rgb * vec3(1.3175,1,0.68),0.0,1.0),vec3(1.25)));
-}
+${SRGB}
 // NumPy evaluates the constant term x**0 as 1 even at x=0. GLSL
 // leaves pow(0,0) undefined for materials with a zero exponent.
 float materialPower(float x, float exponent) {
@@ -123,68 +146,169 @@ vec3 environment(vec3 d) {
   float box = smoothstep(0.86,0.95,dot(d,normalize(vec3(0.45,0.75,-0.5))));
   return 2.0 * (mix(floorLight,sky,smoothstep(-0.02,0.06,d.y)) + 0.45*box);
 }
+// paint.diffuse_peak / diffuse_scales, GPCH 26 ClearDay and bright pass.
+// The peak uses the independent Rec.601 and Rec.709 bounds (paint-re.md section 9).
+float diffusePeak(vec3 weights) {
+  float mid = dot(weights,vec3(0.4541,0.5171,0.6));
+  float hemi = dot(weights,vec3(0.1474,0.1702,0.2));
+  float sun = dot(weights,vec3(3,2.922901,2.553755));
+  return mid + length(sun*normalize(vec3(0.25,0.76,-0.60)) + hemi*normalize(vec3(0.25,0.76,0.60)));
+}
+float diffuseScale(vec3 ink) {
+  float peak = diffusePeak(ink*vec3(0.299,0.587,0.114));
+  const float onset = 0.2+0.5, gain = 0.1*6.0*6.0, white = 5.0/1.625; // WHITE / exposure(LA_REF)
+  if (peak <= onset) return 1.0;
+  float peak709 = diffusePeak(ink*vec3(0.2125,0.7154,0.0721));
+  return min(1.0,min((1.0+onset)/peak,(white/peak709+gain*onset/peak)/(1.0+gain)));
+}
+// _decal_base. Only a clipped paint stripe has an independent coat.
+// Unlit retains the raw ink and face pigment for texture inspection.
+vec3 decalBase(vec4 t, vec3 paint, float grazing) {
+  vec3 ink = linearRGB(t.rgb)*decalScale.x*mix(inkTint,vec3(1),t.a);
+  if (!unlit && paintInk) {
+    float edge = pow(grazing,5.0);
+    if (clipAlpha >= 0.0) {
+      float trans = 1.0-clamp(coat.y*mix(coat.x,1.0,edge),0.0,1.0);
+      ink *= diffuseScale(ink)*trans;
+      paint = (pigment.x == 5.0 ? tint2 : paint)*trans;
+    } else if (pigment.x == 5.0) {
+      ink *= diffuseScale(ink)*(1.0-clamp(0.9*paintReflection*mix(pigment.y,1.0,edge),0.0,1.0));
+    }
+  }
+  return blendPaint ? mix(paint*decalScale.y,ink,t.a) : ink;
+}
+
+// _shade_trim and _shade_physical use _sky_occlusion, including its
+// existing floor (TODO(fit, #550)). _shade_studio uses raw vertex AO.
+float skyOcclusion(vec3 n) {
+  float hem = (1.0+n.y)*0.5;
+  return hem > 0.0 ? clamp(ao/hem,0.15,1.0) : 0.15;
+}
+float ambient(vec3 n, float occ) {
+  return mix(0.007,0.62,(1.0+n.y)*0.5)*(0.4/0.62)*occ;
+}
+const float keyScale = 1.15/0.96; // GARAGE_STUDIO.key
+float phong(vec3 reflected, vec3 key, float power) {
+  // car_render._sun: unit power, 25 degrees above the far horizon.
+  vec3 away = vec3(-eye.x,0,-eye.z);
+  float elevation = radians(25.0);
+  vec3 sun = away/max(length(away),1e-9)*cos(elevation) + vec3(0,sin(elevation),0);
+  return materialPower(max(dot(reflected,key),0.0),power)
+       + materialPower(max(dot(reflected,sun),0.0),power);
+}
+// Native trim and non-paint decals share the physical light rig. See
+// _shade_trim, _shade_physical and forza-materials.md, "Carbon fibre".
+vec3 physical(vec3 base, vec4 t, vec3 n, vec3 r, vec3 key, float grazing) {
+  vec3 albedo = base, bump = n;
+  if (carbon) {
+    vec3 bitangent = cross(fibre,n);
+    vec3 strand = t.a < 0.5 ? bitangent : fibre;
+    albedo = mix(base,thread.rgb,clamp(0.5-0.5*dot(r,strand),0.0,1.0));
+    vec2 xy = texture(weaveMap,texcoord,mipBias).ag*2.0-1.0;
+    bump = n*sqrt(max(0.0,1.0-dot(xy,xy))) - fibre*xy.x + bitangent*xy.y;
+    bump /= max(length(bump),1e-9);
+  }
+  float occ = skyOcclusion(n), exposure = clamp(occ*1.6,0.0,1.0);
+  float diffuse = trim && ambientOnly ? 0.0 : max(dot(bump,key),0.0)*1.15*exposure;
+  vec3 highlight = trim ? 25.0*gloss.rgb : vec3(specular.x); // DSF_SPECULAR
+  float lobe = phong(reflect(r,bump),key,trim ? gloss.a : specular.y);
+  vec3 lit = base*ambient(n,occ) + albedo*diffuse + highlight*lobe*keyScale*occ;
+  // Ambient and reflection keep the unperturbed panel normal.
+  vec3 env = clamp(environment(reflect(r,n)),0.0,1.0)*exposure;
+  if (physicalInk) lit += env*linearRGB(t.rgb)*cubeTint;
+  float f = mix(trim ? thread.a : response.y,1.0,pow(grazing,5.0));
+  return mix(lit,env,clamp(f*(trim ? reflection : response.z),0.0,1.0));
+}
+
+// _eval_backing_rgb, _shade_optics_glass and _shade_optics_cover with
+// lamps off as in the garage. The square-space blend transmits (1-a)^2.
+vec4 lampSurface(vec4 t, vec3 n, vec3 r, vec3 key, float grazing) {
+  float occ = skyOcclusion(n), exposure = clamp(occ*1.6,0.0,1.0);
+  float hl = clamp(0.5*dot(n,key)+0.5,0.0,1.0);
+  hl *= hl;
+  float direct = hl*1.15*exposure;
+  vec3 reflected = reflect(r,n);
+  vec3 env = clamp(environment(reflected),0.0,1.0)*mix(1.0,exposure,envDampner);
+  float raw = coat.y*mix(coat.x,1.0,pow(grazing,5.0)), f = clamp(raw,0.0,1.0);
+  vec3 tex = linearRGB(t.rgb), gc = glassColour.rgb;
+  vec3 col;
+  float a;
+  if (lens == 5) {
+    float sp = materialPower(clamp(dot(reflected,key),0.0,1.0),lampHighlight.y)*lampHighlight.x*keyScale*occ;
+    vec3 lit = coverTexture ? tex*lampScale*gc*direct : gc*(0.4+0.6*hl)+sp*lampSpec;
+    col = mix(lit,coverTexture ? env*tex : env,f);
+    a = clamp(max(coverTexture ? t.a : 0.0,glassColour.a)+sp+raw,0.0,maxOpacity);
+  } else {
+    vec3 amb = lampAmbient*ambient(n,occ);
+    vec3 dir = gc*lampScale*direct;
+    if (lampGlass) col = tex*(gc*amb+mix(dir,env,f));
+    else if (fm4) col = amb+tex*(dir+cubeScale*env);
+    else col = tex*(gc*amb+dir+cubeScale*env);
+    col = clamp(col,0.0,1024.0);
+    if (lens == 3) return vec4(col,1);
+    a = lampGlass ? maxOpacity : clamp(max(t.a,glassColour.a)+raw,0.0,maxOpacity);
+  }
+  return vec4(max(a*a*col,vec3(0)),clamp(a*(2.0-a),0.0,1.0));
+}
 void main() {
-  vec4 t = texture(atlas,texcoord);
+  vec4 t = texture(atlas,texcoord,carbon ? mipBias : 0.0);
   if (textured && t.a < clipAlpha) discard;
+  if (glassTexkill && linearRGB(t.rgb).b < 0.01) discard; // _glass_texkill
   vec3 n = normalize(N), r = normalize(ray);
   if (dot(n,r)>0.0) n = -n;
   float grazing = clamp(1.0+dot(n,r),0.0,1.0);
-  // Unlit inspection uses the same fixed pigment as the palette swatch.
   vec3 paint = unlit ? tint2 : mix(tint2,tint3,mix(pigment.y,1.0,materialPower(grazing,pigment.x)));
-  vec3 base = colour;
-  if (chassis) base = paint;
+  vec3 base = chassis ? paint : colour;
   if (textured) {
     vec3 texel = linearRGB(t.rgb);
-    if (decal) {
-      vec3 ink = texel * decalScale.x * mix(inkTint,vec3(1),t.a);
-      base = blendPaint ? mix(paint * decalScale.y, ink, t.a) : ink;
-    } else if (chassis) base = texel.rrr * mix(vec3(1),paint,t.b);
+    if (decal) base = decalBase(t,paint,grazing);
+    else if (trim) base = colour*texel*(tintByAlpha ? t.a : 1.0);
+    else if (chassis) base = texel.rrr*mix(vec3(1),paint,t.b);
     else if (packedMap) base = texel.rrr;
-    else if (!chrome) base = colour * texel * (tintByAlpha ? t.a : 1.0);
+    else if (!chrome) base = texel;
   }
   vec3 key = normalize(-0.5*right + vec3(0,0.55,0) + 0.55*eye);
-  float occ = clamp(ao,0.0,1.0), direct = 1.0 + 0.66*(occ-1.0);
-  float f = unlit ? response.y : mix(response.y,1.0,pow(grazing,5.0));
-  float spec = 1.6562 * specular.x * materialPower(max(dot(n,normalize(key-r)),0.0),specular.y);
-  vec3 diffuse = base * (0.4*(1.0+n.y)*0.5*occ + 1.15*max(dot(n,key),0.0)*direct);
-  vec3 env = environment(normalize(mix(n,reflect(r,n),response.w)));
-  float refl = f * response.z;
-  vec3 light = diffuse*response.x*(1.0-refl) + (env*refl + spec)*direct;
-  if (chrome) light = packedMap && textured ? diffuse+(env+spec)*t.g*direct
-                                           : diffuse*response.x + env*base*refl*occ + spec*direct;
-  // Approximate transmitted RGB with the green component of GLASS_TINT
-  // for source-over blending on the browser's default framebuffer.
-  float alpha = glass ? 1.0 - (1.0-f)*0.6 : 1.0;
-  if (trimAlpha) alpha = t.a;
-  // The glass reflection is additive. Dividing by alpha here would
-  // clip highlights before blending on the fixed-point canvas.
-  vec3 rgb;
-  if (unlit) {
-    // Show the decoded linear base in sRGB, without the studio grade,
-    // light, AO or highlights. Glass still transmits at face-on opacity.
-    rgb = glass ? vec3(0) : srgb(clamp(base,0.0,1.0));
-  } else {
-    rgb = glass ? display(env*refl+spec) : display(light);
-  }
-  // FORZA_LensMultiply and LensReflect use the existing colour buffer.
-  // See car_render._shade_optics_mul and _shade_optics_refl.
+  float alpha = trimAlpha ? t.a : 1.0;
   if (lens == 1) {
-    vec3 filterRGB = clamp(linearRGB(t.rgb)*lensScale + lensBias,0.0,1.0);
-    // DST_COLOR already includes the studio tint. Approximate the ratio
-    // display(dst*filter)/display(dst) using the garage and sRGB powers.
-    rgb = pow(filterRGB,vec3((unlit ? 1.0 : 1.25)/2.4));
-  }
-  if (lens == 2) {
+    vec3 filterRGB = max(linearRGB(t.rgb)*lensScale+lensBias,vec3(0));
+    pixel = vec4(unlit ? pow(clamp(filterRGB,0.0,1.0),vec3(1.0/2.4)) : filterRGB,1);
+  } else if (unlit) {
+    // The inspector intentionally keeps the previous face-on transmission.
+    if (glass || lens >= 4) alpha = 1.0-(1.0-response.y)*0.6;
+    pixel = vec4(glass || lens >= 4 ? vec3(0) : srgb(clamp(base,0.0,1.0))*alpha,alpha);
+  } else if (lens == 2) {
     float power = materialPower(1.0-grazing,lensFresnel.y);
     float weight = lensFresnel.x*power + lensFresnel.z;
     vec3 term = clamp(environment(reflect(r,n)),0.0,1.0)*max(mix(lensStrength.y,lensStrength.x,weight),0.0);
-    rgb = display(term*term*clamp(occ*1.6,0.0,1.0));
+    vec3 add = term*term*clamp(skyOcclusion(n)*1.6,0.0,1.0);
+    pixel = vec4(add,min(1.0,max(add.r,max(add.g,add.b))));
+  } else if (lens >= 3) {
+    pixel = lampSurface(t,n,r,key,grazing);
+  } else if (trim || physicalInk) {
+    pixel = vec4(physical(base,t,n,r,key,grazing)*alpha,alpha);
+  } else {
+    float f = mix(response.y,1.0,pow(grazing,5.0));
+    float spec = 1.6562*specular.x*materialPower(max(dot(n,normalize(key-r)),0.0),specular.y);
+    float refl = f*response.z;
+    vec3 env = environment(normalize(mix(n,reflect(r,n),response.w)));
+    if (glass) {
+      // _shade_glass: multiply destination RGB by GLASS_TINT, then add reflection.
+      vec3 through = (1.0-f)*vec3(0.55,0.60,0.64);
+      if (glassFilter) { pixel = vec4(through,1); return; }
+      pixel = vec4(env*refl+spec,1.0-dot(through,vec3(1.0/3.0)));
+    } else {
+      float occ = clamp(ao,0.0,1.0), direct = 1.0+0.66*(occ-1.0);
+      vec3 diffuse = base*(0.4*(1.0+n.y)*0.5*occ+1.15*max(dot(n,key),0.0)*direct);
+      vec3 light = diffuse*response.x*(1.0-refl)+(env*refl+spec)*direct;
+      if (chrome) light = packedMap && textured ? diffuse+(env+spec)*t.g*direct
+                                               : diffuse*response.x+env*base*refl*occ+spec*direct;
+      pixel = vec4(light,1);
+    }
   }
   if (wire) {
     vec3 edge = smoothstep(vec3(0),fwidth(bary),bary);
-    rgb = mix(vec3(1,0.72,0.19),rgb*0.45,min(edge.x,min(edge.y,edge.z)));
+    pixel.rgb = mix(vec3(1,0.72,0.19),pixel.rgb*0.45,min(edge.x,min(edge.y,edge.z)));
   }
-  pixel = vec4(trimAlpha ? rgb*alpha : rgb,alpha);
 }`;
 
 function compile(gl, type, source) {
@@ -205,10 +329,10 @@ function releaseContext(gl) {
   if (!gl.isContextLost()) gl.getExtension("WEBGL_lose_context")?.loseContext();
 }
 
-function programFor(gl) {
+function programFor(gl, vertex, fragment) {
   const program = gl.createProgram();
   try {
-    for (const [type, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]]) {
+    for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
       const shader = compile(gl, type, source);
       gl.attachShader(program, shader);
       gl.deleteShader(shader);
@@ -224,11 +348,87 @@ function programFor(gl) {
   }
 }
 
+// shade() composites transparent layers in linear light. Resolve MSAA,
+// undo premultiplication for display(GARAGE_STUDIO), then premultiply for
+// the canvas. RGBA8 is the WebGL 2 fallback without HDR.
+function studioTarget(gl) {
+  const grade = programFor(gl, `#version 300 es
+    void main() {
+      vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+      gl_Position = vec4(p*2.0-1.0,0,1);
+    }`, `#version 300 es
+    precision highp float;
+    uniform highp sampler2D scene;
+    out vec4 pixel;
+    ${SRGB}
+    void main() {
+      vec4 c = texelFetch(scene,ivec2(gl_FragCoord.xy),0);
+      vec3 rgb = c.rgb/max(c.a,1e-6)*vec3(1.3175,1,0.68);
+      pixel = vec4(srgb(pow(clamp(rgb,0.0,1.0),vec3(1.25)))*c.a,c.a);
+    }`);
+  const format = gl.getExtension("EXT_color_buffer_float") ? gl.RGBA16F : gl.RGBA8;
+  const supported = f => gl.getInternalformatParameter(gl.RENDERBUFFER, f, gl.SAMPLES);
+  const depthSamples = supported(gl.DEPTH_COMPONENT24);
+  const canvasSamples = gl.getParameter(gl.SAMPLES);
+  const samples = supported(format).find(n => n <= canvasSamples && depthSamples.includes(n)) ?? 0;
+  const target = gl.createFramebuffer(), resolve = gl.createFramebuffer();
+  const colour = gl.createRenderbuffer(), depth = gl.createRenderbuffer();
+  const texture = gl.createTexture();
+  let w, h;
+  function attach(buffer, type, point) {
+    gl.bindRenderbuffer(gl.RENDERBUFFER, buffer);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, type, w, h);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, point, gl.RENDERBUFFER, buffer);
+  }
+  function check() {
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      throw new Error("The graphics device could not allocate the studio buffers.");
+    }
+  }
+  function begin(width, height) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+    if (width === w && height === h) return;
+    w = width;
+    h = height;
+    attach(colour, format, gl.COLOR_ATTACHMENT0);
+    attach(depth, gl.DEPTH_COMPONENT24, gl.DEPTH_ATTACHMENT);
+    check();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, resolve);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texImage2D(gl.TEXTURE_2D, 0, format, w, h, 0, gl.RGBA, format === gl.RGBA8 ? gl.UNSIGNED_BYTE : gl.HALF_FLOAT, null);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+    check();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+  }
+  function display() {
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, resolve);
+    gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.disable(gl.DEPTH_TEST);
+    gl.useProgram(grade);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  function dispose() {
+    gl.deleteTexture(texture);
+    gl.deleteFramebuffer(target);
+    gl.deleteFramebuffer(resolve);
+    gl.deleteRenderbuffer(colour);
+    gl.deleteRenderbuffer(depth);
+    gl.deleteProgram(grade);
+  }
+  return { begin, display, dispose };
+}
+
 export function createRenderer(canvas, bytes) {
   const model = unpackModel(bytes);
   const gl = canvas.getContext("webgl2", { alpha: true, antialias: true });
   if (!gl) throw new Error("Enable WebGL 2 in your browser to view this model.");
-  const program = programFor(gl);
+  const program = programFor(gl, VERTEX, FRAGMENT);
+  const studio = studioTarget(gl);
+  gl.useProgram(program);
   const buffer = gl.createBuffer();
   const textures = new Map();
   const uniforms = {};
@@ -238,6 +438,7 @@ export function createRenderer(canvas, bytes) {
   }
   function dispose() {
     gl.useProgram(null);
+    studio.dispose();
     for (const texture of textures.values()) gl.deleteTexture(texture);
     gl.deleteBuffer(buffer);
     gl.deleteProgram(program);
@@ -252,9 +453,9 @@ export function createRenderer(canvas, bytes) {
       gl.vertexAttribPointer(index, size, gl.FLOAT, false, 36, offset * 4);
     }
     // A complete white texture also keeps untextured draws valid in WebGL.
-    for (const { texture } of [{ texture: null }, ...materials]) {
+    function upload(texture, carbon) {
       const key = texture?.offset;
-      if (textures.has(key)) continue;
+      if (textures.has(key)) return;
       const { width, height } = texture || { width: 1, height: 1 };
       const pixels = texture ? model.payload.subarray(key, key + width * height * 4)
                              : new Uint8Array([255,255,255,255]);
@@ -262,41 +463,92 @@ export function createRenderer(canvas, bytes) {
       textures.set(key, handle);
       gl.bindTexture(gl.TEXTURE_2D, handle);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      if (carbon) gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
       gl.generateMipmap(gl.TEXTURE_2D);
     }
+    upload(null, false);
+    for (const { texture, weave } of materials) {
+      if (texture) upload(texture, Boolean(weave));
+      if (weave) upload(weave, true);
+    }
+    gl.uniform1i(uniforms.weaveMap, 1);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, textures.get(undefined));
+    gl.activeTexture(gl.TEXTURE0);
     if (gl.getError() !== gl.NO_ERROR) throw new Error("The graphics device could not load this model.");
   } catch (error) {
     dispose();
     throw error;
   }
-  // Same order as car_render._OPTICS_RANK. Glass is drawn last.
+  // MODL submodel order, falling back to _OPTICS_RANK for untagged draws.
   const rank = { trim_alpha: 0, optics_mul: 1, optics_refl: 2, optics_glass: 3, optics_cover: 3, lens: 3, glass: 4 };
+  const lens = { optics_mul: 1, optics_refl: 2, optics_backing: 3, optics_glass: 4, optics_cover: 5 };
   const opaque = materials.filter(m => !Object.hasOwn(rank, m.kind));
-  const transparent = materials.filter(m => Object.hasOwn(rank, m.kind)).sort((a,b) => rank[a.kind] - rank[b.kind]);
+  const transparent = materials.filter(m => Object.hasOwn(rank, m.kind)).sort((a,b) =>
+    (a.layer ?? Infinity) - (b.layer ?? Infinity) || rank[a.kind] - rank[b.kind]);
   const u = uniforms;
   function draw(m, entry) {
-    const { texture, trim, decal, optics } = m;
+    const { texture, trim, decal, optics, weave } = m;
     // Only the body and paint-linked decals reference the car palette.
     // A decal with its own clear coat retains that material response.
     const paint = m.paint && entry ? entry.paint : m.paint;
     const sh = m.paletteShading && entry ? entry.shading : m.shading;
     gl.bindTexture(gl.TEXTURE_2D, textures.get(texture?.offset));
+    gl.uniform1i(u.carbon, Boolean(weave));
+    if (weave) {
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, textures.get(weave.offset));
+      gl.activeTexture(gl.TEXTURE0);
+      // drawArrays adds first to every attribute. Rebase the packed
+      // tangent range so it needs no padding for non-carbon vertices.
+      gl.enableVertexAttribArray(4);
+      gl.vertexAttribPointer(4, 3, gl.FLOAT, false, 0, m.fibreOffset - m.first * 3 * 4);
+      gl.uniform1f(u.mipBias, trim.tint[3]);
+    }
+    gl.uniform1i(u.trim, Boolean(trim));
+    if (trim) {
+      gl.uniform4fv(u.thread, trim.thread);
+      gl.uniform4fv(u.gloss, trim.gloss);
+      gl.uniform1f(u.reflection, trim.reflection);
+      gl.uniform1i(u.ambientOnly, Boolean(trim.mode[2]));
+    }
     gl.uniform1i(u.textured, Boolean(texture && (!trim || trim.mode[0])));
     gl.uniform1i(u.chassis, m.kind === "paint" || m.kind === "metallic");
     gl.uniform1i(u.packedMap, m.packed);
     gl.uniform1i(u.chrome, m.kind === "chrome");
-    gl.uniform1i(u.glass, rank[m.kind] >= 3);
+    gl.uniform1i(u.glass, m.kind === "glass");
+    gl.uniform1i(u.glassTexkill, Boolean(m.glassTexkill));
     gl.uniform1i(u.trimAlpha, m.kind === "trim_alpha");
     gl.uniform1i(u.tintByAlpha, Boolean(trim?.mode[1]));
-    gl.uniform1i(u.lens, m.kind === "optics_mul" ? 1 : m.kind === "optics_refl" ? 2 : 0);
+    gl.uniform1i(u.lens, lens[m.kind] ?? 0);
     if (m.kind === "optics_mul") {
       gl.uniform3fv(u.lensScale, optics.scale);
       gl.uniform3fv(u.lensBias, optics.bias);
     } else if (m.kind === "optics_refl") {
       gl.uniform4f(u.lensFresnel, optics.fresnel_scale, optics.fresnel_power, optics.fresnel_bias_a, 0);
       gl.uniform2f(u.lensStrength, optics.direct, optics.glancing);
+    } else if (optics) {
+      gl.uniform2f(u.coat, optics.f0, optics.fresnel_scalar);
+      gl.uniform4fv(u.glassColour, optics.glass_color);
+      gl.uniform3fv(u.lampAmbient, optics.ambient_color);
+      gl.uniform3fv(u.lampSpec, optics.spec_color);
+      gl.uniform2f(u.lampHighlight, optics.spec_intensity, optics.spec_power);
+      gl.uniform1f(u.lampScale, optics.paint_scale);
+      gl.uniform1f(u.maxOpacity, optics.max_opacity);
+      gl.uniform1f(u.cubeScale, optics.cube_scale);
+      gl.uniform1f(u.envDampner, optics.env_dampner);
+      gl.uniform1i(u.lampGlass, optics.is_lamp_glass);
+      gl.uniform1i(u.fm4, optics.is_fm4);
+      gl.uniform1i(u.coverTexture, optics.is_textured);
     }
     gl.uniform1i(u.decal, Boolean(decal));
+    gl.uniform1i(u.paintInk, decal?.program === "paint");
+    gl.uniform1i(u.physicalInk, Boolean(decal && !m.paletteShading));
+    if (decal) {
+      gl.uniform2fv(u.coat, decal.decal_coat);
+      gl.uniform1f(u.cubeTint, decal.cube_tint);
+      gl.uniform1f(u.paintReflection, paint.reflection);
+    }
     gl.uniform1i(u.blendPaint, Boolean(decal?.paint_blend));
     gl.uniform1f(u.clipAlpha, m.alphaTest ? 0.5 : trim?.clip ?? -1);
     // _base uses ordinary textures directly. Only _shade_trim multiplies
@@ -311,10 +563,13 @@ export function createRenderer(canvas, bytes) {
     gl.uniform4f(u.response, sh.diffuse, sh.f0, sh.reflect, sh.gloss);
     gl.uniform2f(u.specular, sh.highlight, sh.power);
     gl.drawArrays(gl.TRIANGLES, m.first, m.count);
+    if (weave) gl.disableVertexAttribArray(4);
   }
   function render(view) {
     const { width, height } = canvas;
     const cam = camera(bounds, width / height, view);
+    gl.useProgram(program);
+    if (!view.unlit) studio.begin(width, height);
     gl.viewport(0, 0, width, height);
     gl.enable(gl.DEPTH_TEST);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -330,13 +585,30 @@ export function createRenderer(canvas, bytes) {
     gl.depthMask(false);
     for (const m of transparent) {
       if (view.unlit && m.kind === "optics_refl") continue;
-      if (m.kind === "optics_mul") gl.blendFuncSeparate(gl.DST_COLOR, gl.ZERO, gl.ZERO, gl.ONE);
-      else if (m.kind === "optics_refl") gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ZERO, gl.ONE);
-      else gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      // rasterize culls native optics and alpha trim. Keep the Unlit
+      // inspector double-sided so it can still show both sides of a map.
+      if (view.unlit || m.kind === "glass" || m.kind === "lens") gl.disable(gl.CULL_FACE);
+      else gl.enable(gl.CULL_FACE);
+      if (m.kind === "optics_mul" || (m.kind === "glass" && !view.unlit)) {
+        gl.blendFuncSeparate(gl.DST_COLOR, gl.ZERO, gl.ZERO, gl.ONE);
+        gl.uniform1i(u.glassFilter, true);
+        draw(m, entry);
+        gl.uniform1i(u.glassFilter, false);
+        if (m.kind === "optics_mul") continue;
+      }
+      if (m.kind === "optics_refl") {
+        gl.blendEquationSeparate(gl.FUNC_ADD, gl.MAX);
+        gl.blendFunc(gl.ONE, gl.ONE);
+      } else if (m.kind === "glass" && !view.unlit) {
+        gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      } else gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       draw(m, entry);
+      if (m.kind === "optics_refl") gl.blendEquation(gl.FUNC_ADD);
     }
+    gl.disable(gl.CULL_FACE);
     gl.depthMask(true);
     gl.disable(gl.BLEND);
+    if (!view.unlit) studio.display();
   }
   const swatches = palette.map(({ swatch, paint }) => ({ rgb: swatch, metallic: paint.metallic }));
   return { render, dispose, triangles: vertexCount / 3, swatches };

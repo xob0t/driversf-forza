@@ -53,6 +53,56 @@ for (const aspect of [0.45, 1, 2.5]) {
 }
 """)
 
+    def test_carbon_attributes_and_maps_are_scoped_to_the_draw(self):
+        self.run_module("""
+import assert from "node:assert/strict";
+import { createRenderer, garageView, unpackModel } from "./web/model-renderer.js";
+const vertexBytes = 12*36, end = vertexBytes + 6*12;
+const map = offset => ({width:1,height:1,offset});
+const trim = {mode:[0,0,0,1], tint:[0.1,0,0,-0.2], thread:[0,0.5,0,0.1], gloss:[0,0,0,5], reflection:0.15};
+const materials = [false,true,false,true].map((carbon,i) => ({
+  kind:"textured", first:3*i, count:3, colour:[1,1,1], shading:{},
+  ...(carbon ? {trim, texture:map(end), weave:map(end+4)} : {}),
+}));
+const header = new TextEncoder().encode(JSON.stringify({bounds:[[-1,0,-2],[1,1,2]],vertexCount:12,materials}));
+const bytes = new Uint8Array(4+header.length+end+8);
+new DataView(bytes.buffer).setUint32(0,header.length,true);
+bytes.set(header,4);
+assert.equal(unpackModel(bytes).vertices.length,end);
+assert.throws(()=>unpackModel(bytes.slice(0,-1)),/texture/);
+assert.throws(()=>unpackModel(bytes.slice(0,-9)),/tangents/);
+const names = ["carbon","textured","weaveMap","thread","gloss","mipBias","reflection"];
+let unit=0, handles=0, enabled=false, pointer, program=0, active;
+const units=[], draws=[], values={};
+function set(name,v) { values[name]=v; }
+const gl = new Proxy({
+  TEXTURE0:0, TEXTURE1:1, NO_ERROR:0, getError:()=>0,
+  createProgram:()=>++program, useProgram:p=>active=p,
+  getInternalformatParameter:()=>[4], FRAMEBUFFER_COMPLETE:1, checkFramebufferStatus:()=>1,
+  getShaderParameter:()=>true, getProgramParameter:()=>names.length,
+  getActiveUniform:(_,i)=>({name:names[i]}), getUniformLocation:(_,name)=>name,
+  uniform1i:set, uniform1f:set, uniform4fv:set,
+  createTexture:()=>++handles, activeTexture:i=>unit=i, bindTexture:(_,t)=>units[unit]=t,
+  enableVertexAttribArray(i) { if (i===4) enabled=true; },
+  disableVertexAttribArray(i) { if (i===4) enabled=false; },
+  vertexAttribPointer(i,size,type,norm,stride,offset) { if (i===4) pointer=offset; },
+  drawArrays(_,first) {
+    if (active===2) return; // display pass
+    assert.equal(enabled,values.carbon);
+    assert.equal(values.textured,false); // never multiply the base by selector RGB
+    draws.push(enabled ? [units[0],units[values.weaveMap],pointer+12*first] : [units[0]]);
+  },
+}, {get:(o,k)=>o[k] ?? (()=>{})});
+const renderer = createRenderer({width:900,height:480,getContext:()=>gl},bytes);
+renderer.render({...garageView,zoom:1,pan:[0,0]});
+assert.equal(handles,4); // studio buffer, white fallback, selector and weave shared between both draws
+assert.deepEqual(draws,[[2],[3,4,vertexBytes],[2],[3,4,vertexBytes+36]]);
+assert.deepEqual(values.thread,trim.thread);
+assert.deepEqual(values.gloss,trim.gloss);
+assert.equal(values.reflection,trim.reflection);
+assert.equal(values.mipBias,trim.tint[3]);
+""")
+
     def test_garage_view_matches_picture_camera(self):
         bounds = [[-1.1, -0.2, -2.0], [1.0, 1.4, 2.5]]
         view = car_render._View(None, car_render.VANILLA_CAMERA, 900, 480, box=bounds)
@@ -98,16 +148,20 @@ const bytes = new Uint8Array(4 + header.length + 15*36);
 new DataView(bytes.buffer).setUint32(0,header.length,true);
 bytes.set(header,4);
 const frames = [];
+let program=0, active;
 // Record only the mode uniform and the draw order. Other GL calls are inert.
 const gl = new Proxy({
   NO_ERROR:0, getError:()=>0, getShaderParameter:()=>true, getProgramParameter:()=>1,
+  createProgram:()=>++program, useProgram:p=>active=p,
+  getInternalformatParameter:()=>[4], FRAMEBUFFER_COMPLETE:1, checkFramebufferStatus:()=>1,
   getActiveUniform:()=>({name:"unlit"}), getUniformLocation:(_,name)=>name,
   uniform1i(name,value) { if (name==="unlit") frames.push([value]); },
-  drawArrays(_,first) { frames.at(-1).push(kinds[first/3]); },
+  drawArrays(_,first) { frames.at(-1).push(active===2 ? "display" : kinds[first/3]); },
 }, {get:(o,k) => o[k] ?? (()=>{})});
 const renderer = createRenderer({width:900,height:480,getContext:()=>gl},bytes);
 for (const unlit of [false,true,false]) renderer.render({...garageView,zoom:1,pan:[0,0],unlit});
-assert.deepEqual(frames,[[false,...kinds],[true,"paint","trim_alpha","optics_mul","glass"],[false,...kinds]]);
+const lit = [false,...kinds,"glass","display"]; // RGB transmission, then additive reflection
+assert.deepEqual(frames,[lit,[true,"paint","trim_alpha","optics_mul","glass"],lit]);
 """)
 
     def test_shader_failure_releases_context(self):
