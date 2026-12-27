@@ -69,8 +69,8 @@ ZONE_SKIP = (
     "numplate",
     "numberplate",
 )
-# Exact ray-triangle occlusion for zone-tagged triangles that pass trim_art.seen_from_outside's
-# 2 cm depth buffer (which aliases fine slatted grilles into solid walls).
+# Exact ray-triangle panel occlusion for zone-tagged triangles that stay hidden after
+# trim_art.seen_from_outside (whose 17-view BVH ray test checks intact visibility only).
 RAY_EPS = 1e-3  # m; self-occlusion tolerance (above vertex rounding, well below BAY_CLEARANCE)
 RAY_CELL = 0.08  # m; 2D spatial-grid cell size for ray-triangle acceleration
 # Upper-hemisphere camera elevation rings at trim_art.VIEW_AZIMUTH_STEP (45 deg) azimuths plus
@@ -573,8 +573,7 @@ def split_exposed(
     A zone's map only says that a trim lies under the cover or inward of the
     bumper skin. With `visible` (default) a zone triangle that can be seen from
     outside the intact car (trim_art.seen_from_outside plus exact front-facing
-    ray-triangle visibility and panel occlusion, so slatted grilles whose gaps
-    alias in seen_from_outside's 2 cm depth buffer do not hide backing trims)
+    ray-triangle visibility and panel occlusion across the finer elevation rings)
     keeps its trim: no removable panel hides it, and Forza draws it as the trim
     it is. FER_355Challenge_95's black tail panel and FER_512TR_91's rear grille
     backing both lie under the rear edge of their engine cover and drew the bay
@@ -604,7 +603,16 @@ def split_exposed(
             # occluder. Damage still writes UV1 and the crush positions.
             if id(sub) in shared_trim_ids:
                 continue
-            if sub.lod not in lod_set or role != fm.TRIM or "plate" in sub.material.lower() or not (panel or zone_ok):
+            mat_low = sub.material.lower()
+            # Glass ceramic frit (`black_glass*`, FH1 0x956e8/0x95e20; vertices.py #1026) is
+            # window glazing, never inner chassis structure under a detachable panel.
+            if (
+                sub.lod not in lod_set
+                or role != fm.TRIM
+                or "plate" in mat_low
+                or not (panel or zone_ok)
+                or (not panel and "black_glass" in mat_low)
+            ):
                 continue
             pool = section.vertices_for(sub)
             if panel and sub.lod not in paint_grid:
@@ -914,7 +922,7 @@ def _retag_or_drop_by_rays(
         key, k, corners, tag = items[item_i]
         zi = zone_index[_kind_of(tag)]
         miss_d = float(best_miss[r_i])
-        if best_panel[r_i, zi] > 0.0 and miss_d <= float(best_panel[r_i, zi]):
+        if best_panel[r_i, zi] > 0.0 and miss_d < float(best_panel[r_i, zi]):
             continue
         # If another removable panel occludes this triangle (e.g. a behind-bumper panel
         # that fell under an overhanging hood/trunk map) and also covers it in zone_maps,
@@ -925,7 +933,7 @@ def _retag_or_drop_by_rays(
             and place is not None
             and best_z2 != zi
             and best_panel[r_i, best_z2] > 0.0
-            and miss_d <= float(best_panel[r_i, best_z2])
+            and miss_d < float(best_panel[r_i, best_z2])
             and not (zones[best_z2][0] == "bay" and key in native_bay_keys)
         ):
             placed = [place.point(p) for p in corners]
@@ -961,7 +969,7 @@ def _seen_zone_triangles(
     body, tagged: dict, zones=EXPOSED_ZONES, maps=None, place=None, *, native_bay=(), native_floor=()
 ) -> tuple[dict, dict]:
     """(seen, retagged) for the zone-tagged (not "inner") triangles in `tagged`, LOD by LOD.
-    First runs trim_art.seen_from_outside (reusing its cached depth buffers), then exact
+    First runs trim_art.seen_from_outside (reusing its cached occluder BVH), then exact
     front-facing ray-triangle visibility and panel occlusion on remaining non-downward
     triangles so open slatted grilles and unoccluded trims keep their Forza trim."""
     from dsfforza.convert import trim_art

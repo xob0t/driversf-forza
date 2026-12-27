@@ -300,25 +300,42 @@ def _build_sky_bvh(valid_tri):
     )
 
 
-def _hit_aabb_vec(lo, hi, rox, roy, roz, invx, invy, invz, idx):
-    """Slab-test rays `idx` against one AABB (lo, hi); returns hit mask and entry distance."""
+def _safe_inv_dir_vec(d):
+    """IEEE-754 reciprocal matching C++ `safe_inv_dir` (`±0.0 -> +inf`, overflow -> `±inf`)."""
     import numpy as np
 
-    tx0 = (lo[0] - rox[idx]) * invx[idx]
-    tx1 = (hi[0] - rox[idx]) * invx[idx]
-    tmin = np.maximum(np.minimum(tx0, tx1), _BODY_SKY_T_MIN)
-    tmax = np.maximum(tx0, tx1)
+    with np.errstate(divide="ignore", over="ignore"):
+        return np.where(d == 0.0, np.inf, 1.0 / np.where(d == 0.0, 1.0, d))
 
-    ty0 = (lo[1] - roy[idx]) * invy[idx]
-    ty1 = (hi[1] - roy[idx]) * invy[idx]
-    tmin = np.maximum(tmin, np.minimum(ty0, ty1))
-    tmax = np.minimum(tmax, np.maximum(ty0, ty1))
 
-    tz0 = (lo[2] - roz[idx]) * invz[idx]
-    tz1 = (hi[2] - roz[idx]) * invz[idx]
-    tmin = np.maximum(tmin, np.minimum(tz0, tz1))
-    tmax = np.minimum(tmax, np.maximum(tz0, tz1))
-    return tmax * (1.0 + 1e-12) >= tmin
+def _hit_aabb_vec(lo, hi, rox, roy, roz, invx, invy, invz, idx):
+    """Conservative slab-test of rays `idx` against AABB `(lo, hi)` (NaN-free for parallel rays)."""
+    import numpy as np
+
+    tmin = np.full(len(idx), _BODY_SKY_T_MIN, dtype=np.float64)
+    tmax = np.full(len(idx), np.inf, dtype=np.float64)
+    ok = np.ones(len(idx), dtype=bool)
+    pad = 1e-7 * max(1.0, float(np.max(np.abs(lo))), float(np.max(np.abs(hi))))
+    for ro, lo_a, hi_a, inv_arr in zip((rox, roy, roz), lo, hi, (invx, invy, invz), strict=True):
+        r = ro[idx]
+        inv = inv_arr[idx]
+        lo_p = float(lo_a) - pad
+        hi_p = float(hi_a) + pad
+        finite = np.isfinite(inv)
+        if np.all(finite):
+            t0 = (lo_p - r) * inv
+            t1 = (hi_p - r) * inv
+            tmin = np.maximum(tmin, np.minimum(t0, t1))
+            tmax = np.minimum(tmax, np.maximum(t0, t1))
+        else:
+            ok &= finite | ((r >= lo_p) & (r <= hi_p))
+            safe_inv = np.where(finite, inv, 0.0)
+            t0 = (lo_p - r) * safe_inv
+            t1 = (hi_p - r) * safe_inv
+            tmin = np.maximum(tmin, np.where(finite, np.minimum(t0, t1), -np.inf))
+            tmax = np.minimum(tmax, np.where(finite, np.maximum(t0, t1), np.inf))
+    with np.errstate(invalid="ignore"):
+        return ok & (tmax + np.abs(tmax) * 1e-9 + 1e-9 >= tmin)
 
 
 def _leaf_any_hit_small(active, hit, start, count, a, e1, e2, rox, roy, roz, dx, dy, dz) -> None:
@@ -406,9 +423,7 @@ def _trace_packet_bvh(bvh, rox, roy, roz, dx, dy, dz):
     import numpy as np
 
     node_lo, node_hi, node_left, node_right, node_start, node_count, a, e1, e2 = bvh
-    invx = np.where(np.abs(dx) > 1e-18, 1.0 / np.where(np.abs(dx) > 1e-18, dx, 1.0), np.where(dx < 0.0, -1e18, 1e18))
-    invy = np.where(np.abs(dy) > 1e-18, 1.0 / np.where(np.abs(dy) > 1e-18, dy, 1.0), np.where(dy < 0.0, -1e18, 1e18))
-    invz = np.where(np.abs(dz) > 1e-18, 1.0 / np.where(np.abs(dz) > 1e-18, dz, 1.0), np.where(dz < 0.0, -1e18, 1e18))
+    invx, invy, invz = _safe_inv_dir_vec(dx), _safe_inv_dir_vec(dy), _safe_inv_dir_vec(dz)
     n_rays = len(dx)
     hit = np.zeros(n_rays, dtype=bool)
     all_idx = np.arange(n_rays, dtype=np.int32)
@@ -560,9 +575,7 @@ def _trace_packet_bvh_solid(bvh, rox, roy, roz, dx, dy, dz, *, any_two_sided: bo
     import numpy as np
 
     node_lo, node_hi, node_left, node_right, node_start, node_count, a, e1, e2 = bvh
-    invx = np.where(np.abs(dx) > 1e-18, 1.0 / np.where(np.abs(dx) > 1e-18, dx, 1.0), np.where(dx < 0.0, -1e18, 1e18))
-    invy = np.where(np.abs(dy) > 1e-18, 1.0 / np.where(np.abs(dy) > 1e-18, dy, 1.0), np.where(dy < 0.0, -1e18, 1e18))
-    invz = np.where(np.abs(dz) > 1e-18, 1.0 / np.where(np.abs(dz) > 1e-18, dz, 1.0), np.where(dz < 0.0, -1e18, 1e18))
+    invx, invy, invz = _safe_inv_dir_vec(dx), _safe_inv_dir_vec(dy), _safe_inv_dir_vec(dz)
     n_rays = len(dx)
     hit = np.zeros(n_rays, dtype=bool)
     min_tf = np.full(n_rays, np.inf, dtype=np.float64)

@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import threading
+from contextlib import contextmanager
 from functools import lru_cache
 
 from dsfforza.convert import _geom
@@ -71,13 +73,13 @@ GLOSS_TECHNIQUE = "dsf_trim_gloss"
 
 # seen_from_outside: views around the car (azimuth step VIEW_AZIMUTH_STEP degrees)
 # level and from VIEW_ELEVATION above, plus one from straight above; none from below.
-# TODO(fit, #508): the view set, the depth buffers' pixel and slack, the probes' quarter
-# pull-in and the 3x3 hole fill are sampling choices shared with damage.exposed, not
-# derived from where DSF's cameras can be.
+# TODO(fit, #508): the discrete upper-hemisphere view direction grid is a sampling choice
+# shared with damage.exposed, not derived from where DSF's cameras can be.
 VIEW_AZIMUTH_STEP = 45
 VIEW_ELEVATION = 35
-VIEW_PIXEL = 0.02  # m per depth-buffer pixel
-VIEW_SLACK = 0.02  # m: a point this far behind what its pixel shows still counts as seen
+# Self-occlusion tolerance (1 mm): matches damage.exposed.RAY_EPS (above carbin int16
+# vertex rounding ~0.08 mm, well below panel clearances).
+RAY_EPS = 1e-3
 
 
 CELLS_CHUNK = _geom.CELLS_CHUNK  # triangles_cells: bounding-box texels tested at a time
@@ -298,139 +300,131 @@ def _view_directions():
     return out
 
 
-def _surface_points_with_ids(tris, spacing: float):
-    """Like _surface_points, also returning the int32 source triangle index per sample point."""
+@lru_cache(maxsize=1)
+def _ordered_view_dirs():
+    """Cardinal-first unit view directions (top + 0/90/180/270 level, then remaining)."""
     import numpy as np
 
-    n = len(tris)
-    if n == 0:
-        return np.zeros((0, 3)), np.zeros(0, dtype=np.int32)
-    t0, t1, t2 = tris[:, 0], tris[:, 1], tris[:, 2]
-    d0 = t1 - t0
-    d1 = t2 - t1
-    d2 = t0 - t2
-    l0 = np.sqrt(d0[:, 0] * d0[:, 0] + d0[:, 1] * d0[:, 1] + d0[:, 2] * d0[:, 2])
-    l1 = np.sqrt(d1[:, 0] * d1[:, 0] + d1[:, 1] * d1[:, 1] + d1[:, 2] * d1[:, 2])
-    l2 = np.sqrt(d2[:, 0] * d2[:, 0] + d2[:, 1] * d2[:, 1] + d2[:, 2] * d2[:, 2])
-    k = np.where((l0 >= l1) & (l0 >= l2), 0, np.where(l1 >= l2, 1, 2))
-    rows = np.arange(n, dtype=np.int32)
-    a = tris[rows, k]
-    b = tris[rows, (k + 1) % 3]
-    c = tris[rows, (k + 2) % 3]
-    base = np.where(k == 0, l0, np.where(k == 1, l1, l2))
-    ab = b - a
-    ac = c - a
-    cx = ab[:, 1] * ac[:, 2] - ab[:, 2] * ac[:, 1]
-    cy = ab[:, 2] * ac[:, 0] - ab[:, 0] * ac[:, 2]
-    cz = ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]
-    height = np.sqrt(cx * cx + cy * cy + cz * cz) / np.maximum(base, 1e-12)
-    inv_sp = 1.0 / spacing
-    k1 = np.clip(np.ceil(base * inv_sp), 1, 400).astype(np.int32)
-    k2 = np.clip(np.ceil(height * inv_sp), 1, 400).astype(np.int32)
-    k1p1 = k1 + 1
-    counts = k1p1 * (k2 + 1)
-    total = int(counts.sum())
-    tri = np.repeat(rows, counts)
-    offsets = np.empty(n, dtype=np.int32)
-    offsets[0] = 0
-    if n > 1:
-        np.cumsum(counts[:-1], out=offsets[1:])
-    local = np.arange(total, dtype=np.int32)
-    local -= np.repeat(offsets, counts)
-    q, rem = np.divmod(local, k1p1[tri])
-    s = (rem / k1[tri])[:, None]
-    t = (q / k2[tri])[:, None]
-    at = a[tri]
-    out = b[tri]
-    out -= at
-    out *= s
-    out += at
-    out *= 1.0 - t
-    ct = c[tri]
-    ct *= t
-    out += ct
-    return out, tri
-
-
-def _surface_points(tris, spacing: float):
-    """Points on triangles (n, 3, 3) no farther apart than about `spacing`. Each
-    triangle ABC (AB its longest edge, C opposite) is swept by rows parallel to AB,
-    `spacing` apart over its height, each row sampled `spacing` apart:
-    P = (1 - t) (A + s (B - A)) + t C. About 2 x area / spacing^2 points plus
-    its edges, so long thin slivers cost little."""
-    return _surface_points_with_ids(tris, spacing)[0]
-
-
-def _unique_signed_axes(ordered_views):
-    """Deduplicate (d, right, up) view vectors up to sign (v and -v share one projection)."""
-    axis_vecs: list = []
-    axis_tuples: list[tuple[float, float, float]] = []
-
-    def _axis_id(v):
-        vx, vy, vz = float(v[0]), float(v[1]), float(v[2])
-        for idx, (ux, uy, uz) in enumerate(axis_tuples):
-            if abs(vx - ux) <= 1e-12 and abs(vy - uy) <= 1e-12 and abs(vz - uz) <= 1e-12:
-                return idx, 1.0
-            if abs(vx + ux) <= 1e-12 and abs(vy + uy) <= 1e-12 and abs(vz + uz) <= 1e-12:
-                return idx, -1.0
-        idx = len(axis_vecs)
-        axis_vecs.append(v)
-        axis_tuples.append((vx, vy, vz))
-        return idx, 1.0
-
-    view_axes = [(_axis_id(d), _axis_id(right), _axis_id(up)) for d, right, up in ordered_views]
-    return axis_vecs, view_axes
-
-
-def _project_axis(surface, cols, v):
-    """Exact projection `surface @ v`, using zero-copy column slices for coordinate axes."""
-    if abs(v[1]) < 1e-12 and abs(v[2]) < 1e-12:
-        return cols[0] if v[0] > 0 else -cols[0]
-    if abs(v[0]) < 1e-12 and abs(v[2]) < 1e-12:
-        return cols[1] if v[1] > 0 else -cols[1]
-    if abs(v[0]) < 1e-12 and abs(v[1]) < 1e-12:
-        return cols[2] if v[2] > 0 else -cols[2]
-    return surface @ v
-
-
-def _need_mask(h: int, w: int, px, py):
-    """3x3 dilated boolean mask of probe pixels (py, px) in an (h, w) image."""
-    import numpy as np
-
-    need = np.zeros((h, w), dtype=bool)
-    need[py, px] = True
-    if w > 1:
-        need[:, 1:] |= need[:, :-1]
-        need[:, :-1] |= need[:, 1:]
-    if h > 1:
-        need[1:, :] |= need[:-1, :]
-        need[:-1, :] |= need[1:, :]
-    return need
-
-
-def _ordered_views():
-    import numpy as np
-
-    views = []
-    for d in _view_directions():
-        d_arr = np.array(d)
-        up = np.array([0.0, 1.0, 0.0]) if abs(d_arr[1]) < 0.99 else np.array([0.0, 0.0, 1.0])
-        right = np.cross(up, d_arr)
-        right /= np.linalg.norm(right)
-        views.append((d_arr, right, np.cross(d_arr, right)))
-    # Run cardinal views (top + axis-aligned 0/90/180/270) first to eliminate most probes early.
+    dirs = [np.array(d, dtype=np.float64) for d in _view_directions()]
     cardinal = [
         i
-        for i, (dv, _, _) in enumerate(views)
-        if abs(dv[1]) > 0.99 or (abs(dv[1]) < 1e-6 and (abs(dv[0]) < 1e-6 or abs(dv[2]) < 1e-6))
+        for i, d in enumerate(dirs)
+        if abs(d[1]) > 0.99 or (abs(d[1]) < 1e-6 and (abs(d[0]) < 1e-6 or abs(d[2]) < 1e-6))
     ]
     cardinal_set = set(cardinal)
-    return [views[i] for i in cardinal] + [views[i] for i in range(len(views)) if i not in cardinal_set]
+    return tuple(dirs[i] for i in cardinal) + tuple(dirs[i] for i in range(len(dirs)) if i not in cardinal_set)
 
 
-_OCCLUDER_CACHE: dict = {}
+class _BvhEntry:
+    """Ref-counted lease around a cached BVH handle so eviction/clear never closes an in-use handle."""
+
+    __slots__ = ("_lock", "_refs", "bvh")
+
+    def __init__(self, bvh) -> None:
+        self.bvh = bvh
+        self._lock = threading.Lock()
+        self._refs = 1  # owned by the cache until retired
+
+    def acquire(self) -> bool:
+        """Increment refcount while still alive; returns False once reclaimed."""
+        with self._lock:
+            if self._refs <= 0:
+                return False
+            self._refs += 1
+            return True
+
+    def release(self) -> None:
+        """Drop one reference and close the native handle once the last owner/reader finishes."""
+        close_now = False
+        with self._lock:
+            if self._refs <= 0:
+                return
+            self._refs -= 1
+            close_now = self._refs == 0
+        if close_now and hasattr(self.bvh, "close"):
+            self.bvh.close()
+
+    def retire(self) -> None:
+        """Release the cache's ownership reference (closes immediately iff no reader holds a lease)."""
+        self.release()
+
+
+class _BvhCache(dict):
+    """Thread-safe dict of cached occluder BVHs with ref-counted native BodySkyBvh lifetimes."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _wrap(value) -> _BvhEntry:
+        return value if isinstance(value, _BvhEntry) else _BvhEntry(value)
+
+    @staticmethod
+    def _retire_entry(entry) -> None:
+        if isinstance(entry, _BvhEntry):
+            entry.retire()
+        elif hasattr(entry, "close"):
+            entry.close()
+
+    def acquire(self, key) -> _BvhEntry | None:
+        with self._lock:
+            entry = super().get(key)
+            if entry is not None and entry.acquire():
+                return entry
+            return None
+
+    def put_and_acquire(self, key, bvh, *, max_entries: int) -> _BvhEntry:
+        evicted = []
+        discard = None
+        with self._lock:
+            existing = super().get(key)
+            if existing is not None and existing.acquire():
+                entry = existing
+                discard = bvh if bvh is not existing.bvh else None
+            else:
+                while len(self) >= max_entries and self:
+                    evicted.append(super().pop(next(iter(self))))
+                entry = _BvhEntry(bvh)
+                entry.acquire()
+                super().__setitem__(key, entry)
+        for old in evicted:
+            self._retire_entry(old)
+        if discard is not None and hasattr(discard, "close"):
+            discard.close()
+        return entry
+
+    def clear(self) -> None:
+        with self._lock:
+            entries = list(super().values())
+            super().clear()
+        for entry in entries:
+            self._retire_entry(entry)
+
+    def pop(self, key, *args):
+        with self._lock:
+            present = super().__contains__(key)
+            entry = super().pop(key, *args)
+        if present:
+            self._retire_entry(entry)
+        return entry
+
+    def __delitem__(self, key) -> None:
+        with self._lock:
+            entry = super().pop(key)
+        self._retire_entry(entry)
+
+    def __setitem__(self, key, value) -> None:
+        wrapped = self._wrap(value)
+        with self._lock:
+            old = super().get(key)
+            super().__setitem__(key, wrapped)
+        if old is not None and old is not wrapped:
+            self._retire_entry(old)
+
+
+_OCCLUDER_CACHE: dict = _BvhCache()
 _OCCLUDER_CACHE_MAX = 8
-_OCC_TRI_CHUNK = 4096
 _OCC_MIX1 = (
     0x9E3779B97F4A7C15,
     0xBF58476D1CE4E5B9,
@@ -477,364 +471,213 @@ def _occ_multiset_key(occ_c):
         s1 = int(h1.sum(dtype=np.uint64))
         s2 = int(h2.sum(dtype=np.uint64))
         xr = int(np.bitwise_xor.reduce(h1 ^ h2))
-    return (len(u), s1, s2, xr, VIEW_PIXEL)
+    return (len(u), s1, s2, xr)
 
 
-def _occluder_entry(occluders):
-    """Cached per-occluder depth buffers per view (without retaining the multi-million-point
-    surface cloud or projected axis arrays). Keyed by an order-independent multiset
-    fingerprint so split_trim_art and damage.exposed._seen_zone_triangles share the same
-    depth buffers even after subsection splitting reorders triangles."""
+def _build_bvh(tris, *, use_native: bool):
+    """Build a native BodySkyBvh (or pure-Python BVH fallback) over finite triangles `(N, 3, 3)`."""
+    import numpy as np
+
+    occ_c = np.ascontiguousarray(tris, dtype=np.float64)
+    if len(occ_c) == 0:
+        return None
+    if use_native:
+        from dsfforza import _accel
+
+        bvh = _accel.body_sky_bvh_create(occ_c)
+        if bvh is not None:
+            return bvh
+    from dsfforza.convert.forza2dsf.vertices import _build_sky_bvh
+
+    valid = occ_c[np.all(np.isfinite(occ_c), axis=(1, 2))]
+    return _build_sky_bvh(valid) if len(valid) else None
+
+
+@contextmanager
+def _lease_occluder_bvh(occluders, *, use_native: bool):
+    """Lease a cached occluder BVH keyed by an order-independent multiset fingerprint so
+    split_trim_art and damage.exposed._seen_zone_triangles share one BVH safely across threads."""
     import numpy as np
 
     if len(occluders) == 0:
-        return None
-    occ_c = np.ascontiguousarray(occluders, dtype=np.float64)
-    key = _occ_multiset_key(occ_c)
-    hit = _OCCLUDER_CACHE.get(key)
-    if hit is not None:
-        return hit
-    entry = {
-        "occ": occ_c,
-        "views": {},  # view_idx -> (buffer (h, w), x0, x1, y0, y1, w, h)
-    }
-    if len(_OCCLUDER_CACHE) >= _OCCLUDER_CACHE_MAX:
-        _OCCLUDER_CACHE.pop(next(iter(_OCCLUDER_CACHE)))
-    _OCCLUDER_CACHE[key] = entry
-    return entry
-
-
-def _quant_axis_chunk(quant_cache, ax_proj, sf, idx: int, sign: float, origin: float, dim: int, inv_px: float):
-    import numpy as np
-
-    key = (idx, sign > 0.0, dim)
-    q = quant_cache.get(key)
-    if q is None:
-        arr = ax_proj[idx]
-        if sign > 0.0:
-            np.subtract(arr, origin, out=sf)
-        else:
-            np.subtract(-origin, arr, out=sf)
-        sf *= inv_px
-        q = np.clip(sf.astype(np.int32), 0, dim - 1)
-        quant_cache[key] = q
-    return q
-
-
-def _ensure_ax_minmax(entry: dict, axis_vecs) -> dict[int, tuple[float, float]]:
-    """Compute exact sampled min/max along each unique axis by sampling only triangles
-    near the vertex extrema along any axis (convex combinations stay within vertex bounds
-    up to floating-point rounding, so non-extreme triangles cannot set any sampled extremum)."""
-    import numpy as np
-
-    minmax = entry.get("ax_minmax")
-    if minmax is not None:
-        return minmax
-    occ_c = entry["occ"]
-    n_tris = len(occ_c)
-    if n_tris == 0:
-        minmax = dict.fromkeys(range(len(axis_vecs)), (math.inf, -math.inf))
-        entry["ax_minmax"] = minmax
-        return minmax
-    verts = occ_c.reshape(-1, 3)
-    vcols = (verts[:, 0], verts[:, 1], verts[:, 2])
-    extreme = np.zeros(n_tris, dtype=bool)
-    for vec in axis_vecs:
-        vp = _project_axis(verts, vcols, vec)
-        gmin = float(vp.min())
-        gmax = float(vp.max())
-        tol = 1e-6 * max(1.0, abs(gmin), abs(gmax))
-        hit_v = np.flatnonzero((vp <= gmin + tol) | (vp >= gmax - tol))
-        if len(hit_v):
-            extreme[hit_v // 3] = True
-    ext_tris = occ_c[extreme] if extreme.any() else occ_c
-    lo = [math.inf] * len(axis_vecs)
-    hi = [-math.inf] * len(axis_vecs)
-    for start in range(0, len(ext_tris), _OCC_TRI_CHUNK):
-        pts = _surface_points(ext_tris[start : start + _OCC_TRI_CHUNK], VIEW_PIXEL * 0.7)
-        if not len(pts):
-            continue
-        pcols = (pts[:, 0], pts[:, 1], pts[:, 2])
-        for idx, vec in enumerate(axis_vecs):
-            p = _project_axis(pts, pcols, vec)
-            pmin, pmax = float(p.min()), float(p.max())
-            lo[idx] = min(lo[idx], pmin)
-            hi[idx] = max(hi[idx], pmax)
-    minmax = {idx: (lo[idx], hi[idx]) for idx in range(len(axis_vecs))}
-    entry["ax_minmax"] = minmax
-    return minmax
-
-
-def _fill_occ_views(entry: dict, view_indices: list[int], view_axes, axis_vecs, inv_px: float) -> None:
-    """Populate `entry["views"][vi]` for all `vi` in `view_indices` by streaming
-    `_surface_points` in bounded triangle chunks (keeping peak RAM in the tens of MiB
-    and hot in L3 cache instead of retaining hundreds of MiB of point projections)."""
-    import numpy as np
-
-    todo = [vi for vi in view_indices if vi not in entry["views"]]
-    if not todo:
+        yield None
         return
-    occ_c = entry["occ"]
-    needed_axes = {idx for vi in todo for idx, _ in view_axes[vi]}
-    ax_minmax = _ensure_ax_minmax(entry, axis_vecs)
-    buffers: dict[int, tuple] = {}
-    for vi in todo:
-        (di, sd), (ri, sr), (ui, su) = view_axes[vi]
-        rx_min, rx_max = ax_minmax[ri]
-        uy_min, uy_max = ax_minmax[ui]
-        x0, x1 = (rx_min, rx_max) if sr > 0.0 else (-rx_max, -rx_min)
-        y0, y1 = (uy_min, uy_max) if su > 0.0 else (-uy_max, -uy_min)
-        w = int((x1 - x0) * inv_px) + 1
-        h = int((y1 - y0) * inv_px) + 1
-        buffers[vi] = (np.full(w * h, np.inf), x0, x1, y0, y1, w, h, di, sd, ri, sr, ui, su)
-
-    from dsfforza import _accel
-
-    if not _accel.trim_fill_views(occ_c, VIEW_PIXEL * 0.7, inv_px, axis_vecs, [buffers[vi] for vi in todo]):
-        for start in range(0, len(occ_c), _OCC_TRI_CHUNK):
-            pts = _surface_points(occ_c[start : start + _OCC_TRI_CHUNK], VIEW_PIXEL * 0.7)
-            if not len(pts):
-                continue
-            pcols = (pts[:, 0], pts[:, 1], pts[:, 2])
-            ax_proj = {idx: _project_axis(pts, pcols, axis_vecs[idx]) for idx in needed_axes}
-            sf = np.empty(len(pts), dtype=np.float64)
-            flat = np.empty(len(pts), dtype=np.int32)
-            quant_cache: dict[tuple[int, bool, int], np.ndarray] = {}
-            for vi in todo:
-                buf, x0, _x1, y0, _y1, w, h, di, sd, ri, sr, ui, su = buffers[vi]
-                ix = _quant_axis_chunk(quant_cache, ax_proj, sf, ri, sr, x0, w, inv_px)
-                iy = _quant_axis_chunk(quant_cache, ax_proj, sf, ui, su, y0, h, inv_px)
-                np.multiply(iy, np.int32(w), out=flat)
-                flat += ix
-                dz = ax_proj[di]
-                if sd > 0.0:
-                    np.negative(dz, out=sf)
-                    np.minimum.at(buf, flat, sf)
-                else:
-                    np.minimum.at(buf, flat, dz)
-    for vi in todo:
-        buf, x0, x1, y0, y1, w, h = buffers[vi][:7]
-        entry["views"][vi] = (buf.reshape(h, w), x0, x1, y0, y1, w, h)
+    occ_c = np.ascontiguousarray(occluders, dtype=np.float64)
+    key = (_occ_multiset_key(occ_c), use_native)
+    entry = _OCCLUDER_CACHE.acquire(key)
+    if entry is None:
+        bvh = _build_bvh(occ_c, use_native=use_native)
+        entry = _OCCLUDER_CACHE.put_and_acquire(key, bvh, max_entries=_OCCLUDER_CACHE_MAX)
+    try:
+        yield entry.bvh
+    finally:
+        entry.release()
 
 
-def _occ_view_buffer(entry: dict, vi: int, view_axes, axis_vecs, inv_px: float):
-    hit = entry["views"].get(vi)
-    if hit is not None:
+def _hit_aabb_dir(lo, hi, rox, roy, roz, d_info, idx, t_min: float):
+    """Conservative slab-test of rays `idx` with shared direction `d_info` against AABB `(lo, hi)`.
+
+    Pads each AABB bound outward by `1e-7 * max(1, |lo|, |hi|)` across all three axes (matching
+    C++ `body_sky.cpp`'s `aabb_pad`) so grazing and axis-parallel boundary rays (including
+    `orig == lo == hi == 0.0` and `sin(pi) = 1.22e-16`) are never falsely rejected before leaf testing.
+    """
+    import numpy as np
+
+    tmin = np.full(len(idx), t_min, dtype=np.float64)
+    tmax = np.full(len(idx), np.inf, dtype=np.float64)
+    ok = np.ones(len(idx), dtype=bool)
+    pad = 1e-7 * max(1.0, float(np.max(np.abs(lo))), float(np.max(np.abs(hi))))
+    for ro, lo_a, hi_a, inv_a in zip((rox, roy, roz), lo, hi, d_info, strict=True):
+        r = ro[idx]
+        lo_p = float(lo_a) - pad
+        hi_p = float(hi_a) + pad
+        if inv_a is None:
+            ok &= (r >= lo_p) & (r <= hi_p)
+        else:
+            t0 = (lo_p - r) * inv_a
+            t1 = (hi_p - r) * inv_a
+            tmin = np.maximum(tmin, np.minimum(t0, t1))
+            tmax = np.minimum(tmax, np.maximum(t0, t1))
+    return ok & (tmax + np.abs(tmax) * 1e-9 + 1e-9 >= tmin)
+
+
+def _leaf_ray_hits_py(active, hit, start: int, count: int, a, e1, e2, rox, roy, roz, d, t_min: float) -> None:
+    """Two-sided Moller-Trumbore over a BVH leaf matching `hit_tri_ray_exact` IEEE-754 order."""
+    import numpy as np
+
+    dx, dy, dz = float(d[0]), float(d[1]), float(d[2])
+    for ti in range(start, start + count):
+        e2x, e2y, e2z = float(e2[ti, 0]), float(e2[ti, 1]), float(e2[ti, 2])
+        px = dy * e2z - dz * e2y
+        py = dz * e2x - dx * e2z
+        pz = dx * e2y - dy * e2x
+        e1x, e1y, e1z = float(e1[ti, 0]), float(e1[ti, 1]), float(e1[ti, 2])
+        det = (e1x * px + e1y * py) + e1z * pz
+        if not (abs(det) >= 1e-12):
+            continue
+        inv_det = 1.0 / det
+        tvx = rox[active] - float(a[ti, 0])
+        tvy = roy[active] - float(a[ti, 1])
+        tvz = roz[active] - float(a[ti, 2])
+        u = inv_det * ((tvx * px + tvy * py) + tvz * pz)
+        m2 = (u >= 0.0) & (u <= 1.0)
+        if not np.any(m2):
+            continue
+        sub, tvx, tvy, tvz, u = active[m2], tvx[m2], tvy[m2], tvz[m2], u[m2]
+        qx = tvy * e1z - tvz * e1y
+        qy = tvz * e1x - tvx * e1z
+        qz = tvx * e1y - tvy * e1x
+        v = inv_det * ((dx * qx + dy * qy) + dz * qz)
+        m3 = (v >= 0.0) & (u + v <= 1.0)
+        if not np.any(m3):
+            continue
+        sub, qx, qy, qz = sub[m3], qx[m3], qy[m3], qz[m3]
+        dist = inv_det * ((e2x * qx + e2y * qy) + e2z * qz)
+        m4 = dist > t_min
+        if np.any(m4):
+            hit[sub[m4]] = True
+            active = active[~hit[active]]
+            if not len(active):
+                return
+
+
+def _trace_ray_hits_py(bvh, origins, d, t_min: float):
+    """Two-sided packet BVH traversal matching `ray_hits_bvh(..., t_min=t_min, two_sided=True)`."""
+    import numpy as np
+
+    node_lo, node_hi, node_left, node_right, node_start, node_count, a, e1, e2 = bvh
+    n_rays = len(origins)
+    hit = np.zeros(n_rays, dtype=bool)
+    if n_rays == 0:
         return hit
-    # Build all views in a single streaming pass so `_surface_points` runs once per mesh
-    # rather than twice (hidden trim/exposed triangles almost always reach the oblique views).
-    _fill_occ_views(entry, list(range(len(view_axes))), view_axes, axis_vecs, inv_px)
-    return entry["views"][vi]
+    rox, roy, roz = origins[:, 0], origins[:, 1], origins[:, 2]
+    d_info = tuple(1.0 / float(c) if abs(float(c)) > 1e-18 else None for c in d)
+    all_idx = np.arange(n_rays, dtype=np.int32)
+    root_m = _hit_aabb_dir(node_lo[0], node_hi[0], rox, roy, roz, d_info, all_idx, t_min)
+    root_idx = all_idx[root_m]
+    if not len(root_idx):
+        return hit
+    stack = [(0, root_idx)]
+    while stack:
+        ni, idx = stack.pop()
+        idx = idx[~hit[idx]]
+        if not len(idx):
+            continue
+        left = node_left[ni]
+        if left < 0:
+            _leaf_ray_hits_py(idx, hit, node_start[ni], node_count[ni], a, e1, e2, rox, roy, roz, d, t_min)
+            continue
+        right = node_right[ni]
+        rm = _hit_aabb_dir(node_lo[right], node_hi[right], rox, roy, roz, d_info, idx, t_min)
+        if np.any(rm):
+            stack.append((right, idx[rm]))
+        lm = _hit_aabb_dir(node_lo[left], node_hi[left], rox, roy, roz, d_info, idx, t_min)
+        if np.any(lm):
+            stack.append((left, idx[lm]))
+    return hit
 
 
-def _sample_with_hole_fill(buffer, py, px):
+def _query_bvh(bvh, orig, d):
     import numpy as np
 
-    h, w = buffer.shape
-    b = buffer[py, px]
-    holes = np.isinf(b)
-    if holes.any():
-        hy, hx = py[holes], px[holes]
-        near = np.full(len(hy), np.inf)
-        for dy in (-1, 0, 1):
-            ny = np.clip(hy + dy, 0, h - 1)
-            for dx in (-1, 0, 1):
-                nx = np.clip(hx + dx, 0, w - 1)
-                np.minimum(near, buffer[ny, nx], out=near)
-        b = b.copy()
-        b[holes] = near
-    return b
-
-
-def _tris_overlapping_need(occ_c, need, x0: float, y0: float, inv_px: float, rx_ax, uy_ax):
-    """Return the subset of `occ_c` whose padded 2D vertex bbox overlaps `need`."""
-    import numpy as np
-
-    h, w = need.shape
-    cs = np.zeros((h + 1, w + 1), dtype=np.int32)
-    np.cumsum(need, axis=0, out=cs[1:, 1:])
-    np.cumsum(cs[1:, 1:], axis=1, out=cs[1:, 1:])
-    occ_v = occ_c.reshape(-1, 3)
-    vcols = (occ_v[:, 0], occ_v[:, 1], occ_v[:, 2])
-    r_vec, sr = rx_ax
-    u_vec, su = uy_ax
-    vr = _project_axis(occ_v, vcols, r_vec).reshape(-1, 3)
-    vu = _project_axis(occ_v, vcols, u_vec).reshape(-1, 3)
-    vx_min, vx_max = (vr.min(axis=1), vr.max(axis=1)) if sr > 0.0 else (-vr.max(axis=1), -vr.min(axis=1))
-    vy_min, vy_max = (vu.min(axis=1), vu.max(axis=1)) if su > 0.0 else (-vu.max(axis=1), -vu.min(axis=1))
-    tx0 = np.clip(np.floor((vx_min - x0) * inv_px).astype(np.int32) - 1, 0, w - 1)
-    tx1 = np.clip(np.ceil((vx_max - x0) * inv_px).astype(np.int32) + 1, 0, w - 1)
-    ty0 = np.clip(np.floor((vy_min - y0) * inv_px).astype(np.int32) - 1, 0, h - 1)
-    ty1 = np.clip(np.ceil((vy_max - y0) * inv_px).astype(np.int32) + 1, 0, h - 1)
-    overlaps = cs[ty1 + 1, tx1 + 1] - cs[ty0, tx1 + 1] - cs[ty1 + 1, tx0] + cs[ty0, tx0] > 0
-    return occ_c[overlaps]
-
-
-def _seen_fallback_view(occ_entry, extra_pts, probes_todo, basis_t, view_ax, axis_vecs, inv_px):
-    """Streaming fallback when `extra_pts` extends outside the cached occluder bbox."""
-    import numpy as np
-
-    (di, sd), (ri, sr), (ui, su) = view_ax
-    ecols = (extra_pts[:, 0], extra_pts[:, 1], extra_pts[:, 2])
-    er = _project_axis(extra_pts, ecols, axis_vecs[ri])
-    eu = _project_axis(extra_pts, ecols, axis_vecs[ui])
-    ed = _project_axis(extra_pts, ecols, axis_vecs[di])
-    ex = er if sr > 0.0 else -er
-    ey = eu if su > 0.0 else -eu
-    ez = -ed if sd > 0.0 else ed
-    x0, x1 = float(ex.min()), float(ex.max())
-    y0, y1 = float(ey.min()), float(ey.max())
-    occ_c = occ_entry["occ"] if occ_entry is not None else None
-    if occ_c is not None and len(occ_c):
-        ax_minmax = _ensure_ax_minmax(occ_entry, axis_vecs)
-        rx_min, rx_max = ax_minmax[ri]
-        uy_min, uy_max = ax_minmax[ui]
-        ox0, ox1 = (rx_min, rx_max) if sr > 0.0 else (-rx_max, -rx_min)
-        oy0, oy1 = (uy_min, uy_max) if su > 0.0 else (-uy_max, -uy_min)
-        x0, x1 = min(x0, ox0), max(x1, ox1)
-        y0, y1 = min(y0, oy0), max(y1, oy1)
-    w = int((x1 - x0) * inv_px) + 1
-    h = int((y1 - y0) * inv_px) + 1
-    pp = probes_todo @ basis_t
-    px = np.clip(((pp[:, 0] - x0) * inv_px).astype(np.int32), 0, w - 1)
-    py = np.clip(((pp[:, 1] - y0) * inv_px).astype(np.int32), 0, h - 1)
-    need = _need_mask(h, w, px, py)
-    need_flat = need.reshape(-1)
-    buf = np.full(w * h, np.inf)
-    eix = np.clip(((ex - x0) * inv_px).astype(np.int32), 0, w - 1)
-    eiy = np.clip(((ey - y0) * inv_px).astype(np.int32), 0, h - 1)
-    eflat = eiy * np.int32(w) + eix
-    ekeep = need_flat[eflat]
-    if ekeep.any():
-        np.minimum.at(buf, eflat[ekeep], ez[ekeep])
-    if occ_c is not None and len(occ_c):
-        occ_need = _tris_overlapping_need(occ_c, need, x0, y0, inv_px, (axis_vecs[ri], sr), (axis_vecs[ui], su))
-        if len(occ_need):
-            from dsfforza import _accel
-
-            view_axes_local = [axis_vecs[di], axis_vecs[ri], axis_vecs[ui]]
-            view_spec = [(buf, x0, x1, y0, y1, w, h, 0, sd, 1, sr, 2, su)]
-            if not _accel.trim_fill_views(occ_need, VIEW_PIXEL * 0.7, inv_px, view_axes_local, view_spec):
-                for start in range(0, len(occ_need), _OCC_TRI_CHUNK):
-                    pts = _surface_points(occ_need[start : start + _OCC_TRI_CHUNK], VIEW_PIXEL * 0.7)
-                    if not len(pts):
-                        continue
-                    pcols = (pts[:, 0], pts[:, 1], pts[:, 2])
-                    rx = _project_axis(pts, pcols, axis_vecs[ri])
-                    uy = _project_axis(pts, pcols, axis_vecs[ui])
-                    ix = np.clip(((rx - x0) * inv_px if sr > 0.0 else (-x0 - rx) * inv_px).astype(np.int32), 0, w - 1)
-                    iy = np.clip(((uy - y0) * inv_px if su > 0.0 else (-y0 - uy) * inv_px).astype(np.int32), 0, h - 1)
-                    flat = iy * np.int32(w) + ix
-                    keep = need_flat[flat]
-                    if keep.any():
-                        dz = _project_axis(pts, pcols, axis_vecs[di])[keep]
-                        np.minimum.at(buf, flat[keep], -dz if sd > 0.0 else dz)
-    return -pp[:, 2], _sample_with_hole_fill(buf.reshape(h, w), py, px)
+    if bvh is None or len(orig) == 0:
+        return np.zeros(len(orig), dtype=bool)
+    if hasattr(bvh, "ray_hits"):
+        dirs = np.ascontiguousarray(np.broadcast_to(d, orig.shape), dtype=np.float64)
+        hits = bvh.ray_hits(orig, dirs, t_min=RAY_EPS, two_sided=True)
+        if hits is None:
+            raise RuntimeError("BodySkyBvh.ray_hits returned None on an active handle")
+        return hits
+    return _trace_ray_hits_py(bvh, orig, d, RAY_EPS)
 
 
 def seen_from_outside(occluders, candidates, extra_occluders=None):
-    """For each candidate triangle (array (n, 3, 3), Forza space), whether a point
-    of it (centroid, or a corner pulled a quarter of the way in) is in front of or
-    within VIEW_SLACK of what an orthographic depth buffer of `occluders` (array
-    (m, 3, 3), the candidates among them) shows, from any of the views of
-    _view_directions. `extra_occluders` (optional (k, 3, 3)) are combined with
-    `occluders` without perturbing `occluders`'s cached depth buffers."""
+    """For each candidate triangle (array (n, 3, 3), Forza space), whether any of its
+    four exact 1-to-4 midpoint-subdivision centroids `(cent, 0.5 * (corners + cent))`
+    has an unobstructed front-facing ray (`nrm @ d > 1e-3`, `t_min = RAY_EPS`,
+    two-sided occlusion against `occluders` and optional `extra_occluders`) along any
+    view direction of `_view_directions`."""
     import numpy as np
 
-    if len(candidates) == 0:
+    from dsfforza import _accel
+
+    cands = np.asarray(candidates, dtype=np.float64)
+    if len(cands) == 0:
         return np.zeros(0, bool)
-    centroid = candidates.mean(1, keepdims=True)
-    probes = np.concatenate([centroid, candidates + (centroid - candidates) * 0.25], axis=1)  # (n, 4, 3)
-    seen = np.zeros(len(candidates), bool)
-    ordered_views = _ordered_views()
-    axis_vecs, view_axes = _unique_signed_axes(ordered_views)
-    cand_verts = np.ascontiguousarray(candidates.reshape(-1, 3))
-    if extra_occluders is not None and len(extra_occluders):
-        extra_pts = np.concatenate((_surface_points(extra_occluders, VIEW_PIXEL * 0.7), cand_verts), axis=0)
-    else:
-        extra_pts = cand_verts
-    inv_px = 1.0 / VIEW_PIXEL
-    occ_entry = _occluder_entry(occluders)
-
-    for vi, ((d, right, up), view_ax) in enumerate(zip(ordered_views, view_axes, strict=True)):
-        todo = ~seen
-        if not todo.any():
-            break
-        basis_t = np.column_stack((right, up, d))
-        ep = extra_pts @ basis_t
-        ep_x0, ep_x1 = float(ep[:, 0].min()), float(ep[:, 0].max())
-        ep_y0, ep_y1 = float(ep[:, 1].min()), float(ep[:, 1].max())
-        use_cached = False
-        if occ_entry is not None:
-            cached = _try_cached_occ_view(
-                occ_entry, vi, view_ax, view_axes, axis_vecs, ep_x0, ep_x1, ep_y0, ep_y1, inv_px
-            )
-            if cached is not None:
-                occ_buf, x0, _x1, y0, _y1, w, h = cached
-                use_cached = True
-        if use_cached:
-            pp = probes[todo].reshape(-1, 3) @ basis_t
-            px = np.clip(((pp[:, 0] - x0) * inv_px).astype(np.int32), 0, w - 1)
-            py = np.clip(((pp[:, 1] - y0) * inv_px).astype(np.int32), 0, h - 1)
-            p_depth = -pp[:, 2]
-            buf = occ_buf.copy()
-            eix = np.clip(((ep[:, 0] - x0) * inv_px).astype(np.int32), 0, w - 1)
-            eiy = np.clip(((ep[:, 1] - y0) * inv_px).astype(np.int32), 0, h - 1)
-            np.minimum.at(buf.reshape(-1), eiy * np.int32(w) + eix, -ep[:, 2])
-            b = _sample_with_hole_fill(buf, py, px)
-        else:
-            p_depth, b = _seen_fallback_view(
-                occ_entry, extra_pts, probes[todo].reshape(-1, 3), basis_t, view_ax, axis_vecs, inv_px
-            )
-        visible = p_depth <= b + VIEW_SLACK
-        seen[np.flatnonzero(todo)] = visible.reshape(-1, probes.shape[1]).any(1)
+    cent = cands.mean(1, keepdims=True)
+    probes = np.concatenate((cent, 0.5 * (cands + cent)), axis=1)  # (n, 4, 3)
+    cr = np.cross(cands[:, 1] - cands[:, 0], cands[:, 2] - cands[:, 0])
+    nrms = cr / np.maximum(np.linalg.norm(cr, axis=1, keepdims=True), 1e-12)
+    use_native = _accel.load() is not None
+    seen = np.zeros(len(cands), bool)
+    with _lease_occluder_bvh(occluders, use_native=use_native) as static_bvh:
+        extra_bvh = None
+        has_extra = extra_occluders is not None and len(extra_occluders) > 0
+        try:
+            for d in _ordered_view_dirs():
+                todo = np.flatnonzero(~seen & ((nrms @ d) > 1e-3))
+                if not len(todo):
+                    continue
+                orig = probes[todo].reshape(-1, 3)
+                hit = _query_bvh(static_bvh, orig, d)
+                if has_extra:
+                    miss = np.flatnonzero(~hit)
+                    if len(miss):
+                        if extra_bvh is None:
+                            extra_bvh = _build_bvh(extra_occluders, use_native=use_native)
+                            if extra_bvh is None:
+                                has_extra = False
+                        if extra_bvh is not None:
+                            hit[miss] = _query_bvh(extra_bvh, orig[miss], d)
+                vis = (~hit).reshape(-1, 4).any(axis=1)
+                if vis.any():
+                    seen[todo[vis]] = True
+                if seen.all():
+                    break
+        finally:
+            if extra_bvh is not None and hasattr(extra_bvh, "close"):
+                extra_bvh.close()
     return seen
-
-
-def _try_cached_occ_view(
-    occ_entry,
-    vi: int,
-    view_ax,
-    view_axes,
-    axis_vecs,
-    ep_x0: float,
-    ep_x1: float,
-    ep_y0: float,
-    ep_y1: float,
-    inv_px: float,
-):
-    hit = occ_entry["views"].get(vi)
-    if hit is not None:
-        occ_buf, x0, x1, y0, y1, w, h = hit
-        if ep_x0 < x0 or ep_y0 < y0:
-            return None
-        return _pad_occ_view_for_extra(occ_buf, x0, x1, y0, y1, w, h, ep_x1, ep_y1, inv_px)
-    ax_minmax = _ensure_ax_minmax(occ_entry, axis_vecs)
-    (_di, _sd), (ri, sr), (ui, su) = view_ax
-    rx_min, rx_max = ax_minmax[ri]
-    uy_min, uy_max = ax_minmax[ui]
-    ox0 = rx_min if sr > 0.0 else -rx_max
-    oy0 = uy_min if su > 0.0 else -uy_max
-    if ep_x0 < ox0 or ep_y0 < oy0:
-        return None
-    occ_buf, x0, x1, y0, y1, w, h = _occ_view_buffer(occ_entry, vi, view_axes, axis_vecs, inv_px)
-    return _pad_occ_view_for_extra(occ_buf, x0, x1, y0, y1, w, h, ep_x1, ep_y1, inv_px)
-
-
-def _pad_occ_view_for_extra(
-    occ_buf, x0: float, x1: float, y0: float, y1: float, w: int, h: int, ep_x1: float, ep_y1: float, inv_px: float
-):
-    import numpy as np
-
-    if ep_x1 > x1 or ep_y1 > y1:
-        x1 = max(x1, ep_x1)
-        y1 = max(y1, ep_y1)
-        nw = int((x1 - x0) * inv_px) + 1
-        nh = int((y1 - y0) * inv_px) + 1
-        padded = np.full((nh, nw), np.inf)
-        padded[:h, :w] = occ_buf
-        return padded, x0, x1, y0, y1, nw, nh
-    return occ_buf, x0, x1, y0, y1, w, h
 
 
 def _is_dynamic_section(name: str) -> bool:
@@ -844,7 +687,7 @@ def _is_dynamic_section(name: str) -> bool:
 
 def lod_triangles_split(sections, lod):
     """(static_tris, dynamic_tris) of lod_triangles(sections, lod), split so the unchanged
-    static body keeps its cached depth buffers across split_trim_art and split_exposed."""
+    static body keeps its cached BVH across split_trim_art and split_exposed."""
     import numpy as np
 
     from dsfforza.formats.carbin import pool_arrays, sub_tri_array

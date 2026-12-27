@@ -1448,16 +1448,12 @@ inline bool any_hit_ray_avx2_impl(
     const float oy = static_cast<float>(orig_bvh.y);
     const float oz = static_cast<float>(orig_bvh.z);
     const double o_l1_d = std::fabs(orig_bvh.x) + std::fabs(orig_bvh.y) + std::fabs(orig_bvh.z);
-    const double invd0 = std::fabs(dir_bvh.x) > 1e-18 ? 1.0 / dir_bvh.x : (dir_bvh.x < 0.0 ? -1e18 : 1e18);
-    const double invd1 = std::fabs(dir_bvh.y) > 1e-18 ? 1.0 / dir_bvh.y : (dir_bvh.y < 0.0 ? -1e18 : 1e18);
-    const double invd2 = std::fabs(dir_bvh.z) > 1e-18 ? 1.0 / dir_bvh.z : (dir_bvh.z < 0.0 ? -1e18 : 1e18);
-
     const __m256 vox = _mm256_set1_ps(ox);
     const __m256 voy = _mm256_set1_ps(oy);
     const __m256 voz = _mm256_set1_ps(oz);
-    const __m256 vix = _mm256_set1_ps(static_cast<float>(invd0));
-    const __m256 viy = _mm256_set1_ps(static_cast<float>(invd1));
-    const __m256 viz = _mm256_set1_ps(static_cast<float>(invd2));
+    const __m256 vix = _mm256_set1_ps(safe_inv_dir(dir_bvh.x));
+    const __m256 viy = _mm256_set1_ps(safe_inv_dir(dir_bvh.y));
+    const __m256 viz = _mm256_set1_ps(safe_inv_dir(dir_bvh.z));
     const __m256 vdx = _mm256_set1_ps(static_cast<float>(dir_bvh.x));
     const __m256 vdy = _mm256_set1_ps(static_cast<float>(dir_bvh.y));
     const __m256 vdz = _mm256_set1_ps(static_cast<float>(dir_bvh.z));
@@ -1693,9 +1689,9 @@ int32_t query_range_avx2_impl(
                         r_dx[k] = static_cast<float>(d.x);
                         r_dy[k] = static_cast<float>(d.y);
                         r_dz[k] = static_cast<float>(d.z);
-                        r_ix[k] = static_cast<float>(std::fabs(d.x) > 1e-18 ? 1.0 / d.x : (d.x < 0.0 ? -1e18 : 1e18));
-                        r_iy[k] = static_cast<float>(std::fabs(d.y) > 1e-18 ? 1.0 / d.y : 1e18);
-                        r_iz[k] = static_cast<float>(std::fabs(d.z) > 1e-18 ? 1.0 / d.z : (d.z < 0.0 ? -1e18 : 1e18));
+                        r_ix[k] = safe_inv_dir(d.x);
+                        r_iy[k] = safe_inv_dir(d.y);
+                        r_iz[k] = safe_inv_dir(d.z);
                         r_tf_lo[k] = inf_d;
                         r_tf_hi[k] = inf_d;
                         r_tb_lo[k] = -1.0;

@@ -139,6 +139,46 @@ def test_body_sky_native_parity():
     assert v.body_sky(bvh_pt, bvh_nrm, bvh_tris[:3]) == bvh_py
 
 
+def test_body_sky_axis_parallel_boundary_parity():
+    """Axis-parallel rays on a zero-coordinate BVH node boundary match across exact, Python,
+    AVX2, and SSE2 (`0.5078125`)."""
+    import subprocess
+    import sys
+
+    tri = np.concatenate([_slab(0.2 * i, 0.1) for i in range(3)])
+    tri[:, :, 0] = (tri[:, :, 0] - 1.0) / 2.0
+    u, w, z = v._body_hemisphere(256)[0]
+    n = np.array([[-u, z, w]], dtype=np.float64)
+    n /= np.linalg.norm(n)
+    p = np.array([[0.0, -0.003, 0.0]], dtype=np.float64) - v.BODY_SKY_EPS * n
+
+    # Exact unsplit reference (flat single-leaf BVH cannot suffer node slab pruning).
+    want = [0.5078125]
+    with mock.patch.dict(os.environ, DSFFORZA_NO_ACCEL="1"):
+        got_py = v.body_sky(p, n, tri)
+    assert got_py == want, got_py
+    if hasattr(_accel.load(), "dsff_body_sky"):
+        got_avx2 = v.body_sky(p, n, tri)
+        assert got_avx2 == want, got_avx2
+        code = (
+            "import json, numpy as np\n"
+            "from tests.test_body_sky import _slab, v\n"
+            "tri = np.concatenate([_slab(0.2 * i, 0.1) for i in range(3)])\n"
+            "tri[:, :, 0] = (tri[:, :, 0] - 1.0) / 2.0\n"
+            "u, w, z = v._body_hemisphere(256)[0]\n"
+            "n = np.array([[-u, z, w]], dtype=np.float64)\n"
+            "n /= np.linalg.norm(n)\n"
+            "p = np.array([[0.0, -0.003, 0.0]], dtype=np.float64) - v.BODY_SKY_EPS * n\n"
+            "print(json.dumps(v.body_sky(p, n, tri)))\n"
+        )
+        import json
+
+        env = dict(os.environ)
+        env["DSFF_ACCEL_NO_AVX2"] = "1"
+        proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+        assert json.loads(proc.stdout.strip()) == want
+
+
 def test_car_render_sky_occlusion_preserves_near_downward_normals():
     """car_render._sky_occlusion keeps positive hem > 0 (e.g. DSF normal bytes 253..254)
     instead of cutting off at 1e-3, while clamping singular ny = -1.0 to the 0.15 floor."""

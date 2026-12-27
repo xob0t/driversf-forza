@@ -161,16 +161,14 @@ class AccelParityPerf3aTest(unittest.TestCase):
             sky_py = f2d_vert.body_sky(pts, nrm, tris)
         self.assertTrue(np.array_equal(sky_avx2, sky_py))
 
-        axes = np.eye(3, dtype=np.float64)
-        inv_px = 1.0 / trim_art.VIEW_PIXEL
-        v_axes = [((2, 1.0), (0, 1.0), (1, 1.0)), ((0, -1.0), (2, 1.0), (1, 1.0))]
-        entry_a = {"occ": tris, "views": {}}
-        entry_p = {"occ": tris, "views": {}}
-        trim_art._fill_occ_views(entry_a, [0, 1], v_axes, axes, inv_px)
+        cands = tris[:48]
+        extra = rng.uniform(-1.0, 1.0, (16, 3, 3))
+        trim_art._OCCLUDER_CACHE.clear()
+        seen_avx2 = trim_art.seen_from_outside(tris, cands, extra_occluders=extra)
         with _no_accel():
-            trim_art._fill_occ_views(entry_p, [0, 1], v_axes, axes, inv_px)
-        for vi in (0, 1):
-            self.assertTrue(np.array_equal(entry_a["views"][vi][0], entry_p["views"][vi][0]))
+            seen_py = trim_art.seen_from_outside(tris, cands, extra_occluders=extra)
+        self.assertTrue(np.array_equal(seen_avx2, seen_py))
+        trim_art._OCCLUDER_CACHE.clear()
 
         # Subprocess with DSFF_ACCEL_NO_AVX2=1 exercises the SSE2 fallback directly and checks bit-exact parity.
         code = (
@@ -183,24 +181,139 @@ class AccelParityPerf3aTest(unittest.TestCase):
             "nrm = rng.normal(size=(50, 3))\n"
             "nrm /= np.linalg.norm(nrm, axis=1, keepdims=True)\n"
             "sky = f2d_vert.body_sky(pts, nrm, tris)\n"
-            "axes = np.eye(3, dtype=np.float64)\n"
-            "v_axes = [((2, 1.0), (0, 1.0), (1, 1.0)), ((0, -1.0), (2, 1.0), (1, 1.0))]\n"
-            "entry = {'occ': tris, 'views': {}}\n"
-            "trim_art._fill_occ_views(entry, [0, 1], v_axes, axes, 1.0 / trim_art.VIEW_PIXEL)\n"
-            "h = hashlib.sha256(np.asarray(sky, dtype=np.float64).tobytes() + entry['views'][0][0].tobytes() + entry['views'][1][0].tobytes())\n"
+            "extra = rng.uniform(-1.0, 1.0, (16, 3, 3))\n"
+            "seen = trim_art.seen_from_outside(tris, tris[:48], extra_occluders=extra)\n"
+            "h = hashlib.sha256(np.asarray(sky, dtype=np.float64).tobytes() + np.asarray(seen, dtype=bool).tobytes())\n"
             "print(h.hexdigest())\n"
         )
         import hashlib
 
         want = hashlib.sha256(
-            np.asarray(sky_avx2, dtype=np.float64).tobytes()
-            + entry_a["views"][0][0].tobytes()
-            + entry_a["views"][1][0].tobytes()
+            np.asarray(sky_avx2, dtype=np.float64).tobytes() + np.asarray(seen_avx2, dtype=bool).tobytes()
         ).hexdigest()
         env = dict(os.environ)
         env["DSFF_ACCEL_NO_AVX2"] = "1"
         proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
         self.assertEqual(proc.stdout.strip(), want)
+
+    def test_axis_parallel_boundary_bvh_slab_avx2_sse2_python_parity(self):
+        """Cardinal ±X/±Y/±Z parallel rays on zero and nonzero BVH node boundaries match exact
+        reference across AVX2, SSE2 (DSFF_ACCEL_NO_AVX2=1), and Python BVH."""
+        from dsfforza.convert import _geom
+
+        def plane(a, b, z):
+            return [
+                [[a, -1.0, z], [b, -1.0, z], [b, 1.0, z]],
+                [[a, -1.0, z], [b, 1.0, z], [a, 1.0, z]],
+            ]
+
+        c = np.array([[[-0.125, -0.25, -0.003], [0.25, 0.0, -0.003], [-0.125, 0.25, -0.003]]], dtype=np.float64)
+        e = np.array(plane(-1.0, -0.001, -0.001) + plane(0.001, 1.0, -0.001), dtype=np.float64)
+        o3 = np.array([tri for i in range(3) for tri in plane(-1.0, 0.0, i * 0.1)], dtype=np.float64)
+        o5 = np.array([tri for i in range(5) for tri in plane(-1.0, 0.0, i * 0.1)], dtype=np.float64)
+
+        trim_art._OCCLUDER_CACHE.clear()
+        for o in (o3, o5):
+            got_avx2 = trim_art.seen_from_outside(o, c, e)
+            with _no_accel():
+                got_py = trim_art.seen_from_outside(o, c, e)
+            self.assertEqual(got_avx2.tolist(), [False])
+            self.assertEqual(got_py.tolist(), [False])
+        trim_art._OCCLUDER_CACHE.clear()
+
+        # Direct BodySkyBvh.ray_hits across all 6 cardinal directions (±X, ±Y, ±Z), both zero
+        # and nonzero node boundaries, and degenerate flat AABBs (orig == lo == hi == 0.0).
+        tris_direct = np.concatenate(
+            [
+                o5,
+                o5 + np.array([2.5, -1.25, 0.75]),
+                o5[..., [2, 1, 0]],
+                o5[..., [0, 2, 1]],
+            ],
+            axis=0,
+        )
+        origins = np.array(
+            [
+                [0.0, 0.0, -0.003],
+                [0.0, 0.0, 0.503],
+                [2.5, -1.25, 0.747],
+                [2.5, -1.25, 1.253],
+                [-0.003, 0.0, 0.0],
+                [0.503, 0.0, 0.0],
+                [0.0, -0.003, 0.0],
+                [0.0, 0.503, 0.0],
+                [0.0, 0.0, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        dirs = np.array(
+            [
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, -1.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, -1.0],
+                [1.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, -1.0, 0.0],
+                [-0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+        occ_tris = [(tuple(t[0].tolist()), tuple(t[1].tolist()), tuple(t[2].tolist())) for t in tris_direct]
+        want_direct = np.array(
+            [
+                any(
+                    (dist := _geom.ray_hit(tuple(orig.tolist()), tuple(d.tolist()), tri)) is not None
+                    and dist > trim_art.RAY_EPS
+                    for tri in occ_tris
+                )
+                for orig, d in zip(origins, dirs, strict=True)
+            ],
+            dtype=bool,
+        )
+        with _accel.body_sky_bvh_create(tris_direct) as bvh:
+            self.assertIsNotNone(bvh)
+            got_direct_avx2 = bvh.ray_hits(origins, dirs, t_min=trim_art.RAY_EPS, two_sided=True)
+        self.assertTrue(np.array_equal(got_direct_avx2, want_direct))
+
+        # Check body_sky on a centreline point (x = 0) with upward axis-parallel hemi rays too.
+        pts_sky = np.array([[0.0, -0.003, 0.0], [2.5, -1.25, 0.747]], dtype=np.float64)
+        nrm_sky = np.array([[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+        sky_avx2 = f2d_vert.body_sky(pts_sky, nrm_sky, tris_direct)
+        with _no_accel():
+            sky_py = f2d_vert.body_sky(pts_sky, nrm_sky, tris_direct)
+        self.assertTrue(np.array_equal(sky_avx2, sky_py))
+
+        code = (
+            "import json, numpy as np\n"
+            "from dsfforza import _accel\n"
+            "from dsfforza.convert import trim_art\n"
+            "from dsfforza.convert.forza2dsf import vertices as f2d_vert\n"
+            "def plane(a, b, z):\n"
+            "    return [[[a,-1.,z],[b,-1.,z],[b,1.,z]],[[a,-1.,z],[b,1.,z],[a,1.,z]]]\n"
+            "c = np.array([[[-.125,-.25,-.003],[.25,0,-.003],[-.125,.25,-.003]]], dtype=np.float64)\n"
+            "e = np.array(plane(-1.,-.001,-.001) + plane(.001,1.,-.001), dtype=np.float64)\n"
+            "o3 = np.array(sum([plane(-1.,0.,i*.1) for i in range(3)], []), dtype=np.float64)\n"
+            "o5 = np.array(sum([plane(-1.,0.,i*.1) for i in range(5)], []), dtype=np.float64)\n"
+            "s3 = trim_art.seen_from_outside(o3, c, e).tolist()\n"
+            "s5 = trim_art.seen_from_outside(o5, c, e).tolist()\n"
+            "tris = np.concatenate([o5, o5 + np.array([2.5,-1.25,0.75]), o5[...,[2,1,0]], o5[...,[0,2,1]]], axis=0)\n"
+            "origins = np.array([[0,0,-.003],[0,0,.503],[2.5,-1.25,.747],[2.5,-1.25,1.253],"
+            "[-.003,0,0],[.503,0,0],[0,-.003,0],[0,.503,0],[0,0,0]], dtype=np.float64)\n"
+            "dirs = np.array([[0,0,1],[0,0,-1],[0,0,1],[0,0,-1],[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[-0.,0,1]], dtype=np.float64)\n"
+            "with _accel.body_sky_bvh_create(tris) as bvh:\n"
+            "    dh = bvh.ray_hits(origins, dirs, t_min=trim_art.RAY_EPS, two_sided=True).tolist()\n"
+            "sky = list(f2d_vert.body_sky(np.array([[0.,-.003,0.],[2.5,-1.25,.747]]), np.array([[0.,1.,0.],[0.,1.,0.]]), tris))\n"
+            "print(json.dumps([s3, s5, dh, sky]))\n"
+        )
+        import json
+
+        env = dict(os.environ)
+        env["DSFF_ACCEL_NO_AVX2"] = "1"
+        proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+        got_sse2 = json.loads(proc.stdout.strip())
+        self.assertEqual(got_sse2, [[False], [False], want_direct.tolist(), list(sky_avx2)])
 
     def test_body_sky_bvh_union_empty_operand_parity(self):
         """AVX2/SSE2 body_sky union queries handle empty BVHs in either operand order cleanly."""

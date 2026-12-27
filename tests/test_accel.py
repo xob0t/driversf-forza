@@ -541,17 +541,16 @@ class AccelParityTest(unittest.TestCase):
 
     def test_trim_art_and_plates_parity(self):
         rng = np.random.default_rng(108)
-        # trim_fill_views and the RGBA samples used by the chart classifier
+        # seen_from_outside BVH ray occlusion and the RGBA samples used by the chart classifier
         tris = rng.uniform(-1.0, 1.0, (120, 3, 3))
-        axes = np.eye(3, dtype=np.float64)
-        inv_px = 1.0 / trim_art.VIEW_PIXEL
-        v_axes = [((2, 1.0), (0, 1.0), (1, 1.0))]
-        entry_a = {"occ": tris, "views": {}}
-        entry_p = {"occ": tris, "views": {}}
-        trim_art._fill_occ_views(entry_a, [0], v_axes, axes, inv_px)
+        extra = rng.uniform(-1.0, 1.0, (16, 3, 3))
+        cands = tris[:40]
+        trim_art._OCCLUDER_CACHE.clear()
+        seen_a = trim_art.seen_from_outside(tris, cands, extra_occluders=extra)
         with _no_accel():
-            trim_art._fill_occ_views(entry_p, [0], v_axes, axes, inv_px)
-        self.assertTrue(np.array_equal(entry_a["views"][0][0], entry_p["views"][0][0]))
+            seen_p = trim_art.seen_from_outside(tris, cands, extra_occluders=extra)
+        self.assertTrue(np.array_equal(seen_a, seen_p))
+        trim_art._OCCLUDER_CACHE.clear()
 
         image = rng.integers(0, 256, (32, 32, 4), dtype=np.uint8)
         points = rng.uniform(0, 32, (24, 3, 2))

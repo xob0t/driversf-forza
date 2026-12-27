@@ -435,7 +435,7 @@ class TrimArtGloss(unittest.TestCase):
 
         def quad(y, x0, x1, uv):
             base = len(verts)
-            for p in [(x0, y, -0.1), (x1, y, -0.1), (x1, y, 0.1), (x0, y, 0.1)]:
+            for p in [(x0, y, 0.1), (x1, y, 0.1), (x1, y, -0.1), (x0, y, -0.1)]:
                 verts.append(carbin.Vertex(p, uv, (0.5, 0.5), (0.0, 1.0, 0.0), bytes((100, 0, 0, 0))))
             return [base, base + 1, base + 2, base, base + 2, base + 3]
 

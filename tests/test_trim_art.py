@@ -53,89 +53,295 @@ def test_triangle_cells_match_the_mgrid_form():
         assert ys.tolist() == ry.tolist() and xs.tolist() == rx.tolist() and ys.dtype == ry.dtype
 
 
-def _surface_points_reference(tris, spacing: float):
-    """The original, out of place."""
-    if len(tris) == 0:
-        return np.zeros((0, 3))
-    lengths = np.linalg.norm(tris - np.roll(tris, -1, axis=1), axis=2)
-    k = lengths.argmax(1)
-    rows = np.arange(len(tris))
-    a, b, c = tris[rows, k], tris[rows, (k + 1) % 3], tris[rows, (k + 2) % 3]
-    base = lengths[rows, k]
-    height = np.linalg.norm(np.cross(b - a, c - a), axis=1) / np.maximum(base, 1e-12)
-    k1 = np.clip(np.ceil(base / spacing), 1, 400).astype(np.int64)
-    k2 = np.clip(np.ceil(height / spacing), 1, 400).astype(np.int64)
-    counts = (k1 + 1) * (k2 + 1)
-    tri = np.repeat(rows, counts)
-    local = np.arange(int(counts.sum())) - np.repeat(np.cumsum(counts) - counts, counts)
-    s = (local % (k1 + 1)[tri]) / k1[tri]
-    t = (local // (k1 + 1)[tri]) / k2[tri]
-    s, t = s[:, None], t[:, None]
-    return (1 - t) * (a[tri] + s * (b[tri] - a[tri])) + t * c[tri]
+def _seen_exact_reference(occluders, candidates, extra_occluders=None):
+    """Independent per-ray reference using _geom.ray_hit with exact midpoint-subdivision centroids."""
+    from dsfforza.convert import _geom
 
-
-def _seen_from_outside_reference(occluders, candidates):
-    """The original depth buffers (minimum.at on fresh arrays, the hole fill by np.min)."""
-    if len(candidates) == 0:
+    cands = np.asarray(candidates, dtype=np.float64)
+    if len(cands) == 0:
         return np.zeros(0, bool)
-    surface = np.concatenate(
-        [_surface_points_reference(occluders, trim_art.VIEW_PIXEL * 0.7), candidates.reshape(-1, 3)]
-    )
-    centroid = candidates.mean(1, keepdims=True)
-    probes = np.concatenate([centroid, candidates + (centroid - candidates) * 0.25], axis=1)
-    seen = np.zeros(len(candidates), bool)
-    for d in trim_art._view_directions():
-        d = np.array(d)
-        up = np.array([0.0, 1.0, 0.0]) if abs(d[1]) < 0.99 else np.array([0.0, 0.0, 1.0])
-        right = np.cross(up, d)
-        right /= np.linalg.norm(right)
-        up = np.cross(d, right)
-        sx, sy, depth = surface @ right, surface @ up, -(surface @ d)
-        x0, y0 = sx.min(), sy.min()
-        w = int((sx.max() - x0) / trim_art.VIEW_PIXEL) + 1
-        h = int((sy.max() - y0) / trim_art.VIEW_PIXEL) + 1
-        ix = ((sx - x0) / trim_art.VIEW_PIXEL).astype(int)
-        iy = ((sy - y0) / trim_art.VIEW_PIXEL).astype(int)
-        buffer = np.full(w * h, np.inf)
-        np.minimum.at(buffer, iy * w + ix, depth)
-        buffer = buffer.reshape(h, w)
-        holes = np.isinf(buffer)
-        if holes.any():
-            padded = np.pad(buffer, 1, constant_values=np.inf)
-            near = np.min([padded[dy : dy + h, dx : dx + w] for dy in range(3) for dx in range(3)], axis=0)
-            buffer[holes] = near[holes]
-        todo = ~seen
-        p = probes[todo].reshape(-1, 3)
-        px = np.clip(((p @ right - x0) / trim_art.VIEW_PIXEL).astype(int), 0, w - 1)
-        py = np.clip(((p @ up - y0) / trim_art.VIEW_PIXEL).astype(int), 0, h - 1)
-        visible = -(p @ d) <= buffer[py, px] + trim_art.VIEW_SLACK
-        seen[np.flatnonzero(todo)] = visible.reshape(-1, probes.shape[1]).any(1)
-        if seen.all():
-            break
+    occ_parts = [np.asarray(occluders, dtype=np.float64)]
+    if extra_occluders is not None and len(extra_occluders):
+        occ_parts.append(np.asarray(extra_occluders, dtype=np.float64))
+    occ_all = np.concatenate(occ_parts, axis=0) if occ_parts else np.zeros((0, 3, 3), dtype=np.float64)
+    occ_tris = [
+        (tuple(t[0].tolist()), tuple(t[1].tolist()), tuple(t[2].tolist())) for t in occ_all if np.all(np.isfinite(t))
+    ]
+    cent = cands.mean(1, keepdims=True)
+    probes = np.concatenate((cent, 0.5 * (cands + cent)), axis=1)
+    cr = np.cross(cands[:, 1] - cands[:, 0], cands[:, 2] - cands[:, 0])
+    nrms = cr / np.maximum(np.linalg.norm(cr, axis=1, keepdims=True), 1e-12)
+    dirs = [tuple(float(v) for v in d) for d in trim_art._view_directions()]
+    seen = np.zeros(len(cands), bool)
+    for i in range(len(cands)):
+        n = nrms[i]
+        for d in dirs:
+            if float(n[0] * d[0] + n[1] * d[1] + n[2] * d[2]) <= 1e-3:
+                continue
+            for p in probes[i]:
+                orig = (float(p[0]), float(p[1]), float(p[2]))
+                if not any(
+                    (dist := _geom.ray_hit(orig, d, tri)) is not None and dist > trim_art.RAY_EPS for tri in occ_tris
+                ):
+                    seen[i] = True
+                    break
+            if seen[i]:
+                break
     return seen
 
 
-def _scene(rng, n: int):
-    """A box-shaped shell of n random triangles, with some inside it."""
-    centres = rng.uniform(-1, 1, (n, 1, 3)) * np.array([0.9, 0.5, 2.0])
-    outer = rng.random(n) < 0.7
-    centres[outer] /= np.abs(centres[outer] / np.array([0.9, 0.5, 2.0])).max(axis=2, keepdims=True)
-    return centres + rng.normal(0, 0.08, (n, 3, 3))
+def test_seen_from_outside_exact_ray_occlusion():
+    # 1. Slatted grille: backing panel facing +z behind 9 mm slats spaced 29 mm apart
+    #    (20 mm open gaps) is visible through the gaps (the old 2 cm depth buffer aliased it shut).
+    slats = []
+    for k in range(6):
+        y0 = 0.20 + k * 0.029
+        y1 = y0 + 0.009
+        slats.append([[-0.5, y0, 1.0], [0.5, y0, 1.0], [0.5, y1, 1.0]])
+        slats.append([[-0.5, y0, 1.0], [0.5, y1, 1.0], [-0.5, y1, 1.0]])
+    backing = np.array(
+        [
+            [[-0.4, 0.20, 0.90], [0.4, 0.20, 0.90], [0.4, 0.37, 0.90]],
+            [[-0.4, 0.20, 0.90], [0.4, 0.37, 0.90], [-0.4, 0.37, 0.90]],
+        ],
+        dtype=np.float64,
+    )
+    occ_grille = np.concatenate((np.array(slats, dtype=np.float64), backing), axis=0)
+    assert trim_art.seen_from_outside(occ_grille, backing).all()
+
+    # 2. Sub-2cm hidden triangle: a panel 5 mm behind a solid outer sheet is occluded
+    #    (the old 2 cm VIEW_SLACK falsely marked it seen).
+    outer_wall = np.array(
+        [
+            [[-1.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0]],
+            [[-1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0]],
+        ],
+        dtype=np.float64,
+    )
+    # Close the sides, top and back around the hidden patch at z = 0.995 (5 mm behind z = 1.0).
+    box = np.array(
+        [
+            [[-1.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0]],
+            [[-1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0]],
+            [[-1.0, 1.0, 0.0], [-1.0, 1.0, 1.0], [1.0, 1.0, 1.0]],
+            [[-1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [1.0, 1.0, 0.0]],
+            [[-1.0, 0.0, 0.0], [-1.0, 0.0, 1.0], [-1.0, 1.0, 1.0]],
+            [[-1.0, 0.0, 0.0], [-1.0, 1.0, 1.0], [-1.0, 1.0, 0.0]],
+            [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0]],
+            [[1.0, 0.0, 0.0], [1.0, 1.0, 1.0], [1.0, 0.0, 1.0]],
+        ],
+        dtype=np.float64,
+    )
+    hidden_5mm = np.array([[[-0.2, 0.4, 0.995], [0.2, 0.4, 0.995], [0.0, 0.6, 0.995]]], dtype=np.float64)
+    assert not trim_art.seen_from_outside(box, hidden_5mm)[0]
+    # A triangle 0.4 mm behind the outer wall is within RAY_EPS (1 mm) and not self-occluded;
+    # a triangle facing away (-z) from open +z space into the closed box is back-facing and not seen.
+    back_facing = np.array([[[-0.2, 0.4, 1.05], [0.0, 0.6, 1.05], [0.2, 0.4, 1.05]]], dtype=np.float64)
+    assert not trim_art.seen_from_outside(outer_wall, back_facing)[0]
+    assert trim_art.seen_from_outside(outer_wall, back_facing[:, [0, 2, 1]])[0]
+    assert len(trim_art.seen_from_outside(outer_wall, np.zeros((0, 3, 3)))) == 0
+    assert trim_art.seen_from_outside(np.zeros((0, 3, 3)), outer_wall).all()
 
 
-def test_seen_from_outside_matches_the_original_buffers():
-    rng = np.random.default_rng(4)
-    for n in (1, 60, 400):
-        occluders = _scene(rng, n)
-        assert (
-            trim_art._surface_points(occluders, 0.014).tobytes()
-            == _surface_points_reference(occluders, 0.014).tobytes()
-        )
-        candidates = occluders[rng.random(n) < 0.5]
-        assert (
-            trim_art.seen_from_outside(occluders, candidates) == _seen_from_outside_reference(occluders, candidates)
-        ).all()
-    assert len(trim_art.seen_from_outside(_scene(rng, 5), np.zeros((0, 3, 3)))) == 0
+def test_seen_from_outside_matches_reference_and_python_parity():
+    from unittest.mock import patch
+
+    from dsfforza import _accel
+
+    rng = np.random.default_rng(23)
+    for n in (1, 25, 120):
+        static_occ = rng.uniform(-1.0, 1.0, (n, 3, 3))
+        extra_occ = rng.uniform(-1.0, 1.0, (max(1, n // 5), 3, 3))
+        # Include a near-coplanar copy 0.4 mm in front of candidate 0 (< RAY_EPS = 1 mm)
+        # and a triangle aligned with an AABB edge under cardinal views.
+        cands = static_occ[rng.random(n) < 0.5]
+        if not len(cands):
+            cands = static_occ[:1]
+        near_sub_eps = cands[:1] + np.array([0.0, 4e-4, 0.0])
+        occ_all = np.concatenate((static_occ, near_sub_eps), axis=0)
+        combined = np.concatenate((occ_all, extra_occ), axis=0)
+
+        trim_art._OCCLUDER_CACHE.clear()
+        got_native = trim_art.seen_from_outside(occ_all, cands, extra_occluders=extra_occ)
+        got_combined = trim_art.seen_from_outside(combined, cands)
+        assert np.array_equal(got_native, got_combined)
+
+        with patch.object(_accel, "load", return_value=None):
+            got_py = trim_art.seen_from_outside(occ_all, cands, extra_occluders=extra_occ)
+        assert np.array_equal(got_native, got_py), n
+
+        if n <= 25:
+            want_ref = _seen_exact_reference(occ_all, cands, extra_occluders=extra_occ)
+            assert np.array_equal(got_native, want_ref), n
+    trim_art._OCCLUDER_CACHE.clear()
+
+
+def test_seen_from_outside_grazing_boundary_ray_parity():
+    """Boundary ray with d_x = sin(pi) = 1.22e-16 grazing an occluder AABB edge matches across
+    native AVX2/SSE2, Python BVH fallback, and exact Möller-Trumbore reference."""
+    from unittest.mock import patch
+
+    from dsfforza import _accel
+
+    o = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]], dtype=np.float64)
+    c = np.array([[[1.1, 0.5, 0.003], [0.8, 0.2, 0.003], [0.8, 0.8, 0.003]]], dtype=np.float64)
+    e = np.array([[[1.001, 0.0, -1.0], [1.001, 1.0, -1.0], [1.001, 0.5, 1.0]]], dtype=np.float64)
+
+    trim_art._OCCLUDER_CACHE.clear()
+    try:
+        want = _seen_exact_reference(o, c, e)
+        assert want.tolist() == [False]
+        got_native = trim_art.seen_from_outside(o, c, e)
+        assert got_native.tolist() == [False]
+        with patch.object(_accel, "load", return_value=None):
+            got_py = trim_art.seen_from_outside(o, c, e)
+        assert got_py.tolist() == [False]
+    finally:
+        trim_art._OCCLUDER_CACHE.clear()
+
+
+def test_seen_from_outside_axis_parallel_boundary_parity():
+    """Cardinal axis-parallel rays on zero and nonzero BVH node boundaries match exact reference
+    across native (AVX2/SSE2) and pure-Python BVH paths."""
+    from unittest.mock import patch
+
+    from dsfforza import _accel
+
+    def plane(a, b, z):
+        return [
+            [[a, -1.0, z], [b, -1.0, z], [b, 1.0, z]],
+            [[a, -1.0, z], [b, 1.0, z], [a, 1.0, z]],
+        ]
+
+    # Exact centreline (x = 0) boundary repro: n=3 splits SSE2 QNodes (leaf_limit=4),
+    # n=5 splits both SSE2 QNodes and AVX2 ONodes (leaf_limit=8).
+    c_zero = np.array([[[-0.125, -0.25, -0.003], [0.25, 0.0, -0.003], [-0.125, 0.25, -0.003]]], dtype=np.float64)
+    e_zero = np.array(plane(-1.0, -0.001, -0.001) + plane(0.001, 1.0, -0.001), dtype=np.float64)
+    cases = []
+    for n in (3, 5):
+        o = np.array([tri for i in range(n) for tri in plane(-1.0, 0.0, i * 0.1)], dtype=np.float64)
+        cases.append((f"zero_x_n{n}", o, c_zero, e_zero))
+        # Shifted onto a nonzero boundary (x = 2.5, y = -1.25, z = 0.75) and rotated to ±X / ±Y.
+        shift = np.array([2.5, -1.25, 0.75], dtype=np.float64)
+        cases.append((f"nonzero_x_n{n}", o + shift, c_zero + shift, e_zero + shift))
+        cases.append((f"zero_z_cardinal_x_n{n}", o[..., [2, 1, 0]], c_zero[..., [2, 1, 0]], e_zero[..., [2, 1, 0]]))
+        cases.append((f"zero_y_cardinal_y_n{n}", o[..., [0, 2, 1]], c_zero[..., [0, 2, 1]], e_zero[..., [0, 2, 1]]))
+
+    trim_art._OCCLUDER_CACHE.clear()
+    try:
+        for label, o, c, e in cases:
+            want = _seen_exact_reference(o, c, e)
+            got_native = trim_art.seen_from_outside(o, c, e)
+            with patch.object(_accel, "load", return_value=None):
+                got_py = trim_art.seen_from_outside(o, c, e)
+            assert np.array_equal(got_native, want), (label, got_native, want)
+            assert np.array_equal(got_py, want), (label, got_py, want)
+            if label.startswith("zero_x_"):
+                assert want.tolist() == [False], label
+    finally:
+        trim_art._OCCLUDER_CACHE.clear()
+
+
+def test_occluder_cache_closes_native_handles_on_clear_and_eviction():
+    from dsfforza import _accel
+
+    rng = np.random.default_rng(77)
+    trim_art._OCCLUDER_CACHE.clear()
+    handles = []
+    seen_ids: set[int] = set()
+    for i in range(trim_art._OCCLUDER_CACHE_MAX + 2):
+        occ = rng.uniform(-1.0, 1.0, (20 + i, 3, 3))
+        trim_art.seen_from_outside(occ, occ[:2])
+        for entry in trim_art._OCCLUDER_CACHE.values():
+            handle = entry.bvh if isinstance(entry, trim_art._BvhEntry) else entry
+            if handle is not None and id(handle) not in seen_ids:
+                seen_ids.add(id(handle))
+                handles.append(handle)
+    if _accel.load() is not None:
+        assert len(handles) == trim_art._OCCLUDER_CACHE_MAX + 2
+        # First two evicted entries must already be closed.
+        assert handles[0].closed and handles[1].closed
+        assert all(not h.closed for h in handles[2:])
+    trim_art._OCCLUDER_CACHE.clear()
+    assert len(trim_art._OCCLUDER_CACHE) == 0
+    if _accel.load() is not None:
+        assert all(h.closed for h in handles)
+
+
+def test_occluder_cache_thread_safe_concurrent_miss_and_clear():
+    """Concurrent cache misses on the same occluders plus a concurrent clear() never close an
+    in-use BodySkyBvh mid-query and deterministically close every built handle after release."""
+    import threading
+    from unittest.mock import patch
+
+    from dsfforza import _accel
+
+    rng = np.random.default_rng(109)
+    occ, cands = rng.uniform(-1.0, 1.0, (80, 3, 3)), rng.uniform(-1.0, 1.0, (24, 3, 3))
+    want = trim_art.seen_from_outside(occ, cands)
+    trim_art._OCCLUDER_CACHE.clear()
+
+    n_workers = 4
+    miss_barrier = threading.Barrier(n_workers)
+    query_entered = threading.Barrier(n_workers + 1)
+    cleared = threading.Event()
+    lock = threading.Lock()
+    built_handles, first_query_seen, errors, results = [], set(), [], []
+    orig_build, orig_query = trim_art._build_bvh, trim_art._query_bvh
+
+    def synced_build(tris, *, use_native: bool):
+        miss_barrier.wait(timeout=5.0)
+        bvh = orig_build(tris, use_native=use_native)
+        with lock:
+            built_handles.append(bvh)
+        return bvh
+
+    def synced_query(bvh, orig, d):
+        tid = threading.get_ident()
+        with lock:
+            wait_now = tid not in first_query_seen
+            first_query_seen.add(tid)
+        if wait_now:
+            query_entered.wait(timeout=5.0)
+            assert cleared.wait(timeout=5.0)
+            assert not getattr(bvh, "closed", False)
+        return orig_query(bvh, orig, d)
+
+    def worker():
+        try:
+            got = trim_art.seen_from_outside(occ, cands)
+            with lock:
+                results.append(got)
+        except BaseException as exc:  # noqa: BLE001
+            with lock:
+                errors.append(exc)
+
+    def clearer():
+        try:
+            query_entered.wait(timeout=5.0)
+            trim_art._OCCLUDER_CACHE.clear()
+        except BaseException as exc:  # noqa: BLE001
+            with lock:
+                errors.append(exc)
+        finally:
+            cleared.set()
+
+    with (
+        patch.object(trim_art, "_build_bvh", side_effect=synced_build),
+        patch.object(trim_art, "_query_bvh", side_effect=synced_query),
+    ):
+        threads = [threading.Thread(target=worker) for _ in range(n_workers)] + [threading.Thread(target=clearer)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15.0)
+            assert not t.is_alive()
+
+    assert not errors, errors
+    assert len(results) == n_workers and all(np.array_equal(got, want) for got in results)
+    assert len(trim_art._OCCLUDER_CACHE) == 0
+    if _accel.load() is not None:
+        assert len(built_handles) == n_workers and all(h.closed for h in built_handles)
 
 
 def _rows(n: int, rgb, alpha: int = 255) -> np.ndarray:
@@ -263,7 +469,7 @@ def _planned_trim(image, names, uvs, settings=None, *, native=()):
         start = len(verts)
         for j, uv in enumerate(uvs):
             i = len(verts) // 3
-            pos = (i + (j % 3 == 1) * 0.5, 0, (j % 3 == 2) * 0.5)
+            pos = (i + (j % 3 == 2) * 0.5, 0, (j % 3 == 1) * 0.5)
             verts.append(carbin.Vertex(pos, uv, (0, 0), (0, 1, 0)))
         subs.append(carbin.SubSection(name, 1, 4, (0, 1, 0, 1), list(range(start, len(verts)))))
     section = carbin.Section("body", (0, 0, 0), (0, 0, 0), (1, 1, 1), verts, [], subs)
@@ -437,7 +643,7 @@ def test_two_solid_charts_and_a_non_glossy_swatch():
     cache._cache[fm.NODAMAGE] = cache._cache[fm.LIGHTS] = (32, 32, bytearray(image.tobytes()))
     verts = []
     for j, u in enumerate((0.1, 0.6, 0.1)):
-        for dx, dz in ((0, 0), (1, 0), (0, 1)):
+        for dx, dz in ((0, 0), (0, 1), (1, 0)):
             verts.append(carbin.Vertex((j + 0.5 * dx, 0, dz), (u + 0.2 * dx, 0.2 + 0.2 * dz), (0, 0), (0, 1, 0)))
     textured = carbin.SubSection("frame", 1, 4, (0, 1, 0, 1), list(range(6)))
     swatch = carbin.SubSection("frame", 1, 4, (0.75, 0, 0.5, 0), [6, 7, 8])
@@ -490,56 +696,7 @@ def test_a_picture_split_over_triangles_goes_whole():
     assert classes == [(trim_art.ART, None)] * 4 + [None]
 
 
-# --- seen_from_outside view-order equivalence --------------------------------------------
-
-
-def _seen_reference(occluders, candidates):
-    """The original: the views in _view_directions' order, each projected afresh."""
-    if len(candidates) == 0:
-        return np.zeros(0, bool)
-    surface = np.concatenate(
-        [trim_art._surface_points(occluders, trim_art.VIEW_PIXEL * 0.7), candidates.reshape(-1, 3)]
-    )
-    centroid = candidates.mean(1, keepdims=True)
-    probes = np.concatenate([centroid, candidates + (centroid - candidates) * 0.25], axis=1)
-    seen = np.zeros(len(candidates), bool)
-    for d in trim_art._view_directions():
-        d = np.array(d)
-        up = np.array([0.0, 1.0, 0.0]) if abs(d[1]) < 0.99 else np.array([0.0, 0.0, 1.0])
-        right = np.cross(up, d)
-        right /= np.linalg.norm(right)
-        up = np.cross(d, right)
-        sx, sy, depth = surface @ right, surface @ up, surface @ d
-        np.negative(depth, out=depth)
-        x0, y0 = sx.min(), sy.min()
-        w = int((sx.max() - x0) / trim_art.VIEW_PIXEL) + 1
-        h = int((sy.max() - y0) / trim_art.VIEW_PIXEL) + 1
-        sx -= x0
-        sx /= trim_art.VIEW_PIXEL
-        sy -= y0
-        sy /= trim_art.VIEW_PIXEL
-        flat = sy.astype(int)
-        flat *= w
-        flat += sx.astype(int)
-        buffer = np.full(w * h, np.inf)
-        np.minimum.at(buffer, flat, depth)
-        buffer = buffer.reshape(h, w)
-        holes = np.isinf(buffer)
-        if holes.any():
-            padded = np.pad(buffer, 1, constant_values=np.inf)
-            near = padded[:h, :w].copy()
-            for dy, dx in ((dy, dx) for dy in range(3) for dx in range(3) if dy or dx):
-                np.minimum(near, padded[dy : dy + h, dx : dx + w], out=near)
-            buffer[holes] = near[holes]
-        todo = ~seen
-        p = probes[todo].reshape(-1, 3)
-        px = np.clip(((p @ right - x0) / trim_art.VIEW_PIXEL).astype(int), 0, w - 1)
-        py = np.clip(((p @ up - y0) / trim_art.VIEW_PIXEL).astype(int), 0, h - 1)
-        visible = -(p @ d) <= buffer[py, px] + trim_art.VIEW_SLACK
-        seen[np.flatnonzero(todo)] = visible.reshape(-1, probes.shape[1]).any(1)
-        if seen.all():
-            break
-    return seen
+# --- seen_from_outside closed-box shell occlusion ----------------------------------------
 
 
 def _box_shell_scene(rng, n):
@@ -558,18 +715,15 @@ def _box_shell_scene(rng, n):
     return np.concatenate([np.array(shell), loose]) * (2.0, 0.7, 1.0), len(shell)
 
 
-def test_seen_from_outside_matches_the_original():
+def test_seen_from_outside_closed_shell_hides_interior():
     rng = np.random.default_rng(23)
-    hidden = seen = 0
-    for n in (1, 3, 6, 10, 16):
-        tris, shell = _box_shell_scene(rng, n)
-        for candidates in (tris[shell:], tris[rng.random(len(tris)) < 0.3]):
-            got = trim_art.seen_from_outside(tris, candidates)
-            want = _seen_reference(tris, candidates)
-            assert np.array_equal(got, want), n
-            seen += int(want.sum())
-            hidden += int((~want).sum())
-    assert seen > 50 and hidden > 20, (seen, hidden)
+    tris, shell = _box_shell_scene(rng, 6)
+    interior = rng.uniform(-0.4, 0.4, (40, 1, 3)) + rng.normal(0, 0.03, (40, 3, 3))
+    # Every triangle strictly inside the closed box shell is occluded; triangles outside
+    # facing upward are seen.
+    assert not trim_art.seen_from_outside(tris[:shell], interior).any()
+    above = np.array([[[-0.2, 1.2, -0.2], [-0.2, 1.2, 0.2], [0.2, 1.2, 0.2]]], dtype=np.float64)
+    assert trim_art.seen_from_outside(tris[:shell], above).all()
     assert trim_art.seen_from_outside(tris, np.zeros((0, 3, 3))).shape == (0,)
 
 

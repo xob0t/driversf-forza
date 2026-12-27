@@ -420,7 +420,7 @@ class ExposedVisible(unittest.TestCase):
                     ("body", [(1, 0, -1), (1, 0, 1), (1, 1, 1), (1, 1, -1)]),
                     ("body", [(-1, 0, -1), (1, 0, -1), (1, 1, -1), (-1, 1, -1)]),
                     ("body", [(-1, 0, 1), (-1, 0.5, 1), (1, 0.5, 1), (1, 0, 1)]),
-                    ("black", [(-1, 0.5, 0.98), (-1, 0.99, 0.98), (1, 0.99, 0.98), (1, 0.5, 0.98)]),
+                    ("black", [(-1, 0.5, 0.98), (1, 0.5, 0.98), (1, 0.99, 0.98), (-1, 0.99, 0.98)]),
                     ("frame", [(-0.5, 0.3, -0.5), (-0.5, 0.3, 0.5), (0.5, 0.3, 0.5), (0.5, 0.3, -0.5)]),
                 ],
             ),
@@ -622,6 +622,62 @@ class ExposedVisible(unittest.TestCase):
         for nb in ({"frame"}, {"Frame"}):
             with_native, _ = damage.split_exposed(body, self.place, engine="front", native_bay=nb)
             self.assertIsNone(self.tags(with_native)["frame"])
+
+    def test_retag_or_drop_by_rays_equal_dot_straddling_face(self):
+        from collections import defaultdict
+
+        import numpy as np
+
+        from dsfforza.convert.damage import exposed
+
+        zones = exposed.EXPOSED_ZONES
+        tri = [(0.0, 0.5, 0.0), (0.0, 0.5, 0.2), (0.2, 0.5, 0.2)]
+        items = [
+            ((0, 0), 0, tri, "bay+y"),  # equal dot on voted zone: must drop
+            ((0, 0), 1, tri, "bay+y"),  # strictly smaller miss_d on voted zone: must keep
+            ((0, 0), 2, tri, "front+y"),  # equal dot on another covering zone (bay): must drop
+        ]
+        best_miss = np.array([0.8, 0.79, 0.8], dtype=np.float64)
+        best_panel = np.array(
+            [
+                [0.8, 0.0, 0.0, 0.0],
+                [0.8, 0.0, 0.0, 0.0],
+                [0.8, 0.0, 0.0, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        # Provide a zone map covering tri under "bay" so item 2 would retag if <= were used.
+        maps = {(1, "bay"): {(kx, kz): -1.0 for kx in range(-4, 4) for kz in range(-4, 4)}}
+        out: dict = defaultdict(set)
+        retagged: dict = defaultdict(dict)
+        exposed._retag_or_drop_by_rays(
+            items, [0, 1, 2], best_miss, best_panel, 1, zones, maps, self.place, out, retagged
+        )
+        self.assertEqual(out[(0, 0)], {0, 2})
+        self.assertEqual(dict(retagged), {})
+
+    def test_black_glass_frit_excluded_from_zone_tagging(self):
+        # Glass ceramic frit (`black_glass*`) under a bonnet/boot overhang is glazing,
+        # not inner chassis structure, and must not receive zone subframe projection.
+        body = [
+            _quad_section("hooda", [("body", [(-1, 1, -1), (1, 1, -1), (1, 1, 1), (-1, 1, 1)])]),
+            _quad_section(
+                "body",
+                [
+                    ("black_glass", [(-0.5, 0.3, -0.5), (0.5, 0.3, -0.5), (0.5, 0.3, 0.5), (-0.5, 0.3, 0.5)]),
+                    (
+                        "black_glass_breakable",
+                        [(-0.5, 0.4, -0.5), (0.5, 0.4, -0.5), (0.5, 0.4, 0.5), (-0.5, 0.4, 0.5)],
+                    ),
+                    ("frame", [(-0.5, 0.2, -0.5), (-0.5, 0.2, 0.5), (0.5, 0.2, 0.5), (0.5, 0.2, -0.5)]),
+                ],
+            ),
+        ]
+        out, _ = damage.split_exposed(body, self.place, visible=False)
+        tags = self.tags(out)
+        self.assertIsNone(tags["black_glass"])
+        self.assertIsNone(tags["black_glass_breakable"])
+        self.assertEqual(tags["frame"], "bay+y")
 
 
 def _record(
