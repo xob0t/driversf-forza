@@ -268,6 +268,8 @@ class CockpitBinding:
         samples cockpit `nodamage_LOD0.xds` instead of main-carbin `nodamage.xds`."""
         if id(section) not in self.shell_ids or sub.material.lower().startswith("mirror"):
             return False
+        if self.decal_plan is not None and (id(sub) in self.decals or id(sub) in self.decal_plan.empty_subs):
+            return False  # Stock RGB trims have their own main-carbin sheet.
         return fm.classify(sub.material)[0] not in (fm.PAINT, fm.GLASS, fm.SKIP, fm.CHROME)
 
     def _flat(self, section, sub) -> bool:
@@ -651,19 +653,19 @@ def _resolve_popup_panels(car, cf: CockpitFit, place, shell_names=frozenset()) -
     return resolved
 
 
-# Main-carbin (`lod0=False`) virtual families for FM4 0x4C53 pop-up swap sections pulled
+# Main-carbin (`lod0=False`) virtual families for shell artwork and FM4 0x4C53 pop-up swap sections pulled
 # from <car>.carbin into kind 1: their UVs belong to nodamage.xds / Lights.xds, whose atlas
 # packing differs from nodamage_LOD0.xds / lights_LOD0.xds (e.g. ACU_NSX_97, FER_355Berlinetta_94,
 # POR_914_70). MAIN_NODAMAGE uses SCALED_SEP so fm.base_family(MAIN_NODAMAGE) == fm.NODAMAGE
 # (paint-through and gloss), and MAIN_LIGHTS reuses fm.LIGHTS_RAW (PWL-to-sRGB LUT, disjoint
 # from cockpit-carbin lights_LOD0).
-MAIN_NODAMAGE = f"{fm.NODAMAGE}{fm.SCALED_SEP}main"
-MAIN_LIGHTS = fm.LIGHTS_RAW
+MAIN_NODAMAGE = fm.COCKPIT_MAIN[fm.NODAMAGE]
+MAIN_LIGHTS = fm.COCKPIT_MAIN[fm.LIGHTS]
 
 
 class _CockpitAtlasCache(fm.AtlasCache):
     """AtlasCache serving LOD-0 atlases for cockpit-carbin sections and main-carbin
-    (`lod0=False`) nodamage/Lights atlases for promoted FM4 0x4C53 pop-up sections."""
+    (`lod0=False`) nodamage/Lights atlases for the shell and promoted pop-up sections."""
 
     def __init__(self, car_dir, *, lod0: bool = True, read_only: bool = True):
         super().__init__(car_dir, lod0=lod0, read_only=read_only)
@@ -749,10 +751,7 @@ def _swap_classifier(base_classifier, swap_up_names: set[str], *, lod0_atlases: 
             if role == fm.TRIM and family is not None:
                 role = fm.TEXTURED
             if lod0_atlases:
-                if family == fm.NODAMAGE:
-                    family = MAIN_NODAMAGE
-                elif family == fm.LIGHTS:
-                    family = MAIN_LIGHTS
+                family = fm.COCKPIT_MAIN.get(family, family)
             return role, family
         if getattr(base_classifier, "section_aware", False):
             return base_classifier(name, section)
@@ -1928,7 +1927,8 @@ def convert_interior(
                 settings=car_settings,
                 factory_livery=getattr(car, "factory_livery", False),
                 lod0=cf.lod0_atlases,
-                main_nodamage_family=MAIN_NODAMAGE,
+                shell=cur_shell,
+                shell_lod=lod,
             )
         active_classifier = (
             _decal_skip_classifier(classifier, decal_plan.routed_keys)

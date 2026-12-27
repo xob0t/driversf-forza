@@ -1140,16 +1140,19 @@ class _Materials:
 
     def get(self, section, sub, wheel: bool = False) -> tuple[int | None, str, str | None]:
         """(material index or None to leave out, role, family) of a subsection."""
+        from dsfforza.convert import decals
         from dsfforza.convert import forza_materials as fm
 
         classifier = fm.classify_wheel if wheel else self.classifier
         sm = fm.resolve(section, sub, classifier)
-        if (
+        stock = (
             self.factory_livery
             and not wheel
-            and sm.technique == "liveryBadge"
-            and (classifier is fm.classify or fm.is_cockpit_exterior(section.name))
-        ):
+            and decals.stock_rgb(
+                sm.technique.lower(), outside=classifier is fm.classify or fm.is_cockpit_exterior(section.name)
+            )
+        )
+        if stock and sm.technique == "liveryBadge":
             sm.role, sm.family = fm.classify(sm.technique, factory_livery=True)
         if sm.role == fm.SKIP or sm.kind == "none":
             return None, sm.role, sm.family
@@ -1166,13 +1169,9 @@ class _Materials:
                 self.index[key] = len(self.materials)
                 self.materials.append(cr.Material("glass", None, np.zeros(3, np.float32), program="glass", name=tech))
             return self.index[key], fm.GLASS, None
-        from dsfforza.convert import decals
-
         # These programs always read UV0, including repeated tiles and
         # small footprints. The chassis atlas swatch heuristics don't apply.
-        direct = (self.factory_livery and tech.lower() in decals.STOCK_RGB) or (
-            self.paint_trims and tech.lower() in decals.EXTERIOR | decals.WHEEL
-        )
+        direct = stock or (self.paint_trims and tech.lower() in decals.EXTERIOR | decals.WHEEL)
         swatch = None
         if not direct and sm.kind == "swatch" and sm.family:
             atlas = self.atlases.raw.get(sm.family) if self.atlases.get(sm.family) is not None else None
@@ -1185,7 +1184,14 @@ class _Materials:
             and sm.kind == "tiling"
             and (sm.family != fm.LIGHTS or max(abs(sub.uv_transform[1]), abs(sub.uv_transform[3])) > TILING_FLAT)
         )
-        key = (tech, sm.role, sm.family, sm.kind if sm.kind != "tiling" else ("flat" if flat else "wrap"), swatch)
+        key = (
+            tech,
+            sm.role,
+            sm.family,
+            sm.kind if sm.kind != "tiling" else ("flat" if flat else "wrap"),
+            swatch,
+            direct,
+        )
         if key not in self.index:
             self.index[key] = len(self.materials)
             self.materials.append(self._make(tech, sm, swatch, flat, wheel, direct=direct))

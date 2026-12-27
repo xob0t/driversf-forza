@@ -1099,6 +1099,9 @@ def scale_texels(rgb, scale: float):
 # A family's atlas with its RGB scaled (texel_scale): "<family>*<scale>". Texturing gives
 # trims whose technique scales its texels their own regions in it (trim_art).
 SCALED_SEP = "*"
+# Distinct keys in a cockpit that also draws main-carbin panels. Their UVs
+# index nodamage.xds / Lights.xds, not the cockpit's *_LOD0.xds sheets.
+COCKPIT_MAIN = {NODAMAGE: f"{NODAMAGE}{SCALED_SEP}main", LIGHTS: LIGHTS_RAW}
 
 
 def scaled_family(family: str, scale: float) -> str:
