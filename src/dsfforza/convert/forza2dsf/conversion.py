@@ -265,6 +265,24 @@ def _bind_cockpit_popup_sections(cf, dmg) -> None:
     )
 
 
+def _interior_glass_bindings(dmg, car: ForzaCar, opts: ConvertOptions, host_links):
+    """Return section skins and per-face redirects for the cockpit and its shell."""
+    if dmg is None:
+        return {}, host_links
+
+    # Match DamagePlan._geometry. Host front/rear redirects override the
+    # assigned s9 even on crack and shard overlays, and the template's model
+    # numbers need not be glass records in the finished UPVH (#1242).
+    skin = interior_glass_skin(dmg, car, opts)
+    if car.scene is None or not car.scene.door_panes:
+        return skin, None
+    from dsfforza.convert import fh4_glass
+
+    doors = fh4_glass.cabin_panes(dmg, car.scene.door_panes)
+    skin.update(doors)
+    return skin, doors or None
+
+
 def convert(
     stream,
     full: Entry,
@@ -753,10 +771,12 @@ def convert(
                     # chase views' driver onto that rim too).
                     align_steering_wheel(cf.wheel, "cockpit's")
 
-    links = host_glass_links(stream, full) if opts.glass_links else None
+    # With damage only the full entry's shadow LOD still uses the host links.
+    links = host_glass_links(stream, full) if opts.glass_links and not (opts.damage and opts.skip_full) else None
     if links is not None:
-        log(f"glass links: { ({k: tuple(v) for k, v in links.items()}) }")
-        report["glass_links"] = {k: list(v) for k, v in links.items()}
+        key = "shadow_glass_links" if opts.damage else "glass_links"
+        log(f"{key.replace('_', ' ')}: { ({k: tuple(v) for k, v in links.items()}) }")
+        report[key] = {k: list(v) for k, v in links.items()}
 
     exp_lods = frozenset(set(opts.lods.values()) | {opts.shadow_lod, opts.exterior_lod})
     pe_base_key = (
@@ -1591,13 +1611,7 @@ def convert(
             import copy as _copy
 
             paint_uv = tex_ext.paint_uv if tex_ext is not None else PAINT_UV
-            g_skin = interior_glass_skin(dmg, car, opts)
-            door_links = {}
-            if dmg is not None and scene is not None and scene.door_panes:
-                from dsfforza.convert import fh4_glass
-
-                door_links = fh4_glass.cabin_panes(dmg, scene.door_panes)
-                g_skin.update(door_links)
+            g_skin, interior_links = _interior_glass_bindings(dmg, car, opts, links)
             g_skin_key = tuple(sorted(g_skin.items())) if g_skin else ()
             popup_key = (
                 tuple((p.slot, p.model, p.section) for p in cf.popup_panels),
@@ -1608,7 +1622,7 @@ def convert(
                 opts.exterior_lod,
                 paint_uv,
                 g_skin_key,
-                tuple(sorted(door_links)),  # an equal default can still allow per-face redirects
+                tuple(sorted((interior_links or {}).items())),  # per-face redirects can differ for equal skins
                 popup_key,
                 bool(chase),
                 bool(opts.textures),
@@ -1631,7 +1645,7 @@ def convert(
                     opts.cockpit_opts or cockpit.CockpitOptions(),
                     host_cp.wheel_skin,
                     log=log,
-                    glass_links={**(links or {}), **door_links} if door_links else links,
+                    glass_links=interior_links,
                     glass_skin=g_skin,
                     layout=layout,
                     lights_template=lights_template(stream, full) if opts.textures else None,
