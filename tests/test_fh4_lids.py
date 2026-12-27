@@ -90,6 +90,20 @@ def _assignment(*, fast=False, missing=False, scene=True):
 
 
 class DamageLids(unittest.TestCase):
+    def test_moving_draw_does_not_enlarge_lid_box_or_change_mirror_inputs(self):
+        plan, vent = _assignment(fast=True)
+        plan.independent = None
+        # The skin is present only at LOD1. The LOD3 draw attaches to it,
+        # but its vertices must not become the hinge or collision envelope.
+        body = plan.car.body
+        votes = plan.assignment(body, 3)
+        self.assertEqual(votes.sub_pairs(id(vent)), {BOOT})
+        plan.boxes = {BOOT: [(0, 1, 0)], HOOD: [(1, 2, 3)]}
+        plan._restore_lid_boxes(votes, 3)
+        self.assertEqual(set(plan.boxes), {CHASSIS, HOOD})
+        self.assertEqual(len(plan.boxes[CHASSIS]), 4)
+        self.assertEqual(plan.boxes[HOOD], [(1, 2, 3)])
+
     def test_uniform_and_individual_votes_membership_and_warm_cache(self):
         for fast in (True, False):
             with self.subTest(fast=fast):

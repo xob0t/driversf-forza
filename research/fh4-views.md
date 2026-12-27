@@ -1268,11 +1268,36 @@ the attachment kind to agree with the destination. `hood` and
 Keeping all section names preserves the input to
 `hierarchy_gen._detect_exterior_panels`, including which lids exist.
 
+Final UPVH pivots also depend on the assigned geometry. In a trial
+on POR_911GT3RS_16 the wing lifted the boot pivot from 0.258301 to
+0.444824 m when `finalize_host_free_upvh` recomputed it from the
+changed panel box. Retain the original triangle votes for mirror
+planning and for those boxes at the finest full-entry LOD. Only the
+draws and their damage membership follow the lid. On the same car
+the final hinge records then match the baseline byte for byte.
+
 This rule covers only direct `boneHood` and `boneTrunk` binds, with
 no skinning. It leaves other bones, lamp techniques, independent
 sections and missing host pairs on their original routes. A rear
 glass draw still has its own glass link. A liner keeps its assembly
 identifier for the mask 4 Forzavista replacement.
+
+The #1161 stock survey matched bind and assignment records for all
+759 player cars. Across the five driving LODs, 511 cars have 2,424,326
+generic triangles with an unambiguous lid and a host panel. These are
+source assignments before splitting and Forzavista replacement. A
+chassis-only correction would miss 187,023 of them.
+
+| Destination | Cars | From 31 | From 32 | From 33 | From 34 | From 37 | From 38 | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bonnet (4) | 366 | 992 | 992 | 2,653 | 2,954 | 175,803 | 585,148 | 768,542 |
+| Boot (5) | 399 | 2 | 0 | 0 | 0 | 3,627 | 1,652,155 | 1,655,784 |
+
+On POR_911GT3RS_16 the prediction is 4,500 vent triangles, 808 wing,
+78 diamond and 38 emblem triangles going to the boot, and 45 badge
+triangles going to the bonnet. On MER_C63AMG_12 the 5,866 hood vent
+triangles keep role 38 because there is no bonnet panel. The boot
+accessories on that car can still move.
 
 ## Verification
 
