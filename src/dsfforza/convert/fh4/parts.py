@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
+from pathlib import PureWindowsPath
 
 import numpy as np
 
@@ -18,9 +19,95 @@ from .scene import stock
 from .selection import DRIVER_PANELS, driver_binding, insert_panels, selected_meshes
 from .wheels import _shared_rim, _wheel_models
 
+# Stock exterior mesh tokens, including joined L/R draws and the spellings
+# under Chassis/exhaust_a.modelbin. See research/fh4-import.md, "Exhaust identity".
+_EXHAUST_PARTS = {
+    "exhaust",
+    "exhaustl",
+    "exhaustr",
+    "exhaustc",
+    "exhausta",
+    "exhaustla",
+    "exhaustra",
+    "exhausttrim",
+    "exhaustcustom",
+    "exhaustlcustom",
+    "exhaustrcustom",
+    "exhaustclivery",
+    "exhaustllivery",
+    "exhaustrlivery",
+}
+
+
+def _exhaust_mesh(name, model, spec):
+    # Every component must be a pipe. Even exhaust_a.modelbin can also
+    # contain a bumper frame. LF/RF are forward runs, and labels are decals.
+    name = name.casefold()
+    if "exhaus" not in name and "exaust" not in name:
+        return False
+    make = spec.media.partition("_")[0].casefold()
+    for draw in name.split("|"):
+        part, _, rest = draw.removeprefix(make + "_").partition("_")
+        if rest.startswith("label_"):
+            return False
+        if part in _EXHAUST_PARTS:
+            continue
+        if part not in {"exaustl", "exaustc", "exhausr"}:
+            return False
+        if PureWindowsPath(model.attachment[1]).stem.casefold().partition("_")[0] != "exhaust":
+            return False
+    return True
+
+
+def _pipe_surface(material):
+    slot = material.name.casefold().partition("|")[0]
+    if slot in {"exhausthole", "exhaust_hole"}:
+        return "bore"
+    if slot.startswith("tailpipe"):
+        return "wall"
+    return None
+
+
+def _pipe_draw(model, mesh, mat, spec):
+    if not _exhaust_mesh(mesh.name, model, spec):
+        return False
+    # A complete named wall and bore isolate the pipe from the surround
+    # (KTM X-Bow). Either alone can name only part of the visible tube.
+    if _pipe_surface(mat):
+        return True
+    surfaces = {
+        _pipe_surface(model.materials[m.material_id])
+        for m in model.meshes
+        if m.name == mesh.name
+        and m.levels_of_detail == mesh.levels_of_detail
+        and m.material_id >= 0
+        and m.render_pass & 16  # Same visible pass bit as selection.selected_meshes.
+    }
+    return not {"wall", "bore"} <= surfaces
+
+
+@dataclass
+class ExhaustDraw(carbin.SubSection):
+    """Retain the exhaust identity through split_exposed without moving the draw."""
+
+    is_exhaust = True
+    assembly: str | None = field(compare=False)
+
 
 def add(
-    sections, name, lod, tech, vertices, indices, *, emblem=None, origin=None, dial=None, assembly=None, lid_bind=None
+    sections,
+    name,
+    lod,
+    tech,
+    vertices,
+    indices,
+    *,
+    emblem=None,
+    origin=None,
+    dial=None,
+    assembly=None,
+    lid_bind=None,
+    exhaust=False,
 ):
     zero = (0.0, 0.0, 0.0)
     sec = sections.setdefault(name, carbin.Section(name, zero, zero, zero))
@@ -32,6 +119,8 @@ def add(
         sub = DialSection(*args, tuple(vertices), len(pool), dial)
     elif lid_bind is not None:
         sub = LidSection(*args, lid_bind, assembly)
+    elif exhaust:
+        sub = ExhaustDraw(*args, assembly)
     elif assembly:
         sub = fh4_forzavista.DrivingSection(*args, assembly)
     else:
@@ -236,6 +325,7 @@ def read_parts(
                         add(sections, ext_name, lod, side, subset, local, origin=origin)
                 continue
             lid_bind = _lid_bind(kind, ext_name, tech, model, mesh, part=part, aero=aero) if lods else None
+            exhaust = ext_name != "exhaust" and _pipe_draw(model, mesh, mat, spec)
             for lod in lods:
                 add(
                     sections,
@@ -247,6 +337,7 @@ def read_parts(
                     emblem=getattr(mat, "wheel_emblem", None),
                     assembly=assembly,
                     lid_bind=lid_bind,
+                    exhaust=exhaust,
                     origin=origin,
                     dial=dial,
                 )

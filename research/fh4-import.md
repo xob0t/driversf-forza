@@ -622,6 +622,69 @@ byte for byte. All five pairs keep the full UPVH and the mask-1
 hull's positions and panel assignments. The five intact exterior
 views and cockpit match pixel for pixel.
 
+## Exhaust identity (#1179, confirmed-static)
+
+The CarScene attachment, mesh and DSF panel answer different questions.
+Across 759 stock players, 767 exterior attachments on 741 cars have
+exhaust in the path or kind. The Alfa GTA's Chassis attachment
+`exhaustL_a.modelbin` has `ALF_exhaustL_001_LODS0` and numbered coarser
+draws. The first token gives the make. On the Corvette Z06 the relevant
+token is `exhaustC`. Both render as body. Preserve that assignment and
+carry pipe identity on the exterior subsection through rake and panel
+splits. Both the tip search and damage band lookup use the original
+section, subsection and triangle IDs.
+
+Audit the full mesh name on each selected exterior draw. Strip only
+the archive's own make prefix. Every component joined by `|` must
+identify a pipe. The stock part tokens are `exhaust`, L/R/C, A/LA/RA,
+Trim, Custom/LCustom/RCustom and CLivery/LLivery/RLivery. The Chassis
+`exhaust_a.modelbin` also carries `exaustL`, `exaustC` and `exhausR`.
+Take one finest exterior LOD across these draws. Nine cars have finer
+L/R than the body-owned pipes and two have the reverse. On FUN_F9_18
+the fine draw joins C, L and R, while L/R alone survive at LOD 3.
+
+* HON_CivicGRC_H4_16 has `bumperFrameR` in the exhaust model.
+  PON_Firebird_68 joins ExhaustPipe with the differential, engine and
+  axles. Neither draw identifies just an outlet. Exclude labels, the
+  shroud, trunk cover, muffler and the forward LF/RF runs. On MER_W154_47
+  the latter end at z = -0.45 m while both stock locators and L/R tips
+  are behind z = -1.85 m.
+* For mixed sections, prefer the named tailpipe wall and exhaustHole
+  bore when both occur on the same exterior mesh at the same detail.
+  Among 21 cars with both materials, isolating them changes the count
+  only on KTM_Xbow_13. Its 128 wall and 64 bore triangles give two
+  openings at x = ±163 mm. The housing joins both tubes into one
+  oversized end band and leaves four unrelated fittings as candidates.
+  A wall slot alone misses a MINI JCW outlet. Do not infer a pipe from
+  materials outside an identified mesh.
+* All 759 Locators.xml files were checked separately. Keep unbound
+  PartId -1 and IDs selected by stock parent and upgrade. This gives
+  1,685 carLocator_Exhaust positions on 747 cars, excluding Audio_Exhaust.
+  For the rear-view check negate X and apply the stock pitch in body
+  space. ALF_155_92 has four rows across three bumper variants, only
+  one stock. Locator positions check the geometry and do not set DSF
+  marker count, centre or direction.
+
+Replay against `5898dc41` with `read_car`, stock axle layout and
+`Placement(0, 0)` before final translation. The only additional inputs
+are on 158 cars (126 C, 23 bare, nine others). Direct detections go
+from 601 to 715 cars. Empty results fall from 109 to 40, including
+66 to five on C. Tips go from 1,459 to 1,596 and first-four targets
+from 1,426 to 1,560. Packed float32 centres and rotations change on
+108 cars, counts on 80. The 20 named-bore cars in #1179 go from zero
+to 41 candidates. Review of all changed rear projections finds 93
+openings on 48 previously empty cars with a distinct nearest stock
+locator for every opening and no unused locator. The other 21 newly
+detected cars have count discrepancies. See #1257 for merged openings
+and extra candidates on the correct assemblies, including the LFA's
+overlapping projected boxes. No opening cut changed.
+
+The host-free Alfa package replaces the two chrome bumper points with
+one at (+0.2464, -0.3775, -1.9482) m. The Corvette Z06 gains four
+markers. Five FH4 exterior views across five packages and two Xbox
+controls show no drawn changes. All 1,440 tips on 170 FH1 and 551 FM4
+cached main carbins agree at full precision.
+
 ## Panel draws (confirmed-runtime)
 
 With all clean exterior paint merged, the Miata's single 65,921-triangle

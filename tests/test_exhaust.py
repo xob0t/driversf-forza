@@ -8,11 +8,14 @@ from __future__ import annotations
 import math
 import struct
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 
-from dsfforza.convert import exhaust
+from dsfforza.convert import exhaust, exhaust_mounts
+from dsfforza.convert.fh4 import parts
+from dsfforza.convert.fh4.materials import section_name
 from dsfforza.convert.forza2dsf import Placement
 from dsfforza.formats import carbin, upvh
 
@@ -151,6 +154,111 @@ def test_dual_tips_at_the_rear():
     for tip, x in zip(tips, (-0.45, 0.45)):  # DSF x is Forza -x
         assert abs(tip.centre[0] - x) < 1e-3 and abs(tip.centre[1] - 0.2) < 1e-3
         assert abs(tip.centre[2] + 2.15) < 1e-6 and tip.direction == exhaust.BACK
+
+
+def test_fh4_exhaust_identity_requires_a_whole_pipe_draw():
+    model = SimpleNamespace(attachment=(0, r"scene\exterior\chassis\exhaust_a.modelbin"))
+    spec = SimpleNamespace(media="ABC_Car_01")
+    for name in (
+        "exhaustC",
+        "exhaust",
+        "exhaustTrim",
+        "exhaustCustom",
+        "exhaustA",
+        "exhaustCLivery",
+        "exhaustLCustom",
+        "exhaustRCustom",
+        "exaustL",
+        "exaustC",
+        "exhausR",
+    ):
+        assert parts._exhaust_mesh(name + "_a_LODS0", model, spec)
+    assert parts._exhaust_mesh("exhaustC_a_LODS0|exhaustL_a_LODS0|exhaustR_a_LODS0", model, spec)
+    for name in (
+        "bumperFrameR",
+        "damage_exhaustL_label",
+        "exhaustC_label",
+        "exhaustCover",
+        "exhaustShroudC",
+        "exhaustLF",
+        "exhaustRF",
+        "exhaustHole",
+        "body_exhaustL",
+        "exhaustC_a_LODS0|bumperR",
+    ):
+        assert not parts._exhaust_mesh(name + "_a_LODS0", model, spec)
+    model.attachment = (0, "body_a.modelbin")
+    assert not parts._exhaust_mesh("exaustC_a_LODS0", model, spec)
+    assert section_name("Chassis", "exhaustc") == "body"
+    assert section_name("BumperR", "exhaustc") == "bumperRa"
+
+
+def test_fh4_only_a_matching_wall_and_bore_exclude_the_surround():
+    spec = SimpleNamespace(media="KTM_Xbow_13")
+    materials = [SimpleNamespace(name=n) for n in ("exhaustHole", "tailpipe", "titanium")]
+    meshes = [
+        SimpleNamespace(name="exhaustC_a_LODS0", material_id=i, levels_of_detail=3, render_pass=17) for i in range(3)
+    ]
+    model = SimpleNamespace(meshes=meshes, materials=materials)
+
+    def selected():
+        return [parts._pipe_draw(model, m, mat, spec) for m, mat in zip(meshes, materials, strict=True)]
+
+    assert selected() == [True, True, False]
+    meshes[0].levels_of_detail = 8
+    assert all(selected())
+    meshes[0].levels_of_detail = 3
+    meshes[1].name = "exhaustL_a_LODS0"
+    assert all(selected())
+    meshes[1].name = meshes[0].name
+    meshes[1].render_pass = 9
+    assert all(selected())
+
+
+def _fh4_pipe(owner, mesh, x, lod=1):
+    model = SimpleNamespace(attachment=(0, "exhaustL_a.modelbin"))
+    spec = SimpleNamespace(media="ALF_GTA_65")
+    pipe = _section(owner.name, _tube((x, 0.2), 0.04, 1.6, 2.15))
+    parts.add(
+        {owner.name: owner},
+        owner.name,
+        lod,
+        "chrome",
+        pipe.lod_vertices,
+        np.array(pipe.subsections[0].indices),
+        exhaust=parts._exhaust_mesh(mesh, model, spec),
+    )
+    # split_exposed replaces subsections before the marker pass.
+    owner.subsections[-1] = replace(owner.subsections[-1])
+    return owner.subsections[-1]
+
+
+def test_fh4_prefixed_pipe_wins_over_bumper_trim_and_keeps_its_owner():
+    place = Placement(-0.4, -0.02)
+    owner = _body()
+    bumper = _section("bumperRa", _tube((-0.62, 0.3), 0.04, 1.6, 2.15) + _tube((0.62, 0.3), 0.04, 1.6, 2.15))
+    body = [owner, bumper]
+    assert len(exhaust.find_tips(body, place)) == 2
+    profile = exhaust._triangles(body, place)
+    pipe = _fh4_pipe(owner, "ALF_exhaustL_001_LODS0", -0.246)
+    assert np.array_equal(exhaust._triangles(body, place), profile)
+    (tip,) = exhaust.find_tips(body, place)
+    assert np.allclose(tip.centre, (0.246, -0.2, -2.17))
+    ((entry, band),) = exhaust_mounts._bands(body, place)
+    assert entry == exhaust_mounts._entry(tip)
+    assert {(sid, sub) for sid, sub, _ in band} == {(id(owner), id(pipe))}
+
+
+def test_fh4_joined_and_split_pipes_share_one_exterior_lod():
+    for centre_lod, side_lod in ((1, 2), (2, 1), (1, 1)):
+        bumper = _section("bumperRa", _tube((0.6, 0.3), 0.04, 1.6, 2.15))
+        _fh4_pipe(bumper, "exhaustC_a_LODS0", 0, centre_lod)
+        side = _section("exhaust", _tube((-0.4, 0.2), 0.04, 1.6, 2.15))
+        side.subsections[0].lod = side_lod
+        tips = exhaust.find_tips([_body(), bumper, side], Placement(0, 0))
+        assert np.allclose(
+            [t.centre[0] for t in tips], [x for x, lod in [(0, centre_lod), (0.4, side_lod)] if lod == 1]
+        )
 
 
 def test_side_exit_points_out():
