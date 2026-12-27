@@ -7,8 +7,11 @@ from __future__ import annotations
 import copy
 import math
 import struct
+import zipfile
+import zlib
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
+from functools import cache
 from pathlib import PureWindowsPath
 
 import numpy as np
@@ -28,6 +31,8 @@ BONES = {
     "hoodliner": ("bonehood", 4),
     "trunkliner": ("bonetrunk", 5),
 }
+# Separate keys so a mounting foot alone never replaces a driving bay.
+_LIDS = {"hoodliner": ("boneHood", "hoodmount"), "trunkliner": ("boneTrunk", "trunkmount")}
 
 
 @dataclass
@@ -662,7 +667,116 @@ def _install_page(builder, damage, textures, image):
     return uid, len(blob)
 
 
-def candidates(parts, *, render_pass=0x11):
+def _strut_owner(skeleton, name, bone, tracked):
+    """Follow GR2 local transforms, never the flattened modelbin parents."""
+    lid, mount = _LIDS[name]
+    bay = "root_" + lid
+    bones = skeleton.bones
+    if not {lid, bay, "root"} <= bones.keys() or bones[lid].parent != bay or bones[bay].parent != "root":
+        return None
+    if bones["root"].parent != skeleton.name or tracked.intersection((bay, "root", skeleton.name)):
+        return None
+    if bone == "root":
+        return mount
+    # The reader enforces parents preceding children. Without a local track
+    # each link keeps its bind transform throughout both splines (#1148).
+    while bone in bones and bone not in tracked:
+        if bone == bay:
+            return mount
+        bone = bones[bone].parent
+        if bone == lid:
+            return name
+    return None
+
+
+def _strut_resolver(lib):
+    from dsfforza.convert import fh4_aero, fh4_needles
+
+    # Scope both caches to this collection. Most struts have their own
+    # tracks, so only decompress a scene if an untracked bone needs it.
+    scene = cache(fh4_needles._scene)
+
+    @cache
+    def clips(archive, name):
+        panel = name.removesuffix("liner")
+        return tuple(fh4_aero._read_clip(archive, panel + suffix) for suffix in ("_open", "_close"))
+
+    def resolve(model, name, bone):
+        try:
+            archive, _ = lib.index[lib.resolve(model.attachment[1])]
+            opening, closing = clips(archive, name)
+            if not opening or not closing or bone in opening.tracks or bone in closing.tracks:
+                return None
+            skeleton = scene(archive)
+            for clip in (opening, closing):
+                if not np.array_equal(clip.basis, skeleton.basis):
+                    return None
+                rotation = clip.tracks[_LIDS[name][0]].orientation.controls
+                if not np.any(rotation != rotation[0]):
+                    return None
+            return _strut_owner(skeleton, name, bone, opening.tracks.keys() | closing.tracks.keys())
+        except (KeyError, ValueError, IndexError, OSError, struct.error, zipfile.BadZipFile, zlib.error):
+            return None
+
+    return resolve
+
+
+def _strut_mesh(parts, model, name, mesh, bone, resolve):
+    if name not in _LIDS or not resolve:
+        return None
+    # Some articulated hinges export their stationary feet on root. Every
+    # component of a combined mesh must identify itself as a liner hinge base.
+    if "strut" not in bone.lower() and not (
+        bone == "root" and all(part.startswith(name + "hingebase") for part in mesh.name.lower().split("|"))
+    ):
+        return None
+    owner = resolve(model, name, bone)
+    # An upper arm can follow the lid exactly while its lower partner
+    # articulates (XKR-S GT). Only take the liner itself on that branch.
+    if owner == name and not all(part.partition("_")[0] == name for part in mesh.name.lower().split("|")):
+        return None
+    if owner and owner != name and not _touches_bay(parts, model, mesh):
+        return None
+    return owner
+
+
+def _crosses(a, b):
+    """Does either triangle have a finite edge piercing the other?"""
+    from dsfforza.convert import _geom
+
+    for edges, face in ((a, b), (b, a)):
+        for i, start in enumerate(edges):
+            direction = edges[i - 1] - start
+            distance = _geom.ray_hit(start, direction, face)
+            # Unnormalised edge vector, so t=1 is the other endpoint.
+            if distance is not None and distance <= 1:
+                return True
+    return False
+
+
+def _touches_bay(parts, model, mesh):
+    """A stationary target can still float when the links are omitted."""
+    from dsfforza.convert import fh4
+
+    xyz, _, _, indices = fh4.decode(model, mesh)
+    feet = xyz[indices.reshape(-1, 3)]
+    # Check both bays. The NSX boot opens over the engine. Its shared
+    # SLOD/LOD0 bay stays on the driving path because the engine is visible.
+    bays = [part for part in parts if model_assembly(part[1]) in ("enginebay", "trunkbay")]
+    for _, bay, surface in candidates(bays):
+        if bay.materials[surface.material_id].name.lower().partition("|")[0] == "backfacinggeo":
+            continue
+        xyz, _, _, indices = fh4.decode(bay, surface)
+        triangles = xyz[indices.reshape(-1, 3)]
+        lo, hi = triangles.min(axis=1), triangles.max(axis=1)
+        for foot in feet:
+            overlap = ((lo <= foot.max(axis=0)) & (hi >= foot.min(axis=0))).all(axis=1)
+            if any(_crosses(foot, tri) for tri in triangles[overlap]):
+                return True
+    return False
+
+
+def candidates(parts, *, render_pass=0x11, strut_owner=None):
     """Use one complete source level. Do not overlay a visible driving engine."""
     from dsfforza.convert import fh4
 
@@ -685,9 +799,11 @@ def candidates(parts, *, render_pass=0x11):
                     continue
                 if mesh.skinning_elements_count or mesh.bone_index < 0:
                     continue
-                bone = model.skeleton.bones[mesh.bone_index].name.lower()
-                if bone == BONES[name][0]:
+                bone = model.skeleton.bones[mesh.bone_index].name
+                if bone.lower() == BONES[name][0]:
                     yield name, model, mesh
+                elif owner := _strut_mesh(parts, model, name, mesh, bone, strut_owner):
+                    yield owner, model, mesh
 
 
 def collect(lib, parts, draws):
@@ -696,7 +812,8 @@ def collect(lib, parts, draws):
     if draws is None:
         return
     opaque = set()
-    for name, model, mesh in candidates(parts):
+    resolve = _strut_resolver(lib)
+    for name, model, mesh in candidates(parts, strut_owner=resolve):
         mat = model.materials[mesh.material_id]
         if mat.name.lower().split("|")[0] == "backfacinggeo":
             continue
@@ -713,7 +830,7 @@ def collect(lib, parts, draws):
 
     # Artwork must never take ownership or evict a driving bay by itself.
     cache = {}
-    for name, model, mesh in candidates(parts, render_pass=ART_PASS):
+    for name, model, mesh in candidates(parts, render_pass=ART_PASS, strut_owner=resolve):
         if (name, id(model)) not in opaque:
             continue
         mat = model.materials[mesh.material_id]
@@ -818,9 +935,15 @@ def _emit(builder, damage, material, cells, draws, pair):
         indices.extend((draw.indices + len(uv)).tolist())
         uv.extend(draw.uv.tolist() if draw.uv is not None else [cells[draw.rgb]] * len(draw.positions))
     # Use the same facing terms as DSF's exposed chassis, without a closed lid as an AO occluder.
-    tag = {"engine": "bay", "enginebay": "bay", "trunkbay": "boot", "hoodliner": "inner", "trunkliner": "inner"}[
-        draws[0].assembly
-    ]
+    tag = {
+        "engine": "bay",
+        "enginebay": "bay",
+        "trunkbay": "boot",
+        "hoodliner": "inner",
+        "trunkliner": "inner",
+        "hoodmount": "bay",
+        "trunkmount": "boot",
+    }[draws[0].assembly]
     sky = [exposed_sky(tag, n) for n in normals.tolist()]
     raw = vertices.encode_vertices_batch(
         builder.layout[material][0],
@@ -923,7 +1046,7 @@ def replacement(damage, mask, textures):
     draws = getattr(damage.car.scene, "forzavista", ())
     owners = {}
     for name in dict.fromkeys(d.assembly for d in draws):
-        role = BONES[name][1]
+        role = 38 if name in ("hoodmount", "trunkmount") else BONES[name][1]
         pair = damage.chassis if role == 38 else damage._first((role,))
         if pair is not None and damage.panels[pair].part:
             owners[name] = pair

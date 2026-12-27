@@ -941,3 +941,504 @@ the following `observe` frames under the local run root.
 | ocean-20261226-222727 | ocean-20261226-224308 | 109 / 109 | BMW tricolour M beside V8 |
 | ocean-20261226-223532 | ocean-20261226-224309 | 34 / 33 | CRX battery, cap and front crossmember labels |
 | ocean-20261226-223532 | ocean-20261226-224309 | 68 / 67 | Sport quattro mesh below the windscreen |
+
+## Rigid liner hardware (#1148, confirmed static)
+
+The modelbin gives the transform for the closed-car draw. Its flattened
+skeleton cannot decide who owns the draw as a lid opens. For example the
+M4 GTS liner and the upper half of its gas spring have different parents
+in the [scene hierarchy](fh4-skeleton.md). Their common name prefix hid
+a 5,410-triangle liner from the direct-bone filter.
+
+### Proving ownership
+
+Start with the same stock exterior, SLOD, material, skinning and pass
+checks as the direct draws. Resolve the attachment path through the FH4
+library index to the ZIP containing that model. Use the unique
+`scene/*_skeleton.gr2` and the matching pair of `Animations/hood_open`,
+`hood_close` or `trunk_open`, `trunk_close` GR2 files. Read FileInfo +120,
+Animation +20 and the 60-byte transform track records at TrackGroup +20
+through `fh4_aero._read_clip`. Decode all three curves, including the
+quaternion at +20, with the same basis as the scene. Require positive
+duration and varying orientation controls for the lid in both directions.
+A missing file, unreadable curve, absent parent or wrong assembly fails
+closed. Read the compressed skeleton only for candidates without a track.
+
+A GR2 bone without a local track keeps its bind matrix. Let W be the
+world transform and C the ordered product of all local binds from the
+rigid owner to the draw. Then W_draw(t) = W_owner(t) C, so multiplying
+by the inverse bind cancels C for the whole clip. Conjugation by the
+common art basis preserves equality. No sampled angle or position
+tolerance is needed. Reject even a constant track on the chain, since
+it could override the local bind. A moving child does not move its parent.
+
+For a bonnet use the path `GrannyRootBone / root / root_boneHood`.
+The path and all links below it must be untracked in both directions
+except for `boneHood` itself. A liner below that lid follows role 4.
+A foot on the fixed branch follows chassis 38. The equivalent boot
+path uses `root_boneTrunk`, `boneTrunk` and role 5. A direct root draw
+requires every component of the mesh to identify itself as the
+matching liner's hinge base. This covers the Corsa's combined left
+and right feet. Its four moving arms are on separate strut bones.
+Use distinct mount groups so the feet cannot claim either driving
+bay or the lid. A missing DSF panel never redirects a liner to 38.
+
+### Stock inventory
+
+Read all 759 player scenes via `_player_scene` and `stock`. Keep
+attachment and mesh LOD bit 1 and exterior draw bit 1. Record every
+material-bearing liner draw with "strut" in its modelbin bone name,
+including both opaque and artwork passes. The 310 cars comprise
+212 with bonnet draws and 212 with boot draws, with 114 in common.
+The other 449 have no such draws. There are 438 stock attachments.
+The inspection tables in `out/roster.jsonl` include the complete
+parent chain and variation of the control arrays per available clip.
+For this inventory count a directly varying track before an inherited
+one. Count motion in either direction and include storage clips,
+since the Countach has two boot strut bones under `root_boneStorage`.
+They explain the increase from 741 directly driven boot bones in the
+opening-only audit to 743 here. The converter cannot admit either
+under the required boot path.
+
+| Liner | Opaque draws | Opaque triangles | Artwork draws | Artwork triangles | Direct motion | Inherited motion |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bonnet | 906 | 129,319 | 48 | 5,084 | 744 of 767 | 11 |
+| Boot | 1,069 | 136,074 | 11 | 256 | 743 of 759 | 11 |
+
+The 1,487 directly moving and 22 indirectly moving bindings contain
+259,540 and 3,917 triangles respectively. Seven more bindings (770
+triangles) lack proof. The Rebel and Bronco have unresolved bone
+names, the Gallardo lacks the matching clips, and the LM002 and
+Viper have branches outside the required bay. None can qualify.
+
+Of the ten remaining strut-bone bindings, seven are recoverable.
+Two pieces on JAG_XKRSGT_15 follow the bonnet but are the upper arms
+of articulated links. Their lower arms inherit independent motion.
+Require every lid mesh component (separated by `|`) to have the
+matching liner stem before the first underscore. This distinguishes
+`hoodLiner_a_LODS` from `hoodLinerHingeUpperL_a_LODS` and
+`hoodLinerStrutUpperR_a_LODS` even when all three have the bonnet
+delta. Leaving half a link attached would expose its free end.
+
+For a chassis foot, require an edge of a source triangle to pierce
+an opaque root bay triangle, or conversely. Cull disjoint boxes,
+then use the existing two-sided Moller-Trumbore ray test with the
+edge itself as direction, so its endpoint has parameter 1. There
+is no gap allowance. The Chevrolet 150 Utility Sedan's 168 triangles
+on `boneTargetHoodLinerStrutLower` overlap the bay box in all three
+axes but have zero triangle intersections with either bay. The arm
+they meet is omitted. The two NSXs open their boots over the engine
+and have a shared SLOD/LOD0 engine bay. Use that surface as evidence
+even though it stays on the driving path.
+
+For an independent check, `out/contact_test.py` tests all triangle
+pairs on the seven candidate cars in both directions, counting each
+intersecting pair once. The table counts intersections with the
+bonnet skin for the liner and the engine bay for the feet.
+`out/evidence.py` evaluated the world delta in art space conjugated
+by B at eleven evenly spaced times including both endpoints in
+each available opening and closing clip. The last column is the
+largest absolute matrix element of the difference from the proposed
+owner. This measures float32 bind precision and plays no part in
+selection.
+
+| Car | Stock attachment | GR2 bone | Role | Triangles | Intersections | Max difference |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| BMW_M4GTS_16 | 79 hoodliner | boneHoodStrutUpperAim | 4 | 5,410 | 140 | 2.32e-7 |
+| HOL_MonaroGTS_73 | 75 hoodliner | strutL_front_pivot_lower, strutR_front_pivot_lower | 38 | 130 + 130 | 18 + 18 | 1.45e-7 |
+| HON_NSXR_05 | 51 trunkliner | boneTrunkStrutLower, boneTrunkStrutLower001 | 38 | 53 + 53 | 98 + 100 | 3.21e-7 |
+| HON_NSXRGT_05 | 21 trunkliner | boneTrunkStrutLower, boneTrunkStrutLower001 | 38 | 53 + 53 | 98 + 100 | 1.99e-7 |
+| VAU_CorsaVXR_16 | 82 hoodliner | root | 38 | 680 | 32 | 0 |
+
+This adds 5,882 triangles on strut-named bones plus 680 on root.
+The Corsa's root draw is outside the strut-bone totals. All 5,340
+artwork triangles in the inventory follow articulated chains and
+stay out. [#1148](https://github.com/xob0t/driversf-forza/issues/1148#issuecomment-8095307341)
+remains open. None of the 150 vanilla hierarchies has a controller
+that can keep both endpoints of a telescopic strut aligned as a
+damage joint moves or detaches.
+
+<details>
+<summary>Complete stock strut-bone inventory by car and attachment</summary>
+
+The number after each car is the zero-based index in `stock(scene)`.
+H and T mean `hoodliner_a__slod` and `trunkliner_a__slod`.
+H0 and T0 mean `hoodliner_a` and `trunkliner_a`. TB means
+`trunkliner_b__slod`. Counts are opaque triangles plus artwork
+where present. Identical rows share one line. Unmarked bones have
+direct motion, I indicates inherited motion and U indicates missing
+or mismatched evidence. X indicates excluded links or unsupported
+targets. The only accepted strut bones have a role suffix.
+
+| Player and attachment | Model | Bone, triangles and disposition |
+| --- | --- | --- |
+| `ACU_IntegraR_01 #55` | T | `boneAimStrutLowerRR 28`, `boneAimStrutLowerRR001 28`, `boneAimStrutUpperRR 48`, `boneAimStrutUpperRR001 48` |
+| `ACU_RSXTypeS_02 #42` | T | `bone_trunkStrutLower_L 114`, `bone_trunkStrutLower_R 114`, `bone_trunkStrutUpper_L 162`, `bone_trunkStrutUpper_R 162` |
+| `AH_Sprite_58 #55` | H | `boneHoodLinerStrutLower 212`, `boneHoodLinerStrutUpper 64` |
+| `ALF_155_92 #15` | T | `boneStrutLowerC_001 224`, `boneStrutLower_001 56 I`, `boneStrutLower_002 56`, `boneStrutUpperC_001 392` |
+| `ALF_4C_14 #34` | T | `bone_strut 376` |
+| `ALF_Giulia_16 #76`, `ALF_Giulia_HE_16 #74` | H | `boneAimStrutLowerLR 138`, `boneAimStrutLowerRR 138`, `boneAimStrutUpperLR 70`, `boneAimStrutUpperRRw 70` |
+| `ALF_Stelvio_18 #18` | T | `boneAimStrutLowerLR 180`, `boneAimStrutLowerRR 180`, `boneAimStrutUpperLR 133`, `boneAimStrutUpperRR 132` |
+| `ALF_Stelvio_18 #72` | H | `boneAimStrutLowerLF 120`, `boneAimStrutLowerRF 120`, `boneAimStrutUpperLF 30`, `boneAimStrutUpperRF 30` |
+| `AMC_Hornet_74 #69` | H | `boneHoodLinerStrut 1728` |
+| `AMC_Rebel_70 #52` | T | `boneTrunkStrutUpperAim 60` |
+| `AMC_Rebel_70 #77` | H | `boneAimStrutUpperL 80 U`, `boneStrutLowerL 80` |
+| `ASC_KZ1R_12 #23` | T | `boneTrunkLinerStrutLower 436`, `boneTrunkLinerStrutUpper 352` |
+| `AST_DB11_17 #68`, `AST_DB11_RETAIL_17 #69` | H | `boneHoodLinerstrutLowerL 22`, `boneHoodLinerstrutLowerL_001 108`, `boneHoodLinerstrutLowerL_002 108`, `boneHoodLinerstrutLowerR 22`, `boneHoodLinerstrutLowerR_001 108`, `boneHoodLinerstrutLowerR_002 108`, `boneHoodLinerstrutUpperL 92`, `boneHoodLinerstrutUpperR 92` |
+| `AST_DBS_09 #16` | T | `boneAimStrutLowerLR 90`, `boneAimStrutLowerRR 90`, `boneAimStrutUpperLR 42`, `boneAimStrutUpperRR 42` |
+| `AST_DBS_09 #44` | H | `boneAimStrutLowerLF 304`, `boneAimStrutLowerRF 302`, `boneAimStrutUpperLF 135`, `boneAimStrutUpperRF 133` |
+| `AST_DBSSuperleggera_19 #55` | H | `boneHoodLinerStrutLower 184`, `boneHoodLinerStrutLower_01 168` |
+| `AST_One77_10 #69`, `FER_F12_13 #70` | H | `bone_hoodStrutLower_L 228`, `bone_hoodStrutLower_R 228`, `bone_hoodStrutUpper_L 133`, `bone_hoodStrutUpper_R 133` |
+| `AST_V12Vantages_14 #22` | T | `boneTrunkStrutLowerAimL 42`, `boneTrunkStrutLowerAimR 42`, `boneTrunkStrutUpperAimL 60`, `boneTrunkStrutUpperAimR 60` |
+| `AST_V12Vantages_14 #77` | H | `boneHoodStrutLowerAimL 42`, `boneHoodStrutLowerAimR 42`, `boneHoodStrutUpperAimL 42`, `boneHoodStrutUpperAimR 42` |
+| `AST_VanquishZagato_18 #65` | T | `boneTrunklinerStrutLowerAimL 62`, `boneTrunklinerStrutLowerAimR 62`, `boneTrunklinerStrutUpperAimL 126`, `boneTrunklinerStrutUpperAimR 126` |
+| `AST_VanquishZagato_18 #71` | H0 | `boneHoodStrutLowerL001 186`, `boneHoodStrutLowerR001 186`, `boneHoodStrutUpperL002 312`, `boneHoodStrutUpperR002 312` |
+| `AST_VanquishZagato_18 #72` | H | `boneHoodStrutLowerLAim 62`, `boneHoodStrutLowerRAim 126`, `boneHoodStrutUpperLAim 126`, `boneHoodStrutUpperRAim 62` |
+| `AST_Vantage_18 #53` | T | `boneTrunkLinerStrutLowerL 80`, `boneTrunkLinerStrutLowerR 80`, `boneTrunkLinerStrutUpperL 88`, `boneTrunkLinerStrutUpperR 88`, `boneTrunkStrutLowerL 116`, `boneTrunkStrutLowerR 116`, `boneTrunkStrutUpperL 232`, `boneTrunkStrutUpperR 232` |
+| `AST_Vantage_18 #66` | H | `boneHoodLinerStrutLowerL 0+112`, `boneHoodLinerStrutLowerR 0+112`, `boneHoodLinerStrutUpper 0+168`, `boneHoodLinerStrutUpperL 0+168`, `boneHoodStrutLowerL 66`, `boneHoodStrutLowerR 66`, `boneHoodStrutUpperL 148`, `boneHoodStrutUpperR 148` |
+| `AST_VantageGT12_16 #89` | H | `boneTrunkStrutLowerAimL 42`, `boneTrunkStrutLowerAimR 42`, `boneTrunkStrutUpperAimL 60`, `boneTrunkStrutUpperAimR 60` |
+| `ast_vulcan_16 #68`, `AST_Vulcan_HE_16 #68`, `AST_VulcanAMRPro_19 #73` | H | `hoodLiner_bonestrutLower 116`, `hoodLiner_bonestrutUpper 232` |
+| `ATS_GT_18 #27` | T | `boneAim_trunkLinerStrutLowerL_a_LODS 138`, `boneAim_trunkLinerStrutLowerR_a_LODS 138`, `boneAim_trunkLinerStrutUpperL_a_LODS 38`, `boneAim_trunkLinerStrutUpperR_a_LODS 38` |
+| `aud_r8v10plus_16 #28` | T | `boneAimStrutLowerRR 58`, `boneAimStrutUpperLR 34`, `boneAimStrutUpperRR 34` |
+| `aud_r8v10plus_16 #33` | T0 | `boneAimStrutLowerLR 58` |
+| `aud_r8v10plus_16 #70` | H | `boneAimStrutLowerLF 122`, `boneAimStrutLowerRF 122`, `boneAimStrutUpperLF 68`, `boneAimStrutUpperRF 68` |
+| `AUD_RS2_95 #67` | T | `bone_trunkStrutLowerL 252`, `bone_trunkStrutLowerR 252`, `bone_trunkStrutUpperL 300`, `bone_trunkStrutUpperR 300` |
+| `AUD_RS2_95 #82` | H | `bone_hoodStrutLower 42`, `bone_hoodStrutUpper 48` |
+| `AUD_RS4_01 #0` | T | `boneAimStrutLowerLR 43`, `boneAimStrutLowerRR 43`, `boneAimStrutUpperLR 22`, `boneAimStrutUpperRR 22` |
+| `AUD_RS4_01 #85` | H | `boneStrutLowerL 132`, `boneStrutUpperL 228` |
+| `AUD_RS4Avant_13 #1` | T0 | `trunkLiner_boneStrutLowerL 108`, `trunkLiner_boneStrutLowerR 108`, `trunkLiner_boneStrutUpperL 228`, `trunkLiner_boneStrutUpperR 228` |
+| `AUD_RS4Avant_13 #82` | H0 | `hoodLiner_boneStrutLowerRR 108`, `hoodLiner_boneStrutUpperRR 228` |
+| `AUD_RS6_03 #39` | T | `boneStrutLower 48`, `boneStrutUpper 32` |
+| `AUD_RS6_03 #87` | H | `boneHoodStrutLowerAim 60`, `boneHoodStrutUpperAim 42` |
+| `AUD_RS6_15 #35` | T | `boneTrunkStrutLowerAimL 182`, `boneTrunkStrutLowerAimR 206`, `boneTrunkStrutUpperAimL 74`, `boneTrunkStrutUpperAimR 92` |
+| `AUD_RS6_15 #82` | H | `boneHoodStrutLowerAimL 58`, `boneHoodStrutLowerAimR 58`, `boneHoodStrutUpperAimL 98`, `boneHoodStrutUpperAimRR 98` |
+| `AUD_RS7_13 #40` | T0 | `boneAimStrutR 452` |
+| `AUD_S1_15 #45` | T | `boneTrunk_strutLowerL 60`, `boneTrunk_strutLowerR 60`, `boneTrunk_strutUpperL 64`, `boneTrunk_strutUpperR 64` |
+| `AUD_S1_15 #64` | H | `boneHood_strutBottomL 64`, `boneHood_strutBottomR 64`, `boneHood_strutTopL 82`, `boneHood_strutTopR 82` |
+| `AUD_TTS_15 #20` | T | `boneStrutLowerLF 112`, `boneStrutLowerRF 112`, `boneStrutUpperLF 238`, `boneStrutUpperRF 238` |
+| `AUD_TTS_15 #67` | H | `bone_StrutLowerLF 112`, `bone_StrutLowerRF 112`, `bone_StrutUpperLF 40`, `bone_StrutUpperRF 40` |
+| `AUS_FX4_64 #51`, `AUS_FX4_Stories_64 #50` | T | `boneTrunkLinerStrutLowerL 122`, `boneTrunkLinerStrutLowerR 122`, `boneTrunkLinerStrutUpperL 70`, `boneTrunkLinerStrutUpperR 70` |
+| `BEN_8Litre_31 #34` | T | `boneTrunkLinerStrutLowerL 103`, `boneTrunkLinerStrutLowerR 103`, `boneTrunkLinerStrutUpperL 64`, `boneTrunkLinerStrutUpperR 64` |
+| `ben_bentayga_16 #107` | H | `hoodLiner_bonestrutLower 272` |
+| `ben_bentayga_16 #61` | T | `trunkLiner_bonestrutLower 168` |
+| `BEN_Blower_31 #54` | H0 | `boneHoodLinerStrutLowerL 232+20`, `boneHoodLinerStrutLowerR 232+20`, `boneHoodLinerStrutUpperL 232+20`, `boneHoodLinerStrutUpperR 232+20` |
+| `BEN_ContinentalGTS_13 #64`, `BEN_ContinentalGTS_HE_13 #64`, `BEN_ContinentalSS_17 #18` | T | `boneStrutLowerLR 134`, `boneStrutLowerRR 134`, `boneStrutUpperLF 228`, `boneStrutUpperRF 228` |
+| `BEN_ContinentalGTS_13 #80`, `BEN_ContinentalGTS_HE_13 #80` | H0 | `boneStrutLowerppRR002 137`, `boneStrutUpperppRR002 22`, `bonestrutUpperLd_a_LODS001 50`, `bonestrutUpperRd_a_LODS001 50` |
+| `BEN_ContinentalGTS_13 #81`, `BEN_ContinentalGTS_HE_13 #81` | H | `boneStrutLowerLR_a 134`, `boneStrutLowerLR_b 134`, `boneStrutLowerRR_a 134`, `boneStrutLowerRR_b 134`, `boneStrutLowerppRR001p001 137`, `boneStrutUpperLR_a 228`, `boneStrutUpperLR_b 228`, `boneStrutUpperRR_a 228`, `boneStrutUpperRR_b 228`, `boneStrutUpperppRR001 22`, `bonestrutLowerLd_a_LODS002 34`, `bonestrutLowerRd_a_LODS002 34` |
+| `BEN_ContinentalSS_17 #68` | H | `boneStrutLowerLR_a 134`, `boneStrutLowerLR_b 134`, `boneStrutLowerRR_a 134`, `boneStrutLowerRR_b 134`, `boneStrutLowerppRR001p001 137`, `boneStrutLowerppRR002 137`, `boneStrutUpperLR_a 228`, `boneStrutUpperLR_b 228`, `boneStrutUpperRR_a 228`, `boneStrutUpperRR_b 228`, `boneStrutUpperppRR001 22`, `boneStrutUpperppRR002 22`, `bonestrutLowerLd_a_LODS002 38`, `bonestrutLowerRd_a_LODS002 34`, `bonestrutUpperLd_a_LODS001 50`, `bonestrutUpperRd_a_LODS001 50` |
+| `BEN_TurboR_92 #80` | H | `boneHoodStrut001 208`, `boneHoodStrut003 56`, `boneHoodStrut004 3472`, `boneHoodStrutUpper 308`, `boneHoodStrutlower 280 I` |
+| `BMW_850CSi_96 #60` | T | `boneAimStrutLowerLR_001 136`, `boneAimStrutLowerRR_002 136`, `boneAimStrutUpperLR_001 96`, `boneAimStrutUpperRR_002 96` |
+| `BMW_850CSi_96 #81` | H | `boneHoodAimStrutLowerLR 228`, `boneHoodAimStrutLowerRR 228`, `boneHoodAimStrutUpperLF 133`, `boneHoodAimStrutUpperRF 133` |
+| `BMW_i8Roadster_19 #61` | H | `boneTargetHoodLinerStrutLower 304`, `boneTargetHoodLinerStrutUpper 304` |
+| `BMW_i8Roadster_19 #67`, `FER_812Superfast_18 #39` | T | `boneTrunkStrutLowerL 210`, `boneTrunkStrutLowerR 210`, `boneTrunkStrutUpperL 356`, `boneTrunkStrutUpperR 356` |
+| `BMW_M3E92_08 #22`, `BMW_M3GTS_10 #70` | H | `boneAimStrutLowerLF_001 212`, `boneAimStrutLowerRF_001 212`, `boneAimStrutUpperLF_001 140`, `boneAimStrutUpperRF_001 140`, `boneHoodLinerStrutUpperR 32` |
+| `BMW_M3E92_08 #47`, `BMW_M3GTS_10 #44` | T | `boneAimStrutLowerLR 224`, `boneAimStrutLowerRR 224`, `boneAimStrutUpperLR 128`, `boneAimStrutUpperRR 128` |
+| `BMW_M3GTR_05 #29` | T | `boneAimTrunkStrutLowerL 110`, `boneAimTrunkStrutLowerR 110`, `boneAimTrunkStrutUpperL 68`, `boneAimTrunkStrutUpperR 68` |
+| `BMW_M3GTR_05 #72` | H | `boneHoodStrutLowerL 28`, `boneHoodStrutLowerR 28`, `boneHoodStrutUpperL 182`, `boneHoodStrutUpperR 182` |
+| `BMW_M4_14 #85` | H | `boneHoodStrutUpperAimL 100`, `boneHoodStrutUpperAimM 18`, `boneHoodStrutUpperAimR 122`, `boneHoodStrutlowerAimL 56`, `boneHoodStrutlowerAimR 56` |
+| `BMW_M4GTS_16 #79` | H | `boneHoodStrutLower 144`, `boneHoodStrutUpper 184`, `boneHoodStrutUpperAim 5410 role 4` |
+| `BMW_M5_09 #74` | H | `boneTargetHoodLinerStrutUpper001 88`, `boneTargetHoodLinerStrutUpper002 152` |
+| `BMW_M5_95 #80` | H | `boneHoodStrutLowerLook 39`, `boneHoodStrutLowerLookR 39`, `boneHoodStrutUpperLook 70`, `boneHoodStrutUpperLookR 70` |
+| `BMW_M5E28_88 #73`, `BMW_M5E28_HE_88 #76` | H | `strutLowerL_constraint 22`, `strutLowerR_constraint 22`, `strutUpperL_constraint 38`, `strutUpperR_constraint 38` |
+| `bmw_x6m_16 #15` | T | `bone_hoodStrutLower 174`, `bone_hoodStrutUpper 332` |
+| `BMW_Z4_19 #15` | T | `boneTargetTrunkLinerStrutLowerL 166`, `boneTargetTrunkLinerStrutLowerR 76`, `boneTargetTrunkLinerStrutUpperL 92`, `boneTargetTrunkLinerStrutUpperR 92` |
+| `BMW_Z4_19 #41` | H | `boneHoodStrutLowerL 210`, `boneHoodStrutLowerR 210`, `boneHoodStrutUpperL 316`, `boneHoodStrutUpperR 316`, `boneTargetHoodLinerStrutLower 296`, `boneTargetHoodLinerStrutUpper 280` |
+| `BMW_Z4MCoupe_08 #72` | H | `boneHoodLinerStrutLower 0+280`, `boneHoodLinerStrutUpper 0+312` |
+| `BMW_Z8Bond_99 #44` | T | `boneAim_strutLower_001_L 82`, `boneAim_strutLower_001_R 82`, `boneAim_strutUpper_001_L 228`, `boneAim_strutUpper_001_R 228` |
+| `BMW_Z8Bond_99 #62` | H | `hoodLiner_boneAimStrutLowerLF 58`, `hoodLiner_boneAimStrutLowerRF 58`, `hoodLiner_boneAimStrutUpperLF 204`, `hoodLiner_boneAimStrutUpperRF 204` |
+| `BOW_NemesisEXR_12 #73` | T | `boneTrunkAimStrutLowerRR 312`, `boneTrunkAimStrutUpperRR 156` |
+| `BOW_NemesisEXR_12 #75` | H | `boneHoodStrutLower 172`, `boneHoodStrutUpper 248` |
+| `CAD_ATSV_16 #78` | H | `boneStrutLowerL 72`, `boneStrutLowerR 72`, `boneStrutUpperL 126`, `boneStrutUpperR 126` |
+| `CAD_Escalade_12 #51` | T | `bone_StrutUpperC 34`, `bone_strutLowerL 58`, `bone_strutLowerR 58`, `bone_strutUpperL 34`, `bone_strutUpperR 34` |
+| `CHE_150UtilitySedan_55 #64` | H | `boneHoodLinerStrutLower006 508`, `boneHoodLinerStrutUpper007 184`, `boneHoodLinerStrutUpper008 548`, `boneHoodLinerStrutUpper009 412`, `boneTargetHoodLinerStrutLower 168 X`, `boneTargetHoodLinerStrutUpper007 80` |
+| `CHE_777_CorvetteFD_13 #75` | T | `boneTrunkLinerStrutL 188` |
+| `CHE_Camaro1LE_18 #19`, `che_camarozl1_17 #48`, `CHE_CamaroZL1_RETAIL_17 #58` | T | `boneStrutLowerAim 136`, `boneStrutUppeAim 168` |
+| `CHE_Camaro1LE_18 #36`, `che_camarozl1_17 #81`, `CHE_CamaroZL1_RETAIL_17 #81` | H | `boneHoodStrutLower 620`, `boneHoodStrutUpper 572` |
+| `CHE_CamaroZ28_15 #7` | T | `bone_strutA 28`, `bone_strutB 28`, `bone_strutC 60`, `bone_strutD 60`, `bone_strutELower 46`, `bone_strutEUpper 130`, `bone_strutFLower 46`, `bone_strutFUpper 130` |
+| `CHE_ChevelleBJ_70 #69` | H | `boneAimStrutL 176`, `boneAimStrutUpperRR 276`, `boneHoodStrutF 180`, `boneHoodStrutFLower 152`, `boneHoodStrutR 288` |
+| `CHE_CorvetteZ06_15 #37`, `CHE_CorvetteZR1_19 #28` | T | `boneAimStrutLowerLR 55`, `boneAimStrutLowerRR 36`, `boneAimStrutUpperLR 44`, `boneAimStrutUpperRR 32` |
+| `CHE_CorvetteZ06_15 #72` | H | `boneAimStrutLowerLF 228`, `boneAimStrutLowerRF 132`, `boneAimStrutUpperLF 132`, `boneAimStrutUpperRF 228` |
+| `CHE_CorvetteZR1_09 #10`, `FOR_MustangGT500_13 #42`, `SHE_1000_12 #58` | T | `boneAimStrutLowerLR 228`, `boneAimStrutLowerRR 228`, `boneAimStrutUpperLR 133`, `boneAimStrutUpperRR 133` |
+| `CHE_CorvetteZR1_09 #13`, `FOR_SVTRaptor_12 #74` | H | `boneAimStrutLowerL 228`, `boneAimStrutLowerR 228`, `boneAimStrutUpperL 133`, `boneAimStrutUpperR 133` |
+| `CHE_CorvetteZR1_19 #72` | H | `boneHoodStrutLowerL 132`, `boneHoodStrutLowerR 132`, `boneHoodStrutUpperL 228`, `boneHoodStrutUpperR 228` |
+| `CHE_HooniganBelair_55 #78` | H | `boneHoodLiner_strutLower 200`, `boneHoodLiner_strutUpper 456` |
+| `CHE_HooniganNova_72 #86` | H | `boneHoodLinerStrutLower 504`, `boneHoodLinerStrutUpper 504` |
+| `CHE_LUVHW_72 #50` | H | `boneHoodLinerStrut 0+164` |
+| `CHE_NovaSS_66 #73` | H | `strutL_front_pivot_lower 270`, `strutL_front_pivot_upper 322+2`, `strutL_rear_pivot_upper 214`, `strutR_front_pivot_lower 270`, `strutR_front_pivot_upper 322+2`, `strutR_rear_pivot_upper 214` |
+| `CIT_DS23_75 #81` | H | `boneHoodLiner_StrutLowerL_1 235`, `boneHoodLiner_StrutLowerL_2 219`, `boneHoodLiner_StrutLowerR_1 235`, `boneHoodLiner_StrutLowerR_2 219`, `boneTargetHoodLinerStrutUpper 188` |
+| `DOD_43_ViperFD_06 #34` | T | `boneTrunkLinerStrut 426` |
+| `DOD_ChallengerHellcat_15 #28`, `DOD_Demon_18 #6` | T | `boneStrutLowerLR_002 82`, `boneStrutLowerRR_003 82`, `boneStrutUpperLR_001 30`, `boneStrutUpperRR_002 30` |
+| `DOD_ChargerDaytona_69 #4` | H | `boneHoodStrut001 620+12`, `boneHoodStrut002 500+8`, `boneHoodStrut003 40+4` |
+| `DOD_ChargerRT_69 #73` | H | `bone_hood_strutA 660+8`, `bone_hood_strutB 40+4`, `bone_hood_strutC 618+12` |
+| `dod_chargersrthellcat_15 #73` | H | `boneAimStrut_L_lower 40`, `boneAimStrut_L_upper 56`, `boneAimStrut_R_lower 40`, `boneAimStrut_R_upper 56` |
+| `DOD_Durango_18 #50` | T | `boneTrunkLinerStrut001 96+208` |
+| `DOD_ViperACR_16 #9`, `VIP_Viper_13 #27` | T | `boneStrutUpperL_a 74 I`, `boneStrutUpperL_a_lookAt 184`, `boneStrutUpperR_a 74 I`, `boneStrutUpperR_a_lookAt 184` |
+| `DOD_ViperGTSACR_99 #31` | T0 | `boneAimStrutL_Lower 133`, `boneAimStrutL_Upper 228`, `boneAimStrutR_Lower 133`, `boneAimStrutR_Upper 228` |
+| `FER_250GT_60 #15` | T | `bone_trunkstrutLower 36`, `bone_trunkstrutUpper 40` |
+| `FER_250GT_60 #25` | H | `bone_hoodstrutLower 36+2`, `bone_hoodstrutUpper 40` |
+| `FER_458Speciale_15 #21` | H | `bonehoodStrutLowerAimL 72`, `bonehoodStrutLowerAimR 72`, `bonehoodStrutUpperAimL 220`, `bonehoodStrutUpperAimR 220` |
+| `FER_458Speciale_15 #5` | T | `boneTrunk_StrutLowerAimL_LODS 228`, `boneTrunk_StrutLowerAimR_LODS 228`, `boneTrunk_StrutUpperAimL_LODS 133`, `boneTrunk_StrutUpperAimR_LODS 133` |
+| `fer_488gtb_16 #2` | T | `bonetrunkLiner_StrutLowerAimL 74`, `bonetrunkLiner_StrutLowerAimR 74`, `bonetrunkLiner_StrutUpperAimL 192`, `bonetrunkLiner_StrutUpperAimR 192` |
+| `fer_488gtb_16 #82` | H | `bonehoodLiner_StrutLowerAimL 80`, `bonehoodLiner_StrutLowerAimR 80`, `bonehoodLiner_StrutUpperAimL 56`, `bonehoodLiner_StrutUpperAimR 56` |
+| `FER_599GTO_11 #41` | T | `bone_trunkStrutLowerL 133`, `bone_trunkStrutLowerR 133`, `bone_trunkStrutUpperL 228`, `bone_trunkStrutUpperR 228` |
+| `FER_599GTO_11 #74` | H | `bone_hoodStrutLowerL 133`, `bone_hoodStrutLowerR 133`, `bone_hoodStrutUpperL 228`, `bone_hoodStrutUpperR 228` |
+| `FER_812Superfast_18 #66` | H | `boneHoodlinerStrutLower 420`, `boneHoodlinerStrutUpper 712` |
+| `FER_CaliforniaT_15 #72` | H | `boneAimStrutLowerLF 162`, `boneAimStrutLowerRF 162`, `boneAimStrutUpperLF 190`, `boneAimStrutUpperRF 190` |
+| `FER_Dino246_69 #52` | T | `bone_trunkstrutLower 72+2`, `bone_trunkstrutUpper 32` |
+| `FER_Dino246_69 #64` | H | `bone_hoodstrutLower 64+2`, `bone_hoodstrutUpper 56` |
+| `FER_Enzo_02 #64` | H | `boneAimStrutLowerRR 228`, `boneAimStrutLowerRR001 228`, `boneAimStrutUpperRR 133`, `boneAimStrutUpperRR001 133` |
+| `FER_F12_13 #37` | T | `bone_trunkStrutLower_L 133`, `bone_trunkStrutLower_R 133`, `bone_trunkStrutUpper_L 228`, `bone_trunkStrutUpper_R 228` |
+| `FER_F12tdf_15 #69` | H | `boneHoodLinerStrutLowerAimL 300`, `boneHoodLinerStrutLowerAimR 300`, `boneHoodLinerStrutUpperAimL 108`, `boneHoodLinerStrutUpperAimR 108` |
+| `FER_F142_10 #18` | T | `boneTrunk_StrutLowerAimL_LODS 133`, `boneTrunk_StrutLowerAimR_LODS 133`, `boneTrunk_StrutUpperAimL_LODS 228`, `boneTrunk_StrutUpperAimR_LODS 228` |
+| `FER_F142_10 #77` | H | `boneHood_StrutLowerAimL_LODS 133`, `boneHood_StrutLowerAimR_LODS 133`, `boneHood_StrutUpperAimL_LODS 228`, `boneHood_StrutUpperAimR_LODS 228` |
+| `FER_F40_87 #51` | T0 | `boneStrutLowerAim 198`, `boneStrutLowerLR 50` |
+| `FER_F50_95 #19` | H | `bone_hood_strutLower_L 574`, `bone_hood_strutLower_R 574`, `bone_hood_strutUpper_L 474`, `bone_hood_strutUpper_R 474` |
+| `FER_F50_95 #50` | T | `BoneTrunk_StrutLower 2188` |
+| `FER_GTC4Lusso_17 #26` | T | `boneTrunkStrutLowerL 226`, `boneTrunkStrutLowerR 226`, `boneTrunkStrutUpperL 230`, `boneTrunkStrutUpperR 240` |
+| `FER_GTC4Lusso_17 #66` | H | `boneHoodStrutLowerL 143`, `boneHoodStrutLowerR 143` |
+| `FER_Portofino_18 #70` | H | `boneAimStrutLowerLF 86`, `boneAimStrutLowerRF 86`, `boneAimStrutUpperLF 113`, `boneAimStrutUpperRF 113` |
+| `FIA_124Spider_17 #37` | T | `boneAimStrutLowerLR 68`, `boneAimStrutLowerRR 68`, `boneAimStrutUpperLR 18`, `boneAimStrutUpperRR 18`, `boneStrutLowerLR_002 28`, `boneStrutLowerRR_002 28`, `boneStrutUpperLR_002 28`, `boneStrutUpperRR_002 28` |
+| `FIA_695Abarth_16 #15` | T | `bone_trunkStrutLowerL 92`, `bone_trunkStrutUpperL 170` |
+| `FIA_695Abarth_16 #2` | T0 | `bone_trunkStrutLowerR 92`, `bone_trunkStrutUpperR 176` |
+| `FOR_14_FiestaGRC_17 #93`, `FOR_FiestaSTRX43_15 #92` | H | `boneHoodLinerStrutLower 440`, `boneHoodLinerStrutUpper 344` |
+| `FOR_5_EscortMk2_77 #76` | H | `boneTargetHoodLiner_StrutUpperL_1 60`, `boneTargetHoodLiner_StrutUpperL_2 100`, `boneTargetHoodLiner_StrutUpperR_1 60`, `boneTargetHoodLiner_StrutUpperR_2 100` |
+| `FOR_Anglia_59 #16` | T | `boneTrunkLinerStrutLowerR 28+4`, `boneTrunkLinerStrutUpperR 44+4` |
+| `FOR_Anglia_59 #71` | H0 | `boneHoodLinerStrutLowerL 112`, `boneHoodLinerStrutUpperL 168+4` |
+| `FOR_Bronco_75 #75` | T0 | `bone_strutB_lower 96`, `bone_strutB_upper 28`, `bone_strutC_lower 96`, `bone_strutC_upper 28` |
+| `FOR_BroncoBJ_75 #55` | H | `boneHoodStrutLowerLAim 130`, `boneHoodStrutLowerRAim 130`, `boneHoodStrutUpperLAim 164`, `boneHoodStrutUpperRAim 164` |
+| `FOR_BroncoBJ_75 #60` | T | `bone_strutA_lower 280`, `target_strutA_lower 260 U` |
+| `FOR_DebertiMustang_18 #65`, `FOR_MustangGT500_20 #48`, `FOR_MustangGT_18 #20`, `FOR_MustangRTRSpec5_18 #56`, `FOR_ShelbyGT350R_16 #17` | T | `boneAimStrutL 462`, `boneAimStrutR 462`, `boneStrutLowerL_001_constraint 682`, `boneStrutLowerR_001_constraint 682`, `strutArmL_constraint 18`, `strutArmLowerL_constraint 176`, `strutArmLowerR_constraint 176`, `strutArmR_constraint 18` |
+| `FOR_EscortRS1600_73 #69` | H | `boneHoodStrut_003 286`, `boneHoodStrut_01 142` |
+| `FOR_EscortRS1800_77 #74` | H | `boneStrutAim_a_upper 200`, `boneStrutAim_b_upper 248` |
+| `FOR_FalconGTF_15 #51` | T | `boneTrunkLiner_StrutLowerAimL_a_LODS 106`, `boneTrunkLiner_StrutLowerAimR_a_LODS 106`, `boneTrunkLiner_StrutUpperAimL_a_LODS 86`, `boneTrunkLiner_StrutUpperAimR_a_LODS 86` |
+| `FOR_FalconGTF_15 #77` | H0 | `boneHoodLiner_StrutLowerLAim 12`, `boneHoodLiner_StrutUpperLAim 126` |
+| `FOR_FalconGTF_15 #78` | H | `boneHoodLiner_StrutLowerRAim 12`, `boneHoodLiner_StrutUpperAimR 126` |
+| `FOR_FalconXAStreet_72 #82`, `FOR_FalconXAStreet_HE_72 #83` | H | `hoodLiner_boneAimstrutUpper_001 0+56`, `hoodLiner_boneAimstrutUpper_002 0+80`, `hoodLiner_bonestrutLower 0+220` |
+| `FOR_Fiesta_81 #33` | T | `BoneStrutLowerL_constraint 78`, `BoneStrutLowerR_constraint 78`, `boneTrunkStrutUpperL_constraint 104`, `boneTrunkStrutUpperR_constraint 104` |
+| `FOR_Fiesta_81 #88` | H | `bone_strutLower 144 I`, `bone_strutUpper 120` |
+| `for_focusrs_03 #36` | T | `boneAimStrutLowerLR 228`, `boneAimStrutLowerRR 228`, `boneAimStrutUpperLR 132`, `boneAimStrutUpperRR 132` |
+| `FOR_FocusRS_17 #42`, `FOR_FocusRS_RETAIL_17 #42` | T | `boneTrunkLiner_strutUpperL 26`, `boneTrunkLiner_strutUpperR 26` |
+| `FOR_HooniganEscort_78 #68` | H | `boneHoodLiner_strutLower 384`, `boneHoodLiner_strutUpper 278` |
+| `FOR_HooniganEscortCosworth_91 #50` | T | `boneTrunkStrutLowerL 122`, `boneTrunkStrutLowerR 122`, `boneTrunkStrutUpperL 120`, `boneTrunkStrutUpperR 120` |
+| `FOR_HooniganRS200_86 #41`, `FOR_RS200Evolution_87 #1` | T | `boneTrunkStrutLowerL 215`, `boneTrunkStrutLowerR 215`, `boneTrunkStrutUpperL 154`, `boneTrunkStrutUpperR 116` |
+| `for_pursuitute_15 #42` | T | `boneAimStrutLowerLR 68`, `boneAimStrutLowerRR 68`, `boneAimStrutUpperLR 180`, `boneAimStrutUpperRR 180` |
+| `for_pursuitute_15 #75` | H | `boneHoodStrut_Lower 40`, `boneHoodStrut_Upper 216` |
+| `FOR_RacingPuma_99 #79` | H | `boneHoodLinerStrut 74` |
+| `FOR_RoadsterBJ_32 #27` | T0 | `boneTrunkLinerStrut 444` |
+| `for_superdeluxewoody_46 #26` | T | `boneTrunkStrut_002 664 I`, `boneTunkStrut_001 664` |
+| `for_superdeluxewoody_46 #69` | H | `boneHoodStrut 112`, `boneHoodStrut001 144 I`, `boneHoodStrutArm 168`, `boneHoodStrut_002 104` |
+| `FOR_Supervan3_94 #27` | T | `boneTrunkLinerStrutUpper 304` |
+| `FOR_XBFalconGT_73 #72` | H | `boneHoodStrut_lower 172`, `boneHoodStrut_upper 24` |
+| `GMC_Typhoon_93 #75` | H | `boneHoodLinerStrut 64` |
+| `GTA_Spano_16 #57` | T | `boneStrutLowerLR 74`, `boneStrutLowerRR 74`, `boneStrutUpperLR 66`, `boneStrutUpperRR 66` |
+| `HOL_CommodoreVL_88 #4` | T | `boneAimStrutLowerRR 58`, `boneAimStrutUpperRR 10` |
+| `HOL_HSVGTS_14 #35` | T | `boneAimStrutLowerLR 68`, `boneAimStrutLowerRR 68`, `boneAimStrutUpperLR 32`, `boneAimStrutUpperRR 32` |
+| `HOL_HSVGTSMaloo_16 #64` | T | `boneTrunkStrutLowerAimL 84`, `boneTrunkStrutLowerAimR 84`, `boneTrunkStrutUpperAimL 68`, `boneTrunkStrutUpperAimR 68` |
+| `HOL_HSVGTSR_96 #77` | H | `boneHoodLinerStrutLowerL 128`, `boneHoodLinerStrutLowerR 128`, `boneHoodLinerStrutUpperL 204`, `boneHoodLinerStrutUpperR 204`, `boneStrutUpperL 36+4`, `boneStrutUpperR 40+4` |
+| `HOL_MonaroGTS_73 #75` | H | `strutL_front_pivot_lower 130 role 38`, `strutL_front_pivot_upper 220`, `strutL_rear_pivot_upper 230`, `strutR_front_pivot_lower 130 role 38`, `strutR_front_pivot_upper 220`, `strutR_rear_pivot_upper 230` |
+| `HOL_SandmanHQ_74 #41` | TB | `Bone_StrutLower 336+2`, `Bone_StrutLower001 336+2`, `Bone_StrutUpper 166+2`, `Bone_StrutUpper001 166+2` |
+| `HOL_SandmanHQ_74 #66` | H | `strutC_pivot_front_lower 260`, `strutL_front_pivot_upper 220`, `strutL_rear_pivot_upper 230`, `strutR_front_pivot_upper 220`, `strutR_rear_pivot_upper 230` |
+| `HOL_Torana_77 #74` | H | `strutL_front_pivot_lower 104`, `strutL_front_pivot_upper 220`, `strutL_rear_pivot_upper 230`, `strutR_front_pivot_lower 104`, `strutR_front_pivot_upper 220`, `strutR_rear_pivot_upper 230` |
+| `HON_CRXMugen_84 #68` | T0 | `boneStrut_lower 80`, `boneStrut_upper 432` |
+| `HON_CRXsi_91 #43` | T0 | `boneTrunkStrutL_lower 158`, `boneTrunkStrutL_upper 62`, `boneTrunkStrutR_lower 158`, `boneTrunkStrutR_upper 62` |
+| `HON_NSXR_05 #51`, `HON_NSXRGT_05 #21` | T0 | `boneTrunkStrutLower 53 role 38`, `boneTrunkStrutLower001 53 role 38`, `boneTrunkStrutLowerAim 38`, `boneTrunkStrutLowerAim001 38`, `boneTrunkStrutUpperAim 112`, `boneTrunkStrutUpperAim001 112` |
+| `HYU_VelosterN_19 #11` | T | `boneAimStrutLowerLR 188`, `boneAimStrutLowerLR001 188`, `boneAimStrutUpperLR 76`, `boneAimStrutUpperLR001 76` |
+| `HYU_VelosterN_19 #46` | T0 | `boneAimStrutLowerLR002 174`, `boneAimStrutLowerLR003 158`, `boneAimStrutUpperLR002 12`, `boneAimStrutUpperLR003 12` |
+| `INF_Q50ER_14 #0` | H | `boneHoodStrutLowerAimL 216`, `boneHoodStrutLowerAimR 216`, `boneHoodStrutUpperAimL 92`, `boneHoodStrutUpperAimR 92` |
+| `INF_Q50ER_14 #49` | T | `boneTrunkStrutLowerAimL 84`, `boneTrunkStrutLowerAimR 84`, `boneTrunkStrutUpperAimL 216`, `boneTrunkStrutUpperAimR 216` |
+| `JAG_FPace_17 #45` | T | `trunkLiner_bonestrutLower 144`, `trunkLiner_bonestrutLowerL 95`, `trunkLiner_bonestrutLowerR 95`, `trunkLiner_bonestrutUpper 188` |
+| `JAG_FTypeCoupe_15 #29` | T | `bone_trunkStrutLowerL 60`, `bone_trunkStrutLowerR 60`, `bone_trunkStrutUpperL 60`, `bone_trunkStrutUpperR 60` |
+| `JAG_FTypeCoupe_15 #73` | H | `bone_hoodStrutLowerL 20`, `bone_hoodStrutLowerR 20`, `bone_hoodStrutUpperL 46`, `bone_hoodStrutUpperR 46` |
+| `JAG_FTypeProject7_16 #54` | T | `boneAimStrutLowerLR 98`, `boneAimStrutLowerRR 98`, `boneAimStrutUpperLR 58`, `boneAimStrutUpperRR 58` |
+| `JAG_FTypeProject7_16 #68` | H | `boneAimStrutLowerLF 98`, `boneAimStrutLowerRF 98`, `boneAimStrutUpperLF 58`, `boneAimStrutUpperRF 58` |
+| `JAG_IPACE_18 #48` | T | `boneTrunkLinerStrutUpperL 12`, `boneTrunkLinerStrutUpperR 12` |
+| `JAG_IPACE_18 #80` | H | `boneHoodLinerStrutL01 72+196`, `boneHoodLinerStrutL02 0+242`, `boneHoodLinerStrutR02 0+242`, `boneHoodLinerStrutUpperR01 72+196` |
+| `JAG_MkII38_59 #72` | H | `boneHood_Strut001 0+128`, `boneHood_Strut004 0+176`, `boneHood_Strut005 0+108` |
+| `jag_xes_15 #83` | H | `strutLower_joint 88`, `strutUpper_joint 58` |
+| `JAG_XFRS_15 #32` | T | `bone_trunkStrutLower_Aim 86`, `bone_trunkStrutUpperL 352` |
+| `JAG_XFRS_15 #70` | H | `bone_hoodStrutLowerL 196`, `bone_hoodStrutLowerR 196`, `bone_hoodStrutUpperL_aim 54`, `bone_hoodStrutUpperR_aim 54` |
+| `jag_xjs_90 #70` | H | `boneAimStrutLowerLF 174`, `boneAimStrutLowerRF 174`, `boneAimStrutUpperLF 134`, `boneAimStrutUpperRF 134` |
+| `JAG_XK120_54 #58` | H | `boneHoodStrutLong 80`, `boneHoodStrutShort 80` |
+| `JAG_XKRSGT_15 #50`, `REN_Clio197_07 #33`, `REN_Clio200Cup_10 #19`, `REN_Clio200Cup_HE_10 #71` | T | `boneAimStrutLowerLR 74`, `boneAimStrutLowerRR 92`, `boneAimStrutUpperLR 182`, `boneAimStrutUpperRR 206` |
+| `JAG_XKRSGT_15 #67` | H | `boneStrutLowerL 134 I`, `boneStrutLowerR 133 I`, `boneStrutUpperL 228 X`, `boneStrutUpperR 228 X` |
+| `JEE_Cherokee_14 #16`, `JEE_Trackhawk_18 #80` | H | `boneStrutLowerRF_a 204`, `boneStrutUpperRF_a 342` |
+| `JEE_Cherokee_14 #36`, `JEE_Trackhawk_18 #27` | T | `boneAimStrutLowerLR 86`, `boneAimStrutLowerRR 144`, `boneAimStrutUpperLR 74`, `boneAimStrutUpperRR 68` |
+| `JEE_Wrangler_12 #39` | T | `boneAimStrutL 44`, `boneAimStrutR 44`, `boneBoltStrutLLowerLookAt 26`, `boneBoltStrutRLowerLookat 26` |
+| `KIA_Stinger_18 #70` | T | `boneTrunkLinerStrutUpperL 43`, `boneTrunkLinerStrutUpperR 43` |
+| `KIA_Stinger_18 #78` | H | `boneTargetHoodLinerStrutLowerL 170`, `boneTargetHoodLinerStrutLowerR 170`, `boneTargetHoodLinerStrutUpperL 84`, `boneTargetHoodLinerStrutUpperR 84` |
+| `KOE_Agera_11 #26` | T0 | `boneAimStrutLowerLR 69`, `boneAimStrutLowerRR 69`, `boneAimStrutUpperLR 114`, `boneAimStrutUpperRR 124` |
+| `KOE_Agera_11 #79`, `KOE_AgeraRS_17 #76`, `koe_one_15 #86` | H | `boneAimStrutLowerLF 69`, `boneAimStrutLowerRF 69`, `boneAimStrutUpperLF 114`, `boneAimStrutUpperRF 114` |
+| `KOE_AgeraRS_17 #65`, `koe_one_15 #17` | T | `boneAimStrutLowerLR 62`, `boneAimStrutLowerRR 62`, `boneAimStrutUpperLR 114`, `boneAimStrutUpperRR 124` |
+| `KOE_CCX_06 #17` | H | `boneHoodLinerStrutLowerL 500`, `boneHoodLinerStrutLowerR 500`, `boneHoodLinerStrutUpperL 334`, `boneHoodLinerStrutUpperR 334` |
+| `KOE_CCX_06 #20` | T0 | `boneTrunkLinerStrutLowerL 420`, `boneTrunkLinerStrutUpperL 352` |
+| `KOE_CCX_06 #73` | T | `boneTrunkLinerStrutLowerR 420`, `boneTrunkLinerStrutUpperR 352` |
+| `koe_regera_16 #50` | T | `boneAimStrutLowerRR001 104`, `boneAimStrutLowerRR002 104`, `boneAimStrutUpperRR001 94`, `boneAimStrutUpperRR002 94` |
+| `koe_regera_16 #66` | H | `boneHoodLinerStrutLowerAimLF 102`, `boneHoodLinerStrutLowerAimRF 102`, `boneHoodLinerStrutUpperAimLF 12`, `boneHoodLinerStrutUpperAimRF 12` |
+| `LAM_Countach_88 #67` | T | `bone_trunkStrutLower 376`, `bone_trunkStrutUpper 236` |
+| `LAM_Countach_88 #82` | H | `bone_hoodStrutLower 348`, `bone_hoodStrutUpper 222` |
+| `LAM_DiabloGTR_99 #4` | T | `boneTrunkLinerStrutLowerL 40`, `boneTrunkLinerStrutLowerR 40`, `boneTrunkLinerStrutUpperL 80`, `boneTrunkLinerStrutUpperR 80` |
+| `LAM_DiabloSV_97 #12` | H | `hoodStrutLowerL 64`, `hoodStrutLowerR 64`, `hoodStrutUpperL 84`, `hoodStrutUpperR 84` |
+| `LAM_DiabloSV_97 #54` | T | `trunkStrutLowerL 104`, `trunkStrutLowerR 92`, `trunkStrutUpperL 84`, `trunkStrutUpperR 84` |
+| `LAM_GallardoLP570_11 #11` | H | `boneHoodStrutLowerL001 32`, `boneHoodStrutUpperL001 244` |
+| `LAM_GallardoLP570_11 #54` | T | `boneTrunkStrutLowerL001 682`, `boneTrunkStrutUpperL001 474` |
+| `LAM_GallardoLP570Spyder_12 #51` | H | `boneTrunkStrutLowerL001 32 U`, `boneTrunkStrutUpperL001 244 U` |
+| `LAM_Huracan_15 #33` | T0 | `bone_strutLower 50`, `bone_strutLower001 48`, `bone_strutUpper 196`, `bone_strutUpper001 204` |
+| `LAM_Huracan_15 #82`, `LAM_HuracanP_18 #86` | H | `boneAimHoodStrutLowerLR 228`, `boneAimHoodStrutUpperLR 138` |
+| `LAM_HuracanP_18 #26` | T | `boneTrunkLinerStrutLR_001 248`, `boneTrunkLinerStrutLR_003 200 I`, `boneTrunkLinerStrutLowerLR 260`, `boneTrunkLinerStrutLowerRR 260`, `boneTrunkLinerStrutRR_001 248`, `boneTrunkLinerStrutRR_003 200 I` |
+| `LAM_Jarama_76 #80` | H | `boneHoodStrutLowerLAim 256`, `boneHoodStrutLowerRAim 244` |
+| `LAM_LM002_86 #64` | H | `boneStrutLowerRF 146`, `boneStrutUpperLookLF001 98 U`, `boneStrutUpperLookRF 98` |
+| `LAM_LP7004_12 #20`, `LAM_LP7004_HE_12 #20`, `LAM_LP7004WP_12 #20` | H | `boneAimHoodStrutLowerLR 228`, `boneAimHoodStrutLowerR001 228`, `boneAimHoodStrutUpperLR 133`, `boneAimHoodStrutUpperR001 133` |
+| `LAM_LP7004_12 #39`, `LAM_LP7004_HE_12 #39`, `LAM_LP7004WP_12 #39` | T | `boneAimTrunkStrutLowerRR 228`, `boneAimTrunkStrutLowerRR001 228`, `boneAimTrunkStrutUpperRR 133`, `boneAimTrunkStrutUpperRR001 133` |
+| `LAM_LP7504SV_16 #34` | T | `boneTrunkStrutLowerL 128`, `boneTrunkStrutLowerR 128`, `boneTrunkStrutUpperL 300`, `boneTrunkStrutUpperR 300` |
+| `LAM_LP7504SV_16 #67` | H | `boneHoodStrutLowerAim 128`, `boneHoodStrutUpperAim 228` |
+| `LAM_Reventon_08 #14`, `LAM_Reventon_HE_08 #0` | H | `boneStrutLowerL 204`, `boneStrutLowerR 204`, `boneStrutUpperL 395`, `boneStrutUpperR 395` |
+| `LAM_Reventon_08 #23`, `LAM_Reventon_HE_08 #7` | T | `bone_strutLowerL 282`, `bone_strutLowerR 204`, `bone_strutUpperL 392`, `bone_strutUpperR 392` |
+| `LAM_Urus_12 #43` | T | `boneAimStrutLowerL 228`, `boneAimStrutLowerR 228`, `boneAimStrutUpperL 133`, `boneAimStrutUpperR 133` |
+| `LAM_Urus_19 #84` | H | `bonehoodLinerStrutLowerL 128 I`, `bonehoodLinerStrutLowerR 128 I`, `bonehoodLinerStrutUpperL 12`, `bonehoodLinerStrutUpperR 12` |
+| `LAN_Fulvia_68 #60` | T0 | `boneStrutAimLower 68`, `boneStrutUpper 177+22` |
+| `LAN_Fulvia_68 #79` | H | `boneStrut 19` |
+| `LEX_RCF_15 #95` | H0 | `boneStrutLowerLF_a 204`, `boneStrutLowerRF_a 204`, `boneStrutUpperLF_a 180`, `boneStrutUpperRF_a 180` |
+| `loc_rallyfighter_14 #18` | T | `boneStrut_lower 72`, `boneStrut_upper 152` |
+| `loc_rallyfighter_14 #83` | H | `boneStrutArm_lower 288`, `boneStrutArm_upper 104` |
+| `LOT_EspritBond_77 #69` | H | `boneHoodLinerStrutLower 156`, `boneHoodLinerstrutUpper 108` |
+| `LOT_EvoraS_11 #8` | T | `boneTrunkStrutLowerAimL 8`, `boneTrunkStrutLowerAimR 8`, `boneTrunkStrutUpperAimL 12`, `boneTrunkStrutUpperAimR 12` |
+| `LR_RangeRover_70 #31` | T | `boneStrutLower 168`, `boneTargetStrutLower 104` |
+| `lr_rangeroversvr_15 #35` | T | `boneStrutTrunkLowerLook 84`, `boneStrutTrunkUpper 80` |
+| `lr_rangeroversvr_15 #81` | H | `boneHoodStrutLower 44`, `boneHoodStrutUpper 152` |
+| `LR_SeriesIII_72 #50`, `LR_SeriesIII_HE_72 #39` | T | `boneTrunkLinerStrutUpper 268` |
+| `LR_SeriesIII_72 #82`, `LR_SeriesIII_HE_72 #82` | H | `boneHoodLinerStrutLower 136`, `boneHoodLinerStrutUpper 168` |
+| `LR_Velar_18 #19` | H | `boneHoodStrutLowerL 210`, `boneHoodStrutLowerR 210`, `boneHoodStrutUpperL 356`, `boneHoodStrutUpperR 356`, `boneTargetHoodLinerStrutLowerL 332`, `boneTargetHoodLinerStrutLowerR 332`, `boneTargetHoodLinerStrutUpperL 292`, `boneTargetHoodLinerStrutUpperR 292` |
+| `MAS_Ghibli_14 #68` | H | `boneAimStrutLowerLR 100`, `boneAimStrutLowerRR 100`, `boneAimStrutUpperLR 58`, `boneAimStrutUpperRR 58` |
+| `MAS_LevanteS_17 #84` | H | `boneHoodStrutLowerLAim 128`, `boneHoodStrutLowerRAim 128`, `boneHoodStrutUpperLAim 105`, `boneHoodStrutUpperRAim 105` |
+| `MAS_MC12_04 #46`, `MAS_MC12_HE_04 #49` | T | `BoneTrunk_StrutLower 416` |
+| `MAZ_RX7_85 #35` | T | `boneAimStrutL 462`, `boneAimStrutR 462`, `boneBoltStrutL 472`, `boneBoltStrutR 472` |
+| `MAZ_RX7_90 #37` | T | `trunkLiner_bonestrutUpperL 8`, `trunkLiner_bonestrutUpperR 8` |
+| `MAZ_Twerkstallion_92 #2` | T | `boneTrunkStrutLowerL 164`, `boneTrunkStrutLowerR 164`, `boneTrunkStrutUpperL 216`, `boneTrunkStrutUpperR 216` |
+| `MCL_570S_16 #69` | H | `boneAimStrutLowerLR 90`, `boneAimStrutLowerRF 80`, `boneAimStrutUpperLR 138`, `boneAimStrutUpperRR 138` |
+| `MCL_650S_15 #27`, `MCL_MP412C_11 #58` | T0 | `bone_trunkStrutLower_R 254`, `bone_trunkStrutUpper_R 258` |
+| `MCL_650S_15 #28`, `MCL_MP412C_11 #5` | T | `bone_trunkStrutLower_L 254`, `bone_trunkStrutUpper_L 258` |
+| `MCL_650S_15 #81`, `MCL_650SSpider_14 #79`, `MCL_MP412C_11 #77` | H | `bone_hoodStrutLower_L 44`, `bone_hoodStrutLower_R 44`, `bone_hoodStrutUpper_L 452`, `bone_hoodStrutUpper_R 452` |
+| `MCL_650SSpider_14 #46` | T0 | `boneTrunkStrutUpper 224` |
+| `MCL_650SSpider_14 #47` | T | `boneTrunkStrutLower 816` |
+| `MER_280SL_67 #62` | H | `boneHoodStrut 60` |
+| `MER_A45AMG_13 #41` | T | `bone_StruTrunktUpper_R 228`, `bone_StrutTrunkLower_R 133`, `bone_strutTrunkLower_L 134`, `bone_strutTrunkUpper_L 228` |
+| `MER_AMGGT4_18 #27` | T | `boneStrutLowerLR_002 68`, `boneStrutLowerRR_002 68`, `boneStrutUpperLR_002 178`, `boneStrutUpperRR_002 178` |
+| `MER_AMGGT4_18 #72` | H | `boneStrutLowerLF_002 28`, `boneStrutLowerRF_002 28`, `boneStrutUpperLF_002 28`, `boneStrutUpperRF_002 28` |
+| `MER_AMGGT_15 #33`, `MER_AMGGTR_17 #1`, `MER_AMGGTR_RETAIL_17 #25` | T | `boneAimStrutLowerLR 132`, `boneAimStrutLowerRR 132`, `boneAimStrutUpperLR 228`, `boneAimStrutUpperRR 228` |
+| `MER_AMGGT_15 #79` | H | `boneAimStrutLowerLF 88`, `boneAimStrutUpperLF 122`, `boneAimStrutUpperRF 122`, `boneStrutLowerRF 88 I` |
+| `MER_AMGGTR_17 #68`, `MER_AMGGTR_RETAIL_17 #70` | H | `boneAimStrutLowerLF 88`, `boneAimStrutUpperLF 122`, `boneAimStrutUpperRF 122`, `boneStrutLowerRF 88 I`, `hoodLiner_boneTagetstrutLower 342`, `hoodLiner_boneTagetstrutUpper 246` |
+| `MER_AMGHammer_87 #81` | H | `boneHoodLinerStrutLowerUpperLF_001 10+278`, `boneHoodLinerStrutLowerUpperLF_002 16+388`, `boneHoodLinerStrutLowerUpperRF_001 0+278`, `boneHoodLinerStrutLowerUpperRF_002 16+416` |
+| `MER_C63AMG_12 #74` | H | `boneAimStrutLowerLL 16`, `boneAimStrutLowerRR 44`, `boneAimStrutUpperLL 44`, `boneAimStrutUpperRR 16` |
+| `MER_C63AMGCoupe_16 #66` | H | `boneAimStrutLowerLF 323`, `boneAimStrutLowerRF 323`, `boneAimStrutUpperLF 102`, `boneAimStrutUpperRF 102` |
+| `MER_E63AMG_13 #85` | H | `boneAimStrutLowerLR 228`, `boneAimStrutLowerRR 228`, `boneAimStrutUpperLR 134`, `boneAimStrutUpperRR 134` |
+| `MER_E63SAMG_18 #23` | H | `boneStrutLowerLF_002 52`, `boneStrutLowerRF_002 52`, `boneStrutUpperLF_002 28`, `boneStrutUpperRF_002 28` |
+| `MER_ProjectEAT_17 #105` | H | `boneHoodLinerStrut 0+240` |
+| `MER_SLK55AMG_12 #52` | T | `boneAimStrutLowerLR 228`, `boneAimStrutLowerRR 228`, `boneAimStrutUpperLR 133`, `boneAimStrutUpperRR 133`, `boneBoltStrutL004 82`, `boneBoltStrutL011 114` |
+| `MER_SLK55AMG_12 #77` | H | `boneAimStrutLowerLF 228`, `boneAimStrutLowerRF 228`, `boneAimStrutUpperLF 133`, `boneAimStrutUpperRF 133` |
+| `MER_SLSAMG_11 #26` | T | `bone_StrutLowerTrunk_L 64`, `bone_StrutLowerTrunk_R 64`, `bone_StrutUpperTrunk_L 149`, `bone_StrutUpperTrunk_R 149` |
+| `MER_SLSAMG_11 #71` | H | `boneAimStrutL 51`, `boneAimStrutR 51`, `boneBoltStrutL 80`, `boneBoltStrutR 80` |
+| `MER_XClass_18 #65` | H | `boneHoodLinerStrut 396` |
+| `mg_metro6r4_86 #14` | T | `boneTrunklinerStrutLowerAimL 18`, `boneTrunklinerStrutLowerAimR 18`, `boneTrunklinerStrutUpperAimL 46`, `boneTrunklinerStrutUpperAimR 46` |
+| `MG_MGB_65 #44` | T | `boneTrunkLinerStrutUpper 184` |
+| `MIN_Countryman_18 #11` | T0 | `boneTrunkStrutUpper_002 642+8 I` |
+| `MIN_Countryman_18 #14` | H | `boneHoodLinerStrutLower 264`, `boneHoodLinerStrutLower001 144`, `boneHoodStrutUpper 240`, `boneTargetHoodStrutLower 218` |
+| `MIN_Countryman_18 #54` | T | `boneAimTrunkStrutLowerL 110`, `boneAimTrunkStrutLowerR 110`, `boneTrunkStrutLowerL 66`, `boneTrunkStrutLowerR 66`, `boneTrunkStrutUpper_001 164` |
+| `MIN_JCWGP_13 #57` | T | `boneStrutLowerLR 134`, `boneStrutLowerRR 134`, `boneStrutUpperLR 228`, `boneStrutUpperRR 228` |
+| `MIN_JCWGP_13 #93` | H | `boneHoodStrutLowerAimL 133`, `boneHoodStrutLowerAimR 133`, `boneHoodStrutUpperAimL 228`, `boneHoodStrutUpperAimR 228` |
+| `min_xraidcountryman_13 #31` | T | `boneAimStrutLowerLR 110`, `boneAimStrutLowerRR 110`, `boneAimStrutUpperLR 26`, `boneAimStrutUpperRR 26` |
+| `MIT_LancerEvoXGSR_08 #26` | T | `boneAimStrutLowerRR 140`, `boneAimStrutLowerRR001 140`, `boneAimStrutUpperRR 80`, `boneAimStrutUpperRR001 80` |
+| `MOR_AeroSS_10 #76` | H | `boneHoodLinerStrutL 1188`, `boneHoodLinerStrutR 1188` |
+| `MOS_MT900S_10 #10` | T | `boneTrunkStrutLowerL 56`, `boneTrunkStrutLowerR 56`, `boneTrunkStrutUpperL 128`, `boneTrunkStrutUpperR 128` |
+| `MRS_Minor_53 #71` | H | `boneHoodLinerStrutLower 96`, `boneHoodLinerStrutUpper 256` |
+| `MRS_MinorIITraveler_53 #69` | H | `boneHoodLinerStrutLower 94`, `boneHoodLinerStrutUpper 254` |
+| `NIS_GTR_17 #9`, `NIS_GTR_RETAIL_17 #12` | T | `boneTrunkStrutLowerAimR 188`, `boneTrunkStrutUpperAimR 392` |
+| `nis_gtrlm_95 #8`, `NIS_GTRLM_HE_95 #23` | T | `boneTrunkLinerStrutLowerL 52`, `boneTrunkLinerStrutLowerR 52`, `boneTrunkLinerStrutUpperL 44`, `boneTrunkLinerStrutUpperR 44` |
+| `NIS_PulsarGTIR_90 #77` | H | `boneEngineBayStrut_a_LODS 188` |
+| `NIS_SkylineGTRVSpec_95 #63` | T | `boneAimStrutLowerRR 24`, `boneAimStrutLowerRR001 24`, `boneAimStrutUpperRR 24`, `boneAimStrutUpperRR001 24` |
+| `NIS_SkylineGTRVSpecII_02 #26` | T | `bone_trunkStrutLower_L 96`, `bone_trunkStrutLower_R 96`, `bone_trunkStrutUpper_L 352`, `bone_trunkStrutUpper_R 352` |
+| `NOB_M600_10 #2` | H | `boneHoodStrutLong 56`, `boneHoodStrutShort 168` |
+| `PAG_Huayra_12 #22`, `pag_huayra_16 #5` | T | `bone_strutLower_001_L 354`, `bone_strutLower_001_R 354`, `bone_strutLower_003_L 282`, `bone_strutLower_003_R 282`, `bone_strutUpper_001_L 2566`, `bone_strutUpper_001_R 2566`, `bone_strutUpper_002_L 282`, `bone_strutUpper_002_R 282` |
+| `PAG_Huayra_12 #3` | H | `hoodLiner_boneAimStrutLowerLR 228`, `hoodLiner_boneAimStrutLowerRR 228`, `hoodLiner_boneAimStrutUpperLR 133`, `hoodLiner_boneAimStrutUpperRR 133` |
+| `pag_huayra_16 #82` | H | `hoodLiner_boneAimStrutLowerLR 216`, `hoodLiner_boneAimStrutLowerRR 216`, `hoodLiner_boneAimStrutUpperLR 128`, `hoodLiner_boneAimStrutUpperRR 128`, `hoodLiner_boneStrutLowerR_004 256 I`, `hoodLiner_boneStrutUpperR_004 64`, `hoodLiner_boneStrut_01 352`, `hoodLiner_boneStrut_02 352` |
+| `PAG_ZondaCinque_09 #4` | T | `boneTrunk_struts 306` |
+| `PAG_ZondaCinque_09 #42` | H | `boneHood_AimStrut_lower_01 100`, `boneHood_AimStrut_upper_01 108` |
+| `PEU_205Rallye_91 #74` | H | `boneHoodLinerStrutLowerLF_001 244`, `boneHoodLinerStrutLowerRF_001 244`, `boneHoodLinerStrutUpperLF_001 152`, `boneHoodLinerStrutUpperRF_001 152`, `boneHoodLinerStrutUpper_001 180`, `boneHoodLinerStrutUpper_003 136` |
+| `PEU_205T16_84 #51`, `PEU_205T16_HE_84 #48` | T | `boneStrut001 120` |
+| `PEU_205T16_84 #74`, `PEU_205T16_HE_84 #74` | H | `boneStrutJoint001 42`, `boneStrutLower001 260`, `boneStrutUpper001 236` |
+| `PLY_HemiCudaBJ_70 #83` | H | `boneHoodStrutF 148`, `boneHoodStrutFLower 56`, `boneHoodStrutR 336` |
+| `PON_GTO_65 #77` | H | `HoodStrutBaseL_constraint 212`, `HoodStrutBaseR_constraint 212`, `StrutArmBack_L_constraint 220`, `StrutArmBack_R_constraint 220`, `StrutArmFront_L_constraint 304`, `StrutArmFront_R_constraint 304` |
+| `POR_911GT2_12 #65` | T | `boneTrunkStrutLowerAim 38`, `boneTrunkStrutUpperAim 148` |
+| `POR_911GT3RS_12 #26` | T | `trunkBone_strutLower 38`, `trunkBone_strutUpper 148` |
+| `POR_911GT3RS_12 #73` | H | `hoodBone_Strut_lowerL 38`, `hoodBone_Strut_lowerR 38`, `hoodBone_Strut_upperL 41`, `hoodBone_Strut_upperR 41` |
+| `POR_911GT3RS_16 #43`, `POR_911GT3RS_RETAIL_16 #61` | T | `boneTrunkStrut001 168`, `boneTrunkStrut003 120 I`, `boneTrunkStrutLowerR 112`, `boneTrunkStrutUpperR 156` |
+| `POR_911GT3RS_16 #79`, `POR_911GT3RS_RETAIL_16 #74` | H | `Bone_StrutLowerL 76`, `Bone_StrutLowerR 76`, `bone_StrutUpperL 78`, `bone_StrutUpperR 78` |
+| `POR_911GT3RS_18 #4` | T0 | `boneTrunkLinerStrutUpper 168` |
+| `POR_911GT3RS_18 #53` | T | `boneTrunkLinerStrutLower 544`, `boneTrunkLinerStrutUpper 592` |
+| `POR_911Turbo_82 #90` | H | `boneHoodStrutLowerAim 18`, `boneHoodStrutUpperAim 118` |
+| `POR_911TurboS_14 #24` | T | `boneTrunkAimStrutLowerLR 112`, `boneTrunkAimStrutLowerRR 112`, `boneTrunkAimStrutUpperLR 238`, `boneTrunkAimStrutUpperRR 238` |
+| `POR_911TurboS_14 #69` | H | `boneHoodAimStrutLowerLF 116`, `boneHoodAimStrutLowerRF 117`, `boneHoodAimStrutUpperLF 376`, `boneHoodAimStrutUpperRF 374` |
+| `POR_918Spyder_14 #60` | H0 | `boneHood_strutLowL 116`, `boneHood_strutTopL 240` |
+| `por_928gts_93 #31` | T | `boneAimStrutLowerRR001 110`, `boneAimStrutLowerRR002 110`, `boneAimStrutUpperRR001 94`, `boneAimStrutUpperRR002 94` |
+| `por_928gts_93 #76` | H | `boneAimStrutLowerRR003 108`, `boneAimStrutLowerRR004 108`, `boneAimStrutUpperRR003 98`, `boneAimStrutUpperRR004 98` |
+| `por_944turbo_89 #38` | T | `boneTrunkStrutLowerAimL 80`, `boneTrunkStrutLowerAimR 80`, `boneTrunkStrutUpperAimL 20`, `boneTrunkStrutUpperAimR 20` |
+| `por_944turbo_89 #72` | H | `boneHoodStrutLowerAimL 22`, `boneHoodStrutLowerAimR 22`, `boneHoodStrutUpperAimL 38`, `boneHoodStrutUpperAimR 38` |
+| `POR_992_19 #35` | T | `boneTrunkLinerStrutL 148`, `boneTrunkLinerStrutR 148` |
+| `POR_996GT3_04 #40` | T | `boneTrunkStrutLowerAimL 56`, `boneTrunkStrutLowerAimR 56`, `boneTrunkStrutUpperAimL 102`, `boneTrunkStrutUpperAimR 102` |
+| `POR_996GT3_04 #64` | H | `boneHoodStrutLowerAimL 64`, `boneHoodStrutLowerAimR 64`, `boneHoodStrutUpperAimL 124`, `boneHoodStrutUpperAimR 124` |
+| `POR_CarreraGT_03 #14` | T | `boneAimStrutLowerLR 364`, `boneStrutUpperLR 268` |
+| `POR_CarreraGT_03 #23` | H | `bone_hoodStrutLower_LF 46`, `bone_hoodStrutLower_RF 46`, `bone_hoodStrutUpper_LF 142`, `bone_hoodStrutUpper_RF 142` |
+| `POR_Cayenne_12 #21` | H | `bone_lowerstrut 92`, `bone_upperstrut 70` |
+| `POR_Cayenne_12 #48` | T | `bone_strut_LowerL 73`, `bone_strut_LowerR 73`, `bone_strut_UpperL 25`, `bone_strut_UpperR 25` |
+| `POR_CaymanGTS_15 #34` | T | `boneTrunkStrutLowerAimL 48`, `boneTrunkStrutLowerAimR 48`, `boneTrunkStrutUpperAimL 35`, `boneTrunkStrutUpperAimR 35` |
+| `POR_CaymanGTS_15 #74` | H | `boneHoodStrutLowerAimL 24`, `boneHoodStrutLowerAimR 24`, `boneHoodStrutUpperAimL 138`, `boneHoodStrutUpperAimR 138` |
+| `POR_Hoonigan_91 #84` | H | `boneHoodLinerStrutLowerL 108`, `boneHoodLinerStrutLowerR 108`, `boneHoodLinerStrutUpperL 98`, `boneHoodLinerStrutUpperR 98` |
+| `POR_MacanTurbo_19 #52`, `POR_MecanTurbo_15 #17` | T | `boneAimStrutLowerLF 20`, `boneAimStrutLowerRF 20`, `boneAimStrutUpperLF 40`, `boneAimStrutUpperRF 40` |
+| `POR_MacanTurbo_19 #8`, `POR_MecanTurbo_15 #87` | H | `boneStrutUpperL 356`, `boneStrutUpperR 356` |
+| `POR_Panamera_17 #10` | T | `boneTrunkLinerStrutLower 224`, `boneTrunkLinerStrutUpper 184` |
+| `POR_Panamera_17 #83` | H | `boneHoodLinerStrutLowerL 126`, `boneHoodLinerStrutLowerR 126`, `boneHoodLinerStrutUpperL 90`, `boneHoodLinerStrutUpperR 90` |
+| `POR_Raymond_17 #12` | T | `boneTrunkLinerStrutLower 332`, `boneTrunkLinerStrutUpper 380` |
+| `rad_rxc_15 #40` | T | `boneStrutLowerL 60`, `boneStrutLowerR 60`, `boneStrutUpperL 48`, `boneStrutUpperR 48` |
+| `RAM_PowerWagon_17 #80` | T | `boneTrunkLinerStrutLower 220`, `boneTrunkLinerStrutUpper 344` |
+| `RAM_RebelTRX_17 #74` | H | `boneHoodStrutLowerL 72`, `boneHoodStrutLowerR 72`, `boneHoodStrutUpperL 112`, `boneHoodStrutUpperR 112` |
+| `REN_5Turbo_80 #10`, `REN_5Turbo_HE_80 #25` | T | `boneAimStrutL 462`, `boneAimStrutR 462`, `boneBoltStrutL 570`, `boneBoltStrutR 570` |
+| `ren_cliors_13 #26` | T | `boneTrunkStrutLowerL 36`, `boneTrunkStrutLowerR 36`, `boneTrunkStrutUpperL 44`, `boneTrunkStrutUpperR 44` |
+| `ren_cliors_13 #88` | H | `bonehoodStrutLowerL 30`, `bonehoodStrutUpperL 72` |
+| `REN_ClioWilliams_93 #67` | T0 | `bone_trunkStrutLowerL 37`, `bone_trunkStrutLowerR 37`, `bone_trunkStrutUpperL 216`, `bone_trunkStrutUpperR 216` |
+| `REN_MeganeR26R_08 #80` | H | `boneHoodLinerStrut 178` |
+| `REN_MeganeRS_18 #7` | T | `boneAimTrunkStrutLower 220`, `boneTrunkStrutLower 296`, `boneTrunkStrutUpper_001 48` |
+| `REN_MeganeRS_18 #90` | H | `boneHoodStrutUpperLF 128`, `boneHoodStrutUpperRF 128`, `boneTargetHoodStrutLowerLF 198`, `boneTargetHoodStrutLowerRF 198` |
+| `SAL_S7_04 #46` | H | `boneAimStrutLowerLR 228`, `boneAimStrutLowerRR 228`, `boneAimStrutUpperLR 133`, `boneAimStrutUpperRR 133` |
+| `SAL_S7_04 #74` | T | `boneTrunk_AimStrutL_lower 462`, `boneTrunk_AimStrutL_upper 682`, `boneTrunk_AimStrutR_lower 462`, `boneTrunk_AimStrutR_upper 682` |
+| `STU_GoldenHawkHW_57 #2` | H | `boneHoodStrutLower002 304`, `boneHoodStrutLower003 128`, `boneHoodStrutUpper002 376`, `boneHoodStrutUpper003 112`, `boneStrutLowerL 162+2`, `boneStrutLowerR 162+2`, `boneStrutUpperL 70+8`, `boneStrutUpperR 70+8` |
+| `SUB_BRZ_13 #32`, `TOY_GT86_13 #40` | T | `boneAimStrutLowerRR 34`, `boneAimStrutLowerRR001 34`, `boneAimStrutUpperRR 40`, `boneAimStrutUpperRR001 40` |
+| `SUB_WRXSTi_08 #98`, `SUB_WRXSTi_11 #95` | H | `boneAimStrutLowerL 42`, `boneAimStrutLowerR 42`, `boneAimStrutUpperL 76`, `boneAimStrutUpperR 76` |
+| `SUB_WRXSTI_15 #86` | H | `boneHood_strut_lowerL 108`, `boneHood_strut_lowerR 108`, `boneHood_strut_upperL 68`, `boneHood_strut_upperR 68` |
+| `SUN_Tiger_67 #16` | T | `boneTrunk_StrutLower 72` |
+| `SUN_Tiger_67 #17` | T0 | `boneTrunk_StrutUpper 96` |
+| `TAL_SunbeamLotus_79 #41` | T | `boneAimStrutLowerLR 108`, `boneAimStrutLowerRR 360`, `boneAimStrutUpperLR 699`, `boneAimStrutUpperRR 699` |
+| `TOY_CelicaGT_74 #25` | H | `boneStrutL_lower 146`, `boneStrutL_upper 68`, `boneStrutR_lower 146`, `boneStrutR_upper 68` |
+| `TOY_CelicaST185_90 #60` | T | `boneStrutLowerL 43`, `boneStrutLowerR 43`, `boneStrutUpperL 93`, `boneStrutUpperR 93` |
+| `TOY_LandCruiserArctic_16 #64` | T | `boneAimStrutLowerR 63`, `boneAimStrutUpperR 48` |
+| `TOY_LandCruiserArctic_16 #88` | H | `boneAimStrutLowerLR 180`, `boneAimStrutLowerRR 180`, `boneAimStrutUpperLR 97`, `boneAimStrutUpperRR 97` |
+| `TOY_SupraRZ_98 #39` | T | `bone_strutLower_L 106`, `bone_strutLower_R 106`, `bone_strutUpper_L 136`, `bone_strutUpper_R 136` |
+| `TRI_TR6_70 #7` | T | `boneTrunkLinerStrutLowerL 60`, `boneTrunkLinerStrutUperL 28` |
+| `TRI_TR7_79 #61` | H | `boneHoodLinerStrutLower 96`, `boneHoodLinerStrutUpper 24` |
+| `TVR_TuscanS_01 #54` | T | `boneTargetTrunkLinerStrutLower 120`, `boneTargetTrunkLinerStrutUpper 228` |
+| `ULT_EvolutionCoupe_15 #14` | T | `boneTrunkStrutLowerLR 164`, `boneTrunkStrutLowerRR 164`, `boneTrunkStrutUpperLR 172`, `boneTrunkStrutUpperRR 172` |
+| `VAU_CorsaVXR_09 #69` | T | `bone_strutLower 96`, `bone_strutUpper 64` |
+| `VAU_CorsaVXR_16 #82` | H | `boneStrutLowerL001 176`, `boneStrutLowerR001 176`, `boneStrutUpperLsxs 300`, `boneStrutUpperR 300` |
+| `VAU_InsigniaVXR_10 #72` | H | `boneTargetHoodLinerStrutLower 120`, `boneTargetHoodLinerStrutUpper 144` |
+| `VIP_Viper_13 #65` | H | `bonehingestrutL_a 28 U`, `bonehingestrutL_a_lookAt 44`, `bonehingestrutR_a 28 U`, `bonehingestrutR_a_lookAt 44` |
+| `VOL_850_97 #74` | H | `strut_upper 268` |
+| `vol_v60polestar_15 #83` | H | `bone_StrutL_Upper 88`, `bone_StrutR_Upper 88`, `bone_strutL_lower 176`, `bone_strutR_lower 176` |
+| `VW_Baja_70 #73` | H | `boneAimStrutLowerLR 54`, `boneAimStrutLowerRR 54`, `boneAimStrutUpperLR 50`, `boneAimStrutUpperRR 50` |
+| `VW_GolfGTI_83 #22` | T | `boneTargetTrunkLinerStrut 208` |
+| `VW_GolfR_14 #38` | T | `boneAimStrutLowerLR 244`, `boneAimStrutLowerRR 244`, `boneAimStrutUpperLR 144`, `boneAimStrutUpperRR 144` |
+| `VW_GTIVR6_98 #64` | T | `boneTrunkStrutLeftLowerAim 190`, `boneTrunkStrutLeftUpperAim 288`, `boneTrunkStrutRLowerAim 190`, `boneTrunkStrutRUpperAim 288` |
+| `VW_SciroccoS_81 #51` | T | `boneParcelShelf_Strut_lower 288`, `boneStrutL_lower 682`, `boneStrutL_upper 462`, `boneStrutR_lower 682`, `boneStrutR_upper 462` |
+| `VW_TouaregR50_08 #78` | H | `boneHoodLinerStrutLower 68`, `boneHoodLinerStrutUpper 68` |
+| `WM_LykanHyperSport_16 #25` | H | `boneHoodStrutLowerAim 24`, `boneHoodStrutUpperAim 184` |
+| `WM_LykanHyperSport_16 #4` | T | `boneTrunkStrutLowerAimL 44`, `boneTrunkStrutLowerAimR 46`, `boneTrunkStrutUpperAimL 44`, `boneTrunkStrutUpperAimR 46` |
+| `ZEN_ST1_16 #8` | T | `boneStrutLowerR 144`, `boneStrutUpperR 92` |
+
+</details>
