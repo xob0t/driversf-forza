@@ -313,6 +313,24 @@ def _pack_static_box(w: int, h: int, right_x: int, occupied: list[tuple[int, int
     return None
 
 
+def _swept_disk_mask_clear(
+    painted: np.ndarray,
+    crop_s: tuple[int, int, int, int],
+    scale: float,
+    piv: tuple[float, float],
+    radius: float,
+) -> bool:
+    """Confirm no painted-alpha pixel after the needle intersects the needle's swept disk."""
+    if not np.any(painted):
+        return True
+    ox, oy, x_end, y_end = crop_s
+    yy, xx = np.mgrid[oy:y_end, ox:x_end]
+    cx = (xx + 0.5) / scale
+    cy = (yy + 0.5) / scale
+    inside = (cx - piv[0]) ** 2 + (cy - piv[1]) ** 2 <= (radius + 1.0 / scale) ** 2
+    return not np.any(painted & inside)
+
+
 def _swept_disk_unchanged(
     before: np.ndarray,
     after: np.ndarray,
@@ -322,15 +340,7 @@ def _swept_disk_unchanged(
     radius: float,
 ) -> bool:
     """Confirm no layer after the needle painted pixels inside the needle's swept disk."""
-    ox, oy, x_end, y_end = crop_s
-    diff = np.any(before != after, axis=-1)
-    if not diff.any():
-        return True
-    yy, xx = np.mgrid[oy:y_end, ox:x_end]
-    cx = (xx + 0.5) / scale
-    cy = (yy + 0.5) / scale
-    inside = (cx - piv[0]) ** 2 + (cy - piv[1]) ** 2 <= (radius + 1.0 / scale) ** 2
-    return not np.any(diff & inside)
+    return _swept_disk_mask_clear(np.any(before != after, axis=-1), crop_s, scale, piv, radius)
 
 
 def _validate_needle_hit(
@@ -343,6 +353,7 @@ def _validate_needle_hit(
     final_rgb: np.ndarray,
     *,
     check_swept_unchanged: bool = True,
+    post_painted: np.ndarray | None = None,
 ) -> tuple[tuple[float, float], float, tuple, np.ndarray] | None:
     """Validate pivot-in-island, swept-disk invariance, and extract straight-alpha needle geometry."""
     rx, ry, rw, rh, rto_x, rto_y, sx, sy, tx, ty, sprite = hit
@@ -363,8 +374,11 @@ def _validate_needle_hit(
     radius = float(np.hypot(dx, dy).max())
     if radius <= 1.0:
         return None
-    if check_swept_unchanged and not _swept_disk_unchanged(post_rgb, final_rgb, render_s, scale, piv, radius):
-        return None
+    if check_swept_unchanged:
+        if not _swept_disk_unchanged(post_rgb, final_rgb, render_s, scale, piv, radius):
+            return None
+        if post_painted is not None and not _swept_disk_mask_clear(post_painted, render_s, scale, piv, radius):
+            return None
     # _eval_needle_image validates premultiplied sRGB; map full image through WPF transform and unpremultiply.
     rt_corners = (map_pt(0, 0), map_pt(sw, 0), map_pt(sw, sh), map_pt(0, sh))
     rgba = sprite.copy()
@@ -413,7 +427,17 @@ def _needle_island_inner(
             continue
         if len(st.needle_hits or ()) != 1 or st.gear_blocks or st.speed_blocks:
             continue
-        validated = _validate_needle_hit(st.needle_hits[0], plan, pts, render_s, scale, st.post_needle_rgb, st.rgb)
+        post_painted = (st.post_needle_painted or {}).get(plan.target_name)
+        validated = _validate_needle_hit(
+            st.needle_hits[0],
+            plan,
+            pts,
+            render_s,
+            scale,
+            st.post_needle_rgb,
+            st.rgb,
+            post_painted=post_painted,
+        )
         if validated is None:
             continue
         piv, radius, rt_corners, rgba = validated

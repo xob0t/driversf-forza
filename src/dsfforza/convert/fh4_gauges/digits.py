@@ -32,6 +32,8 @@ from dsfforza.convert.fh4_gauges.geometry import (
     _poly_area_2d,
     _slice_tris_into_cutouts,
     _slots_covered_by_triangles,
+    _tri_area_3d,
+    _tri_uv_hits_cutout,
 )
 from dsfforza.convert.fh4_gauges.needle import (
     _build_needle_dict,
@@ -39,7 +41,7 @@ from dsfforza.convert.fh4_gauges.needle import (
     _NeedleIsland,
     _NeedlePlan,
     _pack_static_box,
-    _swept_disk_unchanged,
+    _swept_disk_mask_clear,
     _validate_needle_hit,
 )
 from dsfforza.convert.fh4_gauges.resources import (
@@ -804,10 +806,15 @@ def _speed_island_inner(
 
 def _slice_tris_into_grid(
     section: carbin.Section, isl: _SpeedIsland, orig_verts: np.ndarray, chosen: np.ndarray
-) -> tuple[list[np.ndarray], list[list[np.ndarray]], list[float]]:
+) -> tuple[list[np.ndarray], list[list[np.ndarray]], list[float]] | None:
     y_bands = ((None, isl.y_top), (isl.y_top, isl.y_bot), (isl.y_bot, None))
     s2, s1, s0, s_hi = isl.s_edges
     s_bands = ((None, s2), (s2, s1), (s1, s0), (s0, s_hi), (s_hi, None))
+    speed_cutouts = (
+        (isl.y_top, isl.y_bot, isl.s_slope, s0, s_hi),
+        (isl.y_top, isl.y_bot, isl.s_slope, s1, s0),
+        (isl.y_top, isl.y_bot, isl.s_slope, s2, s1),
+    )
     comp_polys: list[np.ndarray] = []
     digit_polys: list[list[np.ndarray]] = [[], [], []]
     digit_areas = [0.0, 0.0, 0.0]
@@ -817,6 +824,13 @@ def _slice_tris_into_grid(
         xy_tri = isl.orig_xy[v_idx]
         p3_tri = np.asarray([section.lod0_vertices[int(vi)].position for vi in tri], dtype=float)
         poly5 = np.hstack((xy_tri, p3_tri))
+        if _poly_area_2d(xy_tri) <= 1e-9:
+            if _tri_area_3d(p3_tri) <= 1e-12:
+                continue
+            if any(_tri_uv_hits_cutout(xy_tri, c) for c in speed_cutouts):
+                return None
+            comp_polys.append(poly5)
+            continue
         for iy, (ylo, yhi) in enumerate(y_bands):
             y_clipped = _clip_poly_cell(poly5, ylo, yhi, isl.s_slope, None, None)
             if len(y_clipped) < 3:
@@ -848,7 +862,10 @@ def _slice_speed_island(
             return None
         chosen = visible_tris[keep]
 
-    comp_polys, digit_polys, digit_areas = _slice_tris_into_grid(section, isl, orig_verts, chosen)
+    grid = _slice_tris_into_grid(section, isl, orig_verts, chosen)
+    if grid is None:
+        return None
+    comp_polys, digit_polys, digit_areas = grid
     s2, s1, s0, s_hi = isl.s_edges
     h = isl.y_bot - isl.y_top
     expected = [(s_hi - s0) * h, (s0 - s1) * h, (s1 - s2) * h]
@@ -1367,19 +1384,24 @@ def _tach_static_post_needle_clear(
     piv: tuple[float, float],
     radius: float,
 ) -> bool:
-    """Confirm no static op after needle `name` in `_TachEvalState` alters the needle's swept disk."""
+    """Confirm no static op after needle `name` in `_TachEvalState` paints inside the needle's swept disk.
+
+    Evaluates post-needle static ops over dual `(0, 255)` sentinel buffers so any non-zero alpha draw
+    is detected even when its RGB matches the underlying dial colour.
+    """
     assert tst.needle_op_idx is not None
     idx = tst.needle_op_idx.get(name, len(tst.ops))
     ox, oy, xe, ye = render_s
-    pre = np.zeros((ye - oy, xe - ox, 3), np.uint8)
-    for op in tst.ops[:idx]:
-        if op.kind == "static" and not _apply_static_op_srgb(pre, op.payload, render_s, box_n, scale):
-            return False
-    post = pre.copy()
+    buf0 = np.zeros((ye - oy, xe - ox, 3), np.uint8)
+    buf1 = np.full((ye - oy, xe - ox, 3), 255, np.uint8)
     for op in tst.ops[idx:]:
-        if op.kind == "static" and not _apply_static_op_srgb(post, op.payload, render_s, box_n, scale):
-            return False
-    return _swept_disk_unchanged(pre, post, render_s, scale, piv, radius)
+        if op.kind == "static":
+            if not _apply_static_op_srgb(buf0, op.payload, render_s, box_n, scale):
+                return False
+            if not _apply_static_op_srgb(buf1, op.payload, render_s, box_n, scale):
+                return False
+    painted = np.any(buf0 != 0, axis=-1) | np.any(buf1 != 255, axis=-1)
+    return _swept_disk_mask_clear(painted, render_s, scale, piv, radius)
 
 
 def _extract_composite_needles(
@@ -1414,7 +1436,10 @@ def _extract_composite_needles(
             post_rgb = (st.post_needle_rgbs or {}).get(name)
             if post_rgb is None:
                 return None
-            validated = _validate_needle_hit(hit, plan, pts, render_s, scale, post_rgb, final_rgb)
+            post_painted = (st.post_needle_painted or {}).get(name)
+            validated = _validate_needle_hit(
+                hit, plan, pts, render_s, scale, post_rgb, final_rgb, post_painted=post_painted
+            )
             if validated is None:
                 return None
             piv, radius, rt_corners, rgba = validated
@@ -1786,6 +1811,8 @@ def _pack_composite_nontach(
         sum(c.col_w for c in cand.speed.columns) if cand.speed is not None else 0
     )
     new_right = right_limit - col_need
+    if col_need > 0 and new_right < max((ox1 for _, _, ox1, _ in occupied), default=0):
+        return None
     th, tw = cand.comp_pixels.shape[:2]
     dst = _pack_static_box(tw, th, new_right, occupied)
     if dst is None:
@@ -1931,7 +1958,10 @@ def _slice_composite_island(
         gear_idx = len(cutouts)
         cutouts.append((gy0, gy1, 0.0, gx0, gx1))
 
-    comp_polys, cut_polys, cut_areas = _slice_tris_into_cutouts(section, isl.orig_xy, orig_verts, chosen, cutouts)
+    sliced_res = _slice_tris_into_cutouts(section, isl.orig_xy, orig_verts, chosen, cutouts)
+    if sliced_res is None:
+        return None
+    comp_polys, cut_polys, cut_areas = sliced_res
     if isl.speed is not None:
         s2, s1, s0, s_hi = isl.speed.s_edges
         h = isl.speed.y_bot - isl.speed.y_top

@@ -626,6 +626,7 @@ class _GearEvalState:
     needle_hit_names: list[str] | None = None
     post_needle_rgb: np.ndarray | None = None
     post_needle_rgbs: dict[str, np.ndarray] | None = None
+    post_needle_painted: dict[str, np.ndarray] | None = None
     skipped_texts: list[tuple[ET.Element, float, float]] | None = None
     skip_gear: bool = False
     defer_skip_check: bool = False
@@ -642,6 +643,7 @@ class _GearEvalState:
         self.needle_hits = []
         self.needle_hit_names = []
         self.post_needle_rgbs = {}
+        self.post_needle_painted = {}
         self.needle_z = {}
         self.skipped_texts = []
         if self.needle_target is not None:
@@ -697,6 +699,39 @@ def _analog_tx_ty(name: str, st: _GearEvalState, node: ET.Element, tag: str) -> 
     return tx, ty
 
 
+def _mark_post_needle_mask(st: _GearEvalState, mask: np.ndarray) -> None:
+    if not st.post_needle_painted:
+        return
+    for buf in st.post_needle_painted.values():
+        buf |= mask
+
+
+def _mark_post_needle_rect(
+    st: _GearEvalState,
+    bounds: tuple[float, float, float, float],
+    clipped: tuple[float, float, float, float],
+    op: float,
+) -> None:
+    if not st.post_needle_painted or op <= 0.0:
+        return
+    ox, oy, x_end, y_end = st.crop_s
+    th, tw = y_end - oy, x_end - ox
+    ex0, ey0, ex1, ey1 = clipped
+    if clipped == st.box_n:
+        _mark_post_needle_mask(st, np.ones((th, tw), dtype=bool))
+        return
+    se = [v * st.scale for v in (ex0, ey0, ex1, ey1)]
+    if any(abs(v - round(v)) > 1e-6 for v in se):
+        tmp = np.zeros((th, tw, 3), np.uint8)
+        _composite_dx11_rect(tmp, (255, 255, 255), bounds, st.crop_s, st.scale, op)
+        _mark_post_needle_mask(st, tmp[..., 0] > 0)
+        return
+    ix0, iy0, ix1, iy1 = (int(round(v)) for v in se)
+    mask = np.zeros((th, tw), dtype=bool)
+    mask[iy0 - oy : iy1 - oy, ix0 - ox : ix1 - ox] = True
+    _mark_post_needle_mask(st, mask)
+
+
 def _fill_rect_pixels(
     st: _GearEvalState,
     col: tuple[int, int, int],
@@ -708,15 +743,18 @@ def _fill_rect_pixels(
     ex0, ey0, ex1, ey1 = clipped
     if op == 1.0 and clipped == st.box_n:
         st.rgb = np.full((y_end - oy, x_end - ox, 3), col, np.uint8)
+        _mark_post_needle_rect(st, bounds, clipped, op)
         return True
     if st.rgb is None:
         return False
     se = [v * st.scale for v in (ex0, ey0, ex1, ey1)]
     if any(abs(v - round(v)) > 1e-6 for v in se):
         _composite_dx11_rect(st.rgb, col, bounds, st.crop_s, st.scale, op)
+        _mark_post_needle_rect(st, bounds, clipped, op)
         return True
     ix0, iy0, ix1, iy1 = (int(round(v)) for v in se)
     _over(st.rgb[iy0 - oy : iy1 - oy, ix0 - ox : ix1 - ox], np.array((*col, 255), np.uint8), op)
+    _mark_post_needle_rect(st, bounds, clipped, op)
     return True
 
 
@@ -750,14 +788,21 @@ def _eval_rect(node: ET.Element, px: float, py: float, name: str, op: float, st:
     clipped = (max(nx0, bounds[0]), max(ny0, bounds[1]), min(nx1, bounds[2]), min(ny1, bounds[3]))
     if clipped[2] <= clipped[0] or clipped[3] <= clipped[1]:
         return is_ag and not has_stroke
-    # Identical colour over an already-uniform buffer is an exact no-op even on fractional or rounded edges.
+    # Identical colour over an already-uniform buffer is an exact no-op on backing RGB,
+    # unless a live 2D needle was already recorded in painter order (an overlay matching the
+    # backing colour still occludes the needle in WPF).
     if st.rgb is not None and (st.rgb == np.array(col, np.uint8)).all():
+        if st.post_needle_painted and op > 0.0:
+            if rad_x != 0.0 or rad_y != 0.0:
+                return False
+            _mark_post_needle_rect(st, bounds, clipped, op)
         return True
     if rad_x != 0.0 or rad_y != 0.0:
         return False
     if op == 1.0 and clipped == st.box_n:
         ox, oy, x_end, y_end = st.crop_s
         st.rgb = np.full((y_end - oy, x_end - ox, 3), col, np.uint8)
+        _mark_post_needle_rect(st, bounds, clipped, op)
         return True
     if has_stroke and (not math.isfinite(sw := float(node.get("StrokeThickness", 1.0))) or sw != 0.0):
         return False
@@ -792,9 +837,54 @@ def _eval_needle_image(node: ET.Element, name: str, px: float, py: float, op: fl
     st.post_needle_rgb = snap
     if st.post_needle_rgbs is not None:
         st.post_needle_rgbs[name] = snap
+    if st.post_needle_painted is not None:
+        st.post_needle_painted[name] = np.zeros(st.rgb.shape[:2], dtype=bool)
     if st.needle_z is not None:
         st.needle_z[name] = st.next_z()
     return True
+
+
+def _mark_post_needle_image_aligned(
+    st: _GearEvalState,
+    src: np.ndarray,
+    iy0: int,
+    iy1: int,
+    ix0: int,
+    ix1: int,
+    op: float,
+) -> None:
+    if not st.post_needle_painted or op <= 0.0:
+        return
+    nx0, ny0 = st.box_n[0], st.box_n[1]
+    ox, oy, x_end, y_end = st.crop_s
+    if st.scale == 1.0:
+        mask = np.zeros((y_end - oy, x_end - ox), dtype=bool)
+        mask[iy0 - ny0 : iy1 - ny0, ix0 - nx0 : ix1 - nx0] = src[..., 3] > 0
+        _mark_post_needle_mask(st, mask)
+        return
+    nat_m = np.zeros(((y_end - oy) * 2, (x_end - ox) * 2), dtype=bool)
+    nat_m[iy0 - ny0 : iy1 - ny0, ix0 - nx0 : ix1 - nx0] = src[..., 3] > 0
+    _mark_post_needle_mask(st, nat_m.reshape(y_end - oy, 2, x_end - ox, 2).any((1, 3)))
+
+
+def _mark_post_needle_image_dx11(
+    st: _GearEvalState,
+    img: np.ndarray,
+    bx0: float,
+    by0: float,
+    bw: float,
+    bh: float,
+    op: float,
+) -> None:
+    if not st.post_needle_painted or op <= 0.0:
+        return
+    alpha_img = np.empty_like(img)
+    alpha_img[..., :3] = img[..., 3:4]
+    alpha_img[..., 3] = img[..., 3]
+    ox, oy, x_end, y_end = st.crop_s
+    tmp = np.zeros((y_end - oy, x_end - ox, 3), np.uint8)
+    _composite_dx11_image(tmp, alpha_img, bx0, by0, bw, bh, st.crop_s, st.scale, op)
+    _mark_post_needle_mask(st, tmp[..., 0] > 0)
 
 
 def _eval_image(node: ET.Element, px: float, py: float, name: str, op: float, st: _GearEvalState) -> bool:
@@ -855,8 +945,12 @@ def _eval_image(node: ET.Element, px: float, py: float, name: str, op: float, st
             nat = np.repeat(np.repeat(st.rgb, 2, axis=0), 2, axis=1)
             _over(nat[iy0 - ny0 : iy1 - ny0, ix0 - nx0 : ix1 - nx0], src, op)
             st.rgb[:] = np.rint(nat.reshape(y_end - oy, 2, x_end - ox, 2, 3).mean((1, 3))).astype(np.uint8)
+        _mark_post_needle_image_aligned(st, src, iy0, iy1, ix0, ix1, op)
         return True
-    return _composite_dx11_image(st.rgb, img, bx0, by0, bw, bh, st.crop_s, st.scale, op)
+    ok = _composite_dx11_image(st.rgb, img, bx0, by0, bw, bh, st.crop_s, st.scale, op)
+    if ok:
+        _mark_post_needle_image_dx11(st, img, bx0, by0, bw, bh, op)
+    return ok
 
 
 def _eval_text_binding(
@@ -952,6 +1046,8 @@ def _eval_text(node: ET.Element, px: float, py: float, op: float, st: _GearEvalS
         pen=pen,
     )
     st.rgb[:] = np.rint(st.rgb * (1.0 - cov[..., None]) + np.array(fg, float) * cov[..., None]).astype(np.uint8)
+    if st.post_needle_painted and op > 0.0:
+        _mark_post_needle_mask(st, cov > 0.0)
     return True
 
 
@@ -1143,6 +1239,7 @@ def _eval_canvas_bg(node: ET.Element, root: ET.Element, px: float, py: float, cx
     if px + cx < nx1 and px + cx + cw > nx0 and py + cy < ny1 and py + cy + ch > ny0:
         if px + cx <= nx0 and px + cx + cw >= nx1 and py + cy <= ny0 and py + cy + ch >= ny1:
             st.rgb = np.full((y_end - oy, x_end - ox, 3), col, np.uint8)
+            _mark_post_needle_mask(st, np.ones((y_end - oy, x_end - ox), dtype=bool))
             return True
         return False
     return True

@@ -715,5 +715,279 @@ class TextureSuffixResolveTests(unittest.TestCase):
         self.assertIsNotNone(panel.gear)
 
 
+class ReviewRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.ha = t_8b._horizon_a_font()
+        self.fonts = {"Horizon_A": self.ha, "DG1_Arial": self.ha}
+        self.fit = CockpitFit(None, {}, (), (), "", {}, {}, {})
+
+    def test_tight_gear_composite_retries_half_scale_and_preserves_all_shift_leds(self):
+        # Exact repro: 464x464 tight-gear island (68, 128)-(532, 592) + two shift-light LEDs
+        # including one at y=1.5 that drops from 2 LEDs to 1 if the composite stays at 1.0x.
+        xy = np.array(
+            [
+                [68.0, 128.0],
+                [532.0, 128.0],
+                [532.0, 592.0],
+                [68.0, 592.0],
+                [620.0, 60.0],
+                [660.0, 60.0],
+                [660.0, 100.0],
+                [620.0, 100.0],
+                [740.0, 1.5],
+                [780.0, 1.5],
+                [780.0, 41.5],
+                [740.0, 41.5],
+            ],
+            dtype=float,
+        )
+        ix = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7], [8, 9, 10], [8, 10, 11]], dtype=int)
+        _sec, sub, uv, _ = _make_section(xy, ix)
+        sb = """
+        <Storyboard x:Key="ShiftSB">
+          <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="Shift_On_1">
+            <DiscreteObjectKeyFrame KeyTime="0" Value="{x:Static Visibility.Hidden}"/>
+            <DiscreteObjectKeyFrame KeyTime="0:0:0.80" Value="{x:Static Visibility.Visible}"/>
+          </ObjectAnimationUsingKeyFrames>
+          <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="Shift_On_2">
+            <DiscreteObjectKeyFrame KeyTime="0" Value="{x:Static Visibility.Hidden}"/>
+            <DiscreteObjectKeyFrame KeyTime="0:0:0.90" Value="{x:Static Visibility.Visible}"/>
+          </ObjectAnimationUsingKeyFrames>
+        </Storyboard>
+        """
+        children = (
+            '<Rectangle Canvas.Left="68" Canvas.Top="128" Width="464" Height="464" Fill="#FF101820"/>'
+            '<f:FastTextBlock x:Name="Text_Gear" Text="{Binding Gear}" FontFamily="DG1_Arial" '
+            'Foreground="White" TextAlignment="Center" Canvas.Left="230" Canvas.Top="180" Width="40" FontSize="36"/>'
+            '<f:StoryboardController SeekPct="{Binding Tach}" Target="{StaticResource ShiftSB}"/>'
+            '<Rectangle x:Name="Shift_Off_1" Fill="#FF202020" Canvas.Left="620" Canvas.Top="60" Width="40" Height="40"/>'
+            '<Rectangle x:Name="Shift_On_1" Fill="#FFFF2020" Canvas.Left="625" Canvas.Top="65" Width="30" Height="30" Visibility="Hidden"/>'
+            '<Rectangle x:Name="Shift_Off_2" Fill="#FF202020" Canvas.Left="740" Canvas.Top="1" Width="40" Height="41"/>'
+            '<Rectangle x:Name="Shift_On_2" Fill="#FF20FF20" Canvas.Left="745" Canvas.Top="6" Width="30" Height="30" Visibility="Hidden"/>'
+        )
+        panel = _find(_page(children, resources=sb, max_rpm=8000), sub, uv, ix, fonts=self.fonts)
+        self.assertIsNotNone(panel)
+        # Both shift-light LED islands MUST be preserved!
+        self.assertIsNotNone(panel.tach)
+        self.assertEqual(len(panel.tach.islands), 2)
+        # Tight-gear composite retries at comp_scale=0.5 so both LEDs and live gear coexist cleanly.
+        self.assertEqual(len(panel.composites), 1)
+        self.assertEqual(panel.composites[0].comp_scale, 0.5)
+        self.assertIsNotNone(panel.composites[0].gear)
+
+    def test_atlas_strip_columns_never_overwrite_occupied_backing_tiles(self):
+        # Exact repro: gear island (68, 128)-(532, 592) + speed island (640, 120)-(1060, 300).
+        # Speed backing occupies [0, 428) x [0, 188) and 3 speed columns take [440, 512), so a
+        # 16 px gear column at [424, 440) would overlap [424, 428) of the speed backing -> must NOT overlap!
+        xy = np.array(
+            [
+                [68.0, 128.0],
+                [532.0, 128.0],
+                [532.0, 592.0],
+                [68.0, 592.0],
+                [640.0, 120.0],
+                [1060.0, 120.0],
+                [1060.0, 300.0],
+                [640.0, 300.0],
+            ],
+            dtype=float,
+        )
+        ix = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]], dtype=int)
+        _sec, sub, uv, _ = _make_section(xy, ix)
+        children = (
+            '<Rectangle Canvas.Left="68" Canvas.Top="128" Width="464" Height="464" Fill="#FF101820"/>'
+            '<f:FastTextBlock x:Name="Text_Gear" Text="{Binding Gear}" FontFamily="DG1_Arial" '
+            'Foreground="White" TextAlignment="Center" Canvas.Left="230" Canvas.Top="180" Width="40" FontSize="36"/>'
+            '<Rectangle Canvas.Left="640" Canvas.Top="120" Width="420" Height="180" Fill="#FF201010"/>'
+            '<f:FastTextBlock x:Name="Text_Speed" Text="{Binding Speed}" FontFamily="DG1_Arial" '
+            'Foreground="White" TextAlignment="Right" Canvas.Left="760" Canvas.Top="170" Width="120" FontSize="40"/>'
+        )
+        panel = _find(_page(children, use_mph=False), sub, uv, ix, fonts=self.fonts)
+        self.assertIsNotNone(panel)
+        self.assertIsNotNone(panel.speed)
+        # Collect every 4px BC3-aligned atlas region (all backings + all strip columns) and verify zero overlap!
+        boxes: list[tuple[int, int, int, int]] = []
+        if panel.speed is not None:
+            ch, cw = panel.speed.comp_pixels.shape[:2]
+            boxes.append(
+                (
+                    panel.speed.comp_dst_x,
+                    panel.speed.comp_dst_y,
+                    panel.speed.comp_dst_x + ((cw + 3) // 4) * 4,
+                    panel.speed.comp_dst_y + ((ch + 3) // 4) * 4,
+                )
+            )
+            for col in panel.speed.columns:
+                boxes.append((col.col_x, 0, col.col_x + col.col_w, 512))
+        for comp in panel.composites:
+            ch, cw = comp.comp_pixels.shape[:2]
+            boxes.append(
+                (
+                    comp.comp_dst_x,
+                    comp.comp_dst_y,
+                    comp.comp_dst_x + ((cw + 3) // 4) * 4,
+                    comp.comp_dst_y + ((ch + 3) // 4) * 4,
+                )
+            )
+            if comp.gear is not None:
+                boxes.append((comp.gear.col_x, 0, comp.gear.col_x + comp.gear.col_w, 512))
+            if comp.speed is not None:
+                for col in comp.speed.columns:
+                    boxes.append((col.col_x, 0, col.col_x + col.col_w, 512))
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                a, b = boxes[i], boxes[j]
+                self.assertTrue(
+                    a[2] <= b[0] or a[0] >= b[2] or a[3] <= b[1] or a[1] >= b[3],
+                    f"Atlas regions overlap: {a} vs {b}",
+                )
+
+    def test_post_needle_same_colour_overlay_rejected_in_standalone_and_composite_modes(self):
+        # Exact repro: opaque 16x12 rectangle at (312, 120) matching dial backing #FF101010 drawn AFTER
+        # the needle covers the needle tip and MUST reject despite matching backing RGB.
+        xy = np.array([[200.0, 100.0], [440.0, 100.0], [440.0, 340.0], [200.0, 340.0]], dtype=float)
+        ix = np.array([[0, 1, 2], [0, 2, 3]], dtype=int)
+        _sec, sub, uv, _ = _make_section(xy, ix)
+        needle_img = _make_needle_rgba(20, 200, 0, 40, 6, 14)
+        sb = """
+        <Storyboard x:Key="SpeedSB">
+          <DoubleAnimationUsingKeyFrames Storyboard.TargetName="Speedo_Needle"
+            Storyboard.TargetProperty="(UIElement.RenderTransform).(TransformGroup.Children)[2].(RotateTransform.Angle)">
+            <LinearDoubleKeyFrame KeyTime="0" Value="-120"/>
+            <LinearDoubleKeyFrame KeyTime="0:0:1" Value="120"/>
+          </DoubleAnimationUsingKeyFrames>
+        </Storyboard>
+        """
+        needle_xml = (
+            '<Image x:Name="Speedo_Needle" Source="needle.png" Canvas.Left="310" Canvas.Top="120" '
+            'Width="20" Height="200" RenderTransformOrigin="0.5,0.5">'
+            "<Image.RenderTransform><TransformGroup>"
+            '<ScaleTransform/><SkewTransform/><RotateTransform Angle="-120"/><TranslateTransform/>'
+            "</TransformGroup></Image.RenderTransform></Image>"
+        )
+        speed_xml = (
+            '<f:FastTextBlock x:Name="Text_Speed" Text="{Binding Speed}" FontFamily="DG1_Arial" '
+            'Foreground="White" TextAlignment="Right" Canvas.Left="280" Canvas.Top="135" Width="80" FontSize="28"/>'
+        )
+        same_col_cover = '<Rectangle Canvas.Left="312" Canvas.Top="120" Width="16" Height="12" Fill="#FF101010"/>'
+        same_col_clear = '<Rectangle Canvas.Left="202" Canvas.Top="102" Width="10" Height="10" Fill="#FF101010"/>'
+
+        # 1. Composite (Speed + AnalogSpeed needle): same-colour cover over needle tip MUST reject.
+        xml_comp_bad = (
+            '<Rectangle Canvas.Left="200" Canvas.Top="100" Width="240" Height="240" Fill="#FF101010"/>'
+            + speed_xml
+            + needle_xml
+            + same_col_cover
+            + '<f:StoryboardController SeekPct="{Binding AnalogSpeed}" Target="{StaticResource SpeedSB}"/>'
+        )
+        self.assertIsNone(
+            _find(
+                _page(xml_comp_bad, resources=sb, use_mph=True, max_speed=200),
+                sub,
+                uv,
+                ix,
+                fonts=self.fonts,
+                images={"needle.png": needle_img},
+            )
+        )
+        # Same-colour rect outside the swept disk -> ACCEPTED.
+        xml_comp_ok = xml_comp_bad.replace(same_col_cover, same_col_clear)
+        self.assertIsNotNone(
+            _find(
+                _page(xml_comp_ok, resources=sb, use_mph=True, max_speed=200),
+                sub,
+                uv,
+                ix,
+                fonts=self.fonts,
+                images={"needle.png": needle_img},
+            )
+        )
+
+        # 2. Standalone AnalogSpeed needle: same-colour cover over needle tip MUST also reject!
+        xml_std_bad = (
+            '<Rectangle Canvas.Left="200" Canvas.Top="100" Width="240" Height="240" Fill="#FF101010"/>'
+            + needle_xml
+            + same_col_cover
+            + '<f:StoryboardController SeekPct="{Binding AnalogSpeed}" Target="{StaticResource SpeedSB}"/>'
+        )
+        self.assertIsNone(
+            _find(
+                _page(xml_std_bad, resources=sb, use_mph=True, max_speed=200),
+                sub,
+                uv,
+                ix,
+                fonts=self.fonts,
+                images={"needle.png": needle_img},
+            )
+        )
+
+    def test_uv_degenerate_3d_face_conserves_area_or_rejects_cleanly(self):
+        # Exact repro: tall-gear island (200, 50)-(440, 670) plus a 10 mm raised edge triangle
+        # collapsed to degenerate UV (440, 360) outside the live gear cutout -> 100% 3D area preserved!
+        xy = np.array(
+            [
+                [200.0, 50.0],
+                [440.0, 50.0],
+                [440.0, 670.0],
+                [200.0, 670.0],
+                [440.0, 360.0],
+            ],
+            dtype=float,
+        )
+        pos3 = np.array(
+            [
+                [0.100, -0.025, 0.0],
+                [0.220, -0.025, 0.0],
+                [0.220, -0.335, 0.0],
+                [0.100, -0.335, 0.0],
+                [0.220, -0.180, 0.010],
+            ],
+            dtype=np.float32,
+        )
+        # Raised edge triangle (1, 2, 4) has non-zero 3D area = 0.5 * 0.310 * 0.010 = 1,550 mm^2,
+        # while its UV points (440, 50), (440, 670), (440, 360) are collinear (UV area = 0).
+        ix = np.array([[0, 1, 2], [0, 2, 3], [1, 2, 4]], dtype=int)
+        sec, sub, uv, pos3_arr = _make_section(xy, ix, pos3=pos3)
+        xml = (
+            '<Rectangle Canvas.Left="200" Canvas.Top="50" Width="240" Height="620" Fill="#FF101820"/>'
+            '<f:FastTextBlock x:Name="Text_Gear" Text="{Binding Gear}" FontFamily="DG1_Arial" '
+            'Foreground="White" TextAlignment="Center" Canvas.Left="300" Canvas.Top="300" Width="40" FontSize="36"/>'
+        )
+        panel = _find(_page(xml), sub, uv, ix, fonts=self.fonts)
+        self.assertIsNotNone(panel)
+        sections = cull_sections([sec], {(0, 0): {0, 1, 2}})
+        fit = panel.bind(self.fit, sections)
+        self.assertEqual(sections[0].subsections, [])
+        orig_area = _triangle_area_3d(pos3_arr[ix])
+        emitted_area = sum(_quad_area_3d(q) for q in fit.digital_plan.quads)
+        self.assertAlmostEqual(orig_area, 0.03875, places=5)
+        self.assertAlmostEqual(emitted_area, orig_area, places=6)
+
+        # If a UV-degenerate 3D face crosses INSIDE the live gear cutout, slicing must reject
+        # cleanly rather than silently deleting the face!
+        xy_bad = np.array(
+            [
+                [200.0, 50.0],
+                [440.0, 50.0],
+                [440.0, 670.0],
+                [200.0, 670.0],
+                [320.0, 360.0],
+            ],
+            dtype=float,
+        )
+        pos3_bad = np.vstack([pos3[:4], np.array([[0.16, -0.16, 0.01]], dtype=np.float32)])
+        # Triangle (0, 2, 4) is UV-collinear along the diagonal through (320, 360) with non-zero 3D area.
+        ix_bad = np.array([[0, 1, 2], [0, 2, 3], [0, 2, 4]], dtype=int)
+        sec_b, sub_b, uv_b, _ = _make_section(xy_bad, ix_bad, pos3=pos3_bad)
+        xml_b = xml.replace('Canvas.Top="300"', 'Canvas.Top="340"')
+        panel_b = _find(_page(xml_b), sub_b, uv_b, ix_bad, fonts=self.fonts)
+        self.assertIsNotNone(panel_b)
+        sections_b = cull_sections([sec_b], {(0, 0): {0, 1, 2}})
+        fit_b = panel_b.bind(self.fit, sections_b)
+        # Cleanly rejected: all 3 original triangles remain untouched in the static mesh.
+        self.assertIs(fit_b, self.fit)
+        self.assertEqual(len(sections_b[0].subsections[0].indices), 9)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -271,6 +271,60 @@ def _collect_tach_composites(
     return comp_cands
 
 
+def _tach_comps_col_need(
+    tach_comps: list[_CompositeCandidate], occ: list[tuple[int, int, int, int]], cur_right: int
+) -> tuple[list[_CompositeCandidate], int]:
+    col_need = sum(
+        (c.gear.col_w if c.gear is not None else 0)
+        + (sum(col.col_w for col in c.speed.columns) if c.speed is not None else 0)
+        for c in tach_comps
+    )
+    if col_need > 0 and cur_right - col_need < max((ox1 for _, _, ox1, _ in occ), default=0):
+        return [], 0
+    return tach_comps, col_need
+
+
+def _pack_tach_group_with_composites(
+    matched: list,
+    tach_comps: list[_CompositeCandidate],
+    extra_nontach_built: list[_CompositeIsland],
+    occ: list[tuple[int, int, int, int]],
+    cur_right: int,
+    max_rpm: int,
+    *,
+    static_hit,
+    speed_hit,
+    speed_needle_hit,
+    tach_needle_hit,
+    composites: tuple,
+    right_limit: int,
+    reserved_y: int,
+) -> tuple[_TachGroup | None, list[_CompositeIsland]] | None:
+    tach_comps, col_need = _tach_comps_col_need(tach_comps, occ, cur_right)
+    if not matched and not tach_comps:
+        return (None, extra_nontach_built) if extra_nontach_built else None
+    eff_reserved_y = _tach_reserved_y(
+        static_hit, speed_hit, speed_needle_hit, tach_needle_hit, (*composites, *extra_nontach_built)
+    )
+    group = _pack_tach_group(
+        matched,
+        max_rpm,
+        right_limit=cur_right - col_need,
+        reserved_y=eff_reserved_y,
+        extra_layers=[c.tach_layers for c in tach_comps if c.tach_layers is not None],
+        extra_bases=[(c.comp_scale, c.crop_s[0], c.crop_s[1], c.comp_pixels) for c in tach_comps],
+    )
+    if group is not None:
+        built_comps, _ = _materialize_tach_composites(tach_comps, group, cur_right)
+        return group, [*extra_nontach_built, *built_comps]
+    if matched and (tach_comps or extra_nontach_built):
+        # Never let a composite tach candidate drop standalone shift-light LEDs.
+        std_group = _pack_tach_group(matched, max_rpm, right_limit=right_limit, reserved_y=reserved_y)
+        if std_group is not None:
+            return std_group, []
+    return None
+
+
 def _find_tach_group(
     page,
     resolve,
@@ -341,34 +395,23 @@ def _find_tach_group(
                 extra_nontach_built.append(n_isl)
                 ch, cw = n_isl.comp_pixels.shape[:2]
                 occ.append((n_isl.comp_dst_x, n_isl.comp_dst_y, n_isl.comp_dst_x + cw, n_isl.comp_dst_y + ch))
-        if not matched and not tach_comps:
-            if extra_nontach_built:
-                return None, extra_nontach_built
-            continue
-        col_need = sum(
-            (c.gear.col_w if c.gear is not None else 0)
-            + (sum(col.col_w for col in c.speed.columns) if c.speed is not None else 0)
-            for c in tach_comps
-        )
-        eff_reserved_y = _tach_reserved_y(
-            static_hit, speed_hit, speed_needle_hit, tach_needle_hit, (*composites, *extra_nontach_built)
-        )
-        group = _pack_tach_group(
+        packed = _pack_tach_group_with_composites(
             matched,
+            tach_comps,
+            extra_nontach_built,
+            occ,
+            cur_right,
             tach_plan.max_rpm,
-            right_limit=cur_right - col_need,
-            reserved_y=eff_reserved_y,
-            extra_layers=[c.tach_layers for c in tach_comps if c.tach_layers is not None],
-            extra_bases=[(c.comp_scale, c.crop_s[0], c.crop_s[1], c.comp_pixels) for c in tach_comps],
+            static_hit=static_hit,
+            speed_hit=speed_hit,
+            speed_needle_hit=speed_needle_hit,
+            tach_needle_hit=tach_needle_hit,
+            composites=composites,
+            right_limit=right_limit,
+            reserved_y=reserved_y,
         )
-        if group is not None:
-            built_comps, _ = _materialize_tach_composites(tach_comps, group, cur_right)
-            return group, [*extra_nontach_built, *built_comps]
-        if matched and (tach_comps or extra_nontach_built):
-            # Never let a composite tach candidate drop standalone shift-light LEDs.
-            std_group = _pack_tach_group(matched, tach_plan.max_rpm, right_limit=right_limit, reserved_y=reserved_y)
-            if std_group is not None:
-                return std_group, []
+        if packed is not None:
+            return packed
     return None, []
 
 
@@ -867,6 +910,8 @@ def _find_composite_nontach_islands(
     gear_hits: list[_GearIsland],
     speed_hit,
     right_limit: int,
+    *,
+    max_scale: float = 1.0,
 ) -> tuple[list[_CompositeIsland], list, int]:
     """Find tight-sliced Gear/AnalogGear and composite Gear+Speed islands before needle packing."""
     has_text_gear = any(g.font != "AnalogGear" for g in gear_hits)
@@ -875,13 +920,14 @@ def _find_composite_nontach_islands(
     allow_speed = speed_hit is None
     composites: list[_CompositeIsland] = []
     remaining = list(unclaimed)
+    scales = tuple(s for s in (1.0, 0.5) if s <= max_scale)
     for item in list(unclaimed):
         allow_gear = (not has_analog_gear and bool(fonts)) or (analog_gear is not None and not has_text_gear)
         if not allow_gear and not allow_speed:
             break
         occupied = _occupied_boxes(static_hit, speed_hit, composites=tuple(composites))
         placed = None
-        for max_scale in (1.0, 0.5):
+        for sc_lim in scales:
             cand = _probe_composite_island(
                 page,
                 resolve,
@@ -893,7 +939,7 @@ def _find_composite_nontach_islands(
                 tach_plan=None,
                 allow_gear=allow_gear,
                 allow_speed=allow_speed,
-                max_scale=max_scale,
+                max_scale=sc_lim,
             )
             if cand is None or (cand.gear is None and cand.speed is None):
                 break
@@ -1119,12 +1165,15 @@ def _find_speed_needle_or_composite(
     analog_gear,
     allow_gear: bool,
     allow_speed: bool,
+    comp_max_scale: float | None = 1.0,
 ) -> tuple[_NeedleIsland | None, list, int, bool, bool]:
     speed_needle_hit = _find_speed_needle_island(
         page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, right_limit, composites=tuple(composites)
     )
     if speed_needle_hit is not None:
         return speed_needle_hit, _drop_claimed(unclaimed, speed_needle_hit), right_limit, allow_gear, allow_speed
+    if comp_max_scale is None:
+        return None, unclaimed, right_limit, allow_gear, allow_speed
     sn_plan = _parse_analog_speed(page)
     occ = _occupied_boxes(static_hit, speed_hit, composites=tuple(composites))
     c_sn = _find_composite_needle_island(
@@ -1139,6 +1188,7 @@ def _find_speed_needle_or_composite(
         analog_gear=analog_gear,
         allow_gear=allow_gear,
         allow_speed=allow_speed,
+        max_scale=comp_max_scale,
     )
     if c_sn is None:
         return None, unclaimed, right_limit, allow_gear, allow_speed
@@ -1186,6 +1236,81 @@ def _partition_initial_islands(page, resolve, capture, fonts, all_fonts, meshes)
     return static_hit, matched_gears, unclaimed
 
 
+def _resolve_optional_composites_and_tach(
+    page,
+    resolve,
+    fonts,
+    all_fonts,
+    unclaimed: list,
+    static_hit,
+    gear_hits,
+    speed_hit,
+    right_limit: int,
+    *,
+    comp_max_scale: float | None,
+):
+    if comp_max_scale is not None:
+        composites, rem, rl = _find_composite_nontach_islands(
+            page,
+            resolve,
+            fonts,
+            all_fonts,
+            unclaimed,
+            static_hit,
+            gear_hits,
+            speed_hit,
+            right_limit,
+            max_scale=comp_max_scale,
+        )
+    else:
+        composites, rem, rl = [], list(unclaimed), right_limit
+    has_text_gear = any(g.font != "AnalogGear" for g in gear_hits) or any(
+        c.gear is not None and c.gear.font != "AnalogGear" for c in composites
+    )
+    has_analog_gear = any(g.font == "AnalogGear" for g in gear_hits) or any(
+        c.gear is not None and c.gear.font == "AnalogGear" for c in composites
+    )
+    analog_gear = None if has_text_gear else _parse_analog_gear(page)
+    allow_gear = (not has_analog_gear and bool(fonts)) or (analog_gear is not None and not has_text_gear)
+    allow_speed = speed_hit is None and not any(c.speed is not None for c in composites)
+    speed_needle_hit, rem, rl, allow_gear, allow_speed = _find_speed_needle_or_composite(
+        page,
+        resolve,
+        fonts,
+        all_fonts,
+        rem,
+        static_hit,
+        speed_hit,
+        composites,
+        rl,
+        analog_gear=analog_gear,
+        allow_gear=allow_gear,
+        allow_speed=allow_speed,
+        comp_max_scale=comp_max_scale,
+    )
+    tach_needle_hit, tach_group, extra_comps, _ = _resolve_tach_features(
+        page,
+        resolve,
+        fonts,
+        all_fonts,
+        rem,
+        static_hit,
+        speed_hit,
+        speed_needle_hit,
+        rl,
+        composites=composites,
+        analog_gear=analog_gear,
+        allow_gear=allow_gear,
+        allow_speed=allow_speed,
+    )
+    composites.extend(extra_comps)
+    if speed_needle_hit is None:
+        sn_from_tach = [n for c in extra_comps for n in c.needles if n.family == "speed"]
+        if len(sn_from_tach) == 1:
+            speed_needle_hit = sn_from_tach[0]
+    return speed_needle_hit, tach_needle_hit, tach_group, composites
+
+
 def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
     static_hit, matched_gears, unclaimed = _partition_initial_islands(page, resolve, capture, fonts, all_fonts, meshes)
     min_x = static_hit.pixels.shape[1] if static_hit is not None else 0
@@ -1197,19 +1322,9 @@ def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
     if speed_hit is not None:
         unclaimed = _drop_claimed(unclaimed, speed_hit)
         right_limit = min(c.col_x for c in speed_hit.columns)
-    composites, unclaimed, right_limit = _find_composite_nontach_islands(
-        page, resolve, fonts, all_fonts, unclaimed, static_hit, gear_hits, speed_hit, right_limit
-    )
-    has_text_gear = any(g.font != "AnalogGear" for g in gear_hits) or any(
-        c.gear is not None and c.gear.font != "AnalogGear" for c in composites
-    )
-    has_analog_gear = any(g.font == "AnalogGear" for g in gear_hits) or any(
-        c.gear is not None and c.gear.font == "AnalogGear" for c in composites
-    )
-    analog_gear = None if has_text_gear else _parse_analog_gear(page)
-    allow_gear = (not has_analog_gear and bool(fonts)) or (analog_gear is not None and not has_text_gear)
-    allow_speed = speed_hit is None and not any(c.speed is not None for c in composites)
-    speed_needle_hit, unclaimed, right_limit, allow_gear, allow_speed = _find_speed_needle_or_composite(
+    # Establish baseline shift-light LED coverage BEFORE packing optional non-tach composites so
+    # an optional tight-gear / composite island can never drop standalone shift-light LEDs.
+    base_tach_only, _ = _find_tach_group(
         page,
         resolve,
         fonts,
@@ -1217,32 +1332,30 @@ def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
         unclaimed,
         static_hit,
         speed_hit,
-        composites,
+        None,
+        None,
         right_limit,
-        analog_gear=analog_gear,
-        allow_gear=allow_gear,
-        allow_speed=allow_speed,
     )
-    tach_needle_hit, tach_group, extra_comps, right_limit = _resolve_tach_features(
-        page,
-        resolve,
-        fonts,
-        all_fonts,
-        unclaimed,
-        static_hit,
-        speed_hit,
-        speed_needle_hit,
-        right_limit,
-        composites=composites,
-        analog_gear=analog_gear,
-        allow_gear=allow_gear,
-        allow_speed=allow_speed,
-    )
-    composites.extend(extra_comps)
-    if speed_needle_hit is None:
-        sn_from_tach = [n for c in extra_comps for n in c.needles if n.family == "speed"]
-        if len(sn_from_tach) == 1:
-            speed_needle_hit = sn_from_tach[0]
+    scales: tuple[float | None, ...] = (1.0, 0.5, None) if base_tach_only is not None else (1.0,)
+    chosen = None
+    for sc in scales:
+        res = _resolve_optional_composites_and_tach(
+            page,
+            resolve,
+            fonts,
+            all_fonts,
+            unclaimed,
+            static_hit,
+            gear_hits,
+            speed_hit,
+            right_limit,
+            comp_max_scale=sc,
+        )
+        chosen = res
+        if base_tach_only is None or _tach_group_preserves(res[2], base_tach_only, res[3], []):
+            break
+    assert chosen is not None
+    speed_needle_hit, tach_needle_hit, tach_group, composites = chosen
     return static_hit, tuple(gear_hits), speed_hit, speed_needle_hit, tach_needle_hit, tach_group, tuple(composites)
 
 
