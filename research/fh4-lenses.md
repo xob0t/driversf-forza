@@ -913,6 +913,93 @@ transmission. The MX-5 changes at its two front fog lamps.
 Every package member matches byte for byte on `ALF_GTA_65`,
 `BMW_M4_14` and `VW_94_IDR_18`.
 
+## Passive centre stop housings (#1281, confirmed static)
+
+The `SecondaryLights/taillightchmsl` assembly can include a brake
+surface, its housing and plate lighting. The same PC shaders and CBMP
+indices as in #1269 above govern the housing. For example the Titan
+binds `metal_ch2_custom` to 0 (BrakeLightAmount) and `unlit` to 70
+(Offset_Null). A generic stop assignment to both makes the housing
+glow. Apply `passive_lighting` to the assembly fallback only. Explicit
+labels, the #957 plate binding, reverse and rear fog retain precedence.
+Unknown bindings and independent radiosity still get the old fallback.
+
+### Stock replay and packed coverage
+
+Replay the 161,872 selected PrimaryLights and SecondaryLights draws on
+759 stock player scenes at `48512ae4`. Compare `backing_technique` after
+`role` and check the planned cell and PBR rectangle for each changed
+material. Only 66 draws on 15 cars change, all from `tail_light` to
+`fh4_reflector`. All bind integer `LIGHT_OFFSET` 70, none uses `_wrad`.
+There are 32 CH1 simple, 23 CH1 mask, 10 CH2 mask and one CH1 mask
+with opacity. All retain `LIGHTS_FH4` cells for `FORZA_FH4LampBacking`
+(58 metallic and 8 dielectric draws). All 19 plate draws on four cars
+keep the same binding.
+
+Count each car and exterior LOD once for each kind of stop evidence,
+including emitting covers. Use tail, brake and combined brake/indicator
+techniques for overall coverage. Count explicit stop/tail returns of
+`emitter` and `labelled_lamp` separately. These are source assignments,
+before DSF splits the geometry into lamp groups.
+
+| Evidence | Before | After |
+| --- | ---: | ---: |
+| Any stop or tail | 3,772 | 3,772 |
+| Controller | 3,739 | 3,739 |
+| Named | 2,026 | 2,026 |
+| Centre controller | 1,606 | 1,606 |
+| Centre named | 245 | 245 |
+| Centre including assembly fallback | 1,630 | 1,611 |
+
+Only four cars lose the centre assignment. `FOR_14_FiestaGRC_17`,
+`FOR_FiestaSTRX43_15` and `POR_Hoonigan_91` lose it at LODs 1–5,
+`VUH_05_17` at 1–4 (absent at 5). Each had only a null-index
+housing acting as the stop there. Both sides retain controller 69.
+The other eleven keep centre coverage at every previously covered LOD.
+
+Build all 15 plus `BMW_M5_18` and `CAD_ATSV_16` with `fh4 fleet --host-free`
+(the six-wheel VelociRaptor uses donor 152). All 34 archive lints pass.
+Read back MODL flag 7 counts per part and mask. All match, peaking at
+9 of 15 on the Land Cruiser. The two controls have byte-identical chunks
+and package members. Read the lamp bytes and UPVH types in the exterior
+and full masks 4, 8 and 16. All retain brake-responsive triangles on
+both sides. The four centre losses above also lose type 2 where present
+and retain type 24. The five standard exterior `render_compare diff`
+views flag only the VelociRaptor rear lamps (2.7% in rear three-quarter
+DaytimeRunning). Some housing triangles had shared type 24.
+
+### Brake visibility
+
+Render each packed exterior at 768 × 288 with 12 layers, `car_render.DARK`,
+horizontal FOV 32°, masks 0 and 2. Aim at the original centre brake
+position from (0, 0.135, −1.1) metres relative to it. Count RGB pixels
+that respond to braking. The Titan falls from 6,100 to 2,771, the
+DeBerti Chevrolet from 17,747 to 10,755 and the 488 Pista from 6,555
+to 4,758. The VelociRaptor has zero responsive pixels in that crop
+afterwards, but from (0, 0.6, −1.1) the count goes from 19,342 to
+2,302. The Porsche centre crop shows no response in either build.
+
+At `48512ae4` the rally Fiestas' inner covers hid the side lamps at
+LODs 1, 3 and 4. Isolating the left brake geometry at LOD1 gave 17,351
+and 17,478 responsive pixels respectively. Matching the opaque triangles
+in front of it identified the two inner slots fixed by #1294 above.
+See `out/1281/{coverage.jsonl,views,wide,side,origin.log}`.
+
+Repeat the stock replay with `_mesh_role` against `01edea6e` (#1294).
+The same 66 draws change. Build both rally Fiestas again with and
+without the centre fallback guard. All four archive lints pass.
+With the side cameras above and the centre camera used here, the
+LOD1 brake response in pixels is as follows.
+
+| Car | Left, both builds | Right, both builds | Centre before | Centre after |
+| --- | ---: | ---: | ---: | ---: |
+| FOR_14_FiestaGRC_17 | 17,042 | 17,035 | 3,052 | 0 |
+| FOR_FiestaSTRX43_15 | 17,138 | 17,146 | 3,113 | 0 |
+
+Both side crops match pixel for pixel between builds with brakes off
+and on at every packed LOD (1, 3, 4, 5). The centre housing has zero
+brake response at all four. See `out/1289/{pixels.log,coverage.jsonl}`.
+
 ## Remaining work
 
 FH4 normal maps, other shader layers and view-dependent coefficients
