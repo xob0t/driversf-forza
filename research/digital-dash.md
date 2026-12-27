@@ -95,6 +95,13 @@ reconstructions `< 1 EDRAM LSB`):
   `_subtree(dash, needle) | {element}` so `[15] Hub` remains on the display
   surface and `[7] Redline_Icon` (`[8] Tach_Redline`, `z = -35`) stays visible
   in front of `Hub` instead of being covered by `_Dials` `NEEDLE_LIFT = 2.5 mm`.
+  **Z-order & ceiling trade-off:** leaving `[15] Hub` on the display keeps its
+  subtle bevel highlight stationary at rest pose (mean 9.46 EDRAM across its
+  disc under rotation), `[12] Needle` on `_Dials` (`+2.5 mm`) draws over the
+  narrow ring where it crosses `[8] Tach_Redline`, and the packaged vehicle
+  clamps at `p42` (`6,200 RPM` redline) whereas the offline preview strip shows
+  the `6,500 RPM` scene pose (above the `920..938 / 1050` = `6,133..6,253 RPM`
+  `Redline_Icon` fade-in).
   `dash_tracks._is_excluded_track` excludes only `rotation.*` tracks on a
   partially excluded turning group so any non-rotation group track or sibling
   child track is never silently dropped.

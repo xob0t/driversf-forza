@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import struct
 from dataclasses import dataclass, field
 
@@ -495,6 +496,17 @@ def _dual_flash_slides(
     return (f1, f2) if err < EDRAM_LSB else None
 
 
+def _ancestors_opaque_active(dash, model: int) -> bool:
+    """Return True iff every ancestor of `model` up to the scene root is active at 100% opacity."""
+    cur = dash.E[model].parent
+    while cur >= 0:
+        props, active = dash.props(cur)
+        if not active or float(props.get("opacity", 100.0)) != 100.0:
+            return False
+        cur = dash.E[cur].parent
+    return True
+
+
 def _dual_model_rgb_keys(dash, comp: int, names: tuple[str, ...], model: int, rgb_by_slide: dict):
     """Validate an untextured solid-colour model across `names` and return `(mat_idx, rgb_keys)` or `None`."""
     e = dash.E[model]
@@ -512,7 +524,7 @@ def _dual_model_rgb_keys(dash, comp: int, names: tuple[str, ...], model: int, rg
         for name in names:
             dash.set_slide(comp, name)
             _, active = dash.props(model)
-            if not active:
+            if not active or not _ancestors_opaque_active(dash, model):
                 return None
             sigs.append(_static_signature_no_colour(dash, model, mat.index))
         if any(s != sigs[0] for s in sigs[1:]):
@@ -531,6 +543,48 @@ def _dual_model_rgb_keys(dash, comp: int, names: tuple[str, ...], model: int, rg
         for j, ch in enumerate(_COLOUR_CHANNELS)
     )
     return mat.index, rgb_keys
+
+
+def _cubic_bezier_extrema(keys: tuple) -> list[float]:
+    """Return exact interior timestamps where a cubic Bezier track's derivative vanishes."""
+    out: list[float] = []
+    for k0, k1 in itertools.pairwise(keys):
+        t0, v0, _, h1, _, h2 = k0
+        t1, v1 = k1[0], k1[1]
+        if t1 <= t0:
+            continue
+        d0, d1, d2 = h1 - v0, h2 - h1, v1 - h2
+        a, b, c = d0 - 2.0 * d1 + d2, d1 - d0, d0
+        roots: list[float] = []
+        if abs(a) > 1e-12:
+            disc = b * b - a * c
+            if disc >= 0.0:
+                sq = disc**0.5
+                roots.extend(((-b - sq) / a, (-b + sq) / a))
+        elif abs(b) > 1e-12:
+            roots.append(-c / (2.0 * b))
+        for s in roots:
+            if 0.0 < s < 1.0:
+                out.append(float(t0 + s * (t1 - t0)))
+    return out
+
+
+def _dual_verification_samples(dur: int, all_tracks: tuple, fitted_slides: tuple[Slide, Slide]) -> list[float]:
+    """Dense per-segment samples across every merged knot interval plus exact cubic extrema."""
+    knots = {0.0, float(dur)}
+    extrema: list[float] = []
+    for ks in (*all_tracks, *(sl.keys for sl in fitted_slides)):
+        for k in ks:
+            t = float(k[0])
+            if 0.0 <= t <= dur:
+                knots.add(t)
+        extrema.extend(t for t in _cubic_bezier_extrema(ks) if 0.0 <= t <= dur)
+    ordered = sorted(knots)
+    samples = set(ordered) | set(extrema)
+    for ta, tb in itertools.pairwise(ordered):
+        for s in np.linspace(0.0, 1.0, 17)[1:-1]:
+            samples.add(float(ta + s * (tb - ta)))
+    return sorted(samples)
 
 
 def _decompose_opacity_rgb_model(
@@ -585,12 +639,8 @@ def _decompose_opacity_rgb_model(
     if prog1 is None or prog2 is None:
         return None
     raw1, raw2 = prog1.pack(), prog2.pack()
-    key_ts = [float(k[0]) for ks in all_tracks for k in ks]
-    samples = np.concatenate(
-        [[0.0, max(0.0, t0 - 1.0), min(float(dur), t1 + 1.0), float(dur)], key_ts, np.linspace(t0, t1, 201)]
-    )
-    for tc in samples:
-        a_t, ce = eval_true(float(tc))
+    for tc in _dual_verification_samples(dur, all_tracks, (prog1, prog2)):
+        a_t, ce = eval_true(tc)
         if (
             _max_two_layer_error(a_t, ce, _eval_packed_slide(raw1, tc), _eval_packed_slide(raw2, tc), c0_q, c1_q)
             >= EDRAM_LSB
@@ -622,6 +672,7 @@ def _resolve_dual_models(
     slides: dict,
     names: tuple[str, ...],
     op_curves: dict,
+    nested_curves: dict,
     colour_models: set[int],
     colour_tracks: dict,
     unsupported: set[int],
@@ -631,8 +682,10 @@ def _resolve_dual_models(
 ) -> dict[int, tuple[Track, Track, np.ndarray, np.ndarray]]:
     """Decompose eligible simultaneous opacity + solid-RGB models, removing them from `op_curves`/`colour_models`."""
     dual: dict[int, tuple[Track, Track, np.ndarray, np.ndarray]] = {}
+    animated_ancestors = unsupported | set(op_curves) | set(nested_curves)
     for m in sorted(set(op_curves) & colour_models):
-        if _has_ancestor(dash, m, comp, unsupported):
+        parent = dash.E[m].parent
+        if parent >= 0 and _has_ancestor(dash, parent, -1, animated_ancestors):
             continue
         if "PROGRESS" not in op_curves[m] or any(n != "PROGRESS" for n in op_curves[m]):
             continue
@@ -708,7 +761,17 @@ def _extract_opacity_meter(dash, key: str, tach_max: float, *, exclude: set[int]
     op_curves, nested_curves, colour_models, colour_tracks, unsupported, excluded_tracks = classified
     sq = bool(getattr(dash, "is_fm4", False))
     dual_layers = _resolve_dual_models(
-        dash, comp, slides, names, op_curves, colour_models, colour_tracks, unsupported, tach_max, square_alpha=sq
+        dash,
+        comp,
+        slides,
+        names,
+        op_curves,
+        nested_curves,
+        colour_models,
+        colour_tracks,
+        unsupported,
+        tach_max,
+        square_alpha=sq,
     )
     if shift and (colour_models or unsupported or nested_curves):
         return empty
@@ -733,7 +796,7 @@ def _extract_opacity_meter(dash, key: str, tach_max: float, *, exclude: set[int]
         names=names,
         alt_slides=alt_slides,
         ancestors=ancestors,
-        blocked=blocked,
+        blocked=blocked | set(dual_layers),
     )
     flatten_failed = had_op and not op_curves
     if not op_curves and not nested_curves and not dual_layers:
@@ -1689,6 +1752,87 @@ def _has_shown_change(crops: list[tuple], base_u8: np.ndarray, shown: np.ndarray
     return False
 
 
+def _off_patch_probe_fracs(dash, prog: dict) -> list[float]:
+    """All normalized PROGRESS fractions to probe before declaring a meter off-patch.
+
+    Includes every active track's keyframe timestamps, quartiles of every consecutive
+    knot interval, a 64-step uniform grid, and digital_dash.RPM_STEPS fallback steps.
+    """
+    from dsfforza.convert import digital_dash as dd
+
+    dur = float(prog["dur"])
+    knots = {0.0, dur}
+    for entry in prog["entries"]:
+        for on, index in entry["tracks"]:
+            if on != 1:
+                continue
+            for key in dash.bgf["tracks"][index]["keys"]:
+                t = float(key[0])
+                if 0.0 <= t <= dur:
+                    knots.add(t)
+    ordered = sorted(knots)
+    fracs = {t / dur for t in ordered}
+    for ta, tb in itertools.pairwise(ordered):
+        for w in (0.25, 0.5, 0.75):
+            fracs.add((ta + (tb - ta) * w) / dur)
+    for n in (64, dd.RPM_STEPS):
+        for k in range(1, n):
+            fracs.add(k / n)
+    return sorted(fracs)
+
+
+def _has_sweep_jump(dash, frames: list[list], view: tuple[int, int, int, int], shown: np.ndarray) -> bool:
+    """True if any moving drawable jumps completely across `shown` between consecutive frames."""
+    vx0, vx1, vy0, vy1 = view
+
+    def elem_boxes(fr):
+        out = {}
+        for d in fr:
+            box = ds._item_bbox_canvas(1, 0, 0, ds.PRES_W, ds.PRES_H, dash, d)
+            if box is not None:
+                out[d[-2]] = (ds._drawable_key(d), box)
+        return out
+
+    def overlaps_shown(box: tuple[int, int, int, int]) -> bool:
+        x0, x1 = max(vx0, box[0]), min(vx1, box[1])
+        y0, y1 = max(vy0, box[2]), min(vy1, box[3])
+        return x1 > x0 and y1 > y0 and bool(shown[y0 - vy0 : y1 - vy0, x0 - vx0 : x1 - vx0].any())
+
+    prev = elem_boxes(frames[0])
+    for fr in frames[1:]:
+        cur = elem_boxes(fr)
+        for el, (k_cur, b_cur) in cur.items():
+            if el not in prev or prev[el][0] == k_cur:
+                continue
+            b_prev = prev[el][1]
+            if overlaps_shown(b_prev) or overlaps_shown(b_cur):
+                continue
+            union = (
+                min(b_prev[0], b_cur[0]),
+                max(b_prev[1], b_cur[1]),
+                min(b_prev[2], b_cur[2]),
+                max(b_prev[3], b_cur[3]),
+            )
+            if overlaps_shown(union):
+                return True
+        prev = cur
+    return False
+
+
+def _confirm_off_patch(dash, comp: int, prog: dict, view, shown: np.ndarray, keep) -> bool:
+    """Verify that no keyframe, sub-interval, fallback step, or inter-frame sweep touches `shown`."""
+    fracs = _off_patch_probe_fracs(dash, prog)
+    frames = []
+    for frac in fracs:
+        dash.set_slide(comp, "PROGRESS", frac=frac)
+        frames.append([d for d in dash.drawables() if keep(d[-2])])
+    if _has_sweep_jump(dash, frames, view, shown):
+        return False
+    it = ds.iter_frame_diffs_rgb(dash, frames, ds.PRES_W, view=view, edram=True)
+    _, base_u8 = next(it)
+    return not _has_shown_change(list(it), base_u8, shown)
+
+
 def _wipe_layers(dash, view, tach_max: float, shown: np.ndarray, layers: Layers, exclude_set: set[int]) -> None:
     """Extract a monotonic continuous-wipe METER_TACH into one reveal-threshold FORZA_Dashboard layer."""
     key = "METER_TACH"
@@ -1720,8 +1864,9 @@ def _wipe_layers(dash, view, tach_max: float, shown: np.ndarray, layers: Layers,
         _, base_u8 = next(it)
         crops = list(it)
         if not _has_shown_change(crops, base_u8, shown):
-            # Off-patch / zero-pixel meter: every shown pixel is identical to rest across PROGRESS.
-            layers.meters.add(key)
+            if _confirm_off_patch(dash, comp, prog, view, shown, keep):
+                # Off-patch / zero-pixel meter: every shown pixel is identical to rest across PROGRESS.
+                layers.meters.add(key)
             return
         full_u8 = base_u8.copy()
         if crops[-1][1] is not None:
