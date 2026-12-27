@@ -88,6 +88,17 @@ def test_without_damage_keeps_host_redirects():
     _check_layers(conversion.ConvertOptions(glass_links=True), 5, 22)
 
 
+def test_cockpit_and_shell_keep_glass_missing_from_full_lods():
+    # The cockpit still draws the windscreen, and its shell the hatch glass.
+    car = SimpleNamespace(body=[_pane("lexanF", 1), _pane("glassR", -1)], scene=None)
+    plan = _damage(car, 3, 18, rear_role=124)
+    opts = conversion.ConvertOptions(damage=True, glass_links=True, lods={4: 3, 8: 4, 16: 5})
+    skin, links = conversion._interior_glass_bindings(plan, car, opts, HOST)
+    assert links is None
+    assert skin["glassF"] == skin["lexanF"] == bytes((0, 3, 0, 1))
+    assert skin["glassR"] == bytes((0, 18, 0, 1))
+
+
 def test_door_redirects_survive_alongside_paired_fh4_glass():
     car = SimpleNamespace(body=[_pane("glassF_fh4", 1)], scene=SimpleNamespace(door_panes={"glassLF"}))
     plan = _damage(car, 3, 18)

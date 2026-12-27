@@ -270,10 +270,23 @@ def _interior_glass_bindings(dmg, car: ForzaCar, opts: ConvertOptions, host_link
     if dmg is None:
         return {}, host_links
 
+    from dsfforza.convert.damage.host import glass_name
+
     # Match DamagePlan._geometry. Host front/rear redirects override the
     # assigned s9 even on crack and shard overlays, and the template's model
     # numbers need not be glass records in the finished UPVH (#1242).
     skin = interior_glass_skin(dmg, car, opts)
+    # The cockpit and shell can keep panes omitted by every selected full
+    # LOD (PAN_11_LMP_03 lexanF, NIS_Micra_11 glassR). DamagePlan.assignment
+    # already computes the finest body LOD before assigning coarser ones.
+    missing = {glass_name(s.name) for s in car.body if s.name not in skin} & {"glassf", "glassr"}
+    if missing:
+        finest = min(sub.lod for s in car.body for sub in s.subsections if sub.lod > 0)
+        fine_opts = replace(opts, lods=dict.fromkeys(opts.lods, finest))
+        for name, binding in interior_glass_skin(dmg, car, fine_opts).items():
+            if glass_name(name) in missing:
+                skin.setdefault(name, binding)
+
     if car.scene is None or not car.scene.door_panes:
         return skin, None
     from dsfforza.convert import fh4_glass
