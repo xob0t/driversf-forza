@@ -714,5 +714,12 @@ class _EngineSound(_ModuleType):
                 setattr(mod, name, value)
         super().__setattr__(name, value)
 
+    def __delattr__(self, name: str) -> None:
+        super().__delattr__(name)
+        if name in _SYNC_TARGETS:
+            for mod in _SYNC_TARGETS[name]:
+                if name in mod.__dict__:
+                    delattr(mod, name)
+
 
 sys.modules[__name__].__class__ = _EngineSound

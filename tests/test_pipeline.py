@@ -56,6 +56,26 @@ def test_no_option_fallback_for_a_dead_worker():
     assert port_batch.fallback_for({**failed, "traceback": text, "error": ""}, ["--damage"])[0] == []
     assert port_batch.cause_of('File "/r/src/dsfforza/convert/lights.py", line 3\nKeyError: k') == "lights.py: KeyError"
     assert port_batch.cause_of('File "/r/src/dsfforza/cli.py", line 3\nKeyError: k') == "cli.py: KeyError"
+    # Engine sound package submodule tracebacks (Windows and POSIX) trigger --no-forza-sound fallback.
+    for path in (
+        r'File "C:\r\src\dsfforza\convert\engine_sound\plan.py", line 42, in candidates',
+        'File "/r/src/dsfforza/convert/engine_sound/build.py", line 99, in build_sound',
+        'File "/r/src/dsfforza/convert/engine_sound/__init__.py", line 1, in <module>',
+    ):
+        tb = f"{path}\nRuntimeError: rebuilt bank invalid"
+        assert port_batch.cause_of(tb) == "engine_sound.py: RuntimeError"
+        assert port_batch.fallback_for(
+            {"ok": False, "cause": "engine_sound.py: RuntimeError", "traceback": tb}, []
+        ) == (
+            ["--no-forza-sound"],
+            "with the host's sound (--no-forza-sound; the Forza sound failed)",
+        )
+        assert (
+            port_batch.fallback_for(
+                {"ok": False, "cause": "engine_sound.py: RuntimeError", "traceback": tb}, ["--no-forza-sound"]
+            )
+            is None
+        )
 
 
 def test_retry_job_after_a_damage_failure():
