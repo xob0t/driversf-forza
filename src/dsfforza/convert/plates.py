@@ -106,7 +106,7 @@ FORZA_PLATE_TECHNIQUES = ("numberplate",)
 PX = 0.01  # depth-map cell (m)
 # TODO(fit, #527): the search's remaining thresholds, bands and costs below (FLAT_RMS, COPLANAR,
 # RECESS_STEP, BRACKET_TILT, OPENING, PRIOR_BAND..FLAT_BAND, WINDOW_MIN_FIT, fallback costs and margins,
-# LOD_PUSH_LIMIT, POCKET_RISE/GAP/WALL/ROOM, upper bounds of POCKET_WIDTH/HEIGHT, the window
+# LOD_PUSH_LIMIT, POCKET_RISE/GAP/ROOM, upper bounds of POCKET_WIDTH/HEIGHT, the window
 # search's score and walks, face_cells' 0.3 m) were set on named cars and show continuous
 # distributions across the 721-car roster without clean physical gaps. FACE_DOWN, MAX_TILT,
 # BEND_MAX, MIN_WIDTH, VANILLA_MIN_PLATE, VANILLA_PLATE_GROUND, POCKET_OFF_CENTRE, PROUD and
@@ -656,7 +656,6 @@ def fit_plane(dm: DepthMap, rows: slice, cols: slice, mask=None):
 # Here the pocket is measured itself: rays from the centre line out to its walls.
 POCKET_RISE = 3  # cells: a wall comes RECESS_STEP nearer within this many
 POCKET_GAP = 0.02  # a cell this much farther than the last: a gap (shut line, panel edge)
-POCKET_WALL = 8  # cells beyond a wall's foot searched for its top
 POCKET_REACH = (0.45, 0.3)  # rays across and up / down (m)
 # The smallest plate a pocket must hold: vanilla's smallest rear plate, 0.226 x 0.101 m
 # (vanilla 199; host_plates over the 140 vanilla rear plates). Rays stop at the first
@@ -741,7 +740,7 @@ class Pocket:
 def pocket_ray(dm: DepthMap, start: tuple[int, int], step: tuple[int, int], limit: int, tilt: float):
     """(cells, kind, rise) from `start` along `step` to the first boundary: "wall" (the
     surface comes RECESS_STEP nearer within POCKET_RISE cells, the plane of `tilt`
-    taken off; rise: how much nearer its top is, within POCKET_WALL cells), "gap" (a
+    taken off; rise: how much nearer its first crest is), "gap" (a
     hole, or a cell POCKET_GAP farther than the last), "stop" (a lamp, glass, grille or
     exhaust: no pocket wall) or "open" (none within `limit`). Badges are seen past;
     varying-texel trims (`dsf_trim_art`, cls=textured, feat=0) keep their true geometry
@@ -771,12 +770,14 @@ def pocket_ray(dm: DepthMap, start: tuple[int, int], step: tuple[int, int], limi
             return k, "gap", 0.0
         base = max(floor[-POCKET_RISE:])
         if r < base - RECESS_STEP:
+            # Smaller residuals are nearer. Follow level or rising cells to the
+            # first crest: even a shallow dip separates it from the next ridge.
             top = r
-            for n in range(k + 1, k + POCKET_WALL + 1):
+            for n in range(k + 1, k + max(dm.depth.shape) + 1):
                 q = residual(n)[0]
-                if q is None or not math.isfinite(q) or q - top > POCKET_GAP:
+                if q is None or not math.isfinite(q) or q > top:
                     break
-                top = min(top, q)
+                top = q
             return k, "wall", base - top
         floor.append(r)
     return limit + 1, "open", 0.0

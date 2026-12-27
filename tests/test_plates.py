@@ -798,6 +798,33 @@ def test_rest_fallback_counts_out_of_bounds_plate_cells_as_unbacked():
         raise AssertionError("accepted a plate hanging 83% off the bottom of dm")
 
 
+def _wall_ray(*rises_mm):
+    # One row seen from the rear, with the floor at depth zero in column 0.
+    depth = -np.array([[0, *rises_mm]], dtype=float) / 1000
+    paint = np.full(depth.shape, P.CLASS["paint"])
+    zeros = np.zeros(depth.shape, dtype=int)
+    dm = P.DepthMap("rear", 0.0, 0.0, depth, paint, zeros, ["body"], zeros)
+    return P.pocket_ray(dm, (0, 0), (0, 1), len(rises_mm), 0.0)
+
+
+def test_pocket_ray_stops_at_first_crest():
+    # CHE_CorvetteZR1_70: the dip after the first ridge is smaller than POCKET_GAP.
+    assert _wall_ray(5, 44, 30, 30, 30, 38, 79, 99, 107) == (1, "wall", 0.044)
+
+
+def test_pocket_ray_follows_a_long_wall_to_the_map_edge():
+    assert _wall_ray(*range(5, 61, 5)) == (1, "wall", 0.060)
+
+
+def test_pocket_ray_follows_a_rise_beyond_a_plateau():
+    assert _wall_ray(5, 10, 10, 10, 25, 20) == (1, "wall", 0.025)
+
+
+def test_pocket_ray_ends_the_wall_at_missing_surface():
+    for missing in (np.inf, -np.inf, np.nan):
+        assert _wall_ray(5, 10, missing, 50) == (1, "wall", 0.010)
+
+
 def test_pocket_ray_sees_trim_art_lower_wall_and_gap():
     # #527 (LAM_Gallardo_05): varying-texel trim (dsf_trim_art -> cls=textured, feat=0)
     # protruding 3.4 cm below the yellow bumper recess is a real lower wall, not a flat
