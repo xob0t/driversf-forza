@@ -28,8 +28,6 @@ from .materials import (
     LENS_STRIP_X,
     LENS_TILING,
     OPACITY,
-    PATTERN_GLASS,
-    PATTERN_TINT,
     RTNT_SW,
     SIZE,
     _pre_lens_role,
@@ -42,6 +40,7 @@ from .materials import (
     lamp_cover,
     lens_filter,
     lens_key,
+    lens_tint,
     masked_lens,
     role,
     swatch,
@@ -760,8 +759,7 @@ class Sheets:
             # linear tint once for the Lights sRGB sampler.
             if masked_lens(mat):
                 return self.lens_uv(mat.params.parameters, samples)
-            key = PATTERN_TINT if mat.params.shader_name == PATTERN_GLASS else GLASS_TINT
-            tint = mat.params.parameters[key].value
+            tint = lens_tint(mat)
             rgb = tuple(round(paint.linear_to_srgb(c) * 255) for c in tint[:3])
             return self.solid(rgb, count)
         if id(mat) in self.lamp_cells:

@@ -239,6 +239,49 @@ LENS_SHADERS = {
     "rad_glm_ch1bumpglass",
 }
 SIDEMARKER_COVER_KINDS = frozenset({"bumperf", "bumperr", "fenders", "doors", "platform"})
+# CarLightScenario dual-source transmission without indexed emission.
+# glm_ch2bumpch1mask CB0[0][1].rgb, [7].x and [7].y (LENS_MASK_ENABLED).
+# See research/fh4-lenses.md, "Passive inner lenses and side markers".
+RIDGED_GLASS = "glm_ch2bumpch1mask"
+RIDGED_TINT = 1661209993
+RIDGED_TINT_SELECTOR = 3655031411
+PASSIVE_GLASS = {"glm_ch1bumpglass", "gls_ch2glossopacityemissive", RIDGED_GLASS}
+MARKER_ASSEMBLIES = SIDEMARKER_COVER_KINDS | {"hood", "roof", "trunk"}
+
+
+def lens_tint(mat):
+    """Linear transmission colour for the flat FH4 lens swatch."""
+    shader = mat.params.shader_name
+    fields = mat.params.parameters
+    key = PATTERN_TINT if shader == PATTERN_GLASS else GLASS_TINT
+    if shader == RIDGED_GLASS:
+        # Only the unmasked second tint is resolved. [7].z controls the
+        # opacity pattern independently of these two tint switches.
+        if any(getattr(fields.get(k), "value", None) is not False for k in (RIDGED_TINT_SELECTOR, LENS_MASK_ENABLED)):
+            return None
+        key = RIDGED_TINT
+    return getattr(fields.get(key), "value", None)
+
+
+def passive_lamp_lens(kind, part, mat):
+    if mat.params.shader_name not in PASSIVE_GLASS or part.startswith("damage"):
+        return False
+    # Outside light groups require an explicit assembly on the mesh,
+    # including the stock sidemaker spelling. Slot names are ambiguous.
+    if kind not in ("PrimaryLights", "SecondaryLights") and not (
+        kind.casefold() in MARKER_ASSEMBLIES
+        and ("sidemarker" in part or "sidemaker" in part or fh4_lamps.SIDED.fullmatch(part))
+    ):
+        return False
+    # None of these programs binds a controller. Leave unexpected bindings
+    # (including the unresolved Offset_MarkerLight) on their previous route.
+    if any(
+        k in mat.params.parameters
+        for k in (fh4_lamps.EMISSIVE_OFFSET, fh4_lamps.LIGHT_OFFSET, fh4_lamps.EMISSIVE_OFFSET_ALT)
+    ):
+        return False
+    tint = lens_tint(mat)
+    return isinstance(tint, tuple) and len(tint) == 4
 
 
 def lamp_cover(kind, part):
@@ -529,6 +572,8 @@ def cockpit_backfacing_role(kind, part, mesh, mat, *, sheets=None):
 def _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets):
     insert = lods and kind == "Windows" and part in inserts and mat.params.shader_name == "int_simpleglass"
     tech = "window" if insert else role(kind, part, mat, sheets=sheets)
+    if tech == "dsf_trim_art" and lods and mesh.render_pass == 0x3C and passive_lamp_lens(kind, part, mat):
+        tech = "detail_glass_fh4"
     if not tech and driver:
         # Keep exterior draws (lods) untouched so damage panels and fh4_backing stay intact.
         tech = cockpit_backfacing_role(kind, part, mesh, mat, sheets=sheets)

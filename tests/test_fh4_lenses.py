@@ -235,6 +235,107 @@ class Reflectors(unittest.TestCase):
                 self.assertEqual({m.family for m in tex.resolved.values()}, {family})
 
 
+class PassiveLampCovers(unittest.TestCase):
+    @staticmethod
+    def draw(mat, kind="SecondaryLights", part="taillightl", *, render_pass=0x3C, exterior=True):
+        mesh = Obj(render_pass=render_pass)
+        return materials._mesh_role(kind, part, mesh, mat, [1] if exterior else [], True, set(), None)[0]
+
+    @staticmethod
+    def ridge(name="gls_ridgesCH2_002"):
+        mat = glass(name, "glm_ch2bumpch1mask")
+        mat.params.parameters = {
+            31643094: Obj(value=(0.0, 0.0, 0.0, 1.0)),
+            1661209993: Obj(value=(1.0, 1.0, 1.0, 1.0)),
+            3655031411: Obj(value=False),
+            3570293091: Obj(value=False),
+            3745540453: Obj(value=True),  # Pattern affects opacity, independently of tint.
+        }
+        return mat
+
+    def test_fiesta_inner_slots_share_one_red_filter(self):
+        sheet = fh4.Sheets(None)
+        for name, shader in (
+            ("gls_colored_pattern", "glm_ch1bumpglass"),
+            ("gls_colored", "gls_ch2glossopacityemissive"),
+        ):
+            mat = glass(name, shader)
+            for part in ("taillightl", "taillightr"):
+                self.assertEqual(self.draw(mat, part=part), "detail_glass_fh4")
+            sheet.uv(mat, None, 0, 3, lamp_lens=True)
+            del mat.params.parameters[421910975]
+            self.assertEqual(self.draw(mat), "dsf_trim_art")
+        self.assertEqual(list(sheet.cells), [(255, 30, 10)])
+        self.assertFalse(sheet.lens_cells)
+
+    def test_lancer_ridges_bind_second_tint_with_pattern_enabled(self):
+        sheet = fh4.Sheets(None)
+        for name in ("gls_ridgesCH2_001", "gls_ridgesCH2_002"):
+            mat = self.ridge(name)
+            for part in ("glasslhl", "glassrhl"):
+                self.assertEqual(self.draw(mat, "PrimaryLights", part), "detail_glass_fh4")
+            sheet.uv(mat, None, 0, 3, lamp_lens=True)
+        self.assertEqual(list(sheet.cells), [(255, 255, 255)])
+        self.assertFalse(sheet.lens_cells)
+
+    def test_ridges_require_explicit_switches_and_second_float4(self):
+        for key in (3655031411, 3570293091, 1661209993):
+            mat = self.ridge()
+            fields = mat.params.parameters
+            fields[421910975] = fields[31643094]  # Neither alternate colour can stand in.
+            for value in (True, 0, None):
+                fields[key].value = value
+                self.assertEqual(self.draw(mat, "PrimaryLights", "glasslhl"), "dsf_trim_art")
+            del fields[key]
+            self.assertEqual(self.draw(mat, "PrimaryLights", "glasslhl"), "dsf_trim_art")
+
+    def test_only_selected_exterior_lamp_assemblies(self):
+        mat = glass("gls_sidemarker")
+        for kind, part in (
+            ("Fenders", "sidemarkerl"),
+            ("Doors", "glasswingmirrorsidemakerr"),
+            ("BumperR", "glassbumperrsidemakersr"),
+            ("Hood", "hoodsidemarkerl"),
+            ("Roof", "glassroofsidemarkerl"),
+            ("Trunk", "glasstrunksidemarkers"),
+            ("BumperF", "foglightl"),
+        ):
+            self.assertEqual(self.draw(mat, kind, part), "detail_glass_fh4")
+        for kind, part in (
+            ("Fenders", "fenders"),
+            ("Windows", "glasslf"),
+            ("SecondaryLights", "damage"),  # VUH_05_17 damage_taillightR_a_LODS0|taillightR_a_LODS0
+            ("PrimaryLights", "damageheadlightl"),
+        ):
+            self.assertEqual(self.draw(mat, kind, part), "dsf_trim_art")
+        for render_pass in (0x1C, 0x38):
+            self.assertEqual(self.draw(mat, render_pass=render_pass), "dsf_trim_art")
+        self.assertEqual(self.draw(mat, exterior=False), "dsf_trim_art")
+
+    def test_other_shaders_and_controllers_stay_on_their_routes(self):
+        for shader in ("gls_ch1_alphatest", "gls_ch1glossopacityemissive", "lighting_gls_rainlightch1"):
+            self.assertEqual(self.draw(glass("gls_colored", shader)), "dsf_trim_art")
+        for key in (fh4_lamps.EMISSIVE_OFFSET, fh4_lamps.EMISSIVE_OFFSET_ALT, fh4_lamps.LIGHT_OFFSET):
+            mat = glass("gls_colored")
+            mat.params.parameters[key] = Obj(type=4, value=72)
+            self.assertEqual(self.draw(mat), "dsf_trim_art")
+        for slot, expected in (
+            ("reverse", "reverse_light"),
+            ("brakelights", "tail_light"),
+            ("gls_ridgesch1_003", "glass"),
+            ("gls_window", "window"),
+            ("gls_clear", None),
+        ):
+            self.assertEqual(self.draw(glass(slot)), expected)
+        active = black_emission_glass()
+        fields = active.params.parameters
+        fields[1227912096].value = 1
+        fields[2614023278].value = (1.0, 1.0, 1.0, 1.0)
+        for key in fh4_lamps.GLASS_EMISSION_GAINS:
+            fields[key] = Obj(value=1.0)
+        self.assertEqual(self.draw(active, part="glassrtl"), "detail_glass_fh4_reverse_light")
+
+
 class LampLenses(unittest.TestCase):
     def test_light_cell_clips_linear_colour_before_srgb_power(self):
         from dsfforza.convert.fh4.sheets import _lamp_image
