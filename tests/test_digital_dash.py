@@ -1888,11 +1888,12 @@ def test_shift_lights_inactive_on_progress_uses_flash_geometry_and_zero_progress
     assert red2_track.opacity(7201, 8000, 199) > 0.99
 
 
-def test_synchronized_opacity_and_rgb_ramp_rejected():
+def test_synchronized_opacity_and_rgb_ramp_decomposed_and_chord_checked():
     from dsfforza.convert import dash_tracks as dt
 
-    # Synchronized animated opacity + diffuse.r/g/b (WIE_GTMF5_10/11) is non-affine under FM4's
-    # squared-alpha EDRAM (oC0.w = (tex.a * op)^2) and must be rejected rather than approximated.
+    # Synchronized animated opacity + diffuse.r/g/b (WIE_GTMF5_10/11): single-layer _colour_tracks
+    # stays rejected, while 2-layer (C0_e, C1_e) decomposition reproduces the FM4 squared-opacity +
+    # RGB ramp and static FLASH hold within < 1 EDRAM LSB across all backgrounds B in [0, 1]^3.
     elems = [
         anark.Elem(0, 0, 0, -1, 0, 7, 0),
         anark.Elem(1, 0, 0, 0, 1, 7, 0),
@@ -1957,7 +1958,73 @@ def test_synchronized_opacity_and_rgb_ramp_rejected():
     shown = np.ones((ds.PRES_H, ds.PRES_W), bool)
     assert dt._colour_tracks(dash, 1, 0) == {}
     layers = dt.collect(dash, view, 8000, shown)
-    assert "METER_SHIFT_LIGHTS" not in layers.meters and not layers.boxes
+    assert "METER_SHIFT_LIGHTS" in layers.meters
+    assert layers.elements == {2}
+    assert len(layers.boxes) == 2
+    t_a = layers.tracks[layers.boxes[0][1]]
+    t_b = layers.tracks[layers.boxes[1][1]]
+    assert not t_a.square_alpha and not t_b.square_alpha
+    assert t_a.pack()[61] == 0 and t_b.pack()[61] == 0
+    assert len(t_a.progress.keys) <= dt.KEYS and len(t_b.progress.keys) <= dt.KEYS
+    c0_q = layers.images[0][0, 0, :3].astype(np.float64) / 255.0
+    c1_q = layers.images[1][0, 0, :3].astype(np.float64) / 255.0
+    raw_a, raw_b = t_a.progress.pack(), t_b.progress.pack()
+    for tc in (0.0, 976.0, 982.0, 988.0, 994.0, 1000.0):
+        a_t = (ds.track_value(tracks[0]["keys"], tc) / 100.0) ** 2
+        ce = np.array([ds.srgb_to_edram(ds.track_value(tracks[j]["keys"], tc) / 255.0) for j in (1, 2, 3)])
+        w1 = dt._eval_packed_slide(raw_a, tc)
+        w2 = dt._eval_packed_slide(raw_b, tc)
+        assert dt._max_two_layer_error(a_t, ce, w1, w2, c0_q, c1_q) < dt.EDRAM_LSB
+    # FLASH holds static endpoint (opacity=70 -> a_T=0.49, C1) with w1=0, w2=0.49.
+    assert abs(t_a.opacity(7201, 8000, 100) - 0.0) < 1e-4
+    assert abs(t_b.opacity(7201, 8000, 100) - 0.49) < 1e-4
+
+    # Non-collinear RGB curve (Red -> Green -> Blue) deviates far off the Red->Blue chord -> rejected!
+    curved_tracks = [
+        tracks[0],
+        {
+            "elem": 3,
+            "prop": ds.P["diffuse.r"],
+            "keys": [(976, 255.0, 0, 170.0, 0, 85.0), (988, 0.0, 0, 0.0, 0, 0.0), (1000, 0.0, 0, -1.0, 0, -1.0)],
+        },
+        {
+            "elem": 3,
+            "prop": ds.P["diffuse.g"],
+            "keys": [(976, 0.0, 0, 85.0, 0, 170.0), (988, 255.0, 0, 170.0, 0, 85.0), (1000, 0.0, 0, -1.0, 0, -1.0)],
+        },
+        {
+            "elem": 3,
+            "prop": ds.P["diffuse.b"],
+            "keys": [(976, 0.0, 0, 0.0, 0, 0.0), (988, 0.0, 0, 85.0, 0, 170.0), (1000, 255.0, 0, -1.0, 0, -1.0)],
+        },
+    ]
+    slides_curved = {
+        1: [
+            slides[1][0],
+            slides[1][1],
+            {
+                **slides[1][2],
+                "entries": [
+                    slides[1][2]["entries"][0],
+                    {
+                        "elem": 3,
+                        "active": 1,
+                        "props": [
+                            _pack_prop("diffuse.r", 0.0),
+                            _pack_prop("diffuse.g", 0.0),
+                            _pack_prop("diffuse.b", 255.0),
+                        ],
+                        "tracks": [],
+                    },
+                ],
+            },
+        ]
+    }
+    dash_curved = _synthetic_dash(
+        elems, objs, curved_tracks, slides_curved, {"METER_SHIFT_LIGHTS": "parent.SHIFT"}, {1: "SHIFT_LIGHTS"}
+    )
+    layers_curved = dt.collect(dash_curved, view, 8000, shown)
+    assert "METER_SHIFT_LIGHTS" not in layers_curved.meters and not layers_curved.boxes
 
 
 def test_nested_type7_static_accepted_and_looping_flash_rejected():
@@ -2076,10 +2143,12 @@ def test_nested_type7_static_accepted_and_looping_flash_rejected():
         )
         is None
     )
+    _, _, _, _, full_fl, unsup_fl, _ = dt._extract_opacity_meter(dash_fl, "METER_TACH", 8000)
+    assert not full_fl and unsup_fl
     layers_fl = dt.collect(dash_fl, view, 8000, shown)
-    assert "METER_TACH" not in layers_fl.meters
     assert 8 not in layers_fl.elements
     assert layers_fl.elements == {2, 5}
+    assert not layers_fl.wipes
     assert all(tr.tach_max == 8000 for tr in layers_fl.tracks)
 
 
@@ -2612,3 +2681,1011 @@ def test_dash_shader_bind_selects_v1_v2_vs_v3_wipe_uid():
         mat = chnk.Entry("MACO", 0, 0, 0, 0, 0, children=[marc])
         dash_shader.bind(io.BytesIO(), mat, size, wipe=wipe)
         assert marh.payload[16:24] == expected_uid
+
+
+def test_off_patch_shift_lights_and_tach_skip_fallback():
+    from dsfforza.convert import dash_tracks as dt
+
+    # 1. Off-patch METER_SHIFT_LIGHTS (full_meter=True, not visible on `shown`) -> marks done, 0 layers.
+    elems_sl = [
+        anark.Elem(0, 0, 0, -1, 0, 7, 0),
+        anark.Elem(1, 0, 0, 0, 1, 7, 0),
+        anark.Elem(2, 0, 0, 1, 2, 1, 0),
+        anark.Elem(3, 0, 0, 2, 3, 5, 0),
+    ]
+    objs_sl = {
+        0: anark.Obj(0, 0, "Scene", 0, {}),
+        1: anark.Obj(0, 1, "SHIFT", 0, {}),
+        2: anark.Obj(4, 2, "LED", 0, {"mesh": 0}),
+        3: anark.Obj(5, 3, "M1", 0, {"ambient": [1.0, 0.0, 0.0, 1.0]}),
+    }
+    tracks_sl = [
+        {"elem": 2, "prop": ds.P["opacity"], "keys": [(500, 0.0, 0, 0.0, 0, 100.0), (520, 100.0, 0, -1.0, 0, -1.0)]}
+    ]
+    slides_sl = {
+        1: [
+            {"name": "Master Slide", "comp": 1, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 1,
+                "mode": 9,
+                "start": 0,
+                "dur": 1000,
+                "entries": [{"elem": 2, "active": 1, "props": [], "tracks": [(1, 0)]}],
+            },
+            {
+                "name": "FLASH",
+                "comp": 1,
+                "mode": 0,
+                "start": 0,
+                "dur": 500,
+                "entries": [{"elem": 2, "active": 1, "props": [_pack_prop("opacity", 100.0)], "tracks": []}],
+            },
+        ]
+    }
+    dash_sl = _synthetic_dash(
+        elems_sl, objs_sl, tracks_sl, slides_sl, {"METER_SHIFT_LIGHTS": "parent.SHIFT"}, {1: "SHIFT_LIGHTS"}
+    )
+    view = (0, ds.PRES_W, 0, ds.PRES_H)
+    shown = np.zeros((ds.PRES_H, ds.PRES_W), bool)
+    shown[0:100, 0:100] = True  # LED is centred at (640, 360), completely outside `shown`
+    layers_sl = dt.collect(dash_sl, view, 8000, shown)
+    assert "METER_SHIFT_LIGHTS" in layers_sl.meters and not layers_sl.boxes
+
+    # 2. Off-patch METER_TACH (moving bar outside `shown`, empty `ever`) -> marks done, 0 layers.
+    tracks_ta = [
+        {
+            "elem": 2,
+            "prop": ds.P["position.x"],
+            "keys": [(0, -100.0, 0, -33.3, 0, 33.3), (1000, 100.0, 0, -1.0, 0, -1.0)],
+        }
+    ]
+    slides_ta = {
+        1: [
+            {"name": "Master Slide", "comp": 1, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 1,
+                "mode": 9,
+                "start": 0,
+                "dur": 1000,
+                "entries": [{"elem": 2, "active": 1, "props": [], "tracks": [(1, 0)]}],
+            },
+        ]
+    }
+    dash_ta = _synthetic_dash(
+        elems_sl, objs_sl, tracks_ta, slides_ta, {"METER_TACH": "parent.SHIFT"}, {1: "PROGRESS_BAR"}
+    )
+    layers_ta = dt.collect(dash_ta, view, 8000, shown)
+    assert "METER_TACH" in layers_ta.meters and not layers_ta.boxes and not layers_ta.wipes
+
+    # 3. Passing bar that crosses `shown` at mid-RPM (base == full on `shown`, non-empty `ever`) stays unsupported!
+    shown_mid = np.zeros((ds.PRES_H, ds.PRES_W), bool)
+    shown_mid[340:380, 620:660] = True  # bar passes through centre at frac=0.5, absent at 0 and 1
+    tracks_pass = [
+        {
+            "elem": 2,
+            "prop": ds.P["position.x"],
+            "keys": [(0, -300.0, 0, -100.0, 0, 100.0), (1000, 300.0, 0, -1.0, 0, -1.0)],
+        }
+    ]
+    dash_pass = _synthetic_dash(
+        elems_sl, objs_sl, tracks_pass, slides_ta, {"METER_TACH": "parent.SHIFT"}, {1: "PROGRESS_BAR"}
+    )
+    layers_pass = dt.collect(dash_pass, view, 8000, shown_mid)
+    assert "METER_TACH" not in layers_pass.meters and not layers_pass.wipes
+
+
+def test_multi_child_turning_group_needle_and_group_opacity_pushdown():
+    from dsfforza.convert import dash_tracks as dt
+
+    # VIP_Viper_13 pattern:
+    # - [2] Pivot (turning Group): [3] Needle (aspect ~ 10) + [5] Hub (aspect = 1.0, z=-33)
+    # - [7] Redline_Icon (Group, opacity 0->100 on PROGRESS, z=-35 in front of Hub): [8] Tach_Redline (static opacity)
+    # - [10] RedlineGlow (nested static type-7, opacity 0->100, z=-5 behind Hub): [11] RedlineCircle
+    elems = [
+        anark.Elem(0, 0, 0, -1, 0, 7, 0),
+        anark.Elem(1, 0, 0, 0, 1, 7, 0),  # METER_TACH
+        anark.Elem(2, 0, 0, 1, 2, 1, 0),  # Pivot (Group)
+        anark.Elem(3, 0, 0, 2, 3, 1, 0),  # Needle (Model)
+        anark.Elem(4, 0, 0, 3, 4, 5, 0),
+        anark.Elem(5, 0, 0, 2, 5, 1, 0),  # Hub (Model)
+        anark.Elem(6, 0, 0, 5, 6, 5, 0),
+        anark.Elem(7, 0, 0, 1, 7, 1, 0),  # Redline_Icon (Group)
+        anark.Elem(8, 0, 0, 7, 8, 1, 0),  # Tach_Redline (Model)
+        anark.Elem(9, 0, 0, 8, 9, 5, 0),
+        anark.Elem(10, 0, 0, 1, 10, 7, 0),  # RedlineGlow (nested comp)
+        anark.Elem(11, 0, 0, 10, 11, 1, 0),  # RedlineCircle (Model)
+        anark.Elem(12, 0, 0, 11, 12, 5, 0),
+    ]
+    objs = {
+        0: anark.Obj(0, 0, "Scene", 0, {}),
+        1: anark.Obj(0, 1, "Gauge_Tach", 0, {}),
+        2: anark.Obj(0, 2, "Pivot", 0, {}),
+        3: anark.Obj(4, 3, "Needle", 0, {"mesh": 0}),
+        4: anark.Obj(5, 4, "MN", 0, {"ambient": [1.0, 0.1, 0.1, 1.0]}),
+        5: anark.Obj(4, 5, "Hub", 0, {"mesh": 0}),
+        6: anark.Obj(5, 6, "MH", 0, {"ambient": [0.2, 0.2, 0.2, 1.0]}),
+        7: anark.Obj(0, 7, "Redline_Icon", 0, {}),
+        8: anark.Obj(4, 8, "Tach_Redline", 0, {"mesh": 0}),
+        9: anark.Obj(5, 9, "MR", 0, {"ambient": [1.0, 0.0, 0.0, 1.0]}),
+        10: anark.Obj(0, 10, "RedlineGlow", 0, {}),
+        11: anark.Obj(4, 11, "RedlineCircle", 0, {"mesh": 0}),
+        12: anark.Obj(5, 12, "MG", 0, {"ambient": [0.8, 0.0, 0.0, 1.0]}),
+    }
+    tracks = [
+        {"elem": 2, "prop": ds.P["rotation.z"], "keys": [(0, 1.5, 0, 0.5, 0, -0.5), (1000, -1.5, 0, -1.0, 0, -1.0)]},
+        {"elem": 7, "prop": ds.P["opacity"], "keys": [(900, 0.0, 0, 33.3, 0, 66.7), (950, 100.0, 0, -1.0, 0, -1.0)]},
+        {"elem": 10, "prop": ds.P["opacity"], "keys": [(850, 0.0, 0, 33.3, 0, 66.7), (950, 100.0, 0, -1.0, 0, -1.0)]},
+    ]
+    slides = {
+        1: [
+            {"name": "Master Slide", "comp": 1, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 1,
+                "mode": 9,
+                "start": 0,
+                "dur": 1000,
+                "entries": [
+                    {"elem": 2, "active": 1, "props": [_pack_prop("position.z", -25.0)], "tracks": [(1, 0)]},
+                    {
+                        "elem": 3,
+                        "active": 1,
+                        "props": [
+                            _pack_prop("scale.x", 0.12),
+                            _pack_prop("scale.y", 1.5),
+                            _pack_prop("pivot.y", -50.0),
+                        ],
+                        "tracks": [],
+                    },
+                    {
+                        "elem": 5,
+                        "active": 1,
+                        "props": [
+                            _pack_prop("scale.x", 1.0),
+                            _pack_prop("scale.y", 1.0),
+                            _pack_prop("position.z", -8.0),
+                        ],
+                        "tracks": [],
+                    },
+                    {
+                        "elem": 7,
+                        "active": 1,
+                        "props": [_pack_prop("position.z", -35.0), _pack_prop("opacity", 0.0)],
+                        "tracks": [(1, 1)],
+                    },
+                    {
+                        "elem": 8,
+                        "active": 1,
+                        "props": [_pack_prop("scale.x", 0.6), _pack_prop("scale.y", 0.6)],
+                        "tracks": [],
+                    },
+                    {
+                        "elem": 10,
+                        "active": 1,
+                        "props": [_pack_prop("position.z", -5.0), _pack_prop("opacity", 0.0)],
+                        "tracks": [(1, 2)],
+                    },
+                ],
+            },
+        ],
+        10: [
+            {"name": "Master Slide", "comp": 10, "mode": 9, "start": 0, "dur": 500, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 10,
+                "mode": 9,
+                "start": 0,
+                "dur": 500,
+                "entries": [
+                    {
+                        "elem": 11,
+                        "active": 1,
+                        "props": [_pack_prop("scale.x", 2.0), _pack_prop("scale.y", 2.0)],
+                        "tracks": [],
+                    }
+                ],
+            },
+        ],
+    }
+    dash = _synthetic_dash(
+        elems, objs, tracks, slides, {"METER_TACH": "parent.Gauge_Tach", "TACH_MAX": 7000.0}, {1: "PROGRESS_BAR"}
+    )
+    dash.is_fm4 = False
+    patch = _patch()  # RT 100..900 x 200..600, centre (640, 360) is inside patch
+    view = (100, 900, 200, 600)
+    found, removed = dd._needles(dash, view, [patch], 7000.0, 7000.0)
+    assert len(found) == 1 and found[0]["family"] == "tach"
+    assert 3 in removed and 2 in removed and 5 not in removed  # Needle + Pivot excluded, Hub kept on display!
+
+    shown = dd.coverage([patch], view, view[1] - view[0], view[3] - view[2])
+    layers = dt.collect(dash, view, 7000.0, shown, exclude=removed)
+    assert "METER_TACH" in layers.meters
+    assert layers.elements == {8, 11} and len(layers.boxes) == 2 and not layers.wipes
+    # Painter's order: RedlineCircle (200x200 at z=-5) drawn before Tach_Redline (60x60 at z=-35).
+    assert layers.boxes[0][0] == (540, 740, 260, 460)
+    assert layers.boxes[1][0] == (610, 670, 330, 390)
+    # RedlineCircle has Hub folded into its centre foreground, while Tach_Redline sits in front of Hub (pure red).
+    assert layers.images[1][30, 30, 0] > 240 and layers.images[1][30, 30, 1] < 5
+
+
+def test_failed_flatten_groups_sets_has_unsupported_even_with_nested_comp():
+    from dsfforza.convert import dash_tracks as dt
+
+    # Group [2] animates PROGRESS AND its child [3] also animates PROGRESS -> _flatten_groups fails.
+    # Sibling static nested comp [5] is valid, yet _extract_opacity_meter must still report
+    # has_unsupported=True and full_meter=False rather than silently dropping [2]/[3].
+    elems = [
+        anark.Elem(0, 0, 0, -1, 0, 7, 0),
+        anark.Elem(1, 0, 0, 0, 1, 7, 0),
+        anark.Elem(2, 0, 0, 1, 2, 1, 0),  # BadGroup
+        anark.Elem(3, 0, 0, 2, 3, 1, 0),  # ChildModel
+        anark.Elem(4, 0, 0, 3, 4, 5, 0),
+        anark.Elem(5, 0, 0, 1, 5, 7, 0),  # ValidNested
+        anark.Elem(6, 0, 0, 5, 6, 1, 0),
+        anark.Elem(7, 0, 0, 6, 7, 5, 0),
+    ]
+    objs = {
+        0: anark.Obj(0, 0, "Scene", 0, {}),
+        1: anark.Obj(0, 1, "TACH", 0, {}),
+        2: anark.Obj(0, 2, "BadGroup", 0, {}),
+        3: anark.Obj(4, 3, "Child", 0, {"mesh": 0}),
+        4: anark.Obj(5, 4, "M1", 0, {"ambient": [1.0, 0.0, 0.0, 1.0]}),
+        5: anark.Obj(0, 5, "ValidNested", 0, {}),
+        6: anark.Obj(4, 6, "NestedModel", 0, {"mesh": 0}),
+        7: anark.Obj(5, 7, "M2", 0, {"ambient": [0.0, 1.0, 0.0, 1.0]}),
+    }
+    ramp = [(0, 0.0, 0, 33.3, 0, 66.7), (1000, 100.0, 0, -1.0, 0, -1.0)]
+    tracks = [
+        {"elem": 2, "prop": ds.P["opacity"], "keys": ramp},
+        {"elem": 3, "prop": ds.P["opacity"], "keys": ramp},
+        {"elem": 5, "prop": ds.P["opacity"], "keys": ramp},
+    ]
+    slides = {
+        1: [
+            {"name": "Master Slide", "comp": 1, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 1,
+                "mode": 9,
+                "start": 0,
+                "dur": 1000,
+                "entries": [
+                    {"elem": 2, "active": 1, "props": [], "tracks": [(1, 0)]},
+                    {"elem": 3, "active": 1, "props": [], "tracks": [(1, 1)]},
+                    {"elem": 5, "active": 1, "props": [_pack_prop("position.x", 200.0)], "tracks": [(1, 2)]},
+                ],
+            },
+        ],
+        5: [
+            {"name": "Master Slide", "comp": 5, "mode": 9, "start": 0, "dur": 500, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 5,
+                "mode": 9,
+                "start": 0,
+                "dur": 500,
+                "entries": [{"elem": 6, "active": 1, "props": [], "tracks": []}],
+            },
+        ],
+    }
+    dash = _synthetic_dash(elems, objs, tracks, slides, {"METER_TACH": "parent.TACH"}, {1: "PROGRESS_BAR"})
+    tracks_out, _, _, _, full_meter, has_unsupported, _ = dt._extract_opacity_meter(dash, "METER_TACH", 8000)
+    assert has_unsupported and not full_meter
+    assert 3 not in tracks_out and 6 in tracks_out
+
+
+def test_off_patch_rejects_narrow_960_980ms_passing_bar():
+    import struct
+
+    from dsfforza.convert import dash_tracks as dt
+
+    # A passing bar visible on `shown` only between 960..980 ms (dur=1000) escapes all 16
+    # coarse samples (15/16 = 937.5 ms, 16/16 = 1000 ms). With TACH_MAX=8000 and redline=7800,
+    # step 40/40 hits 975 ms and must remain on fallback rather than being marked off-patch.
+    elems = [
+        anark.Elem(0, 0, 0, -1, 0, 7, 0),
+        anark.Elem(1, 0, 0, 0, 1, 7, 0),
+        anark.Elem(2, 0, 0, 1, 2, 1, 0),
+        anark.Elem(3, 0, 0, 2, 3, 5, 0),
+    ]
+    objs = {
+        0: anark.Obj(0, 0, "Scene", 0, {}),
+        1: anark.Obj(0, 1, "TACH", 0, {}),
+        2: anark.Obj(4, 2, "PulseBar", 0, {"mesh": 0}),
+        3: anark.Obj(5, 3, "MB", 0, {"ambient": [1.0, 0.2, 0.0, 1.0]}),
+    }
+    tracks = [
+        {
+            "elem": 2,
+            "prop": ds.P["position.x"],
+            "keys": [
+                (0, -1000.0, 0, -1000.0, 0, -1000.0),
+                (959, -1000.0, 0, -1000.0, 0, 0.0),
+                (960, 0.0, 0, 0.0, 0, 0.0),
+                (980, 0.0, 0, 0.0, 0, -1000.0),
+                (981, -1000.0, 0, -1000.0, 0, -1000.0),
+                (1000, -1000.0, 0, -1.0, 0, -1.0),
+            ],
+        }
+    ]
+    slides = {
+        1: [
+            {"name": "Master Slide", "comp": 1, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 1,
+                "mode": 9,
+                "start": 0,
+                "dur": 1000,
+                "entries": [
+                    {
+                        "elem": 2,
+                        "active": 1,
+                        "props": [_pack_prop("scale.x", 0.4), _pack_prop("scale.y", 1.0)],
+                        "tracks": [(1, 0)],
+                    }
+                ],
+            },
+        ]
+    }
+    dash = _synthetic_dash(
+        elems,
+        objs,
+        tracks,
+        slides,
+        {"METER_TACH": "parent.TACH", "TACH_MAX": (0x98, struct.pack(">f", 8000.0))},
+        {1: "PROGRESS_BAR"},
+    )
+    patch = _patch()  # RT 100..900 x 200..600; PulseBar at x=0 sits at RT 620..660 x 310..410 (40x100 = 4000 px)
+    view = (100, 900, 200, 600)
+    shown = dd.coverage([patch], view, 800, 400)
+    layers = dt.collect(dash, view, 8000.0, shown)
+    assert "METER_TACH" not in layers.meters and not layers.wipes
+    plan = dd.build_plan(dash, [patch], 7800.0)
+    assert plan is not None
+    assert plan.report["tach_max"] == 8000.0
+    assert plan.report["rpm_pixels"] == 4000 and plan.report["bar_pieces"] >= 1
+
+
+def test_dual_opacity_rgb_rejects_narrow_101_103ms_bezier_excursion():
+    from dsfforza.convert import dash_tracks as dt
+
+    # Opacity + RGB ramp over 0..1000 ms where green returns to the chord at 101 and 103 ms
+    # but bows upward via Bezier handles at 102 ms (> 60 EDRAM LSB off the chord) -> must fail closed.
+    elems = [
+        anark.Elem(0, 0, 0, -1, 0, 7, 0),
+        anark.Elem(1, 0, 0, 0, 1, 7, 0),
+        anark.Elem(2, 0, 0, 1, 2, 1, 0),
+        anark.Elem(3, 0, 0, 2, 3, 5, 0),
+    ]
+    objs = {
+        0: anark.Obj(0, 0, "Scene", 0, {}),
+        1: anark.Obj(0, 1, "SHIFT", 0, {}),
+        2: anark.Obj(4, 2, "Core", 0, {"mesh": 0}),
+        3: anark.Obj(5, 3, "MatCore", 0, {"ambient": [1.0, 1.0, 1.0, 1.0]}),
+    }
+
+    def lin(v0, v1):
+        d = v1 - v0
+        return [(0, v0, 0, v0 + d / 3, 0, v0 + 2 * d / 3), (1000, v1, 0, -1.0, 0, -1.0)]
+
+    g101 = 9.0 + (228.0 - 9.0) * (101.0 / 1000.0)
+    g103 = 9.0 + (228.0 - 9.0) * (103.0 / 1000.0)
+    green_excursion = [
+        (0, 9.0, 0, 9.0 + (g101 - 9.0) / 3, 0, 9.0 + 2 * (g101 - 9.0) / 3),
+        (101, g101, 0, 255.0, 0, 255.0),
+        (103, g103, 0, g103 + (228.0 - g103) / 3, 0, g103 + 2 * (228.0 - g103) / 3),
+        (1000, 228.0, 0, -1.0, 0, -1.0),
+    ]
+    tracks = [
+        {"elem": 2, "prop": ds.P["opacity"], "keys": lin(50.0, 70.0)},
+        {"elem": 3, "prop": ds.P["diffuse.r"], "keys": lin(238.0, 255.0)},
+        {"elem": 3, "prop": ds.P["diffuse.g"], "keys": green_excursion},
+        {"elem": 3, "prop": ds.P["diffuse.b"], "keys": lin(30.0, 9.0)},
+    ]
+    slides = {
+        1: [
+            {"name": "Master Slide", "comp": 1, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 1,
+                "mode": 9,
+                "start": 0,
+                "dur": 1000,
+                "entries": [
+                    {"elem": 2, "active": 1, "props": [_pack_prop("opacity", 50.0)], "tracks": [(1, 0)]},
+                    {"elem": 3, "active": 1, "props": [], "tracks": [(1, 1), (1, 2), (1, 3)]},
+                ],
+            },
+            {
+                "name": "FLASH",
+                "comp": 1,
+                "mode": 0,
+                "start": 0,
+                "dur": 500,
+                "entries": [
+                    {"elem": 2, "active": 1, "props": [_pack_prop("opacity", 70.0)], "tracks": []},
+                    {
+                        "elem": 3,
+                        "active": 1,
+                        "props": [
+                            _pack_prop("diffuse.r", 255.0),
+                            _pack_prop("diffuse.g", 228.0),
+                            _pack_prop("diffuse.b", 9.0),
+                        ],
+                        "tracks": [],
+                    },
+                ],
+            },
+        ]
+    }
+    dash = _synthetic_dash(elems, objs, tracks, slides, {"METER_SHIFT_LIGHTS": "parent.SHIFT"}, {1: "SHIFT_LIGHTS"})
+    view = (0, ds.PRES_W, 0, ds.PRES_H)
+    shown = np.ones((ds.PRES_H, ds.PRES_W), bool)
+    layers = dt.collect(dash, view, 8000, shown)
+    assert "METER_SHIFT_LIGHTS" not in layers.meters and not layers.boxes
+
+
+def test_dual_opacity_rgb_under_animated_or_dimmed_parent_group_rejected():
+    from dsfforza.convert import dash_tracks as dt
+
+    # Dual RGB+opacity model inside an animated (50%->50%) or static non-100% (50%) parent group
+    # must fail closed instead of dropping the parent's opacity multiplier.
+    elems = [
+        anark.Elem(0, 0, 0, -1, 0, 7, 0),
+        anark.Elem(1, 0, 0, 0, 1, 7, 0),
+        anark.Elem(2, 0, 0, 1, 2, 1, 0),  # Parent Group
+        anark.Elem(3, 0, 0, 2, 3, 1, 0),  # Dual RGB+opacity Model
+        anark.Elem(4, 0, 0, 3, 4, 5, 0),
+    ]
+    objs = {
+        0: anark.Obj(0, 0, "Scene", 0, {}),
+        1: anark.Obj(0, 1, "SHIFT", 0, {}),
+        2: anark.Obj(0, 2, "DimGroup", 0, {}),
+        3: anark.Obj(4, 3, "Core", 0, {"mesh": 0}),
+        4: anark.Obj(5, 4, "MatCore", 0, {"ambient": [1.0, 1.0, 1.0, 1.0]}),
+    }
+
+    def lin(v0, v1):
+        d = v1 - v0
+        return [(976, v0, 0, v0 + d / 3, 0, v0 + 2 * d / 3), (1000, v1, 0, -1.0, 0, -1.0)]
+
+    base_tracks = [
+        {"elem": 3, "prop": ds.P["opacity"], "keys": lin(20.0, 70.0)},
+        {"elem": 4, "prop": ds.P["diffuse.r"], "keys": lin(238.0, 255.0)},
+        {"elem": 4, "prop": ds.P["diffuse.g"], "keys": lin(9.0, 228.0)},
+        {"elem": 4, "prop": ds.P["diffuse.b"], "keys": lin(30.0, 9.0)},
+        {"elem": 2, "prop": ds.P["opacity"], "keys": [(0, 50.0, 0, 50.0, 0, 50.0), (1000, 50.0, 0, -1.0, 0, -1.0)]},
+    ]
+    view = (0, ds.PRES_W, 0, ds.PRES_H)
+    shown = np.ones((ds.PRES_H, ds.PRES_W), bool)
+
+    for animated_parent in (True, False):
+        parent_entry = (
+            {"elem": 2, "active": 1, "props": [_pack_prop("opacity", 50.0)], "tracks": [(1, 4)]}
+            if animated_parent
+            else {"elem": 2, "active": 1, "props": [_pack_prop("opacity", 50.0)], "tracks": []}
+        )
+        slides = {
+            1: [
+                {"name": "Master Slide", "comp": 1, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+                {
+                    "name": "PROGRESS",
+                    "comp": 1,
+                    "mode": 9,
+                    "start": 0,
+                    "dur": 1000,
+                    "entries": [
+                        parent_entry,
+                        {"elem": 3, "active": 1, "props": [_pack_prop("opacity", 20.0)], "tracks": [(1, 0)]},
+                        {"elem": 4, "active": 1, "props": [], "tracks": [(1, 1), (1, 2), (1, 3)]},
+                    ],
+                },
+                {
+                    "name": "FLASH",
+                    "comp": 1,
+                    "mode": 0,
+                    "start": 0,
+                    "dur": 500,
+                    "entries": [
+                        {"elem": 2, "active": 1, "props": [_pack_prop("opacity", 50.0)], "tracks": []},
+                        {"elem": 3, "active": 1, "props": [_pack_prop("opacity", 70.0)], "tracks": []},
+                        {
+                            "elem": 4,
+                            "active": 1,
+                            "props": [
+                                _pack_prop("diffuse.r", 255.0),
+                                _pack_prop("diffuse.g", 228.0),
+                                _pack_prop("diffuse.b", 9.0),
+                            ],
+                            "tracks": [],
+                        },
+                    ],
+                },
+            ]
+        }
+        dash = _synthetic_dash(
+            elems, objs, base_tracks, slides, {"METER_SHIFT_LIGHTS": "parent.SHIFT"}, {1: "SHIFT_LIGHTS"}
+        )
+        layers = dt.collect(dash, view, 8000, shown)
+        assert "METER_SHIFT_LIGHTS" not in layers.meters and not layers.boxes
+
+
+def test_dual_opacity_rgb_with_position_track_rejected():
+    import struct
+
+    from dsfforza.convert import dash_tracks as dt
+
+    # A dual RGB+opacity METER_TACH model that also animates position.x (0 -> 300) must fail
+    # closed instead of decomposing as a stationary dual layer and freezing at x=640.
+    elems = [
+        anark.Elem(0, 0, 0, -1, 0, 7, 0),
+        anark.Elem(1, 0, 0, 0, 1, 7, 0),
+        anark.Elem(2, 0, 0, 1, 2, 1, 0),
+        anark.Elem(3, 0, 0, 2, 3, 5, 0),
+    ]
+    objs = {
+        0: anark.Obj(0, 0, "Scene", 0, {}),
+        1: anark.Obj(0, 1, "TACH", 0, {}),
+        2: anark.Obj(4, 2, "MovingCore", 0, {"mesh": 0}),
+        3: anark.Obj(5, 3, "MatCore", 0, {"ambient": [1.0, 1.0, 1.0, 1.0]}),
+    }
+
+    def lin(v0, v1):
+        d = v1 - v0
+        return [(0, v0, 0, v0 + d / 3, 0, v0 + 2 * d / 3), (1000, v1, 0, -1.0, 0, -1.0)]
+
+    tracks = [
+        {"elem": 2, "prop": ds.P["opacity"], "keys": lin(20.0, 70.0)},
+        {"elem": 3, "prop": ds.P["diffuse.r"], "keys": lin(238.0, 255.0)},
+        {"elem": 3, "prop": ds.P["diffuse.g"], "keys": lin(9.0, 228.0)},
+        {"elem": 3, "prop": ds.P["diffuse.b"], "keys": lin(30.0, 9.0)},
+        {"elem": 2, "prop": ds.P["position.x"], "keys": lin(0.0, 300.0)},
+    ]
+    slides = {
+        1: [
+            {"name": "Master Slide", "comp": 1, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 1,
+                "mode": 9,
+                "start": 0,
+                "dur": 1000,
+                "entries": [
+                    {"elem": 2, "active": 1, "props": [_pack_prop("opacity", 20.0)], "tracks": [(1, 0), (1, 4)]},
+                    {"elem": 3, "active": 1, "props": [], "tracks": [(1, 1), (1, 2), (1, 3)]},
+                ],
+            },
+        ]
+    }
+    dash = _synthetic_dash(
+        elems,
+        objs,
+        tracks,
+        slides,
+        {"METER_TACH": "parent.TACH", "TACH_MAX": (0x98, struct.pack(">f", 8000.0))},
+        {1: "PROGRESS_BAR"},
+    )
+    patch = _patch()
+    view = (100, 900, 200, 600)
+    shown = dd.coverage([patch], view, 800, 400)
+    layers = dt.collect(dash, view, 8000.0, shown)
+    assert "METER_TACH" not in layers.meters and not layers.boxes
+    plan = dd.build_plan(dash, [patch], 8000.0)
+    assert plan is not None and plan.report["rpm_pixels"] > 0
+
+
+def test_off_patch_rejects_969_977ms_bezier_dip_passing_bar():
+    import struct
+
+    from dsfforza.convert import dash_tracks as dt
+
+    # Bezier (285, 155, 630, 600) over 969..977 ms dips into RT x <= 900 at t=970 ms
+    # (u=0.125, 7760 / 8000 = 0.970) while staying off-patch at endpoints and coarse steps.
+    # Exact Bezier convex-hull enclosure must reject off-patch classification.
+    elems = [
+        anark.Elem(0, 0, 0, -1, 0, 7, 0),
+        anark.Elem(1, 0, 0, 0, 1, 7, 0),
+        anark.Elem(2, 0, 0, 1, 2, 1, 0),
+        anark.Elem(3, 0, 0, 2, 3, 5, 0),
+    ]
+    objs = {
+        0: anark.Obj(0, 0, "Scene", 0, {}),
+        1: anark.Obj(0, 1, "TACH", 0, {}),
+        2: anark.Obj(4, 2, "DipBar", 0, {"mesh": 0}),
+        3: anark.Obj(5, 3, "MB", 0, {"ambient": [1.0, 0.2, 0.0, 1.0]}),
+    }
+    tracks = [
+        {
+            "elem": 2,
+            "prop": ds.P["position.x"],
+            "keys": [
+                (0, 600.0, 0, 600.0, 0, 600.0),
+                (969, 285.0, 0, 155.0, 0, 630.0),
+                (977, 600.0, 0, 600.0, 0, 600.0),
+                (1000, 600.0, 0, -1.0, 0, -1.0),
+            ],
+        }
+    ]
+    slides = {
+        1: [
+            {"name": "Master Slide", "comp": 1, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 1,
+                "mode": 9,
+                "start": 0,
+                "dur": 1000,
+                "entries": [
+                    {
+                        "elem": 2,
+                        "active": 1,
+                        "props": [_pack_prop("scale.x", 0.5), _pack_prop("scale.y", 1.0)],
+                        "tracks": [(1, 0)],
+                    }
+                ],
+            },
+        ]
+    }
+    dash = _synthetic_dash(
+        elems,
+        objs,
+        tracks,
+        slides,
+        {"METER_TACH": "parent.TACH", "TACH_MAX": (0x98, struct.pack(">f", 8000.0))},
+        {1: "PROGRESS_BAR"},
+    )
+    patch = _patch()  # RT 100..900 x 200..600; scene x=260 puts quad left edge at RT x=875 (inside 100..900)
+    view = (100, 900, 200, 600)
+    shown = dd.coverage([patch], view, 800, 400)
+    layers = dt.collect(dash, view, 8000.0, shown)
+    assert "METER_TACH" not in layers.meters and not layers.wipes
+    plan = dd.build_plan(dash, [patch], 7760.0)
+    assert plan is not None and plan.report["rpm_pixels"] > 0
+
+
+def test_dual_opacity_rgb_rejects_7ms_endpoint_error_over_black():
+    from dsfforza.convert import dash_tracks as dt
+
+    # 1000 ms FM4 ramp: linear opacity 48 -> 70%, R=255, B=0, G Bezier (0, 255, 255, 255).
+    # Error peaks at ~1.201 EDRAM LSB around t=7 ms over black; dense verification + local
+    # bracket refinement must reject it rather than passing on coarse 62.5 ms samples.
+    elems = [
+        anark.Elem(0, 0, 0, -1, 0, 7, 0),
+        anark.Elem(1, 0, 0, 0, 1, 7, 0),
+        anark.Elem(2, 0, 0, 1, 2, 1, 0),
+        anark.Elem(3, 0, 0, 2, 3, 5, 0),
+    ]
+    objs = {
+        0: anark.Obj(0, 0, "Scene", 0, {}),
+        1: anark.Obj(0, 1, "SHIFT", 0, {}),
+        2: anark.Obj(4, 2, "Core", 0, {"mesh": 0}),
+        3: anark.Obj(5, 3, "MatCore", 0, {"ambient": [1.0, 0.0, 0.0, 1.0]}),
+    }
+
+    def lin(v0, v1):
+        d = v1 - v0
+        return [(0, v0, 0, v0 + d / 3, 0, v0 + 2 * d / 3), (1000, v1, 0, -1.0, 0, -1.0)]
+
+    tracks = [
+        {"elem": 2, "prop": ds.P["opacity"], "keys": lin(48.0, 70.0)},
+        {"elem": 3, "prop": ds.P["diffuse.r"], "keys": lin(255.0, 255.0)},
+        {"elem": 3, "prop": ds.P["diffuse.g"], "keys": [(0, 0.0, 0, 255.0, 0, 255.0), (1000, 255.0, 0, -1.0, 0, -1.0)]},
+        {"elem": 3, "prop": ds.P["diffuse.b"], "keys": lin(0.0, 0.0)},
+    ]
+    slides = {
+        1: [
+            {"name": "Master Slide", "comp": 1, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 1,
+                "mode": 9,
+                "start": 0,
+                "dur": 1000,
+                "entries": [
+                    {"elem": 2, "active": 1, "props": [_pack_prop("opacity", 48.0)], "tracks": [(1, 0)]},
+                    {"elem": 3, "active": 1, "props": [], "tracks": [(1, 1), (1, 2), (1, 3)]},
+                ],
+            },
+            {
+                "name": "FLASH",
+                "comp": 1,
+                "mode": 0,
+                "start": 0,
+                "dur": 500,
+                "entries": [
+                    {"elem": 2, "active": 1, "props": [_pack_prop("opacity", 70.0)], "tracks": []},
+                    {
+                        "elem": 3,
+                        "active": 1,
+                        "props": [
+                            _pack_prop("diffuse.r", 255.0),
+                            _pack_prop("diffuse.g", 255.0),
+                            _pack_prop("diffuse.b", 0.0),
+                        ],
+                        "tracks": [],
+                    },
+                ],
+            },
+        ]
+    }
+    dash = _synthetic_dash(elems, objs, tracks, slides, {"METER_SHIFT_LIGHTS": "parent.SHIFT"}, {1: "SHIFT_LIGHTS"})
+    view = (0, ds.PRES_W, 0, ds.PRES_H)
+    shown = np.ones((ds.PRES_H, ds.PRES_W), bool)
+    layers = dt.collect(dash, view, 8000, shown)
+    assert "METER_SHIFT_LIGHTS" not in layers.meters and not layers.boxes
+
+
+def test_off_patch_rejects_z_crossing_behind_to_front_of_zero_mask():
+    import struct
+
+    from dsfforza.convert import dash_tracks as dt
+
+    # Animated quad crossing Z = +0.0004 (behind Z=0 opaque mask) to Z = -0.0004 (in front)
+    # during 970..977 ms must not collide in the occluder cache and must stay on fallback.
+    elems = [
+        anark.Elem(0, 0, 0, -1, 0, 7, 0),
+        anark.Elem(1, 0, 0, 0, 1, 1, 0),  # Static opaque mask at Z=0
+        anark.Elem(2, 0, 0, 1, 2, 5, 0),
+        anark.Elem(3, 0, 0, 0, 3, 7, 0),  # METER_TACH
+        anark.Elem(4, 0, 0, 3, 4, 1, 0),  # Z-crossing quad
+        anark.Elem(5, 0, 0, 4, 5, 5, 0),
+    ]
+    objs = {
+        0: anark.Obj(0, 0, "Scene", 0, {}),
+        1: anark.Obj(4, 1, "Mask", 0, {"mesh": 0}),
+        2: anark.Obj(5, 2, "MMask", 0, {"ambient": [0.0, 0.0, 0.0, 1.0]}),
+        3: anark.Obj(0, 3, "TACH", 0, {}),
+        4: anark.Obj(4, 4, "ZQuad", 0, {"mesh": 0}),
+        5: anark.Obj(5, 5, "MZ", 0, {"ambient": [1.0, 0.2, 0.0, 1.0]}),
+    }
+    tracks = [
+        {
+            "elem": 4,
+            "prop": ds.P["position.z"],
+            "keys": [
+                (0, 0.0004, 0, 0.0004, 0, 0.0004),
+                (969, 0.0004, 0, 0.0004, 0, -0.0004),
+                (970, -0.0004, 0, -0.0004, 0, -0.0004),
+                (977, -0.0004, 0, -0.0004, 0, 0.0004),
+                (978, 0.0004, 0, 0.0004, 0, 0.0004),
+                (1000, 0.0004, 0, -1.0, 0, -1.0),
+            ],
+        }
+    ]
+    slides = {
+        3: [
+            {"name": "Master Slide", "comp": 3, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 3,
+                "mode": 9,
+                "start": 0,
+                "dur": 1000,
+                "entries": [
+                    {
+                        "elem": 4,
+                        "active": 1,
+                        "props": [_pack_prop("scale.x", 0.4), _pack_prop("scale.y", 1.0)],
+                        "tracks": [(1, 0)],
+                    }
+                ],
+            },
+        ]
+    }
+    dash = _synthetic_dash(
+        elems,
+        objs,
+        tracks,
+        slides,
+        {"METER_TACH": "parent.TACH", "TACH_MAX": (0x98, struct.pack(">f", 8000.0))},
+        {3: "PROGRESS_BAR"},
+    )
+    dash._base_props[1]["scale.x"] = 10.0
+    dash._base_props[1]["scale.y"] = 6.0
+    patch = _patch()
+    view = (100, 900, 200, 600)
+    shown = dd.coverage([patch], view, 800, 400)
+    layers = dt.collect(dash, view, 8000.0, shown)
+    assert "METER_TACH" not in layers.meters and not layers.wipes
+    plan = dd.build_plan(dash, [patch], 7760.0)
+    assert plan is not None and plan.report["rpm_pixels"] == 4000
+
+
+def test_off_patch_rejects_mesh_origin_z_crossing_with_offset_vertices():
+    import struct
+
+    from dsfforza.convert import dash_tracks as dt
+
+    # Non-quad mesh with local vertices at Z = +10 whose origin moves Z = +1 -> -1 during
+    # 970..977 ms across a Z = 0 opaque mask: painter-order sorts by transformed origin Z (-1 < 0),
+    # not vertex Z (+9 > 0), so _confirm_off_patch must bound origin Z and reject off-patch.
+    elems = [
+        anark.Elem(0, 0, 0, -1, 0, 7, 0),
+        anark.Elem(1, 0, 0, 0, 1, 1, 0),  # Static opaque mask at Z=0
+        anark.Elem(2, 0, 0, 1, 2, 5, 0),
+        anark.Elem(3, 0, 0, 0, 3, 7, 0),  # METER_TACH
+        anark.Elem(4, 0, 0, 3, 4, 1, 0),  # Offset-Z mesh
+        anark.Elem(5, 0, 0, 4, 5, 5, 0),
+    ]
+    objs = {
+        0: anark.Obj(0, 0, "Scene", 0, {}),
+        1: anark.Obj(4, 1, "Mask", 0, {"mesh": 0}),
+        2: anark.Obj(5, 2, "MMask", 0, {"ambient": [0.0, 0.0, 0.0, 1.0]}),
+        3: anark.Obj(0, 3, "TACH", 0, {}),
+        4: anark.Obj(4, 4, "ZMesh", 0, {"mesh": 1}),
+        5: anark.Obj(5, 5, "MZM", 0, {"ambient": [1.0, 0.2, 0.0, 1.0]}),
+    }
+    tracks = [
+        {
+            "elem": 4,
+            "prop": ds.P["position.z"],
+            "keys": [
+                (0, 1.0, 0, 1.0, 0, 1.0),
+                (969, 1.0, 0, 1.0, 0, -1.0),
+                (970, -1.0, 0, -1.0, 0, -1.0),
+                (977, -1.0, 0, -1.0, 0, 1.0),
+                (978, 1.0, 0, 1.0, 0, 1.0),
+                (1000, 1.0, 0, -1.0, 0, -1.0),
+            ],
+        }
+    ]
+    slides = {
+        3: [
+            {"name": "Master Slide", "comp": 3, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 3,
+                "mode": 9,
+                "start": 0,
+                "dur": 1000,
+                "entries": [{"elem": 4, "active": 1, "props": [], "tracks": [(1, 0)]}],
+            },
+        ]
+    }
+    dash = _synthetic_dash(
+        elems,
+        objs,
+        tracks,
+        slides,
+        {"METER_TACH": "parent.TACH", "TACH_MAX": (0x98, struct.pack(">f", 8000.0))},
+        {3: "PROGRESS_BAR"},
+    )
+    dash.fbf["meshes"]["heads"].append(
+        {
+            "a": 0,
+            "verts": [
+                (-20.0, -50.0, 10.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+                (20.0, -50.0, 10.0, 0.0, 0.0, 1.0, 1.0, 0.0),
+                (20.0, 50.0, 10.0, 0.0, 0.0, 1.0, 1.0, 1.0),
+                (-20.0, 50.0, 10.0, 0.0, 0.0, 1.0, 0.0, 1.0),
+            ],
+            "tris": [(0, 1, 2), (0, 2, 3)],
+        }
+    )
+    dash._base_props[1]["scale.x"] = 10.0
+    dash._base_props[1]["scale.y"] = 6.0
+    patch = _patch()
+    view = (100, 900, 200, 600)
+    shown = dd.coverage([patch], view, 800, 400)
+    layers = dt.collect(dash, view, 8000.0, shown)
+    assert "METER_TACH" not in layers.meters and not layers.wipes
+    plan = dd.build_plan(dash, [patch], 7760.0)
+    assert plan is not None and plan.report["rpm_pixels"] == 4000
+
+
+def test_off_patch_keeps_partially_excluded_pivot_rotation_for_sibling_hub():
+    import struct
+
+    from dsfforza.convert import dash_tracks as dt
+
+    # Turning Pivot (rot.z: 0 -> 1.9*pi) with extracted Needle (horizontal 100x8, aspect ~12.5)
+    # and unextracted sibling Hub (10x10 square, aspect 1.0, at (+100, -173.2), radius 200).
+    # At t=0 both lie inside view=(636, 745, 356, 564) so combined aspect < 4 while Needle >= 4.
+    # Hub crosses the 8x8 shown window (648..656, 556..564) strictly between coarse steps
+    # k=15/16 (x=602..612) and k=16/16 (x=676..686), landing dead-on at t=975 ms (step 40/40 for
+    # redline=7800, TACH_MAX=8000). Both without and with its own track on Hub, _confirm_off_patch
+    # must retain Pivot's rotation.z and fail closed so fallback preserves Hub's 64 pixels.
+    def _rect_patch(x0, x1, y0, y1):
+        pts = [(0.0, 0.0, -0.7), (0.05, 0.0, -0.7), (0.05, 0.05, -0.7), (0.0, 0.05, -0.7)]
+        uv = [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)]
+        tris = [(0, 1, 2), (0, 2, 3)]
+        t = (x0 / 1280.0, (x1 - x0) / 1280.0, y0 / 720.0, (y1 - y0) / 720.0)
+        return dd.DisplayPatch(
+            "interior", 0, t, [[pts[i] for i in tr] for tr in tris], [[uv[i] for i in tr] for tr in tris], (0, 0, 1)
+        )
+
+    patches = [_rect_patch(636, 745, 356, 364), _rect_patch(648, 656, 556, 564)]
+    view = (636, 745, 356, 564)
+    shown = dd.coverage(patches, view, view[1] - view[0], view[3] - view[2])
+
+    for hub_has_track in (False, True):
+        elems = [
+            anark.Elem(0, 0, 0, -1, 0, 7, 0),
+            anark.Elem(1, 0, 0, 0, 1, 7, 0),  # METER_TACH
+            anark.Elem(2, 0, 0, 1, 2, 1, 0),  # Pivot (Group)
+            anark.Elem(3, 0, 0, 2, 3, 1, 0),  # Needle (Model)
+            anark.Elem(4, 0, 0, 3, 4, 5, 0),
+            anark.Elem(5, 0, 0, 2, 5, 1, 0),  # Hub (Model, unextracted sibling)
+            anark.Elem(6, 0, 0, 5, 6, 5, 0),
+            anark.Elem(7, 0, 0, 1, 7, 1, 0),  # Off-patch moving dummy (forces wipe path when hub has no track)
+            anark.Elem(8, 0, 0, 7, 8, 5, 0),
+        ]
+        objs = {
+            0: anark.Obj(0, 0, "Scene", 0, {}),
+            1: anark.Obj(0, 1, "TACH", 0, {}),
+            2: anark.Obj(0, 2, "Pivot", 0, {}),
+            3: anark.Obj(4, 3, "Needle", 0, {"mesh": 0}),
+            4: anark.Obj(5, 4, "MN", 0, {"ambient": [1.0, 1.0, 1.0, 1.0]}),
+            5: anark.Obj(4, 5, "Hub", 0, {"mesh": 0}),
+            6: anark.Obj(5, 6, "MH", 0, {"ambient": [1.0, 0.2, 0.0, 1.0]}),
+            7: anark.Obj(4, 7, "Dummy", 0, {"mesh": 0}),
+            8: anark.Obj(5, 8, "MD", 0, {"ambient": [0.0, 1.0, 0.0, 1.0]}),
+        }
+        sweep = 1.9 * math.pi
+        tracks = [
+            {
+                "elem": 2,
+                "prop": ds.P["rotation.z"],
+                "keys": [(0, 0.0, 0, sweep / 3, 0, 2 * sweep / 3), (1000, sweep, 0, -1.0, 0, -1.0)],
+            },
+            {
+                "elem": 7,
+                "prop": ds.P["position.x"],
+                "keys": [(0, -1000.0, 0, -950.0, 0, -900.0), (1000, -850.0, 0, -1.0, 0, -1.0)],
+            },
+            {
+                "elem": 5,
+                "prop": ds.P["scale.x"],
+                "keys": [(0, 0.1, 0, 0.1, 0, 0.1), (1000, 0.1, 0, -1.0, 0, -1.0)],
+            },
+        ]
+        entries = [
+            {"elem": 2, "active": 1, "props": [], "tracks": [(1, 0)]},
+            {
+                "elem": 3,
+                "active": 1,
+                "props": [
+                    _pack_prop("scale.x", 1.0),
+                    _pack_prop("scale.y", 0.08),
+                    _pack_prop("pivot.x", -50.0),
+                ],
+                "tracks": [],
+            },
+            {
+                "elem": 5,
+                "active": 1,
+                "props": [
+                    _pack_prop("position.x", 100.0),
+                    _pack_prop("position.y", -173.205),
+                    _pack_prop("scale.x", 0.1),
+                    _pack_prop("scale.y", 0.1),
+                ],
+                "tracks": [(1, 2)] if hub_has_track else [],
+            },
+        ]
+        if not hub_has_track:
+            entries.append({"elem": 7, "active": 1, "props": [], "tracks": [(1, 1)]})
+        slides = {
+            1: [
+                {"name": "Master Slide", "comp": 1, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+                {"name": "PROGRESS", "comp": 1, "mode": 9, "start": 0, "dur": 1000, "entries": entries},
+            ]
+        }
+        dash = _synthetic_dash(
+            elems,
+            objs,
+            tracks,
+            slides,
+            {"METER_TACH": "parent.TACH", "TACH_MAX": (0x98, struct.pack(">f", 8000.0))},
+            {1: "PROGRESS_BAR"},
+        )
+        found, excl = dd._needles(dash, view, patches, 8000.0, 7800.0)
+        assert len(found) == 1 and found[0]["family"] == "tach"
+        assert 2 in excl and 3 in excl and 5 not in excl
+        layers = dt.collect(dash, view, 8000.0, shown, exclude=excl)
+        assert "METER_TACH" not in layers.meters and not layers.wipes
+        plan = dd.build_plan(dash, patches, 7800.0)
+        assert plan is not None and plan.report["rpm_pixels"] >= 64 and plan.report["bar_pieces"] >= 1

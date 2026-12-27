@@ -196,6 +196,68 @@ def _needle_frame(patch, pivot, rt):
     return pivot3d, (pivot3d + normal * NEEDLE_LIFT + offset).tolist()
 
 
+def _needle_candidate(dash, elem_set: set[int], view):
+    """Render `elem_set` cropped and return `(nbox, img, aspect)` if valid, else `None`."""
+    from dsfforza.convert import dash_scene as ds
+
+    nbox, img = ds.render_cropped(dash, RT_W * SCALE, keep=lambda i, ks=elem_set: i in ks, view=view, threshold=0.0)
+    if nbox is None or img is None:
+        return None
+    alpha = img[..., 3] / 255.0
+    ys, xs = np.nonzero(alpha > 0.3)
+    if len(xs) < 6 or not needle_mask(img).any():
+        return None
+    pts = np.stack([xs + nbox[0], ys + nbox[2]], 1).astype(np.float64) / SCALE + (view[0], view[2])
+    centre = pts.mean(0)
+    _, vecs = np.linalg.eigh(np.cov((pts - centre).T))
+    major, minor = vecs[:, 1], vecs[:, 0]
+    a = (pts - centre) @ major
+    b = (pts - centre) @ minor
+    aspect = float((a.max() - a.min()) / max(1.0, b.max() - b.min()))
+    return nbox, img, aspect
+
+
+def _select_needle_tree(dash, element: int, view):
+    """Return `(nbox, img, removed_elements, pose_element)` for a turning element, or `None`.
+
+    Whole-subtree needles (aspect >= NEEDLE_ASPECT) extract the full subtree unchanged.
+    Multi-child turning groups whose combined aspect is lowered by a round hub (e.g.
+    fh1/VIP_Viper_13's Pivot -> Needle [8.78] + Hub [1.00]) check per-child-model aspect
+    and extract only the needle child model(s) onto _Dials, leaving non-needle children
+    (Hub) on the display so foreground layers in front of the hub remain visible.
+    """
+    keep_tree = _subtree(dash, element)
+    cand = _needle_candidate(dash, keep_tree, view)
+    if cand is None:
+        return None
+    nbox, img, aspect = cand
+    if aspect >= NEEDLE_ASPECT:
+        return nbox, img, keep_tree, element
+
+    models = [
+        m
+        for m in sorted(keep_tree)
+        if m != element and dash.E[m].type == 1 and (obj := dash.objs.get(dash.E[m].id)) is not None and obj.type == 4
+    ]
+    if len(models) <= 1:
+        return None  # a cover or mask turning over a bar, not a needle
+    passing = []
+    for m in models:
+        mcand = _needle_candidate(dash, {m}, view)
+        if mcand is not None and mcand[2] >= NEEDLE_ASPECT:
+            passing.append((m, mcand))
+    if not passing:
+        return None
+    if len(passing) == 1:
+        m0, (nbox, img, _) = passing[0]
+        return nbox, img, _subtree(dash, m0) | {element}, m0
+    sub_tree = {x for m, _ in passing for x in _subtree(dash, m)}
+    combined = _needle_candidate(dash, sub_tree, view)
+    if combined is None or combined[2] < NEEDLE_ASPECT:
+        return None
+    return combined[0], combined[1], sub_tree | {element}, passing[0][0]
+
+
 def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list, set]:
     """Needles the scene turns with rpm or speed, as DSF needles: artwork mapped
     over the needle's rest pose, turned by the engine (gauge id 1 or 2) about the pivot
@@ -210,33 +272,17 @@ def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list
         if any(n["family"] == family for n in found) or (family == "speed" and not speed_max):
             continue
         _rest_state(dash, tach_max)
-        from dsfforza.convert import dash_scene as ds
-
-        keep_tree = _subtree(dash, element)
-        nbox, img = ds.render_cropped(
-            dash, RT_W * SCALE, keep=lambda i, ks=keep_tree: i in ks, view=view, threshold=0.0
-        )
-        if nbox is None or img is None:
+        selected = _select_needle_tree(dash, element, view)
+        if selected is None:
             continue
-        alpha = img[..., 3] / 255.0
-        ys, xs = np.nonzero(alpha > 0.3)
-        if len(xs) < 6 or not needle_mask(img).any():
-            continue
-        pts = np.stack([xs + nbox[0], ys + nbox[2]], 1).astype(np.float64) / SCALE + (view[0], view[2])
-        centre = pts.mean(0)
-        _, vecs = np.linalg.eigh(np.cov((pts - centre).T))
-        major, minor = vecs[:, 1], vecs[:, 0]
-        a = (pts - centre) @ major
-        b = (pts - centre) @ minor
-        if (a.max() - a.min()) < NEEDLE_ASPECT * max(1.0, b.max() - b.min()):
-            continue  # a cover or mask turning over a bar, not a needle
+        nbox, img, removed, pose_elem = selected
         top = top_rpm if family == "tach" else speed_max
-        pose0 = _pose(dash, element)
+        pose0 = _pose(dash, pose_elem)
         values = [top * k / NEEDLE_SAMPLES for k in range(1, NEEDLE_SAMPLES + 1)]
         poses = []
         for value in values:
             _set_meter(dash, family, value, tach_max, speed_max)
-            poses.append(_pose(dash, element))
+            poses.append(_pose(dash, pose_elem))
         _rest_state(dash, tach_max)
         if pose0 is None or any(q is None for q in poses):
             continue
@@ -287,5 +333,5 @@ def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list
                 "top": float(top),
             }
         )
-        elements |= _subtree(dash, element)
+        elements |= removed
     return found, elements
