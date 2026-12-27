@@ -622,12 +622,18 @@ def _is_sqlite_file(path: Path) -> bool:
         return False
 
 
+def _is_fh4_encrypted_db(path: Path) -> bool:
+    from dsfforza.formats import fh4_gamedb_crypto
+
+    return fh4_gamedb_crypto.is_encrypted_fh4_gamedb(path)
+
+
 def _fh4_db_kind(path: Path) -> str | None:
-    """Return `'full'`, `'metadata'`, or None if `path` is not a readable FH4 SQLite database."""
+    """Return `'full'`, `'metadata'`, `'encrypted'`, or None for `path`."""
     from dsfforza.formats import fh4_db
 
     if not _is_sqlite_file(path):
-        return None
+        return "encrypted" if _is_fh4_encrypted_db(path) else None
     try:
         with fh4_db.connect(path) as db:
             if fh4_db.has_powertrain(db):
@@ -690,6 +696,12 @@ def classify_fh4_sources(
             fh4_db_path = path
             fh4_db_kind = db_kind
 
+    if fh4_db_path is None and fh4_cars is not None:
+        bundled_db = fh4_cars.parent / "stripped" / "gamedbRC.slt"
+        if bundled_db.is_file() and _is_fh4_encrypted_db(bundled_db):
+            fh4_db_path = bundled_db
+            fh4_db_kind = "encrypted"
+
     if fh4_reader is not None:
         os.environ["DSFF_FH4_READER"] = str(fh4_reader)
     elif os.environ.get("DSFF_FH4_READER") and not Path(os.environ["DSFF_FH4_READER"]).is_file():
@@ -742,7 +754,7 @@ def classify_forza_files(
         if not path.is_file():
             notes.append(f"{path.name}: file not found; skipped")
             continue
-        if path.name.lower() == "carbin_importer.py" or _is_sqlite_file(path):
+        if path.name.lower() == "carbin_importer.py" or _is_sqlite_file(path) or _is_fh4_encrypted_db(path):
             continue
 
         # Check STFS header first (4 bytes) so DLC packs are never mis-probed as XISO.
@@ -1320,6 +1332,13 @@ def discover(
         fh4_rows: list[dict[str, Any]] = []
         if fh4_cars is not None and fh4_db_path is not None:
             try:
+                if not _is_sqlite_file(fh4_db_path):
+                    from dsfforza.formats import fh4_gamedb_crypto
+
+                    fh4_db_path = fh4_gamedb_crypto.ensure_decrypted(fh4_db_path, cache_dir=out_root / "db")
+                    if fh4_info is not None:
+                        fh4_info["db"] = str(fh4_db_path)
+                        fh4_info["db_kind"] = _fh4_db_kind(fh4_db_path)
                 fh4_list = _discover_fh4_cars(fh4_cars, fh4_db_path, cache, notes)
                 fh4_rows = _build_fh4_roster_rows(fh4_list, fh4_cars, fh4_db_path, installed_by_key, current_builder)
                 if fh4_info is not None:

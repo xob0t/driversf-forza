@@ -209,10 +209,28 @@ plaintext in the on-disk `.exe`:
 
 Scanning the entire on-disk `ForzaHorizon4.exe` for any 8-byte slice of the
 decryption or MAC round keys or the 4-byte seed (LE or BE) returns zero hits.
-Because this repository ships code and documentation only (never game assets or
-cryptographic keys), those keys are not stored here.
 
-## Obtaining a readable local SQLite export
+## Built-in automatic decryption
+
+Both the Python library and the browser Web Builder now ship clean-room
+implementations of the TFIT + `ObfuscationStream` decryptor documented above,
+reading the shared 173,004-byte FH4 GameDB key/table blob in
+`src/dsfforza/formats/fh4_gamedb_keys.bin` (whose 84-table decrypt and CMAC
+pools match `ForzaHorizon4.exe` `.rdata` at `0x54DCAD0` and `0x54B2750`
+byte-for-byte, and whose round keys, table schedules, and seed follow community
+ForzaTech research in `DVS-code/Forza-Crypto-Tool` and
+`Doliman100/ForzaTech-crypto-tool`):
+
+- **Python (`src/dsfforza/formats/fh4_gamedb_crypto.py`):** `fh4_db.connect()`
+  and `web/worker_py.py` automatically detect an encrypted `gamedbRC.slt` via
+  its TFIT header CMAC, decrypt and verify all chunk CMACs, and cache the
+  plaintext SQLite output locally.
+- **Web Builder (`web/fh4-crypto.js`, `web/worker.js`):** selecting an FH4
+  folder picks up `media/stripped/gamedbRC.slt` automatically, decrypts it in
+  pure JavaScript (~1.8 s on 21 MB), and caches `/repo/out/db/fh4_gamedb.slt`
+  in OPFS across sessions and parallel build workers.
+
+## Obtaining a standalone SQLite export manually
 
 To produce a local unencrypted copy (for example `out/db/fh4_gamedb.sqlite`)
 from an installed Steam FH4 copy without touching the game directory:

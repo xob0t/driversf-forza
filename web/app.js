@@ -551,7 +551,7 @@ function renderSources(result) {
   if (packs) sources.push(`${packs} DLC`);
   const discNames = discs.map(d => d.where);
   if (fh4Info?.cars_found > 0) discNames.push(`FH4 (${fh4Info.cars_found} cars)`);
-  else if (fh4Info?.cars && !fh4Info?.db) discNames.push("FH4 media (needs SQLite DB)");
+  else if (fh4Info?.cars && !fh4Info?.db) discNames.push("FH4 media (missing gamedbRC.slt)");
   if (packs) discNames.push(`${packs} DLC`);
   $("disc-list").textContent = discNames.join(" · ");
   const fh4Media = files.filter(f => f.kind === "fh4_media");
@@ -562,7 +562,13 @@ function renderSources(result) {
   dom.alertForza.hidden = files.length > 0;
   dom.forzaCount.textContent = String(sourceCount);
   dom.btnClearForza.hidden = !state.externalForza.length && !state.pendingForzaHandles.length;
-  const kindLabels = { stfs: "STFS", xiso: "XISO", fh4_db: "SQLite DB", fh4_reader: "FH4 Reader" };
+  const kindLabels = {
+    stfs: "STFS",
+    xiso: "XISO",
+    fh4_db: "SQLite DB",
+    fh4_db_encrypted: "FH4 GameDB",
+    fh4_reader: "FH4 Reader",
+  };
   const itemsHtml = flatFiles.map(f =>
     `<li>${escapeHtml(f.name)}
       <span class="src-meta">${formatBytes(f.size)} · ${kindLabels[f.kind] || "Forza"} · ${escapeHtml(f.origin)}</span>
@@ -577,7 +583,7 @@ function renderSources(result) {
     );
   }
   dom.forzaList.innerHTML = itemsHtml.join("") ||
-    "<li>Add a Forza ISO, DLC pack, or Horizon 4 folder + SQLite DB, or copy files into dsfcars/sources/.</li>";
+    "<li>Add a Forza ISO, DLC pack, or Forza Horizon 4 folder, or copy files into dsfcars/sources/.</li>";
 }
 
 // Keep the active game folder and worker mounts stable throughout a scan, install or build.

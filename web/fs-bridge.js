@@ -216,8 +216,12 @@ export function canonicalFh4MediaRelPath(relFromMedia) {
   const parts = splitPath(relFromMedia);
   if (parts.length < 2) return null;
   const last = parts[parts.length - 1];
-  if (!last.toLowerCase().endsWith(".zip")) return null;
   const low = parts.map((p) => p.toLowerCase());
+
+  if (low[0] === "stripped" && parts.length === 2 && low[1] === "gamedbrc.slt") {
+    return "media/stripped/gamedbRC.slt";
+  }
+  if (!last.toLowerCase().endsWith(".zip")) return null;
 
   if (low[0] === "cars") {
     if (parts.length === 2) {
@@ -275,7 +279,7 @@ export function canonicalFh4MediaRelPath(relFromMedia) {
 
 /**
  * Inspect a browser `File` by header bytes (without assuming extensions).
- * Returns `"stfs"`, `"xiso"`, `"fh4_db"`, `"fh4_reader"`, or `null`.
+ * Returns `"stfs"`, `"xiso"`, `"fh4_db"`, `"fh4_db_encrypted"`, `"fh4_reader"`, or `null`.
  */
 export async function probeForzaFile(file) {
   if (!file) return null;
@@ -290,6 +294,15 @@ export async function probeForzaFile(file) {
   const head16 = await readAsciiSlice(file, 0, 16);
   if (head16 === SQLITE_MAGIC) {
     return "fh4_db";
+  }
+  if (ext === ".slt" && file.size > 36 && (file.size - 36) % 0x20010 === 0) {
+    const padBuf = await file.slice(16, 20).arrayBuffer();
+    if (padBuf.byteLength === 4) {
+      const padSize = new DataView(padBuf).getUint32(0, true);
+      if (padSize <= 0x20000) {
+        return "fh4_db_encrypted";
+      }
+    }
   }
   const head4 = head16.slice(0, 4);
   if (STFS_MAGICS.has(head4)) {
@@ -456,15 +469,36 @@ async function collectFh4MediaHandle(mediaHandle, originLabel, results, seenKeys
   if (rootFiles.length) {
     await probeFileHandles(rootFiles, originLabel, results, seenKeys, concurrency);
   }
-  // Check media/db or media/stripped for a decrypted SQLite export alongside media/.
+  // Check media/db or media/stripped for a decrypted SQLite export or encrypted gamedbRC.slt.
   for (const dbSub of ["db", "stripped"]) {
     const sub = byLow.get(dbSub);
     if (!sub) continue;
     const dbFiles = [];
     for await (const [name, handle] of sub.entries()) {
-      if (handle.kind === "file" && !name.toLowerCase().endsWith(".zip")) {
-        dbFiles.push({ name, handle });
+      if (handle.kind !== "file" || name.toLowerCase().endsWith(".zip")) continue;
+      if (dbSub === "stripped" && name.toLowerCase() === "gamedbrc.slt") {
+        const rel = "media/stripped/gamedbRC.slt";
+        const dedupKey = `fh4_media|${rel.toLowerCase()}`;
+        if (!seenKeys.has(dedupKey)) {
+          try {
+            const file = await handle.getFile();
+            seenKeys.add(dedupKey);
+            results.push({
+              id: `${results.length}-${rel}`,
+              file,
+              name: file.name,
+              size: file.size,
+              kind: "fh4_media",
+              relPath: rel,
+              origin: originLabel,
+            });
+          } catch {
+            // Skip unreadable entry.
+          }
+        }
+        continue;
       }
+      dbFiles.push({ name, handle });
     }
     if (dbFiles.length) {
       await probeFileHandles(dbFiles, `${originLabel}/${dbSub}`, results, seenKeys, concurrency);

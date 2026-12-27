@@ -13,11 +13,13 @@ import {
   packageCarTitle,
   readStoredZipMember,
 } from "./fs-bridge.js";
+import { decryptFh4GameDb, isEncryptedFh4GameDbHeader, parseFh4KeyBlob } from "./fh4-crypto.js";
 
 let py = null;
 let siteBaseUrl = null;
 let manifestData = null;
 let runtimeInfo = { xmaWasm: false, accel: "unloaded", pyodideVersion: null };
+let fh4KeyBundle = null;
 let xmaConfig = null;
 let xmaDecoderLoaded = false;
 let xmaDecoderPromise = null;
@@ -50,6 +52,8 @@ const SHARED_CACHE_FILES = [
   "lua-src/LuaScripts.copy/vehiclestats/vehiclestats.lua",
   "db/fh1_gamedb.slt",
   "db/fm4_gamedb.slt",
+  "db/fh4_gamedb.slt",
+  "db/fh4_gamedb.stamp.json",
   "cache/host-survey.json",
   "cache/dsf-fleet.json",
   "cache/forza-roster.json",
@@ -361,9 +365,68 @@ async function mountGameFiles(FS, gameFiles) {
   return true;
 }
 
-function mountForzaFiles(FS, forzaFiles) {
+const FH4_DECRYPTED_DB_PATH = "/repo/out/db/fh4_gamedb.slt";
+const FH4_DECRYPTED_DB_STAMP_PATH = "/repo/out/db/fh4_gamedb.stamp.json";
+const FH4_KEYS_BIN_PATH = "/repo/src/dsfforza/formats/fh4_gamedb_keys.bin";
+
+function loadFh4KeyBundle(FS) {
+  if (fh4KeyBundle) return fh4KeyBundle;
+  const raw = FS.readFile(FH4_KEYS_BIN_PATH);
+  fh4KeyBundle = parseFh4KeyBlob(raw);
+  return fh4KeyBundle;
+}
+
+function fileExistsInFs(FS, path) {
+  try {
+    const st = FS.stat(path);
+    return typeof FS.isFile === "function" ? FS.isFile(st.mode) : true;
+  } catch {
+    return false;
+  }
+}
+
+async function ensureDecryptedFh4Db(FS, encryptedFile, id) {
+  const stamp = {
+    name: String(encryptedFile?.name || "gamedbRC.slt"),
+    size: Number(encryptedFile?.size ?? -1),
+    lastModified: Number(encryptedFile?.lastModified ?? -1),
+  };
+  if (fileExistsInFs(FS, FH4_DECRYPTED_DB_PATH) && fileExistsInFs(FS, FH4_DECRYPTED_DB_STAMP_PATH)) {
+    try {
+      const saved = JSON.parse(new TextDecoder().decode(FS.readFile(FH4_DECRYPTED_DB_STAMP_PATH)));
+      if (saved && saved.name === stamp.name && saved.size === stamp.size && saved.lastModified === stamp.lastModified) {
+        return FH4_DECRYPTED_DB_PATH;
+      }
+    } catch {
+      // Fall through to decrypt.
+    }
+  }
+  const kb = loadFh4KeyBundle(FS);
+  const encBytes = new Uint8Array(await encryptedFile.arrayBuffer());
+  if (!isEncryptedFh4GameDbHeader(encBytes.subarray(0, 36), encBytes.byteLength, kb)) {
+    return null;
+  }
+  if (id !== null && id !== undefined) {
+    sendProgress(id, "decrypt", "Decrypting Forza Horizon 4 database (cached after first run)...");
+  }
+  const plain = decryptFh4GameDb(encBytes, kb, {
+    onProgress: (done, total) => {
+      if (id !== null && id !== undefined) {
+        sendProgress(id, "decrypt", `Decrypting Forza Horizon 4 database (${done}/${total})...`);
+      }
+    },
+  });
+  FS.mkdirTree("/repo/out/db");
+  FS.writeFile(FH4_DECRYPTED_DB_PATH, plain);
+  FS.writeFile(FH4_DECRYPTED_DB_STAMP_PATH, new TextEncoder().encode(JSON.stringify(stamp)));
+  return FH4_DECRYPTED_DB_PATH;
+}
+
+async function mountForzaFiles(FS, forzaFiles, id = null) {
   const forzaSig = buildForzaMountSignature(forzaFiles);
-  if (forzaSig === lastForzaMountKey && (activeForzaMounts.length > 0 || (forzaFiles || []).length === 0)) {
+  const cachedDbOk =
+    !lastMountedForzaByKind.fh4_db.includes(FH4_DECRYPTED_DB_PATH) || fileExistsInFs(FS, FH4_DECRYPTED_DB_PATH);
+  if (forzaSig === lastForzaMountKey && cachedDbOk && (activeForzaMounts.length > 0 || (forzaFiles || []).length === 0)) {
     return lastMountedForzaPaths.slice();
   }
   unmountList(FS, activeForzaMounts);
@@ -384,12 +447,21 @@ function mountForzaFiles(FS, forzaFiles) {
   const fh4Buckets = [];
   const fh4Links = [];
   const fh4SeenRel = new Set();
+  let encryptedFh4DbFile = null;
 
   for (const item of forzaFiles || []) {
     const file = item.file || item;
+    if (item.kind === "fh4_db_encrypted") {
+      if (!encryptedFh4DbFile) encryptedFh4DbFile = file;
+      continue;
+    }
     if (item.kind === "fh4_media" && item.relPath) {
       const cleanRel = String(item.relPath).replaceAll("\\", "/").replace(/^\/+/, "");
       if (!cleanRel || cleanRel.split("/").includes("..") || fh4SeenRel.has(cleanRel)) continue;
+      if (cleanRel.toLowerCase() === "media/stripped/gamedbrc.slt") {
+        if (!encryptedFh4DbFile) encryptedFh4DbFile = file;
+        continue;
+      }
       fh4SeenRel.add(cleanRel);
       const baseName = cleanRel.slice(cleanRel.lastIndexOf("/") + 1);
       const lowBase = baseName.toLowerCase();
@@ -456,6 +528,14 @@ function mountForzaFiles(FS, forzaFiles) {
     }
   }
 
+  if (byKind.fh4_db.length === 0 && encryptedFh4DbFile) {
+    const decPath = await ensureDecryptedFh4Db(FS, encryptedFh4DbFile, id);
+    if (decPath) {
+      mountedForzaPaths.push(decPath);
+      byKind.fh4_db.push(decPath);
+    }
+  }
+
   lastForzaMountKey = forzaSig;
   lastMountedForzaPaths = mountedForzaPaths.slice();
   lastMountedForzaByKind = byKind;
@@ -467,12 +547,12 @@ function mountForzaFiles(FS, forzaFiles) {
  * via Emscripten WORKERFS with independent mount signatures so remounting `/game`
  * (e.g. for `applyManager`) never unmounts or remounts `/forza` ISOs.
  */
-export async function mountUserFiles(FS, gameFiles, forzaFiles, { preserveForza = false } = {}) {
+export async function mountUserFiles(FS, gameFiles, forzaFiles, { preserveForza = false, progressId = null } = {}) {
   await mountGameFiles(FS, gameFiles);
   if (preserveForza || forzaFiles === null || forzaFiles === undefined) {
     return lastMountedForzaPaths.slice();
   }
-  return mountForzaFiles(FS, forzaFiles);
+  return mountForzaFiles(FS, forzaFiles, progressId);
 }
 
 // --- OPFS shared cache sync (packed bundles + parallel restore + mtime preservation) --------
@@ -1369,7 +1449,7 @@ async function ensureXmaDecoder(id) {
 async function handleDiscover(id, payload) {
   sendProgress(id, "mount", "Mounting game folder and Forza sources...");
   await syncFromOpfs(py.FS);
-  const mountedForza = await mountUserFiles(py.FS, payload.gameFiles, payload.forzaFiles);
+  const mountedForza = await mountUserFiles(py.FS, payload.gameFiles, payload.forzaFiles, { progressId: id });
 
   sendProgress(id, "discover", "Extracting game data and scanning Forza discs...");
   py.globals.set("_dsff_forza_files", py.toPy(mountedForza));
@@ -1392,7 +1472,7 @@ json.dumps(res)
 async function handlePrewarm(id, payload) {
   sendProgress(id, "mount", "Mounting game folder and Forza sources...");
   await syncFromOpfs(py.FS);
-  const mountedForza = await mountUserFiles(py.FS, payload.gameFiles, payload.forzaFiles);
+  const mountedForza = await mountUserFiles(py.FS, payload.gameFiles, payload.forzaFiles, { progressId: id });
 
   sendProgress(id, "prewarm", "Building shared caches (hosts, fleet, sound banks, glass, backdrop)...");
   py.globals.set("_dsff_forza_files", py.toPy(mountedForza));
@@ -1422,7 +1502,7 @@ json.dumps(res)
 async function handlePrepareBuild(id, payload) {
   sendProgress(id, "mount", "Mounting game folder and Forza sources for build slot...");
   await syncFromOpfs(py.FS);
-  const mountedForza = await mountUserFiles(py.FS, payload.gameFiles, payload.forzaFiles);
+  const mountedForza = await mountUserFiles(py.FS, payload.gameFiles, payload.forzaFiles, { progressId: id });
   return { ok: true, mountedForza, mountedByKind: lastMountedForzaByKind };
 }
 
@@ -1441,7 +1521,7 @@ function pushTransferableBuffer(transfer, seen, arr) {
 async function handlePrewarmPlan(id, payload) {
   sendProgress(id, "mount", "Mounting game folder and Forza sources...");
   await syncFromOpfs(py.FS);
-  const mountedForza = await mountUserFiles(py.FS, payload.gameFiles, payload.forzaFiles);
+  const mountedForza = await mountUserFiles(py.FS, payload.gameFiles, payload.forzaFiles, { progressId: id });
 
   sendProgress(id, "prewarm", "Preparing shared game data and checking cache status...");
   py.globals.set("_dsff_forza_files", py.toPy(mountedForza));

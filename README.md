@@ -84,7 +84,15 @@ screenshot and the car's name ([what is in it](INSTALL.md#reporting-a-bug)).
 - [carbin-garage](https://github.com/ItsNotPaths/carbin-garage) (ItsNotPaths):
   the Forza carbin format description.
 - [ForzaTech-extraction-tools](https://github.com/Doliman100/ForzaTech-extraction-tools)
-  (Doliman100): Forza string table and data layouts.
+  (Doliman100): Forza Horizon 4 modelbin/swatchbin, string table and data layouts.
+- [Forza-Crypto-Tool](https://github.com/DVS-code/Forza-Crypto-Tool) (DVS-code) and
+  [ForzaTech-crypto-tool](https://github.com/Doliman100/ForzaTech-crypto-tool)
+  (Doliman100): ForzaTech Arxan TransformIT `gamedbRC.slt` decryption research and
+  Forza Horizon 4 GameDB keys.
+- [Swage](https://github.com/0x1F9F1/Swage) (0x1F9F1),
+  [gta-toolkit](https://github.com/Neodymium146/gta-toolkit) (Neodymium146) and
+  [010GameTemplates](https://github.com/Nenkai/010GameTemplates) (Nenkai):
+  TransformIT white-box cipher and Forza file format documentation.
 - [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) (ThirteenAG).
 - [vgmstream](https://github.com/vgmstream/vgmstream) and
   [FFmpeg](https://ffmpeg.org/) (`libavcodec`, LGPL v2.1+): decoding Forza's XMA
@@ -95,7 +103,7 @@ screenshot and the car's name ([what is in it](INSTALL.md#reporting-a-bug)).
 - [Ghidra](https://github.com/NationalSecurityAgency/ghidra) and
   [Capstone](https://github.com/capstone-engine/capstone): reverse engineering `Driver.exe`.
 - Reflections and Ubisoft for Driver: San Francisco; Turn 10 and Playground
-  Games for Forza Motorsport 4 and Forza Horizon.
+  Games for Forza Motorsport 4, Forza Horizon and Forza Horizon 4.
 
 ## License
 
