@@ -460,3 +460,66 @@ and **zero** unread donor markers (`69–76`, `92`).
       delta, working side impacts, `fullVisualDamage`, `forceOpenPanels`,
       `removeAllPanels`, lit lamps / raised pop-ups, active-aero supercar, and
       cockpit driving (`60` speed samples, up to `78.3 mph`).
+
+### Host-free `HostField` alignment and shut-line panel selection (`Part of #966`, confirmed-static)
+
+Three coordinate-frame and panel-selection bugs in host-free damage assignment
+were fixed with zero new heuristic constants (`damage/plan.py`,
+`damage/plan_fields.py`, `damage/hierarchy_gen.py`):
+
+1. **`HostField` normalisation frame (`plan.py`, `plan_fields.py`):**
+   `DamagePlan` previously initialised `_build_host_free_field()` before
+   computing `self.forza_box`, so `HostField.tris` normalised against the
+   mirror-free `layout.body_box` while `_votes_arrays` queried in `forza_box`
+   (which includes exterior mirrors, widening X by up to `16.8%` on
+   `FER_F142_10` and `14.0%` on `ACU_IntegraR_01`). Computing `forza_box`
+   first and passing `norm_box=self.forza_box` yields `0.0` self-distance on
+   every car's own body triangles. `_panel_norm_tris()` now propagates true
+   per-triangle `layout.panel_tris_paint` flags into `HostField.tris` and
+   skips synthetic 12-triangle AABB faces for `33/34` (`wing front ±x`) when
+   `38` (`chassis`) already holds real `panel_tris`.
+2. **Painted front wings and wheel-arch rear bound (`hierarchy_gen.py`):**
+   `_body_shutline_components` tracks per-triangle `is_paint`, `paint_area`,
+   and proved FH4 `fh4_glass.DoorSection` roles (`31`/`32`). Front wings
+   (`33`/`34`) require `paint_area > 0` and rank by `(paint_area, area)` so
+   unpainted wheel-well liners never beat painted fenders; the synthetic wing
+   rear bound is `min(front_z - 0.22 * wb, front_z - front_rad)` so it never
+   cuts through the front wheel arch.
+3. **Proved FH4 doors and rear-axle door bounds (`hierarchy_gen.py`):**
+   `_detect_doors_and_wings` claims proved FH4 `DoorSection` bones directly
+   for `31`/`32`, ranks door candidates by `(paint_area, area)`, and enforces
+   physical axle bounds (`box.lo[2] >= rear_z` for `31`/`32`,
+   `box.lo[2] >= rear_z - rear_rad` for `54`/`55`) so rear quarters extending
+   behind the rear axle are never chosen as doors.
+
+- **1,480-car before/after survey (`757e5d32` vs patched; `759` FH4 stock
+  player cars + `721` Xbox FH1/FM4 cars, `0` errors, `0` invariant failures):**
+  - `HostField.box` X mismatch (`> 0.1 mm`): `1,219 -> 0` (`611 -> 0` FH4,
+    `608 -> 0` Xbox).
+  - Unpainted wheel-well-liner front wings (`33`/`34`): **`1,068 -> 0` cars**
+    (`425 -> 0` FH4, `643 -> 0` Xbox; `2,115 -> 0` sides).
+  - Real painted front wings (`33`/`34`): `426 -> 1,296` cars (`339 -> 668`
+    FH4, `87 -> 628` Xbox; `831 -> 2,585` sides).
+  - Doors extending behind rear axle: **`265 -> 1` cars** (`164 -> 1` FH4,
+    `101 -> 0` Xbox; the sole remaining car is `fh4/DON_D8GTO_13`, whose
+    proved `DoorSection` doors physically sit beside the rear axle).
+  - Swinging doors: `1,264 -> 1,467` cars (`559 -> 751` FH4, `705 -> 716`
+    Xbox); swinging wings: `1,338 -> 1,167` cars (dropping false unpainted
+    liners while adding real painted fenders).
+  - `fh4/ACU_IntegraR_01`: front fenders unify into swinging `33`/`34`
+    (`598/659 -> 1,894/1,895` finest-LOD tris), recovering all **`82` LOD 1**
+    (`838/838 = 100%` owned), **`17` LOD 2**, and **`28` LOD 3/4** (`+127`
+    total) `fh4_backing` wheel-arch triangles (`+122` opaque gap pixels /
+    `3,188` changed arch pixels in exterior front-3/4 render). The remaining
+    `26` unowned tris each at LOD 3/4 belong to multi-component seam-split
+    fenders (deferred to PR 2).
+- **6 paired host-free builds (`757e5d32` vs patched; `12/12` `0 problem(s)`
+  archive lint):** `ACU_IntegraR_01`, `FER_F142_10`, `CAT_R500_13` (FH4) and
+  `DOD_ChargerSRT8_06@fm4`, `HON_IntegraR_00@fm4`, `TVR_Cerbera_98@fm4`
+  (FM4 control). Xbox `render_compare diff`: `TVR_Cerbera_98` unchanged,
+  `DOD_ChargerSRT8_06` (`0.682 -> 0.682`) and `HON_IntegraR_00` (`1.3 -> 1.3`)
+  both `0 drawn differently, 2 alike`. FH4 physical rest diffs: `CAT_R500_13`
+  `0` changed pixels across all views, `ACU_IntegraR_01` fills the front
+  wheel arch (`0` opaque pixels lost), and `FER_F142_10` only shifts its
+  door-glass pixels (`0` opaque gained/lost) as its doors become swinging
+  (`0/0 -> 2/2`).

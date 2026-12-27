@@ -520,6 +520,188 @@ class SyntheticHierarchyGen(unittest.TestCase):
         errs_dead = hg.validate_invariants(gen.upvh, full_modl=dead_fm, strict_modl=True)
         self.assertTrue(any("unreferenced dead part" in e for e in errs_dead), errs_dead)
 
+    def test_host_free_field_norm_box_zero_self_distance_and_skips_synthetic_wings(self):
+        from dsfforza.convert.damage import host as dmg_host
+        from dsfforza.convert.damage import plan_fields
+        from dsfforza.convert.damage.core import PAINT_REACH
+        from dsfforza.convert.damage.uv import closest_on_triangle
+
+        # body_box excludes exterior mirrors; forza_box is 15% wider in X (mirrors included).
+        base = _synthetic_layout(doors=2)
+        fender_tri = np.array([[0.90, 0.10, 1.20], [0.90, 0.35, 1.20], [0.90, 0.10, 1.70]], dtype=np.float64)
+        liner_tri = np.array([[0.82, 0.05, 1.25], [0.82, 0.30, 1.25], [0.82, 0.05, 1.65]], dtype=np.float64)
+        chassis_tris = np.stack([fender_tri, liner_tri], axis=0)
+        chassis_paint = np.array([True, False], dtype=bool)
+        layout = dataclasses.replace(
+            base,
+            panel_tris={38: chassis_tris},
+            panel_tris_paint={38: chassis_paint},
+        )
+        gen = hg.generate_hierarchy(layout, spool_id=347, uid_prefix=b"hfnb")
+        fm = hg.build_modl_skeleton(gen, kind=0)
+        panels = dmg_host.host_panels(gen.upvh, fm)
+
+        bb = layout.body_box
+        forza_box = Box((bb.lo[0] * 1.15, bb.lo[1], bb.lo[2]), (bb.hi[0] * 1.15, bb.hi[1], bb.hi[2]))
+
+        # With norm_box=forza_box, the car's own fender centroid has 0.0 distance to its HostField tri.
+        f = plan_fields._build_host_free_field(panels, layout, gen.upvh, norm_box=forza_box)
+        self.assertEqual(f.box, forza_box)
+        cent = fender_tri.mean(axis=0)
+        q_forza = tuple((cent[a] - forza_box.centre[a]) / (forza_box.size[a] * 0.5) for a in range(3))
+        chassis_pair = gen.role_to_pair[38]
+        chassis_entries = [t for t in f.tris if t[1] == chassis_pair]
+        self.assertEqual(len(chassis_entries), 2)
+        self.assertEqual([t[3] for t in chassis_entries], [True, False])
+        d2, _ = closest_on_triangle(q_forza, *chassis_entries[0][0])
+        self.assertAlmostEqual(math.sqrt(d2), 0.0, places=12)
+
+        # Contrast: normalizing HostField with layout.body_box while querying in forza_box causes
+        # > PAINT_REACH inward shift at the outer fender plane.
+        f_old = plan_fields._build_host_free_field(panels, layout, gen.upvh)
+        old_chassis = [t for t in f_old.tris if t[1] == chassis_pair]
+        d2_old, _ = closest_on_triangle(q_forza, *old_chassis[0][0])
+        self.assertGreater(math.sqrt(d2_old), PAINT_REACH)
+
+        # Synthetic 12-tri AABB faces for 33/34 are skipped when 38 already has real panel_tris,
+        # while 33/34 remain registered in f.by_pair.
+        wing_pairs = {gen.role_to_pair[33], gen.role_to_pair[34]}
+        for wp in wing_pairs:
+            self.assertIn(wp, f.by_pair)
+        self.assertEqual({t[1] for t in f.tris} & wing_pairs, set())
+
+        # Without real panel_tris on 38, synthetic 33/34 fallback boxes still emit triangles.
+        f_synth = plan_fields._build_host_free_field(panels, base, gen.upvh, norm_box=forza_box)
+        self.assertEqual({t[1] for t in f_synth.tris} & wing_pairs, wing_pairs)
+
+    def test_detect_doors_and_wings_paint_priority_axle_bounds_and_proved_fh4_doors(self):
+        from types import SimpleNamespace
+
+        from dsfforza.convert import fh4_glass
+        from dsfforza.formats import carbin
+
+        def _quad_tris(x0, x1, y0, y1, z0, z1):
+            # Side-facing quad at x=x0..x1 (placed coords after -x, -z flip).
+            # Invert Forza->placed transform: forza_x = -placed_x, forza_z = -placed_z.
+            p0 = (-x0, y0, -z0)
+            p1 = (-x1, y0, -z1)
+            p2 = (-x1, y1, -z1)
+            p3 = (-x0, y1, -z0)
+            return [p0, p1, p2, p3], [0, 1, 2, 0, 2, 3]
+
+        def _build_body(pieces):
+            verts = []
+            subs = []
+            for mat, coords, door_bone in pieces:
+                pts, idxs = _quad_tris(*coords)
+                base = len(verts)
+                verts.extend(carbin.Vertex(p, (0.0, 0.0), (0.0, 0.0), (1.0, 0.0, 0.0)) for p in pts)
+                shifted = [i + base for i in idxs]
+                if door_bone is not None:
+                    origin = fh4_glass.DoorDraw(0, "p", 0, "Doors", "doorlf", "carpaint_standard", door_bone, ())
+                    subs.append(fh4_glass.DoorSection(mat, 1, 4, (0.0, 1.0, 0.0, 1.0) * 2, shifted, origin))
+                else:
+                    subs.append(carbin.SubSection(mat, 1, 4, (0.0, 1.0, 0.0, 1.0) * 2, shifted))
+            sec = carbin.Section("body", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), verts, [], subs)
+            return SimpleNamespace(body=[sec])
+
+        body_box = Box((-0.95, -0.40, -2.20), (0.95, 0.70, 2.20))
+        front_z, rear_z = 1.30, -1.30
+        front_rad, rear_rad = 0.65, 0.35  # front_rad (0.65) > 0.22 * wb (0.572)
+        place = SimpleNamespace(dy=0.0, dz=0.0)
+
+        # 1. Paint priority for wings & doors, and rear-quarter axle-bound rejection (2-door).
+        car_2d = _build_body(
+            [
+                # +x wing: large unpainted wheel-well liner (area ~0.50) vs smaller painted wing (area ~0.24).
+                ("black", (0.80, 0.80, -0.20, 0.30, 0.85, 1.85), None),
+                ("body", (0.92, 0.92, -0.10, 0.30, 0.90, 1.50), None),
+                # -x wing: ONLY an unpainted wheel-well liner (area ~0.50) -> must be rejected for 34.
+                ("black", (-0.80, -0.80, -0.20, 0.30, 0.85, 1.85), None),
+                # +x door: large unpainted inner trim (area ~0.60) vs smaller painted door (area ~0.40).
+                ("black", (0.78, 0.78, -0.20, 0.40, -0.60, 0.40), None),
+                ("body", (0.92, 0.92, -0.15, 0.35, -0.40, 0.40), None),
+                # -x door window: painted rear quarter extending behind rear_z (-1.80 < -1.30) -> must be rejected!
+                ("body", (-0.92, -0.92, -0.15, 0.45, -1.80, 0.40), None),
+            ]
+        )
+        paint_2d: dict[int, np.ndarray] = {}
+        panels_2d, pts_2d, chassis_2d = hg._detect_doors_and_wings(
+            car_2d,
+            place,
+            body_box,
+            front_z,
+            rear_z,
+            doors=2,
+            front_rad=front_rad,
+            rear_rad=rear_rad,
+            panel_tris_paint=paint_2d,
+        )
+        # +x wing picked the painted fender (x ~ 0.92), NOT the larger unpainted liner (x ~ 0.80).
+        self.assertIn(33, pts_2d)
+        self.assertAlmostEqual(panels_2d[33].centre[0], 0.92, places=4)
+        self.assertTrue(paint_2d[33].all())
+        # -x wing rejected the unpainted liner and fell back to synthetic box bounded by front_z - front_rad.
+        self.assertNotIn(34, pts_2d)
+        self.assertAlmostEqual(panels_2d[34].lo[2], front_z - front_rad, places=5)
+        # +x door picked the painted outer skin (x ~ 0.92) over the larger unpainted inner trim.
+        self.assertIn(31, pts_2d)
+        self.assertAlmostEqual(panels_2d[31].centre[0], 0.92, places=4)
+        self.assertTrue(paint_2d[31].all())
+        # -x door rejected the rear quarter extending behind rear_z -> synthetic fallback, rear quarter stays on chassis.
+        self.assertNotIn(32, pts_2d)
+        self.assertGreater(len(chassis_2d), 0)
+        self.assertEqual(len(paint_2d[38]), len(chassis_2d) // 3)
+        # Chassis contains both unpainted liners/trim (False) and the rejected painted rear quarter (True).
+        self.assertTrue(paint_2d[38].any() and not paint_2d[38].all())
+
+        # 2. 4-door rear door axle bound: box.lo[2] >= rear_z - rear_rad accepted, < rear_z - rear_rad rejected.
+        car_4d = _build_body(
+            [
+                # +x rear door: lo_z = -1.50 >= rear_z - rear_rad (-1.65) -> accepted for 54.
+                ("body", (0.92, 0.92, -0.15, 0.45, -1.50, -0.50), None),
+                # -x rear quarter: lo_z = -1.90 < rear_z - rear_rad (-1.65) -> rejected for 55.
+                ("body", (-0.92, -0.92, -0.15, 0.45, -1.90, -0.30), None),
+            ]
+        )
+        _, pts_4d, _ = hg._detect_doors_and_wings(
+            car_4d, place, body_box, front_z, rear_z, doors=4, front_rad=front_rad, rear_rad=rear_rad
+        )
+        self.assertIn(54, pts_4d)
+        self.assertNotIn(55, pts_4d)
+
+        # 3. Proved FH4 DoorSection subsections are claimed directly (including small <0.05 m^2 handles).
+        car_fh4 = _build_body(
+            [
+                # Huge non-DoorSection painted side panel in door window that would win by area alone.
+                ("body_fh4", (0.90, 0.90, -0.25, 0.55, -0.80, 0.60), None),
+                # Proved boneDoorLF painted skin (smaller) + tiny unpainted handle (< 0.05 m^2).
+                ("body_fh4", (0.93, 0.93, -0.10, 0.35, -0.35, 0.45), "boneDoorLF"),
+                ("dsf_trim_art", (0.94, 0.94, 0.15, 0.22, -0.25, -0.10), "boneDoorLF"),
+                # Proved boneDoorRF painted skin.
+                ("body_fh4", (-0.93, -0.93, -0.10, 0.35, -0.35, 0.45), "boneDoorRF"),
+            ]
+        )
+        paint_fh4: dict[int, np.ndarray] = {}
+        panels_fh4, pts_fh4, _ = hg._detect_doors_and_wings(
+            car_fh4,
+            place,
+            body_box,
+            front_z,
+            rear_z,
+            doors=2,
+            front_rad=front_rad,
+            rear_rad=rear_rad,
+            panel_tris_paint=paint_fh4,
+        )
+        self.assertIn(31, pts_fh4)
+        self.assertIn(32, pts_fh4)
+        # 2 triangles from skin (True) + 2 triangles from handle (False) = 4 triangles on role 31.
+        self.assertEqual(len(pts_fh4[31]), 12)
+        self.assertEqual(paint_fh4[31].tolist(), [True, True, False, False])
+        self.assertAlmostEqual(panels_fh4[31].hi[0], 0.94, places=4)
+        self.assertEqual(paint_fh4[32].tolist(), [True, True])
+
 
 class VanillaAndCacheValidation(unittest.TestCase):
     def test_role_templates_266_match_live_vanilla_desanne(self):
