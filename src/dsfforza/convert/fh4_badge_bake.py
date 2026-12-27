@@ -89,6 +89,50 @@ def _sample(values: np.ndarray, shape: tuple[int, int], *, clamp: bool) -> np.nd
     return values
 
 
+def _flag(fields: dict[int, Any], key: int) -> bool:
+    value = fields[key].value
+    if not isinstance(value, bool):
+        raise UnsupportedBadgeError("invalid switch")
+    return value
+
+
+def _active_slots(shader: str, fields: dict[int, Any]) -> Iterator[tuple[int, int | None]]:
+    """Only bind samples contributing to D, F0 or coverage."""
+    if shader in (em.CLC, TWO):
+        mapped = _flag(fields, em.CLC_DIFFUSE_MAP)
+        if mapped:
+            yield em.BADGE_DIFFUSE_MAP, None
+        if shader == TWO or (not mapped and _flag(fields, em.CLC_LERP)):
+            yield em.CLC_MASK, em.CLC_MASK_TILING
+        if shader == TWO:
+            yield SECOND, SECOND_SCALE
+    elif shader != SIMPLE:
+        mapped = shader != LOCAL and _flag(fields, em.BASE_MAP)
+        if mapped:
+            yield em.BADGE_DIFFUSE_MAP, em.BADGE_DIFFUSE_TILING
+        tinted = _flag(fields, em.DIFFUSE_MAP)
+        if tinted and (shader != RTINT or _flag(fields, em.LERP)):
+            yield TINT, TINT_SCALE
+        if not mapped and (shader == RTINT or _flag(fields, em.LERP)) and not (shader == LOCAL and tinted):
+            yield em.GLOSS, em.BADGE_GLOSS_TILING
+    if _flag(fields, em.CLC_OPACITY if shader in (em.CLC, TWO) else em.USE_OPACITY):
+        yield (em.OPACITY, em.TILING) if shader == GLOSS else (em.BADGE_NORMAL_MAP, em.BADGE_NORMAL_TILING)
+
+
+def active_paths(mat: Any) -> tuple[str, ...]:
+    """Paths bound to the active texture slots of a badge shader, or () if invalid."""
+    shader = getattr(getattr(mat, "params", None), "shader_name", None)
+    if shader not in SHADERS:
+        return ()
+    fields = mat.params.parameters
+    try:
+        return tuple(
+            path for key, _ in _active_slots(shader, fields) if (path := getattr(fields.get(key), "path", None))
+        )
+    except (UnsupportedBadgeError, KeyError, AttributeError):
+        return ()
+
+
 class _Inputs:
     def __init__(self, mat: Any, load: Loader):
         self.shader = mat.params.shader_name
@@ -111,10 +155,7 @@ class _Inputs:
             self.shape = tuple(map(max, self.shape, rgba.shape[:2]))
 
     def flag(self, key: int) -> bool:
-        value = self.fields[key].value
-        if not isinstance(value, bool):
-            raise UnsupportedBadgeError("invalid switch")
-        return value
+        return _flag(self.fields, key)
 
     def rgb(self, key: int) -> np.ndarray:
         v = np.asarray(self.fields[key].value[:3], dtype=float)
@@ -133,26 +174,7 @@ class _Inputs:
 
     def slots(self) -> Iterator[tuple[int, int | None]]:
         """Only bind samples contributing to D, F0 or coverage."""
-        s = self.shader
-        if s in (em.CLC, TWO):
-            mapped = self.flag(em.CLC_DIFFUSE_MAP)
-            if mapped:
-                yield em.BADGE_DIFFUSE_MAP, None
-            if s == TWO or (not mapped and self.flag(em.CLC_LERP)):
-                yield em.CLC_MASK, em.CLC_MASK_TILING
-            if s == TWO:
-                yield SECOND, SECOND_SCALE
-        elif s != SIMPLE:
-            mapped = s != LOCAL and self.flag(em.BASE_MAP)
-            if mapped:
-                yield em.BADGE_DIFFUSE_MAP, em.BADGE_DIFFUSE_TILING
-            tinted = self.flag(em.DIFFUSE_MAP)
-            if tinted and (s != RTINT or self.flag(em.LERP)):
-                yield TINT, TINT_SCALE
-            if not mapped and (s == RTINT or self.flag(em.LERP)) and not (s == LOCAL and tinted):
-                yield em.GLOSS, em.BADGE_GLOSS_TILING
-        if self.flag(em.CLC_OPACITY if s in (em.CLC, TWO) else em.USE_OPACITY):
-            yield (em.OPACITY, em.TILING) if s == GLOSS else (em.BADGE_NORMAL_MAP, em.BADGE_NORMAL_TILING)
+        yield from _active_slots(self.shader, self.fields)
 
     def coverage(self) -> np.ndarray:
         if em.OPACITY in self.textures:
@@ -229,7 +251,7 @@ def _surface(p: _Inputs) -> tuple[np.ndarray, np.ndarray]:
     return _ch1(p)
 
 
-def bake_badge(mat: Any, load: Loader) -> BadgeBake:
+def bake_badge(mat: Any, load: Loader, *, bias: float | None = None) -> BadgeBake:
     """Return straight sRGB + linear coverage, or raise UnsupportedBadgeError."""
     try:
         p = _Inputs(mat, load)
@@ -240,8 +262,10 @@ def bake_badge(mat: Any, load: Loader) -> BadgeBake:
     except (KeyError, AttributeError, IndexError, TypeError, ValueError, OSError, EOFError, struct.error) as exc:
         raise UnsupportedBadgeError("missing or malformed input") from exc
     # decal_shaders._DECAL_PS: clean trim, normal incidence, unit
-    # illumination. Use the same material parameters as wheel badges.
-    bias = decals.spec("wheel_emblem", {}).gloss[2]
+    # illumination. Default uses wheel_emblem gloss bias; bias=0.0 matches
+    # FORZA_Decal_badge.bay's zero-gloss vector.
+    if bias is None:
+        bias = decals.spec("wheel_emblem", {}).gloss[2]
     ink = np.clip((d * (1 - f) + f - bias) / (1 - bias), 0, 1)
     rgba = np.empty((*p.shape, 4), np.uint8)
     rgba[..., :3] = np.rint(255 * paint.encode_srgb(ink))

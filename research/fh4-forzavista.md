@@ -1478,3 +1478,122 @@ add to the existing chassis. No extra texture bytes were needed.
 | HON_NSXR_05 | 8,843,264 | 8,847,360 | +106 | 0, 0 | 38 |
 | HON_NSXRGT_05 | 8,843,264 | 8,847,360 | +106 | 0, 0 | 38 |
 | VAU_CorsaVXR_16 | 11,001,856 | 11,030,528 | +680 | 0, 0 | 38 |
+
+## Remaining bay badges and stickers (#1147, confirmed static)
+
+Disassembling the `CarLightScenario.pc.pso` DXBC blobs and shaderbin
+CBMP/TXMP tables from `media/_library/Shaders.zip` for the Part 1
+programs resolves the remaining unlit bay badges and sticker layers
+across five tiers without fitting:
+
+1. **Assembly-level opaque owner**: track opaque pass `0x11` ownership
+   by assembly stem (`name`) instead of `(name, id(model))` so split
+   `*_a__slod.modelbin` / `*_a.modelbin` pairs (`BUG_Chiron_17`,
+   `BUG_Divo_19`, `DOD_ViperGTSACR_99`, `AUD_RS7_13`, `FOR_Coupe_40`,
+   `NIS_232_240SXFD_96`, `fer_250lm_65`, and `JEE_DebertiWrangler_13`
+   with its 4-tri `blackHole` detail on `trunkbay_a__slod.modelbin`)
+   retain their pass `0x38` decals while isolated art on an assembly
+   without an opaque draw remains excluded.
+2. **`int_symbols` / `w_int_symbols` static unlit branch**: PS 111–131
+   (`int_symbols`) and 117–137 (`w_int_symbols`) evaluate `[6].x`
+   (`623365166`) by substituting `[0].rgb` (`3877557170`, unclamped)
+   while keeping `t16.a`, and evaluate `[6].z` (`3154614827`) with
+   controller index `[5].x` from `CB3[4]`; at controller `0` diffuse
+   is unchanged and emission is zero. Lifting the `not driving` block
+   on `[6].x` and `[6].z` while keeping the `_art_path` gate recovers
+   the static unlit plaques (e.g. `AST_One77_10`).
+3. **Unified zero-bias badge baking**: `fh4_badge_bake.bake_badge`
+   accepts an optional `bias: float | None = None` (defaulting to
+   `wheel_emblem`'s gloss bias so `fh4_ext_badges` stays byte-identical;
+   `bias=0.0` matches `FORZA_Decal_badge.bay`'s zero-gloss vector).
+   All eight `badge_*` / `dnu_badge_*` shaders route through it on
+   pass `0x38` (coverage switch on) and pass `0x11` (coverage switch
+   off, emitting opaque `alpha=255` into the bay atlas), gated by
+   `_art_path` on active texture slots (`fh4_badge_bake.active_paths`)
+   so stitches and geometric diamonds (`LAM_DiabloGTR_99`,
+   `MOR_3Wheeler_14`, `RIM_Concept2_19`) remain excluded.
+4. **Expanded `_art_path` libraries**: admit `mfr_sponsorlogos`,
+   `amw_badges` and `mfr_fabric` alongside the existing manufacturer
+   swatch libraries.
+5. **DXBC-confirmed Part 1 switch, sampling and pass `0x11` extensions**:
+   - `m_ch1normglossalphaemissive` (PS 186–198, 869–879) and
+     `int_m_ch1normglossalphaemissive` (PS 152–164, 214–227): reflection
+     tint map `1284940182` (`t28`/`t21`) at `977636089` when
+     `DIFFUSE_MAP` (`259058124`) is on, multiplied by `MULTIPLIER`, and
+     F0 lerp from `FIRST` (`2434032491`) using `GLOSS.r` (`2837404023`)
+     at `1711498804` when `LERP` (`1898331831`) is on.
+   - `ch1diffnormglossalphaemissive` (PS 168–176, 202–214, 877–882) and
+     `int_ch1diffnormglossalpha` (PS 117–125, 158–170, 208–215): base
+     map `2165207588` (`t17`) at `1972415244` when `BASE_MAP`
+     (`83425786`) is on, with `[0]` (`524203945`) applied *after*
+     `[0.02, 0.75]` clamping on `ch1diffnormglossalphaemissive`
+     (PS 171–173) and *before* clamping on `int_ch1diffnormglossalpha`
+     (PS 120–122), plus the same tint map and F0 lerp path. On pass
+     `0x11` with `USE_OPACITY` off and `BASE_MAP` on (`_art_path`),
+     output `alpha=255` into the bay atlas.
+   - `int_ch1_dualsurface_diffuse` (PS 161–171): tint map `1284940182`
+     (`t20`) at `977636089` when `DIFFUSE_MAP` (`[9].z`) is on.
+   - `int_ch1_normdiffuseopacity` (PS 114–127, 183–185): on pass `0x11`
+     with `_NDO_DIFFUSE` (`[7].x`) on, `BADGE_METAL_SWITCH` (`[7].y`)
+     off, `USE_OPACITY` (`[8].y`) off and `_art_path` on `t17`
+     (`3165326196`), output `alpha=255` into the bay atlas.
+   - **Format-aware linear red and wrapped bilinear mask/gloss sampling**:
+     DXBC samples sRGB DXGI formats (`29`, `72`, `75`, `78`, `99`) to
+     linear float on `.r` (keeping `.a` linear) and uses linear-wrap
+     filtering across mismatched-resolution gloss/mask textures. Decoding
+     red through `_SRGB_TO_LINEAR` for sRGB DDS formats (e.g.
+     `por_944turbo_89` attachment 20 mesh 6, DXGI 99 `BC7_UNORM_SRGB`:
+     2,098 fewer falsely surviving cutout texels, crop `(65, 153)`
+     encoded `156 -> linear 85`) and resampling secondary gloss/mask
+     channels via floating-point wrapped bilinear (`fh4_badge_bake._sample(..., clamp=False)`)
+     eliminates the 8-bit clamped resize mismatch on `HON_CivicTypeR_18`
+     and the other mismatched-resolution gloss cars.
+
+### Paired roster survey and builds
+
+Comparing baseline `d30849dd` against the changes across all 759 stock
+FH4 player cars:
+
+- **Roster coverage**: 137 cars gain draws (+10 first-time artwork cars,
+  `567 -> 577`: `AUD_RS4_06`, `BMW_M3GTR_05`, `BMW_Z4_11`,
+  `BUG_Chiron_17`, `BUG_Divo_19`, `LEX_LFA_10`, `MAS_A6GCS53_53`,
+  `POR_46_356SL_51`, `WM_LykanHyperSport_16`, `por_928gts_93`), adding
+  200 source draws / 6,200 triangles (0 regressions; 4 non-art stitch /
+  diamond draws on `badge_ch1difnormglossao`, including 140 stitch
+  triangles on `RIM_Concept2_19`, stay excluded). In addition to those
+  137 cars, 23 existing artwork cars receive pixel-only DXBC fixes with
+  unchanged draw/triangle counts (160 cars with changed artwork total):
+  2 existing `badge_ch1difgloss` cars (`MRS_Minor_53`: `122,634 ->
+  119,568` covered texels; `MRS_MinorIITraveler_53`: `55,753 -> 53,306`
+  covered texels) from sharing `bake_badge`'s sRGB linear-red coverage,
+  4 existing cars with DXGI 99 sRGB opacity/gloss masks
+  (`CHE_Corvette_20`, `FOR_MustangGT390_68`, `JAG_EtypeLightweight_64`,
+  `for_superdeluxewoody_46`), and 17 existing dual-surface/CH1 cars
+  with mismatched gloss/mask resolutions upgraded from 8-bit clamped
+  resize to floating-point wrapped bilinear sampling.
+- **Shader and atlas-page budget**: opaque pass `0x11` draws share the
+  existing `FORZA_Decal_badge.bay` shader type without introducing a
+  new shader. Across the roster, 12 cars gain an additional atlas page
+  (each page installs a texture + MACO: the 10 first-time artwork cars,
+  including `por_928gts_93`'s first 348,288-byte page, plus
+  `TVR_Griffith_18` and `fer_250lm_65` moving from 1 to 2 pages). Total
+  bay DDS grows from 615,935,232 to 688,343,168 bytes (+72,407,936);
+  peak DDS among changed cars is 5,679,744 bytes (5.42 MiB on
+  `FER_GTC4Lusso_17`), well under the 32 MiB read cap.
+- **Closed-lid check**: 0 newly added artwork draws protrude > 1 mm
+  above closed bonnet/boot surfaces; `fh4_ext_badges` exterior badge
+  textures remain SHA-256 byte-identical.
+
+Paired `--host-free` fleet builds on `d30849dd` before vs after (all 14
+packages pass `dsfcar.validate` and archive lint with 0 issues; kind 1,
+kind 2 and `picture.dds` are byte-identical on all 7 cars):
+
+| Car | Artwork T before | After | Kind 0 before | Kind 0 after | Delta | Intact closed-lid diff |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| BUG_Chiron_17 | 0 | 56 | 9,666,560 | 11,071,488 | +1,404,928 | 19 px rear / 4 px rear3q (`badge.bay` through open W16 deck) |
+| AST_One77_10 | 42 | 148 | 10,350,592 | 11,747,328 | +1,396,736 | 0 px |
+| FOR_MustangCobraR_00 | 240 | 993 | 12,881,920 | 15,699,968 | +2,818,048 | 9 px front (`badge.bay` behind grille/lamp opening) |
+| BMW_M5_18 | 28 | 132 | 10,027,008 | 10,027,008 | +0 | 0 px |
+| BMW_M6_13 | 11 | 61 | 10,526,720 | 11,218,944 | +692,224 | 0 px |
+| HON_CivicTypeR_18 | 63 | 69 | 12,070,912 | 12,070,912 | +0 | 0 px |
+| MAZ_RX7_97 (control) | 0 | 0 | 8,876,032 | 8,876,032 | +0 | 0 px (full CHNK byte-identical) |

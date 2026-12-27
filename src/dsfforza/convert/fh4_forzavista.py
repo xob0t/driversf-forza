@@ -17,10 +17,11 @@ from pathlib import PureWindowsPath
 import numpy as np
 from PIL import Image
 
+from dsfforza.convert import fh4_badge_bake as bake
 from dsfforza.convert import fh4_calipers as cal
 from dsfforza.convert import fh4_emblems as em
 from dsfforza.convert import paint
-from dsfforza.formats import carbin
+from dsfforza.formats import carbin, dds
 
 SLOD = 1  # CarRenderModel11 and Mesh LOD masks, before numbered LOD0
 # Rigid modelbin bones, mapped to UPVH roles (research/damage.md).
@@ -258,10 +259,11 @@ def _colour_sheet(ns, shader, fields, cache, *, driving=False):
     metal = False
     constant = None
     if shader in ("int_symbols", "w_int_symbols"):
-        if not driving and (fields[_SYMBOL_COLOUR].value is not False or fields[_SYMBOL_LIGHT].value is not False):
-            return None
         # Static unlit branch (controller = 0). [6].x substitutes [0].rgb
-        # without changing t16.a, e.g. Mustang red and blue buttons.
+        # without changing t16.a, e.g. Mustang red and blue buttons; with
+        # [6].z enabled, controller 0 leaves diffuse unchanged and emission 0.
+        if not isinstance(fields[_SYMBOL_COLOUR].value, bool):
+            return None
         if fields[_SYMBOL_COLOUR].value:
             constant = fields[3877557170].value[:3]
         texture, scale, specular = em.BADGE_DIFFUSE_MAP, em.BADGE_DIFFUSE_TILING, em.MULTIPLIER
@@ -293,78 +295,182 @@ def _colour_sheet(ns, shader, fields, cache, *, driving=False):
     return cal._compose_rgba_tile(rgb, f0, alpha), tiling
 
 
-def _badge_sheet(ns, shader, fields, cache):
-    # Mapped badges use diffuse.a for F0. Coverage is normal.a on
-    # badge_ch1difnormglossao and separate opacity.r on badge_ch1difgloss.
-    if fields[em.BASE_MAP].value is not True or fields[em.DIFFUSE_MAP].value is not False:
+def _bake_badge_sheet(ns, mat, cache, *, cutout: bool):
+    """Unified zero-bias bake for all 8 badge_* / dnu_badge_* shaders."""
+    shader = mat.params.shader_name
+    fields = mat.params.parameters
+    switch = em.CLC_OPACITY if shader in (em.CLC, bake.TWO) else em.USE_OPACITY
+    if fields[switch].value is not cutout:
         return None
-    normal = shader == "badge_ch1difnormglossao"
-    scale = fields[em.BADGE_NORMAL_TILING if normal else em.TILING].value
-    if scale != fields[em.BADGE_DIFFUSE_TILING].value:
+    if not any(_art_path(path) for path in bake.active_paths(mat)):
         return None
-    endpoints = em._badge_f0(fields, lerp_on=fields[em.LERP].value)
-    if endpoints is None:
+    try:
+        tile = bake.bake_badge(mat, lambda path: cal._load_dds_bytes(ns, path, cache), bias=0.0)
+    except bake.UnsupportedBadgeError:
         return None
-    key = em.BADGE_NORMAL_MAP if normal else em.OPACITY
-    mask = cal._decode_mask_channel(ns, fields[key].path, channel=3 if normal else 0, cache=cache)
+    return tile.rgba, tile.tiling
+
+
+_SRGB_FMTS = frozenset((bake._RGBA_SRGB, bake._BC1_SRGB, 75, 78, em.BC7_SRGB))
+
+
+def _decode_channel_lin(ns, path, *, alpha: bool = False, cache: dict) -> np.ndarray | None:
+    """Decode one DDS channel to linear float64 in [0, 1]. Red honors sRGB DXGI formats; alpha stays linear."""
+    data = cal._load_dds_bytes(ns, path, cache)
+    if data is None:
+        return None
+    if len(data) >= em.BLOCK_START and data[:4] == b"DDS " and data[84:88] == b"DX10":
+        fmt = struct.unpack_from("<I", data, dds.DDS_HEADER_SIZE)[0]
+        if fmt == bake._RGBA_SRGB:
+            h, w = struct.unpack_from("<II", data, 12)
+            if len(data) < em.BLOCK_START + w * h * 4:
+                return None
+            rgba = np.frombuffer(data, np.uint8, w * h * 4, em.BLOCK_START).reshape(h, w, 4)
+            return rgba[:, :, 3].astype(np.float64) / 255.0 if alpha else em._SRGB_TO_LINEAR[rgba[:, :, 0]]
+    decoded = cal._decode_dds_rgba(data)
+    if decoded is None:
+        return None
+    rgba, fmt = decoded
+    if alpha:
+        return rgba[:, :, 3].astype(np.float64) / 255.0
+    if fmt in _SRGB_FMTS:
+        return em._SRGB_TO_LINEAR[rgba[:, :, 0]]
+    return rgba[:, :, 0].astype(np.float64) / 255.0
+
+
+def _solid_sheet(ns, fields, cache):
+    # int_ch1_normdiffuseopacity PS 122-127: metal [1]*[2] or dielectric [0] and [3].
+    metal = fields[em.BADGE_METAL_SWITCH].value
+    keys = (1559741323, 2395847380) if metal else (em.BASE_COLOUR, 707099360)
+    if not all(len(fields[k].value) >= 3 for k in keys):
+        return None
+    coverage = _mask(ns, fields, cache, em.OPACITY, em.TILING)
+    if coverage is None:
+        return None
+    diffuse, f0 = (
+        (np.zeros(3), _rgb(fields, keys[0]) * _rgb(fields, keys[1]))
+        if metal
+        else (_rgb(fields, keys[0]), _rgb(fields, keys[1]))
+    )
+    return _tile(diffuse, f0, coverage)
+
+
+def _fit_mask(mask, shape):
+    if mask.shape == shape:
+        return mask
+    return np.rint(bake._sample(mask[:, :, None].astype(np.float64), shape, clamp=False)[:, :, 0]).astype(np.uint8)
+
+
+def _tint_rgb(ns, fields, cache, scale, shape):
+    """Sample reflection tint map (t20/t21/t28) or return constant em.COLOUR."""
+    mapped = fields[em.DIFFUSE_MAP].value
+    if mapped is False:
+        return _rgb(fields, em.COLOUR)
+    if mapped is not True or fields[bake.TINT_SCALE].value != scale:
+        return None
+    decoded = cal._decode_diffuse_lin(ns, fields[bake.TINT].path, cache)
+    if decoded is None:
+        return None
+    return bake._sample(decoded[0], shape, clamp=False)
+
+
+def _f0_ch1(ns, fields, cache, coverage):
+    """Shared CH1 reflection tint + F0 lerp for m_ch1* and ch1diff* programs."""
+    alpha, scale = coverage
+    tint = _tint_rgb(ns, fields, cache, scale, alpha.shape)
+    if tint is None:
+        return None
+    f0 = tint * _rgb(fields, em.MULTIPLIER)
+    lerp_on = fields[em.LERP].value
+    if lerp_on is True:
+        weight = _weight(ns, fields, cache, em.GLOSS, em.BADGE_GLOSS_TILING, coverage)
+        if weight is None:
+            return None
+        low = _rgb(fields, em.FIRST)
+        return low + weight * (f0 - low)
+    return f0 if lerp_on is False else None
+
+
+def _metal_ch1_sheet(ns, shader, fields, cache):
+    # m_ch1normglossalphaemissive PS 186-198, 869-879 and
+    # int_m_ch1normglossalphaemissive PS 152-164, 214-227.
+    if fields[em.EMISSION].value is not False:
+        return None
+    if shader == "m_ch1normglossalphaemissive" and fields[em.OVERLAY].value is not False:
+        return None
+    if not _art_path(fields[em.OPACITY].path):
+        return None
+    coverage = _mask(ns, fields, cache, em.OPACITY, em.TILING)
+    if coverage is None:
+        return None
+    f0 = _f0_ch1(ns, fields, cache, coverage)
+    return _tile(np.zeros(3), f0, coverage) if f0 is not None else None
+
+
+def _diff_ch1_base(ns, shader, fields, cache, alpha, scale):
+    if fields[em.BADGE_DIFFUSE_TILING].value != scale:
+        return None
     decoded = cal._decode_diffuse_lin(ns, fields[em.BADGE_DIFFUSE_MAP].path, cache)
-    if mask is None or decoded is None:
+    if decoded is None:
         return None
-    rgb, weight = decoded
-    low, high = endpoints
-    f0 = np.asarray(high)
-    if low is not None:
-        f0 = low + (f0 - low) * (weight[:, :, None] / 255)
-    if mask.shape != weight.shape:
-        mask = np.asarray(Image.fromarray(mask).resize(weight.shape[::-1], Image.Resampling.BILINEAR))
-    return cal._compose_rgba_tile(np.clip(rgb, 0.02, 0.75), f0, mask), scale
+    rgb = decoded[0]
+    shape = tuple(map(max, alpha.shape, rgb.shape[:2])) if alpha is not None else rgb.shape[:2]
+    alpha = np.full(shape, 255, np.uint8) if alpha is None else _fit_mask(alpha, shape)
+    rgb = bake._sample(rgb, shape, clamp=False)
+    # ch1diffnormglossalphaemissive clamps t17 before multiplying by [0] (PS 171-173);
+    # int_ch1diffnormglossalpha multiplies by [0] before clamping (PS 120-122).
+    mult = _rgb(fields, 524203945)
+    diffuse = (
+        np.clip(rgb, 0.02, 0.75) * mult
+        if shader == "ch1diffnormglossalphaemissive"
+        else np.clip(rgb * mult, 0.02, 0.75)
+    )
+    return diffuse, (alpha, scale)
 
 
-def _solid_sheet(ns, shader, fields, cache):
-    # Validate every constant the caliper paths consume. Their fallback
-    # endpoints for incomplete materials do not establish an artwork colour.
-    if shader == "badge_simplemetal":
-        keys = (em.COLOUR, em.MULTIPLIER) if fields[em.BADGE_METAL_SWITCH].value else (em.BASE_COLOUR,)
-        scale = em.BADGE_NORMAL_TILING
-    elif shader == "int_ch1_normdiffuseopacity":
-        # PS 126 metal [1]*[2], or 123/129 dielectric [0] and [3].
-        keys = (1559741323, 2395847380) if fields[em.BADGE_METAL_SWITCH].value else (em.BASE_COLOUR, 707099360)
-        scale = em.TILING
-    else:
-        keys = _constant_inputs(shader, fields)
-        scale = em.TILING
-    if not keys or not all(len(fields[k].value) >= 3 for k in keys):
+def _diff_ch1_sheet(ns, shader, fields, cache, *, cutout: bool):
+    # ch1diffnormglossalphaemissive PS 168-176, 202-214, 877-882 and
+    # int_ch1diffnormglossalpha PS 117-125, 158-170, 208-215.
+    if fields[em.USE_OPACITY].value is not cutout:
         return None
-    tiling = fields[scale].value
-    decoded = cal.decode_cutout_tile(ns, shader, fields, tex_cache=cache)
-    return (decoded[1], tiling) if decoded is not None else None
-
-
-def _constant_inputs(shader, fields):
-    metal = shader in ("m_ch1normglossalphaemissive", "int_m_ch1normglossalphaemissive")
-    if not metal and shader not in ("int_ch1diffnormglossalpha", "ch1diffnormglossalphaemissive", "badge_ch1difgloss"):
-        return None
-    if fields[em.DIFFUSE_MAP].value or fields[em.LERP].value:
-        return None
-    if shader in ("m_ch1normglossalphaemissive", "ch1diffnormglossalphaemissive") and fields[em.OVERLAY].value:
-        return None
-    if metal:
-        return None if fields[em.EMISSION].value else (em.COLOUR, em.MULTIPLIER)
     if shader == "ch1diffnormglossalphaemissive":
-        # Same all-black t27 as fh4_emblems._embossed.
+        if fields[em.OVERLAY].value is not False:
+            return None
         emission = PureWindowsPath(fields[em.EMISSION_MAP].path)
         if not emission.match("globaltextures/swatches/flatcolor_maskonechnblack_*.swatchbin"):
             return None
-    return None if fields[em.BASE_MAP].value else (em.BASE_COLOUR, em.COLOUR, em.MULTIPLIER)
+    mapped = fields[em.BASE_MAP].value
+    if not isinstance(mapped, bool):
+        return None
+    if cutout:
+        if not _art_path(fields[em.OPACITY].path):
+            return None
+        coverage = _mask(ns, fields, cache, em.OPACITY, em.TILING)
+        if coverage is None:
+            return None
+        alpha, scale = coverage
+    else:
+        if not mapped or not _art_path(fields[em.BADGE_DIFFUSE_MAP].path):
+            return None
+        alpha, scale = None, fields[em.BADGE_DIFFUSE_TILING].value
+    if mapped:
+        base = _diff_ch1_base(ns, shader, fields, cache, alpha, scale)
+        if base is None:
+            return None
+        diffuse, coverage = base
+    else:
+        diffuse, coverage = _rgb(fields, em.BASE_COLOUR), (alpha, scale)
+    f0 = _f0_ch1(ns, fields, cache, coverage)
+    return _tile(diffuse, f0, coverage) if f0 is not None else None
 
 
 def _dual_sheet(ns, fields, cache):
-    # int_ch1_dualsurface_diffuse PS 117-132 and 164-173. t18.r mixes
+    # int_ch1_dualsurface_diffuse PS 117-132 and 161-171. t18.r mixes
     # diffuse endpoints and, separately, the two F0s when [9].w is set.
     mapped = fields[em.BASE_MAP].value
     path = fields[em.BADGE_DIFFUSE_MAP if mapped else em.OPACITY].path
     scale = fields[em.BADGE_DIFFUSE_TILING if mapped else em.TILING].value
-    if not _art_path(path) or fields[em.DIFFUSE_MAP].value or scale != fields[1711498804].value:
+    if not _art_path(path) or scale != fields[1711498804].value:
         return None
     if mapped:
         decoded = cal._decode_diffuse_lin(ns, path, cache)
@@ -373,18 +479,20 @@ def _dual_sheet(ns, fields, cache):
         rgb, alpha = decoded
         rgb = np.clip(rgb, 0.005, 0.75)
     else:
-        alpha = cal._decode_mask_channel(ns, path, channel=0, cache=cache)
-        if alpha is None:
+        alpha_lin = _decode_channel_lin(ns, path, cache=cache)
+        if alpha_lin is None:
             return None
+        alpha = np.rint(alpha_lin * 255.0).astype(np.uint8)
         rgb = np.asarray(fields[1472405926].value[:3])
-    mask = cal._decode_mask_channel(ns, fields[em.GLOSS].path, channel=0, cache=cache)
-    if mask is None:
+    gloss = _decode_channel_lin(ns, fields[em.GLOSS].path, cache=cache)
+    if gloss is None:
         return None
-    if mask.shape != alpha.shape:
-        mask = np.asarray(Image.fromarray(mask).resize(alpha.shape[::-1], Image.Resampling.BILINEAR))
-    weight = mask[:, :, None] / 255
+    weight = bake._sample(gloss[:, :, None], alpha.shape, clamp=False)
+    tint = _tint_rgb(ns, fields, cache, scale, alpha.shape)
+    if tint is None:
+        return None
     base = np.asarray(fields[1525282501].value[:3])
-    f0 = np.asarray(fields[em.COLOUR].value[:3]) * fields[1535809763].value[:3]
+    f0 = tint * fields[1535809763].value[:3]
     if fields[em.LERP].value:
         f0 = f0 + (fields[1141578547].value[:3] - f0) * weight
     return cal._compose_rgba_tile(base + (rgb - base) * weight, f0, alpha), scale
@@ -411,6 +519,9 @@ def _art_path(path):
             "mfr_plates",
             "mfr_engineplates",
             "mfr_partsbrands",
+            "mfr_sponsorlogos",
+            "amw_badges",
+            "mfr_fabric",
         }
     )
 
@@ -419,15 +530,12 @@ def _art_path(path):
 # for the offsets, switches and clean-material (no weather) equations.
 _GRILLES = ("int_grille", "ext_grille")
 _CH2 = (*_GRILLES, "int_ch2diffnormglossalpha")
-_CLC = "badge_clc_diffusemetallerpch1masknorm"
-_TWO_METALS = "badge_clc_2metaldiffuselerpch1"
-_RTINT = "badge_ch1difnormglossao_rtint"
-_DNU = "dnu_badge_ch1difnormglossao"
-_LOCAL_AO = "badge_metal_ch1normalglossopacitylocalao"
 _SIMPLE = "int_ch1_dualsurface_simple"
 _NORM = "int_ch1_normopacity"
 _CH1 = "ch1diffnormglossalpha"
-_EXTRA = (*_CH2, _CLC, _TWO_METALS, _RTINT, _DNU, _LOCAL_AO, _SIMPLE, _NORM, _CH1)
+_EXTRA = (*_CH2, _SIMPLE, _NORM, _CH1)
+_METAL_CH1 = ("m_ch1normglossalphaemissive", "int_m_ch1normglossalphaemissive")
+_DIFF_CH1 = ("ch1diffnormglossalphaemissive", "int_ch1diffnormglossalpha")
 
 
 def _rgb(fields, key):
@@ -435,22 +543,20 @@ def _rgb(fields, key):
 
 
 def _mask(ns, fields, cache, key, scale, *, alpha: bool = False):
-    path = fields[key].path
-    mask = cal._decode_mask_channel(ns, path, channel=3 if alpha else 0, cache=cache)
-    if mask is None:
+    values = _decode_channel_lin(ns, fields[key].path, alpha=alpha, cache=cache)
+    if values is None:
         return None
-    return mask, fields[scale].value
+    return np.rint(values * 255.0).astype(np.uint8), fields[scale].value
 
 
 def _weight(ns, fields, cache, key, scale, coverage):
-    # Secondary red sample on the coverage grid, as for _dual_sheet.
-    mask = _mask(ns, fields, cache, key, scale)
-    if mask is None or mask[1] != coverage[1]:
+    # Secondary linear red sample on the coverage grid with wrapped bilinear filtering.
+    if fields[scale].value != coverage[1]:
         return None
-    samples = mask[0]
-    if samples.shape != coverage[0].shape:
-        samples = np.asarray(Image.fromarray(samples).resize(coverage[0].shape[::-1], Image.Resampling.BILINEAR))
-    return samples[:, :, None] / 255
+    values = _decode_channel_lin(ns, fields[key].path, cache=cache)
+    if values is None:
+        return None
+    return bake._sample(values[:, :, None], coverage[0].shape, clamp=False)
 
 
 def _tile(diffuse, specular, coverage):
@@ -502,10 +608,10 @@ def _diffuse_alpha(ns, shader, fields, cache):
         # CH2 PS 118-126, 153-162, 200-206. No diffuse/F0 lerps or tint map.
         if any(fields[k].value is not False for k in (1873099624, 1870714593, 582772019)):
             return None
-        alpha = cal._decode_mask_channel(ns, fields[em.OPACITY].path, channel=0, cache=cache)
-        if alpha is None:
+        alpha_lin = _decode_channel_lin(ns, fields[em.OPACITY].path, cache=cache)
+        if alpha_lin is None:
             return None
-        coverage = alpha, (fields[2964886654].value, fields[3436818853].value)
+        coverage = np.rint(alpha_lin * 255.0).astype(np.uint8), (fields[2964886654].value, fields[3436818853].value)
         diffuse = _rgb(fields, 4015836681)
     return _tile(diffuse, f0, coverage) if coverage else None
 
@@ -528,92 +634,17 @@ def _simple_sheet(ns, fields, cache):
     return _tile(diffuse, f0, coverage)
 
 
-def _layered_badge(ns, shader, fields, cache, coverage):
-    # PS 137-152 / 138-155. The mask is a diffuse multiplier AND
-    # the F0 interpolation weight. Normal alpha controls coverage separately.
-    if shader == _CLC and fields[145932671].value is not True:
-        return None
-    if fields[_NDO_DIFFUSE].value:
-        if shader != _CLC or coverage[1] != (1, 1):
-            return None
-        decoded = cal._decode_diffuse_lin(ns, fields[em.BADGE_DIFFUSE_MAP].path, cache)
-        if decoded is None or decoded[1].shape != coverage[0].shape:
-            return None
-        rgb = np.minimum(decoded[0], 0.75)
-        weight = decoded[1][:, :, None] / 255
-    else:
-        rgb = _rgb(fields, 1661209993)
-        weight = _weight(ns, fields, cache, 70589296, 734603102, coverage)
-        if weight is None:
-            return None
-    low = _rgb(fields, em.MULTIPLIER)
-    f0 = low + weight * (_rgb(fields, em.FIRST) - low)
-    if shader == _TWO_METALS:
-        second = _weight(ns, fields, cache, 1944199385, 4223801439, coverage)
-        if second is None:
-            return None
-        metal = _rgb(fields, 2764571043)
-        f0 = metal + second * (f0 - metal)
-        weight = weight * second
-    # Both PSs expand normal.a from [0.3, 0.7] before output.
-    alpha = np.rint(np.clip((coverage[0].astype(float) - 0.3 * 255) * 2.5, 0, 255)).astype(np.uint8)
-    return _tile(rgb * weight, f0, (alpha, coverage[1]))
-
-
-def _normal_sheet(ns, shader, fields, cache):
+def _normal_sheet(ns, fields, cache):
     coverage = _mask(ns, fields, cache, em.BADGE_NORMAL_MAP, em.BADGE_NORMAL_TILING, alpha=True)
     if coverage is None:
         return None
-    if shader == _NORM:
-        return _tile(_rgb(fields, 1472405926), _rgb(fields, em.COLOUR) * _rgb(fields, 2475239088), coverage)
-    if shader in (_CLC, _TWO_METALS):
-        return _layered_badge(ns, shader, fields, cache, coverage)
-    return _tinted_badge(ns, shader, fields, cache, coverage)
-
-
-def _tinted_badge(ns, shader, fields, cache, coverage):
-    # RTint multiplies the low F0 endpoint. DNU and local AO tint the high one.
-    if fields[em.DIFFUSE_MAP].value is not False:
-        return None
-    high = _rgb(fields, em.MULTIPLIER)
-    low = _rgb(fields, em.FIRST)
-    tint = _rgb(fields, em.COLOUR)
-    if shader == _RTINT:
-        low *= tint
-    else:
-        high *= tint
-    if shader == _LOCAL_AO and fields[em.LERP].value is False:
-        return _tile(np.zeros(3), high, coverage)
-    if fields[em.LERP].value is not True:
-        return None
-    if shader == _RTINT and fields[em.BASE_MAP].value:
-        decoded = cal._decode_diffuse_lin(ns, fields[em.BADGE_DIFFUSE_MAP].path, cache)
-        if (
-            decoded is None
-            or decoded[1].shape != coverage[0].shape
-            or fields[em.BADGE_DIFFUSE_TILING].value != coverage[1]
-        ):
-            return None
-        diffuse = np.clip(decoded[0], 0.02, 0.75)
-        weight = decoded[1][:, :, None] / 255
-    else:
-        if shader != _LOCAL_AO and fields[em.BASE_MAP].value is not False:
-            return None
-        weight = _weight(ns, fields, cache, em.GLOSS, 1711498804, coverage)
-        if weight is None:
-            return None
-        diffuse = np.zeros(3) if shader == _LOCAL_AO else _rgb(fields, em.BASE_COLOUR)
-        if shader == _RTINT:
-            diffuse = diffuse * weight
-    return _tile(diffuse, low + weight * (high - low), coverage)
+    return _tile(_rgb(fields, 1472405926), _rgb(fields, em.COLOUR) * _rgb(fields, 2475239088), coverage)
 
 
 def _extra_sheet(ns, shader, fields, cache):
     switch = em.USE_OPACITY
     if shader in _GRILLES:
         switch = 1955064695
-    elif shader in (_CLC, _TWO_METALS):
-        switch = 3417561480
     elif shader == "int_ch2diffnormglossalpha":
         switch = 2680666280
     if fields[switch].value is not True:
@@ -624,13 +655,15 @@ def _extra_sheet(ns, shader, fields, cache):
         return _diffuse_alpha(ns, shader, fields, cache)
     if shader == _SIMPLE:
         return _simple_sheet(ns, fields, cache)
-    return _normal_sheet(ns, shader, fields, cache)
+    return _normal_sheet(ns, fields, cache)
 
 
 def artwork(ns, mat, cache):
     shader = mat.params.shader_name
     fields = mat.params.parameters
     try:
+        if shader in bake.SHADERS:
+            return _bake_badge_sheet(ns, mat, cache, cutout=True)
         if shader in _EXTRA:
             return _extra_sheet(ns, shader, fields, cache)
         if shader not in ("int_symbols", "w_int_symbols") and fields[em.USE_OPACITY].value is not True:
@@ -641,21 +674,46 @@ def artwork(ns, mat, cache):
             return _colour_sheet(ns, shader, fields, cache)
         if shader == "int_ch1_dualsurface_diffuse":
             return _dual_sheet(ns, fields, cache)
-        key = em.BADGE_NORMAL_MAP if shader in ("badge_simplemetal", "badge_ch1difnormglossao") else em.OPACITY
-        if not _art_path(fields[key].path):
-            return None
-        if shader == "badge_ch1difnormglossao" or (shader == "badge_ch1difgloss" and fields[em.BASE_MAP].value):
-            return _badge_sheet(ns, shader, fields, cache)
-        return _solid_sheet(ns, shader, fields, cache)
+        if shader in _METAL_CH1:
+            return _metal_ch1_sheet(ns, shader, fields, cache)
+        if shader in _DIFF_CH1:
+            return _diff_ch1_sheet(ns, shader, fields, cache, cutout=True)
+        if shader == "int_ch1_normdiffuseopacity" and _art_path(fields[em.OPACITY].path):
+            return _solid_sheet(ns, fields, cache)
     except (KeyError, AttributeError):
         # Missing CBMP value or TXMP path. Never substitute a default sheet.
         return None
+    return None
+
+
+def _opaque_art(ns, mat, cache):
+    """Pass 0x11 textured badge and sticker layers (alpha=255 into the bay atlas)."""
+    shader = getattr(getattr(mat, "params", None), "shader_name", None)
+    fields = getattr(getattr(mat, "params", None), "parameters", None)
+    if not shader or not fields:
+        return None
+    try:
+        if shader in bake.SHADERS:
+            return _bake_badge_sheet(ns, mat, cache, cutout=False)
+        if (
+            shader == "int_ch1_normdiffuseopacity"
+            and fields[_NDO_DIFFUSE].value is True
+            and fields[em.USE_OPACITY].value is False
+        ):
+            sheet = _colour_sheet(ns, shader, fields, cache)
+            if sheet is not None:
+                sheet[0][:, :, 3] = 255
+            return sheet
+        if shader in _DIFF_CH1 and fields[em.BASE_MAP].value is True:
+            return _diff_ch1_sheet(ns, shader, fields, cache, cutout=False)
+    except (KeyError, AttributeError):
+        return None
+    return None
 
 
 def _art_draws(name, model, mesh, sheet, *, channel=0, tiled: bool = False):
     from dsfforza.convert import dsf_materials as dm
     from dsfforza.convert import fh4
-    from dsfforza.formats import dds
 
     rgba, tiling = sheet
     if tiling is None or np.shape(tiling) != (2,) or not np.isfinite(tiling).all():
@@ -946,15 +1004,17 @@ def collect(lib, parts, draws):
         # Older SLOD engines include the bay in the same model. The material
         # suffix identifies the source assembly, e.g. frame|enginebay_a.
         bundled_bay = name == "engine" and mat.name.lower().endswith("|enginebay_a")
-        opaque.add((name, id(model)))
+        opaque.add(name)
         # A shared LODS0 photo (MX-5) would replace the textured driving
         # bay with a white SLOD swatch. Keep its original UVs in the full entry.
         shader = getattr(getattr(mat, "params", None), "shader_name", None)
         if shader in ("int_ch1diffusemap", "undercarriage") and driving_binding(mat):
             sheet = driving_sheet(lib.ns, mat, cache)
-            if sheet is not None and (regions := list(_art_draws(name, model, mesh, sheet, tiled=True))):
-                draws.extend(replace(d, bundled_bay=bundled_bay) for d in regions)
-                continue
+        else:
+            sheet = _opaque_art(lib.ns, mat, cache)
+        if sheet is not None and (regions := list(_art_draws(name, model, mesh, sheet, tiled=True))):
+            draws.extend(replace(d, bundled_bay=bundled_bay) for d in regions)
+            continue
         xyz, nrm, _, indices = fh4.decode(model, mesh)
         used, local = np.unique(indices, return_inverse=True)
         # fh4_paint.apply already checked the complete slot, group 29 bit and
@@ -964,7 +1024,7 @@ def collect(lib, parts, draws):
 
     # Artwork must never take ownership or evict a driving bay by itself.
     for name, model, mesh in candidates(parts, render_pass=ART_PASS, strut_owner=resolve):
-        if (name, id(model)) not in opaque:
+        if name not in opaque:
             continue
         mat = model.materials[mesh.material_id]
         if mat.name.lower().partition("|")[0] == "backfacinggeo":
@@ -972,7 +1032,16 @@ def collect(lib, parts, draws):
         sheet = artwork(lib.ns, mat, cache)
         if sheet is not None:
             shader = mat.params.shader_name
-            regions = list(_art_draws(name, model, mesh, sheet, channel=int(shader in _CH2), tiled=shader in _EXTRA))
+            regions = list(
+                _art_draws(
+                    name,
+                    model,
+                    mesh,
+                    sheet,
+                    channel=int(shader in _CH2),
+                    tiled=shader in _EXTRA or shader in bake.SHADERS,
+                )
+            )
             # Neither bilinear filtering nor box mips can lift an entire
             # source draw below decals.spec's 0.5 cutout past that threshold.
             if any(d.tile[:, :, 3].max() >= 128 for d in regions):
