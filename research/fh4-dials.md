@@ -751,3 +751,107 @@ instrument cluster on `HOL_CommodoreVK_85` (`18,197` px). On
 printed clock artwork underneath an unrelated opaque
 `Dash/dashStructureBezels_a_LODS0` `gls_clear_Radio` cover (filed as
 #1122).
+
+## Part 3 — sibling clusters and auxiliary faces (#986, confirmed-static)
+
+### Shader bindings
+
+Read the 22-byte CBMP/TXMP entries in each sibling's `.shaderbin` in
+`media/_library/Shaders.zip`. Offsets below point to the key, followed
+by the two-byte constant offset or texture register. Disassemble the PC
+`CarLightScenario` VS and PS as in [Binding and base colour](#binding-and-base-colour).
+
+| Stock Gauges shader | Pass | TXMP 2165207588 diffuse | CBMP 1972415244 tiling | TXMP 3930519298 lit |
+| --- | --- | --- | --- | --- |
+| `int_gauges_normal` | 0x38 | 0x76c → t17 | 0x68c → byte 16 | 0x782 → t18 |
+| `gauges_diffemissivelerp` | 0x11 | 0x8c2 → t18 | 0x75e → byte 64 | 0x8d8 → t19 |
+
+Both vertex shaders expand TEXCOORD0 with
+`mad o0.xy, v3.xyxx, CB0[1][1].ywyy, CB0[1][1].xzxx`. The pixel
+shaders multiply by `CB0[0][1].xy` or `CB0[0][4].xy` respectively,
+sample `T6[17]` or `T7[18]` with `S1[1]`, then clamp RGB to
+[0.001, 0.75] before the light controller blend. This gives the same
+daytime transfer as `int_gauges`. In the normal variant t16 is the
+normal map. In the lerp variant `CB0[0][9].x` (CBMP 0x80e, key
+83425786, byte 144) selects the map over constant RGB, and
+`CB0[0][10].y` (0x87c, key 2797540840, byte 164) selects opacity
+t16 over 1. Require explicit true and false respectively. All four
+clusters have unit tiling and minimum diffuse alpha 254.
+
+### Sharing the existing 2048 × 1024 rectangle
+
+Include driver-visible `int_gauges` on CenterStack, CenterConsole and
+Hood alongside Dash. Test all draws of each material together. Keep
+materials used by exterior-only draws out of the selection. First try
+the existing shared-face test and joint UV bounds. The Camaro's two
+BC7 encodings carry the same TXCH GUID and differ outside the cluster
+footprint. The console copy also supplies the cluster's padded samples.
+The Viper and Sagaris use the same GUID across linear and sRGB copies
+whose decoded colours disagree, so GUID equality alone cannot decide.
+
+For a distinct source, group its draws by case-folded path and apply
+the same pass, tiling, format and opacity checks independently. Take
+both padded windows even for inset UVs. Each already fits both axes.
+Place the second at (first width, 0) if the widths sum to at most
+2048, else at (0, first height) if heights sum to at most 1024.
+If neither fits, retain the original placement. Both copies use
+`(u W, (1 − v) H) − window.origin + placement` in sheet texels.
+Keep the legacy allocation unless the new set of material IDs strictly
+contains the legacy set. No new private texture is allocated.
+
+| Group | Cars | Added draws | Native placement |
+| --- | --- | ---: | --- |
+| D1 | AUD_S1_15, MAZ_MX5_13, SUB_WRXSTi_08, SUB_WRXSTi_11 | 4 | Inset cluster |
+| C1 | BEN_ContinentalGTS_13, BEN_ContinentalGTS_HE_13, BMW_MCoupe_02, BUI_GSX_70, CHE_CamaroSS_69, VW_Corrado_95 | 6 | Shared image |
+| C2 | CHE_CorvetteStingray_67 | 1 | 1016 × 516 beside 104 × 36 |
+| C2 | DOD_ViperGTSACR_99 | 1 | 1004 × 1000 beside 500 × 500 |
+| C2 | JAG_XKRS_12, JAG_XKRSGT_15 | 4 | 1000 × 456 beside one 40 × 28 window per car |
+| C2 | MAS_MC12_04, MAS_MC12_HE_04 | 2 | 504 × 516 beside 424 × 500 |
+| C2 | TVR_Sagaris_05, TVR_Sagaris_HE_05 | 2 | 1068 × 540 above 1336 × 172 |
+
+### Verification against c2f06afe
+
+Run `fh4 stock --all`, collect the same models and panes as
+`read_parts`, and compare both `Sheets.plan` results by draw role,
+private and printed assignments, indexed UVs, counts and image hashes.
+Across all attachments and these three shaders, daytime coverage
+including private faces rose from 638 to 658 of 695 DriverEye draws
+and 595 to 599 of 616 cars. All 3,960 indexed corners of the 1,320
+added triangles matched the native mapping above. Exactly 18 plans
+changed and 741 agreed. The narrower Dash/Gauges `int_gauges` count
+from Part 2 rose from 621 to 625 of 647.
+
+The seven DXGI 80 masks and the alpha-blended overlays remain excluded.
+The Continental SS 2017 primary needs 1028 × 1032 with padding. The
+Corvette ZR1 1995 has a 1112 × 1036 primary and Doors labels. On the
+124 Spider 2017 the legacy primary fails the opacity test, so the Dash
+navigation draw cannot supersede it. Night illumination remains open.
+
+Build paired `fh4 fleet` runs with repeated `--car` arguments. The
+first pair uses AUD_S1_15, MAZ_MX5_13, SUB_WRXSTi_08, BUI_GSX_70,
+CHE_CamaroSS_69, DOD_ViperGTSACR_99, TVR_Sagaris_05 and controls
+POR_911TurboS_14 and AUD_RS6_15. The second uses the other 11 in
+media-name order. Merge each with `port_batch.merge` starting at ID 1.
+All 40 builds linted. All three MDXN sizes, TEXC counts and CHNK lengths
+matched per car. Nodamage and interior kept 1.000×. Both controls'
+whole chunks matched byte for byte.
+
+Compare packed physical daylight renders at 2400 × 1350 using
+`render_compare.cockpit_camera`. The four clusters gain scales.
+Turn toward the console from the same eye for the MC12 clocks outside
+the forward frame. On the Buick, both entries retain the 36 hood tach
+triangles but an opaque `glassTachCluster` hides them. Hiding only its
+36 triangles in the renderer exposes the new RPM markings (#1265).
+The Viper pod is very dark. These are offline checks.
+
+`render_compare diff` found 18 changed draw digests and two unchanged.
+Seven changed cars lacked FH1/FM4 reference caches. The only flagged
+exterior regions were rear lamps in rear day_lit on the Camaro, Viper
+and Corvette Stingray (38, 173 and 88 pixels above ΔE 6). Check the
+opaque and transparent triangles under those pixels. Geometry, lamp
+IDs and material indices agree. All 22, 289 and 258 textured triangle
+boxes including bilinear taps match decoded RGBA after whole-block
+translation. Binary16 UVs depart from that translation by up to half
+a texel. Local records in `out/p3` include `baseline.jsonl`, `final.jsonl`,
+`why.log`, `diag.log`, `diag2.log`, `diff.json`, `diff2.json`, `probe.log`,
+`cut.log`, `lamps.log` and `corvette.log`.
