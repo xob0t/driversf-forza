@@ -190,12 +190,15 @@ def geometry(mesh: vm.Mesh, sub: vm.SubModel) -> tuple[int, bytes, bytes]:
 
 def recolour(constants: bytes, p: cr.Paint, registers: dict[str, int]) -> bytes:
     """GPCH 26 and FORZA_Decal share palette names, but use different register ranges."""
+    from dsfforza.convert.paint import tint1
+
     if "g_vec3TintColour2" not in registers:
         return constants
     data = bytearray(constants)
     ps = np.frombuffer(data, "<f4", offset=256 * 16).reshape(224, 4)
     # research/paint-re.md section 1, convert/decal_shaders.py's live paint path.
     values = {
+        "g_vec4TintColour1_Alpha": tint1(metallic=p.metallic, stripe=p.stripe),
         "g_vec3TintColour2": p.c2,
         "g_vec3TintColour3MinusTintColour2": np.asarray(p.c3) - p.c2,
         "g_hCustomFresnelPower": (p.reflection_power,),

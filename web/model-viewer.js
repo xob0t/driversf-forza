@@ -62,12 +62,17 @@ function controls(canvas, dialog, renderer, signal) {
     colours.querySelector(".model-colour").textContent = `${i + 1} / ${swatches.length} · ${finish(i)}`;
     redraw();
   }
-  swatches.forEach(({ rgb, metallic }, i) => {
+  swatches.forEach(({ rgb, stripe, metallic }, i) => {
     const input = document.createElement("input");
     input.type = "radio";
     input.name = "model-paint";
     input.value = String(i);
     input.title = `Colour ${i + 1} · ${finish(i)}`;
+    if (stripe) {
+      const hex = stripe.map(c => c.toString(16).padStart(2, "0")).join("");
+      input.title += " \u00b7 Stripe #" + hex.toUpperCase();
+      input.style.setProperty("--stripe", "#" + hex);
+    }
     input.setAttribute("aria-label", input.title);
     input.classList.toggle("metallic", metallic);
     input.style.backgroundColor = `rgb(${rgb.join(",")})`;

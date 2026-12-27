@@ -338,6 +338,6 @@ export function createRenderer(canvas, bytes) {
     gl.depthMask(true);
     gl.disable(gl.BLEND);
   }
-  const swatches = palette.map(({ swatch, paint }) => ({ rgb: swatch, metallic: paint.metallic }));
+  const swatches = palette.map(({ swatch, stripe, paint }) => ({ rgb: swatch, stripe, metallic: paint.metallic }));
   return { render, dispose, triangles: vertexCount / 3, swatches };
 }

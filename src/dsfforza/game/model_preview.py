@@ -40,6 +40,9 @@ def _palette(chunk: Path) -> list[dict]:
                     "paint": asdict(colour),
                     "shading": asdict(shading),
                     "swatch": [round(255 * paint.linear_to_srgb(c)) for c in colour.c2],
+                    "stripe": None
+                    if colour.stripe is None
+                    else [round(255 * paint.linear_to_srgb(c)) for c in colour.stripe],
                 }
             )
         return entries

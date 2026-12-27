@@ -633,6 +633,53 @@ class Palette(unittest.TestCase):
         finally:
             db.close()
 
+    def test_stripe_overrides_follow_atlas_and_sequence_before_deduplication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "gamedb.slt")
+            self._make_combo_db(path, [(i, 0x112233, 0) for i in range(1, 6)])
+            with sqlite3.connect(path) as db:
+                db.executescript("""
+                    ALTER TABLE Data_Car ADD COLUMN HasRaceLivery DEFAULT 0;
+                    ALTER TABLE Combo_Colors ADD COLUMN BaseTexture DEFAULT 'NoDamage.tga';
+                    UPDATE Combo_Colors SET BaseTexture='nodamage_b.tga' WHERE Sequence=4;
+                    CREATE TABLE StripeColors(Ordinal, Sequence, ColorStripe, MetallicAmount);
+                    INSERT INTO StripeColors VALUES (1, 2, 0, 0), (1, 3, 0xC89F50, 0),
+                        (1, 4, 0xFF0000, 0), (1, 5, 0, 0), (2, 1, 0xFFFFFF, 1);
+                """)
+            db.close()
+            colours = paint.forza_colours(path, "car", Path(tmp))
+            self.assertEqual(
+                [(c.sequence, c.stripe) for c in colours],
+                [
+                    (1, None),
+                    (2, (0, 0, 0)),
+                    (3, (200, 159, 80)),
+                ],
+            )
+            Path(tmp, "source.json").write_text('{"variants":{"nodamage.xds":"nodamage_b.xds"}}', encoding="utf-8")
+            variant = paint.forza_colours(path, "car", Path(tmp))
+            self.assertEqual([(c.sequence, c.stripe) for c in variant], [(4, (255, 0, 0))])
+            Path(tmp, "source.json").write_text("{", encoding="utf-8")
+            self.assertEqual([c.stripe for c in paint.forza_colours(path, "car", Path(tmp))], [None])
+            Path(tmp, "source.json").unlink()
+
+            with sqlite3.connect(path) as db:
+                db.execute("UPDATE Data_Car SET HasRaceLivery=1")
+            db.close()
+            self.assertEqual([c.stripe for c in paint.forza_colours(path, "car", Path(tmp))], [None])
+
+    def test_stripe_palette_roundtrip_including_black_and_legacy_entries(self):
+        for stripe in (None, (0, 0, 0), (200, 159, 80)):
+            for metallic in (False, True):
+                q = paint.shade(paint.ForzaColour(2, (229, 49, 50), metallic, "", stripe=stripe))
+                self.assertEqual(paint.is_metallic(q), metallic)
+                if stripe is None:
+                    self.assertIsNone(paint.stripe_colour(q))
+                else:
+                    np.testing.assert_allclose(paint.stripe_colour(q), [paint.srgb_to_linear(x / 255) for x in stripe])
+        self.assertIsNone(paint.stripe_colour({"g_vec4TintColour1_Alpha": (1, 1, 1, 1)}))
+        self.assertIsNone(paint.stripe_colour({}))
+
     def test_sequence_before_limit_with_repeated_liveries(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "gamedb.slt")

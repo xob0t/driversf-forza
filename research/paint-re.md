@@ -1686,3 +1686,48 @@ shader, which DSF Enhanced leaves alone.
   glints remain engine-level ClearDay behaviour shared with vanilla cars.
 - The upload transfer and reflection scaler are known. The path from database
   colour to the input of the upload is still only partly traced.
+
+### Per-sequence stripes (#1202, confirmed-static)
+
+`StripeColors` joins `Combo_Colors` by **both** Ordinal and Sequence. Only
+selected rows override the pixels already in the atlas. `Combo_Colors_Exceptions`
+is insufficient to drive the shader. For example, FM4 Chevelle sequences 1
+and 5 have ColorStripe 0xf0f0f0 in StripeColors, while the exceptions table
+lists 0xffffff and even supplies an entry for the other, black stripes.
+FM4 Carrera RS sequences 1 through 4 share 0xf2f2f2 paint and specify red,
+green, blue and black stripes. These are distinct finishes before the
+16-entry SPSR limit. The FM4 Esprit Turbo has a single nodamage.tga and
+two rows, 0xfdfbfc with 0x950618 and 0xe53132 with 0xc89f50. Read the
+low 24 bits and linearise the sRGB channels as in section 8.
+
+Reproduce with `tools/re/forza_lens.py` on the FH1 and FM4 race programs
+(body 0x7a3e8 and 0x16600, stripe_badge 0xddabc and 0x3f4f4).
+Use section 8's unit sky, no direct or reflected light, FresnelScalar zero,
+a red base texel, green PaintColor, blue StripeColor and unit paint scales.
+Squaring the output for body, body_2, body_3 and stripe_badge gives
+
+| StripeColor.w | alpha 0 | alpha 0.5 | alpha 1 |
+| --- | --- | --- | --- |
+| 0 | green | (0.5, 0.5, 0) | red |
+| 1 | green | (0, 0.5, 0.5) | blue |
+
+With StripePaintScale 0.5 the middle entry in the second row becomes
+(0, 0.375, 0.375). With unit scales, changing StripeMetallicAmt alone to
+1 leaves this diffuse result unchanged. These ports keep DSF's existing
+coat and light budget. They do not model separate metallic stripe lobes.
+The stock race branch (`psIsStockRaceCar`, b134) returns texture RGB in
+all six cases. Exclude Data_Car.HasRaceLivery (FM4 0x82407bbc..0x82407c0c,
+FH1 0x82543894..0x825438e8), even when a StripeColors row exists.
+
+Carry the linear stripe through the spare X, Z and W components of
+g_vec4TintColour1_Alpha (see forza-decal-re.md section 1). Store
+(R, metallic, G, -1 - B) for a stripe. A zero-initialized parameter,
+a vanilla palette or a previous port leaves the texture ink active.
+The decal program changes the ink input before coverage and transmission.
+It leaves the atlas alpha, depth test, trim and badge programs unchanged.
+The optional field also reaches the WebGL packet and headless replay.
+
+A DSF car binds one nodamage atlas. Match BaseTexture to the selected
+file (including source.json variants). A different atlas may have a
+different mask or multicolour artwork. The other files require separate
+texture selection and are outside this palette change.

@@ -148,6 +148,25 @@ class DecalTests(unittest.TestCase):
         t[2, :3] = 16 / 255
         np.testing.assert_allclose(cr._decal_base(m, t, paint, np.ones(3))[2], 16 / 1023)
 
+    def test_palette_stripe_replaces_body_ink_only_and_keeps_coverage(self):
+        p = cr.Paint.entry(
+            {
+                "g_vec3TintColour2": (0, 0.1, 0),
+                "g_vec3TintColour3": (0, 0.1, 0),
+                "g_vec4TintColour1_Alpha": (0, 0, 0, -1.25),
+            }
+        )
+        t = np.array([[1, 0, 0, a] for a in (0, 0.5, 1)], np.float32)
+        ndv = np.ones(3)
+        m = cr.Material("textured", None, (0, 0, 0), paint=p, program="paint", paint_blend=True, decal=True)
+        for m.alpha_test in (False, True):
+            m.decal_coat = (0, 0)
+            np.testing.assert_allclose(
+                cr._decal_base(m, t, p.at(ndv), ndv), [[0, 0.1, 0], [0, 0.05, 0.125], [0, 0, 0.25]]
+            )
+        m.program = "decal"
+        np.testing.assert_allclose(cr._decal_base(m, t, p.at(ndv), ndv)[2], [1, 0, 0])
+
     def test_body_ink_transmission_at_each_coverage(self):
         # Xenos replay, FH1 and FM4, 1977 Trans Am gold. Unit ambient,
         # no direct or reflected light, dark linear pigment (0.01).

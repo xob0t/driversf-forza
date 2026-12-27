@@ -108,7 +108,11 @@ def test_model_preview_palette_preserves_entry_order_and_finish():
         assert model_preview._palette(chunk) == []
         params = [
             {"g_vec3TintColour2": (1, 0, 0), "g_vec3TintColour3": (0, 1, 0), "g_fresnelpower": 7},
-            {"g_vec3TintColour2": (0, 0, 1), "g_vec3TintColour3": (0, 0, 1), "g_vec4TintColour1_Alpha": (0, 1, 0, 1)},
+            {
+                "g_vec3TintColour2": (0, 0, 1),
+                "g_vec3TintColour3": (0, 0, 1),
+                "g_vec4TintColour1_Alpha": (0, 1, 0, -1.25),
+            },
         ]
         palette = mock.Mock(children=params)
         with (
@@ -116,6 +120,8 @@ def test_model_preview_palette_preserves_entry_order_and_finish():
             mock.patch.object(model_preview.paint, "spsp_params", side_effect=lambda _stream, entry: entry),
         ):
             red, blue = model_preview._palette(chunk)
+        assert red["stripe"] is None and blue["stripe"] == [0, 0, 137]
+        assert blue["paint"]["stripe"] == (0, 0, 0.25)
         assert red["swatch"] == [255, 0, 0] and blue["swatch"] == [0, 0, 255]
         assert red["paint"]["c3"] == (0, 1, 0) and red["paint"]["power"] == 7
         assert red["shading"] == asdict(cr.SHADING["paint"])
