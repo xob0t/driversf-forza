@@ -1,0 +1,242 @@
+"""Read stock scenes and resolve models and shared libraries from FH4 media."""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import io
+import math
+import os
+import struct
+import zipfile
+from collections import defaultdict
+from dataclasses import dataclass
+from uuid import UUID
+
+from dsfforza import REPO
+from dsfforza.convert import fh4_calipers, fh4_emblems, fh4_forzavista, fh4_lamps, fh4_paint, paint
+
+# ForzaTech-extraction-tools d126767b, scripts/carbin_importer.py, normalized LF.
+READER = "edb0636ece7ff59473c637618100561837224c424941d395030145ebefaeec84"
+
+
+def reader():
+    """Use the pinned local Blender importer's data classes without running its scene/UI code."""
+    path = REPO / "_ref/ForzaTech-extraction-tools/scripts/carbin_importer.py"
+    if not path.is_file():
+        raise FileNotFoundError(f"Install ForzaTech-extraction-tools d126767b under _ref, missing {path}")
+    source = path.read_text(encoding="utf-8")
+    if hashlib.sha256(source.encode()).hexdigest() != READER:
+        raise ValueError(f"Need ForzaTech-extraction-tools d126767b at {path}")
+    tree = ast.parse(source)
+    tree.body = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+    # Reference importer settings for Horizon, all seven LOD bits, no Blender materials.
+    ns = {
+        "io": io,
+        "os": os,
+        "math": math,
+        "struct": struct,
+        "UUID": UUID,
+        "defaultdict": defaultdict,
+        "series": 2,
+        "series_is_weak": False,
+        "use_materials": False,
+        "shader_processor": 0,
+        "requested_level_of_detail": 127,
+    }
+    exec(compile(tree, str(path), "exec"), ns)
+    # The importer keeps views into parent BytesIO streams. Keep the backing bytes alive instead.
+    ns["BinaryStream"].__getitem__ = lambda self, key: memoryview(self._stream.getvalue())[key]
+    fh4_lamps.bind(ns)
+    fh4_emblems.bind(ns)
+    fh4_forzavista.bind(ns)
+    fh4_paint.bind(ns)
+    fh4_calipers.bind(ns)
+    return ns
+
+
+def stock(scene):
+    # CarScene also has fixed parts. Some cars keep the entire platform here.
+    for part in scene.parts:
+        if part is not scene.part_wheels and part is not scene.part_brakes:
+            yield from part.models
+    for part in scene.upgradable_parts:
+        ids = {u.id for u in part.upgrades.values() if u.is_stock and u.parent_is_stock}
+        for item in part.models:
+            if ids.intersection(item.upgrade_ids):
+                yield item.model
+    yield from scene.part_wheels.models
+
+
+class Library:
+    """Resolve reference-reader GAME: paths only inside the supplied media ZIPs."""
+
+    def __init__(self, stack, cars, archive, ns, media):
+        self.ns = ns
+        self.stack = stack
+        self.cars = cars
+        self.index = {}
+        self.mount(archive, "cars/" + media)
+        for root, directory in [(cars, "cars/_library"), (cars.parent, "_library")]:
+            for name in ("Materials", "Textures", "Shaders"):
+                for path in sorted((root / "_library").glob(name + "*.zip")):
+                    self.mount(stack.enter_context(zipfile.ZipFile(path)), directory + "/" + name)
+        # The PG library is split by category, e.g. the Megane R26.R
+        # references materialspg/characters/ZeroBlack.materialbin.
+        for category in ("materialspg", "shaderspg", "texturespg"):
+            for path in (cars.parent / "_library" / category).glob("*.zip"):
+                self.mount(stack.enter_context(zipfile.ZipFile(path)), f"_library/{category}/{path.stem}")
+        ns["path_resolver"] = self
+        ns["open"] = self.open
+        ns["MaterialInstance"].deserialize = self.bind(ns)
+
+    def mount(self, z, directory):
+        for name in z.namelist():
+            path = f"game:/media/{directory}/{name}".lower()
+            self.index[path] = z, name
+
+    def resolve(self, path):
+        return path.replace("\\", "/").lower()
+
+    def read(self, path):
+        key = self.resolve(path)
+        if key not in self.index and key.startswith("game:/media/cars/"):
+            # Some materials are inherited from another car (Bone Shaker
+            # references Twin Mill). Only mount a sibling archive by stem.
+            media = key.split("/")[3]
+            for sibling in self.cars.glob("*.zip"):
+                if sibling.stem.casefold() == media and not sibling.is_symlink():
+                    self.mount(self.stack.enter_context(zipfile.ZipFile(sibling)), "cars/" + media)
+                    break
+        if key not in self.index and key.endswith(".swatchbin"):
+            return self.sibling_texture(key.rsplit("/", 1)[-1])
+        archive, member = self.index[key]
+        return archive.read(member)
+
+    def sibling_texture(self, filename):
+        # Some alternate library references retain the base car's filename
+        # and GUID (650S Spider). Never substitute a different GUID.
+        try:
+            UUID(filename.removesuffix(".swatchbin").rsplit("_", 1)[-1])
+        except ValueError as exc:
+            raise KeyError(filename) from exc
+        matches = []
+        for path in self.cars.glob("*.zip"):
+            if filename.startswith(path.stem.casefold() + "_") and not path.is_symlink():
+                with zipfile.ZipFile(path) as archive:
+                    matches.extend(
+                        archive.read(n) for n in archive.namelist() if n.rsplit("/", 1)[-1].casefold() == filename
+                    )
+        if len(matches) != 1:
+            raise KeyError(filename)
+        return matches[0]
+
+    def open(self, path, *_args):
+        return io.BytesIO(self.read(path))
+
+    @staticmethod
+    def bind(ns):
+        def load(instance, blob):
+            instance.name = blob.metadata[ns["Tag"].Name].read_string()
+            instance.params = ns["MaterialSystemObject"]()
+            instance.parent_material = None
+            # Empty slots (ErrorShader, wheel_badge2) have a name but no
+            # material bundle. Report them as unresolved like other absent swatches.
+            if not blob.stream._stream.getvalue():
+                instance.params.shader_name = ""
+                return
+            if instance.name.lower().split("|")[0] == "backfacinggeo":
+                instance.parent_material = _parent_material(ns, blob.stream)
+            instance.params.deserialize(blob.stream)
+
+        return load
+
+    def model(self, data):
+        model = self.ns["Modelbin"]()
+        self.ns["s"] = self.ns["BinaryStream"](data)
+        model.deserialize(self.ns["s"])
+        return model
+
+
+@dataclass(frozen=True)
+class Spec:
+    media: str
+    ordinal: int
+    make: str
+    model: str
+    year: int
+    host: int
+    tyre: tuple[int, int, int]
+    tyre_model: str
+    provenance: str
+    speed_kmh: float | None
+    tach_rpm: float | None
+    rear_tyre: tuple[int, int, int] | None = None
+
+    @property
+    def display(self):
+        return f"{self.year} {self.make} {self.model}"
+
+
+def scene_file(ns, z, media):
+    scene = ns["CarScene"]()
+    stream = ns["BinaryStream"](z.read(member(z, media + ".carbin")))
+    scene.deserialize(stream)
+    if scene.media_name.casefold() != media.casefold() or stream.read():
+        raise ValueError(f"{media}: inconsistent FH4 CarScene")
+    return scene
+
+
+def member(z, name):
+    matches = [x for x in z.namelist() if x.casefold() == name.casefold()]
+    if len(matches) != 1:
+        raise ValueError(f"{z.filename}: expected one {name}")
+    return matches[0]
+
+
+def palette(data):
+    """Every surveyed finish has one group 29, sometimes after other layers."""
+    if data[:6] != b"burG\x01\x01" or data[20:26] != b"LCNM\x01\x01":
+        raise ValueError("Expected ManufacturerColors v1.1")
+    if len(data) < 44:
+        raise ValueError("Truncated ManufacturerColors header")
+    pos, size, raw = struct.unpack_from("<III", data, 32)
+    if pos != 44 or not size or size != raw or len(data) != ((pos + size + 3) & ~3) or any(data[pos + size :]):
+        raise ValueError("Bad ManufacturerColors payload")
+    s = io.BytesIO(data[pos : pos + size])
+    colours = []
+    for seq in range(s.read(1)[0]):
+        layers = s.read(1)
+        if not layers or not layers[0]:
+            raise ValueError("Missing primary colour")
+        primary = []
+        for _ in range(layers[0]):
+            record = s.read(17)
+            if len(record) != 17:
+                raise ValueError("Truncated manufacturer colour")
+            group, r, g, b, length = struct.unpack("<I3fB", record)
+            ref = s.read(length).decode("ascii").lower()
+            if len(ref) != length or not ref.endswith(".materialbin"):
+                raise ValueError(f"Unexpected colour {ref}")
+            if group != 29:
+                continue
+            if not all(0 <= c <= 1 for c in (r, g, b)):
+                raise ValueError("Bad primary colour")
+            primary.append(paint.ForzaColour(seq, tuple(round(c * 255) for c in (r, g, b)), "metallic" in ref, ""))
+        if len(primary) != 1:
+            raise ValueError("Expected one group 29 per finish")
+        colours.extend(primary)
+    if s.read():
+        raise ValueError("Unread manufacturer colours")
+    return colours
+
+
+def _parent_material(ns, stream):
+    start = stream.tell()
+    bundle = ns["Bundle"]()
+    bundle.deserialize(stream)
+    stream.seek(start)
+    blobs = bundle.blobs[ns["Tag"].MATI] or bundle.blobs[ns["Tag"].MATL]
+    if not blobs:
+        return None
+    return blobs[0].stream.read_7bit_string()

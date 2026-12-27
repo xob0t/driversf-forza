@@ -1,0 +1,404 @@
+"""Load source textures and plan and assemble the shared atlas."""
+
+from __future__ import annotations
+
+import io
+import math
+import struct
+from collections import defaultdict
+
+import numpy as np
+from PIL import Image
+
+from dsfforza.convert import paint
+from dsfforza.convert.fh4_dials import PrivateGauge
+
+from .materials import (
+    ART,
+    DIFFUSE,
+    GLASS_TINT,
+    LENS_CELL,
+    LENS_MASK,
+    LENS_STRIP_X,
+    OPACITY,
+    PATTERN_GLASS,
+    PATTERN_TINT,
+    SIZE,
+    atlas_uv,
+    gauge_art,
+    inset_lens_uv,
+    lamp_cover,
+    lens_filter,
+    lens_key,
+    masked_lens,
+    role,
+    swatch,
+    zero_emission_cover,
+)
+from .selection import heater_mask, selected_meshes, shift_pattern_path
+
+
+def _load_texture(ns, path, cache=None):
+    key = path.casefold()
+    if cache is not None and key in cache:
+        return cache[key]
+    try:
+        texture = ns["Texture"].from_path(path)
+    except KeyError:
+        texture = None
+    if cache is not None:
+        cache[key] = texture
+    return texture
+
+
+def gauge_face(ns, path, size, *, draws=None, cache=None):
+    """int_gauges t16 with the t17 light controller off (research/fh4-dials.md)."""
+    from dsfforza.convert.fh4_dials import decode_face
+
+    texture = _load_texture(ns, path, cache)
+    if texture is None:
+        return None
+    return decode_face(texture.buffer, size, draws=draws)
+
+
+def signed_mask(data):
+    """DXGI_FORMAT_BC4_SNORM, D3D block palette and 3-bit selectors, as opacity."""
+    height, width = struct.unpack_from("<II", data, 12)
+    rows, cols = (height + 3) // 4, (width + 3) // 4
+    blocks = np.frombuffer(data, dtype="<u8", count=rows * cols, offset=148)
+    a, b = (np.maximum(-127, ((blocks >> shift) & 255).astype(np.int8).astype(np.float64)) for shift in (0, 8))
+    palette = [a, b]
+    for i in range(1, 7):
+        high = ((7 - i) * a + i * b) / 7
+        low = ((5 - i) * a + i * b) / 5 if i < 5 else (-127 if i == 5 else 127)
+        palette.append(np.where(a > b, high, low))
+    selectors = (blocks[:, None] >> (16 + np.arange(16, dtype=np.uint64) * 3)) & 7
+    pixels = np.take_along_axis(np.stack(palette, axis=1), selectors.astype(np.intp), axis=1)
+    pixels = pixels.reshape(rows, cols, 4, 4).transpose(0, 2, 1, 3).reshape(rows * 4, cols * 4)
+    return Image.fromarray(np.rint(np.clip(pixels[:height, :width] / 127, 0, 1) * 255).astype(np.uint8))
+
+
+class Sheets:
+    """In-memory diffuse textures, kept out of the disc cache."""
+
+    def __init__(self, ns):
+        self.ns = ns
+        self.cells = {}
+        self.lens_cells = {}
+        self.wrapped_lenses = set()
+        self.variable_lenses = set()
+        self.images = {}
+        self.paths = {}
+        self.counts = defaultdict(int)
+        self.unresolved = set()
+        self.printed_gauges = {}
+        self.shift_patterns = {}
+        self.gauge_window = None
+        self.private_gauge = None
+
+    @property
+    def printed_gauge(self):
+        return next(iter(self.printed_gauges.values())) if len(self.printed_gauges) == 1 else None
+
+    def plan(self, parts, panes):
+        # Count actual source images before allocating any UVs. A family owns
+        # its ART rectangle, divided into independent cells when needed.
+        paths = defaultdict(set)
+        existing = set()
+        candidates = defaultdict(list)
+        gauges = []
+        dash_gauges = []
+        patterns = defaultdict(list)
+        other_gayge = False
+        other_mats = set()
+        for kind, model, mask, *_ in parts:
+            for mesh, part, mat, _, driver in selected_meshes(kind, model, mask, panes):
+                if path := shift_pattern_path(mesh, mat):
+                    patterns[path].append((model, mesh))
+                is_ig = getattr(mat.params, "shader_name", None) == "int_gauges"
+                if kind == "Gauges" and is_ig:
+                    # An exterior-only mesh can reuse the same material with other UVs.
+                    gauges.append((model, mesh, mat) if driver else None)
+                elif kind == "Dash" and is_ig and driver:
+                    dash_gauges.append((model, mesh, mat))
+                else:
+                    other_mats.add(id(mat))
+                if lamp_cover(kind, part) and masked_lens(mat):
+                    fields = mat.params.parameters
+                    tech = role(kind, part, mat)
+                    if tech == "detail_glass_fh4":
+                        existing.add(lens_key(fields))
+                    elif tech == "dsf_trim_art" and zero_emission_cover(kind, part, mat):
+                        candidates[lens_key(fields)].append((model, mesh, fields[LENS_MASK].path))
+                slot_name = mat.name.lower().split("|")[0]
+                name = "gayge_001" if gauge_art(mat) else slot_name
+                if name == "gayge_001" and (
+                    slot_name == "gayge_001" or not (driver and is_ig and kind in ("Gauges", "Dash"))
+                ):
+                    other_gayge = True
+                if opacity := heater_mask(part, mat):
+                    paths["heater_mask"].add(opacity.path.casefold())
+                if name in ART and (param := mat.params.parameters.get(ART[name][0])):
+                    paths[name].add(param.path.casefold())
+        # Preserve the existing layout on cars whose gauge art is already fully
+        # covered. Unify duplicate-GUID Gauges, shared-t16 Dash, or lone Dash
+        # int_gauges draws only when they share one exact t16 window.
+        if not other_gayge and all(g is not None and id(g[2]) not in other_mats for g in gauges):
+            dash_gauges = [d for d in dash_gauges if id(d[2]) not in other_mats]
+            has_uncovered = any(not gauge_art(mat) for _, _, mat in (*gauges, *dash_gauges))
+            if has_uncovered and (gauges or dash_gauges):
+                self.plan_gauges(gauges, dash_gauges, paths)
+        self.plan_shift_patterns(patterns, paths)
+        self.counts.update({name: len(group) for name, group in paths.items()})
+        self.plan_lenses(existing, candidates)
+
+    def plan_shift_patterns(self, patterns, paths):
+        from dsfforza.convert.fh4_dials import joint_gauge_window
+
+        for path, draws in patterns.items():
+            texture = _load_texture(self.ns, path)
+            if texture is None:
+                continue
+            data = texture.buffer
+            # DDS_HEADER_DXT10.dxgiFormat = BC7_UNORM_SRGB. Pillow returns
+            # the encoded RGB bytes and linear alpha, ready for DSF's sRGB read.
+            if data[:4] != b"DDS " or data[84:88] != b"DX10" or data[128:132] != struct.pack("<I", 99):
+                continue
+            height, width = struct.unpack_from("<II", data, 12)
+            if not width or not height or len(data) < 148 + ((width + 3) // 4) * ((height + 3) // 4) * 16:
+                continue  # Complete base level, 16 bytes per 4x4 BC7 block.
+            image = Image.open(io.BytesIO(data))
+            # Borrow only unused symbol cells, smallest first. One native
+            # periodic window per binding, shared only by the selected meshes.
+            for name in ("int_symbolscustom_001", "symbols_embossed"):
+                if name in paths:
+                    continue
+                _, x, y, w, h = ART[name]
+                window = joint_gauge_window(draws, image.size, (w, h))
+                if window is not None:
+                    self.images[x, y] = window.repeat(image)
+                    paths[name].add(path.casefold())
+                    for _, mesh in draws:
+                        self.shift_patterns[id(mesh)] = (window, (x, y))
+                    break
+
+    @staticmethod
+    def _gauge_path(mesh, mat):
+        fields = mat.params.parameters
+        path = getattr(fields.get(DIFFUSE), "path", None)
+        # int_gauges.shaderbin CBMP 0x5e4, diffuse tiling at byte 16.
+        if not path or mesh.render_pass != 0x38 or getattr(fields.get(1972415244), "value", None) != (1, 1):
+            return None
+        if mat.name.lower().split("|")[0] in ART:
+            return None  # The draw already has a different allocation.
+        return path
+
+    def _resolve_gauge_group(self, draws, size, cache):
+        from dsfforza.convert.fh4_dials import resolve_shared_face
+
+        by_path = defaultdict(list)
+        paths_for = []
+        for model, mesh, mat in draws:
+            path = self._gauge_path(mesh, mat)
+            if path is None:
+                return None, None
+            key = path.casefold()
+            by_path[key].append((model, mesh))
+            paths_for.append((model, mesh, path, key))
+        decoded = {}
+        for key, group_draws in by_path.items():
+            raw_path = next(p for _, _, p, k in paths_for if k == key)
+            image = gauge_face(self.ns, raw_path, size, draws=group_draws, cache=cache)
+            if image is None:
+                return None, None
+            decoded[key] = (image, raw_path)
+        if len(decoded) == 1:
+            return next(iter(decoded.values()))
+        entries = [
+            (model, mesh, decoded[key][0], getattr(cache.get(key), "guid", None)) for model, mesh, _, key in paths_for
+        ]
+        chosen = resolve_shared_face(entries)
+        if chosen is None:
+            return None, None
+        chosen_path = next(p for im, p in decoded.values() if im is chosen)
+        return chosen, chosen_path
+
+    def _gauge_group_window(self, draws, image_size, capacity):
+        from dsfforza.convert.fh4_dials import joint_gauge_window
+
+        if all(inset_lens_uv(model, mesh, image_size) for model, mesh, _ in draws):
+            return None, True
+        window = joint_gauge_window([(model, mesh) for model, mesh, _ in draws], image_size, capacity)
+        return window, window is not None
+
+    def plan_gauges(self, gauges, dash_gauges, paths):
+        _, x, y, w, h = ART["gayge_001"]
+        capacity = (w, h)
+        cache = {}
+        primary_ids = {id(mat) for _, _, mat in gauges}
+        primary = [*gauges, *(d for d in dash_gauges if id(d[2]) in primary_ids)] if gauges else list(dash_gauges)
+        secondary = [d for d in dash_gauges if id(d[2]) not in primary_ids] if gauges else []
+        image, chosen_path = self._resolve_gauge_group(primary, capacity, cache)
+        if image is None:
+            return
+        window, ok = self._gauge_group_window(primary, image.size, capacity)
+        if not ok:
+            if gauges and len(primary) == 1 and "gayge_001" not in paths:
+                self.private_gauge = PrivateGauge.from_overflow(primary[0][0], primary[0][1], image, capacity)
+            return
+        group = list(primary)
+        by_mat = defaultdict(list)
+        for draw in secondary:
+            by_mat[id(draw[2])].append(draw)
+        for mat_draws in by_mat.values():
+            trial = [*group, *mat_draws]
+            trial_image, trial_path = self._resolve_gauge_group(trial, capacity, cache)
+            if trial_image is None:
+                continue
+            trial_window, trial_ok = self._gauge_group_window(trial, trial_image.size, capacity)
+            if not trial_ok:
+                continue
+            group, image, chosen_path, window = trial, trial_image, trial_path, trial_window
+        legacy = {id(mat) for _, _, mat in (*gauges, *dash_gauges) if gauge_art(mat)}
+        chosen_ids = {id(mat) for _, _, mat in group}
+        if legacy and (not legacy <= chosen_ids or len(chosen_ids) <= len(legacy)):
+            return
+        self.gauge_window = window
+        self.printed_gauges = {id(mat): mat for _, _, mat in group}
+        self.images[x, y] = image if window is None else window.repeat(image)
+        paths["gayge_001"] = {chosen_path.casefold()}
+
+    def plan_lenses(self, existing, candidates):
+        fits = set()
+        wrapped = set()
+        for key, draws in candidates.items():
+            size = self.bc4_size(draws[0][2])
+            if size is None or not all(0 < length <= LENS_CELL for length in size):
+                continue
+            if all(inset_lens_uv(model, mesh, size) for model, mesh, _ in draws):
+                fits.add(key)
+            elif (
+                key not in existing
+                and 3 * max(size) <= LENS_CELL
+                and all(inset_lens_uv(model, mesh, size, wrapped=True) for model, mesh, _ in draws)
+            ):
+                wrapped.add(key)
+        # Even an unused source cell can move existing filters in the
+        # packed DSF atlas (fh4-lenses.md). Only use an empty strip.
+        capacity = (SIZE - LENS_STRIP_X) // LENS_CELL
+        self.variable_lenses = fits if len(existing | fits) <= capacity else set()
+        self.wrapped_lenses = wrapped if not existing and not fits and len(wrapped) <= capacity else set()
+        self.variable_lenses.update(self.wrapped_lenses)
+
+    def bc4_size(self, path):
+        try:
+            dds = self.ns["Texture"].from_path(path)
+        except KeyError:
+            return None  # unresolved library reference
+        if dds is None:
+            return None
+        data = dds.buffer
+        # DDS_HEADER_DXT10.dxgiFormat at byte 128, DXGI_FORMAT_BC4_UNORM.
+        if data[84:88] != b"DX10" or data[128:132] != struct.pack("<I", 80):
+            return None
+        # DDS_HEADER.dwHeight and dwWidth follow the magic, size and flags.
+        height, width = struct.unpack_from("<II", data, 12)
+        return width, height
+
+    def texture(self, path):
+        dds = self.ns["Texture"].from_path(path)
+        # DDS_HEADER_DXT10 starts after magic plus the 124-byte DDS_HEADER.
+        data = dds.buffer
+        if data[84:88] == b"DX10":
+            fmt = struct.unpack_from("<I", data, 128)[0]
+            if fmt == 81:
+                return signed_mask(data)
+            # BC1/2/3_UNORM_SRGB share UNORM block layouts (DXGI_FORMAT).
+            # Pillow needs the linear format tag to return the encoded bytes.
+            if fmt in (72, 75, 78):
+                data = bytearray(data)
+                struct.pack_into("<I", data, 128, fmt - 1)
+        return Image.open(io.BytesIO(data))
+
+    def lens_uv(self, params, samples):
+        key = lens_key(params)
+        wrapped = key in self.wrapped_lenses
+        cell = self.lens_cells.setdefault(key, len(self.lens_cells))
+        pos = LENS_STRIP_X + cell * LENS_CELL, 1536
+        if pos not in self.images:
+            src = self.texture(params[LENS_MASK].path)
+            if max(src.size) > LENS_CELL or pos[0] + src.width > SIZE:
+                raise ValueError("FH4 lamp mask exceeds sheet space")
+            _, tint, minimum = key
+            image = lens_filter(src, tint, minimum)
+            if wrapped:
+                image = Image.fromarray(np.tile(np.asarray(image), (3, 3, 1)))
+            self.images[pos] = image
+        if wrapped:
+            # Keep the unwrapped interpolation across each triangle.
+            samples = (samples + 1) / 3
+        return atlas_uv(samples, *pos, *self.images[pos].size)
+
+    def uv(self, mat, model, start, count, *, samples=None, heater=False, lamp_lens=False):
+        if lamp_lens:
+            # The native filter multiplies by the sampled RGB. Encode the
+            # linear tint once for the Lights sRGB sampler.
+            if masked_lens(mat):
+                return self.lens_uv(mat.params.parameters, samples)
+            key = PATTERN_TINT if mat.params.shader_name == PATTERN_GLASS else GLASS_TINT
+            tint = mat.params.parameters[key].value
+            rgb = tuple(round(paint.linear_to_srgb(c) * 255) for c in tint[:3])
+            return self.solid(rgb, count)
+        if id(mat) in self.printed_gauges:
+            _, x, y, _, _ = ART["gayge_001"]
+            uv = np.asarray(model.uvs[0][start : start + count], dtype=float) if samples is None else samples
+            if self.gauge_window is not None:
+                return [tuple(p) for p in (self.gauge_window.pixels(uv) + (x, y)) / SIZE]
+            return atlas_uv(uv, x, y, *self.images[x, y].size)
+        name = "heater_mask" if heater else mat.name.lower().split("|")[0]
+        params = mat.params.parameters
+        if gauge_art(mat, self):
+            name = "gayge_001"
+        if name in ART and ART[name][0] in params:
+            key, x, y, w, h = ART[name]
+            path = params[key].path.casefold()
+            slot = self.paths.setdefault((name, path), sum(n == name for n, _ in self.paths))
+            total = self.counts[name] or 1
+            if slot >= total:
+                raise ValueError(f"Multiple textures in FH4 sheet slot {name}")
+            columns = math.ceil(math.sqrt(total))
+            w //= columns
+            h //= math.ceil(total / columns)
+            x += slot % columns * w
+            y += slot // columns * h
+            if (x, y) not in self.images:
+                src = self.texture(params[key].path)
+                im = src.convert("RGBA")
+                if key == OPACITY:
+                    colour = swatch(self.ns, mat) if heater else None
+                    im = Image.new("RGBA", src.size, colour or "white")
+                    im.putalpha(src.convert("L"))
+                self.images[x, y] = im.resize((w, h), Image.Resampling.LANCZOS)
+            uv = np.asarray(model.uvs[0][start : start + count], dtype=float) if samples is None else samples
+            return atlas_uv(uv, x, y, w, h)
+        rgb = swatch(self.ns, mat)
+        if rgb is None:
+            self.unresolved.add(name)
+            rgb = (255, 255, 255)
+        return self.solid(rgb, count)
+
+    def solid(self, rgb, count):
+        k = self.cells.setdefault(rgb, len(self.cells))
+        if k >= 128:
+            raise ValueError("too many source swatches")
+        return [((k % 16 + 0.5) / 16, (k // 16 + 56.5) / 64)] * count
+
+    def finish(self):
+        self.sheet = Image.new("RGBA", (SIZE, SIZE))
+        for pos, im in self.images.items():
+            self.sheet.paste(im, pos)
+        for rgb, i in self.cells.items():
+            x, y = i % 16 * SIZE // 16, (56 + i // 16) * SIZE // 64
+            self.sheet.paste((*rgb, 255), (x, y, x + SIZE // 16, y + SIZE // 64))
+        self.raw = self.sheet.tobytes()
+        print("Unresolved swatches:", sorted(self.unresolved))

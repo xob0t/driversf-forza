@@ -406,7 +406,11 @@ class LampLenses(unittest.TestCase):
         fh4.add(sections, "taillight", 1, tech, verts, indices)
         sec = sections["taillight"]
         sub = sec.subsections[0]
-        with tempfile.TemporaryDirectory() as tmp, patch.object(fh4, "SIZE", 128):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(fh4, "SIZE", 128),
+            patch.object(fh4.sheets, "SIZE", fh4.SIZE),
+        ):
             sheet.finish()
             tex = dm.Texturing(Path(tmp))
             tex.resolved[id(sec), id(sub)] = fm.resolve(sec, sub)

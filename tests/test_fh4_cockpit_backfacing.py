@@ -270,9 +270,9 @@ class CockpitBackfacingRole(unittest.TestCase):
         sections, cabin = {}, {}
         bindings = {"boneDoorLF": tuple(map(tuple, np.eye(4)))}
         with (
-            patch.object(fh4, "models", return_value=parts),
-            patch.object(fh4, "mesh_data", return_value=triangle),
-            patch.object(fh4, "_window_panels", return_value=({}, set(), bindings)),
+            patch.object(fh4.parts, "models", return_value=parts),
+            patch.object(fh4.parts, "mesh_data", return_value=triangle),
+            patch.object(fh4.parts, "_window_panels", return_value=({}, set(), bindings)),
         ):
             fh4.read_parts(
                 None,
@@ -345,9 +345,9 @@ class CockpitBackfacingRole(unittest.TestCase):
 
         sections, cabin = {}, {}
         with (
-            patch.object(fh4, "models", return_value=parts),
-            patch.object(fh4, "mesh_data", side_effect=record_mesh_data),
-            patch.object(fh4, "_window_panels", return_value=({}, set(), {})),
+            patch.object(fh4.parts, "models", return_value=parts),
+            patch.object(fh4.parts, "mesh_data", side_effect=record_mesh_data),
+            patch.object(fh4.parts, "_window_panels", return_value=({}, set(), {})),
         ):
             fh4.read_parts(
                 None,

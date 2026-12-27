@@ -208,7 +208,7 @@ class PrivateFace(unittest.TestCase):
         model = draw[1]
         mesh = model.meshes[0]
         mesh.uv_transforms[0] = ((0, 1), (0, 1))
-        with patch.object(fh4, "gauge_face", return_value=Image.new("RGBA", (1024, 1024))):
+        with patch.object(fh4.sheets, "gauge_face", return_value=Image.new("RGBA", (1024, 1024))):
             sheets = planned(draw)
             self.assertFalse(sheets.images)
             self.assertFalse(sheets.counts.get("gayge_001"))

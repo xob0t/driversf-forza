@@ -1,0 +1,268 @@
+"""Assemble stock models into exterior and driver sections."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import numpy as np
+
+from dsfforza.convert import fh4_aero, fh4_backing, fh4_doors, fh4_emblems, fh4_forzavista, fh4_glass, fh4_paint
+from dsfforza.convert.fh4_dials import DialSection, GaugeCover
+from dsfforza.formats import carbin
+
+from .clips import dial_bindings
+from .lids import LidSection, _lid_bind
+from .materials import COCKPIT, EXTERIOR, PANELS, WINDSCREEN_LIVERY, _mesh_role, inner_panes, pane_position, part_type
+from .mesh import decode, indicator_faces, mesh_data, section_for_mesh
+from .scene import stock
+from .selection import DRIVER_PANELS, driver_binding, insert_panels, selected_meshes
+from .wheels import _shared_rim, _wheel_models
+
+
+def add(
+    sections, name, lod, tech, vertices, indices, *, emblem=None, origin=None, dial=None, assembly=None, lid_bind=None
+):
+    zero = (0.0, 0.0, 0.0)
+    sec = sections.setdefault(name, carbin.Section(name, zero, zero, zero))
+    pool = sec.lod_vertices if lod else sec.lod0_vertices
+    args = tech, lod, 4, (0.0, 1.0, 0.0, 1.0) * 2, (indices + len(pool)).tolist()
+    if origin is not None:
+        sub = fh4_glass.DoorSection(*args, origin)
+    elif dial is not None:
+        sub = DialSection(*args, tuple(vertices), len(pool), dial)
+    elif lid_bind is not None:
+        sub = LidSection(*args, lid_bind, assembly)
+    elif assembly:
+        sub = fh4_forzavista.DrivingSection(*args, assembly)
+    else:
+        sub = carbin.SubSection(*args) if emblem is None else fh4_emblems.Emblem(*args, emblem)
+    pool.extend(vertices)
+    sec.subsections.append(sub)
+
+
+def models(lib, scene, tyres, spec, *, hidden=()):
+    for attachment, md in enumerate(stock(scene)):
+        kind = part_type(md.type)
+        if not md.draw_groups & (EXTERIOR | COCKPIT) or kind in ("ControlArm", "Plate", "Wheels"):
+            continue
+        if md.bone_name != "<root>":
+            raise ValueError(md.bone_name)
+        model = fh4_paint.apply(lib, md)
+        model.draw_groups = md.draw_groups
+        model.attachment = attachment, md.path
+        if kind.casefold() in fh4_backing.PREFIX and md.draw_groups & EXTERIOR:
+            model.backing_flags = getattr(md, "paint_flags", {})
+        if kind == "InteriorWindows":
+            # A nonzero group or a scene override can replace the material.
+            for mat in model.materials:
+                if getattr(mat, "params", None) and mat.params.shader_name == WINDSCREEN_LIVERY:
+                    mat.banner_flags = getattr(md, "paint_flags", {}).get(mat.name)
+        yield kind, model, md.levels_of_detail, 0, False
+    front, rear = tyres
+    shared = _shared_rim(scene, tyres)
+    yield from _wheel_models(lib, scene, front, spec.tyre, hidden, rear=False, shared=shared)
+    if not shared:
+        source = front if rear is None else rear
+        yield from _wheel_models(lib, scene, source, spec.rear_tyre or spec.tyre, hidden, rear=True)
+
+
+def detached_dash(xyz, indices, hubs):
+    # A cabin component beyond both the wheelbase AND the outer track cannot
+    # belong to the dashboard. All 783 scenes surveyed in research/fh4-import.md.
+    points = xyz[np.asarray(indices)]
+    lo, hi = points.min(axis=0), points.max(axis=0)
+    return all(hi[i] < min(h[i] for h in hubs) or lo[i] > max(h[i] for h in hubs) for i in (0, 2))
+
+
+def _window_panels(parts, panes, archive, door_panes, door_bones=None):
+    bindings = {}
+    panels = insert_panels(parts, panes)
+    inserts = fh4_glass.front_inserts(parts, panes)
+    panels.update({part: DRIVER_PANELS[part] + "_fh4" for part in inserts})
+    # Leave ordinary sections intact. The host may hold a source door shut.
+    if door_panes is not None:
+        candidates = fh4_glass.door_panes(parts, panes, archive, bindings=bindings) - panels.keys()
+        door_panes.update(DRIVER_PANELS[p] for p in candidates)
+        bindings = dict(bindings[p] for p in candidates)
+    if door_bones is not None:
+        bindings = fh4_doors.door_bindings(parts, panes, archive, known=bindings)
+        door_bones.update(bindings)
+    return panels, inserts, bindings
+
+
+class _DriverMeshes:
+    def __init__(self, cabin):
+        self.cabin = cabin
+        self.pods = []
+        self.clusters = []
+
+    def add(self, section, material, model, mesh, vertices, indices, *, origin=None, dial=None):
+        if section == "glassgaugepod_fh4":
+            self.pods.append(GaugeCover.read(model, mesh, vertices, indices))
+            return
+        add(self.cabin, section, 0, material, vertices, indices, origin=origin, dial=dial)
+        if section == "glassgaugecluster_fh4":
+            self.clusters.append(GaugeCover.read(model, mesh, vertices, indices))
+
+    def finish(self):
+        # Dash can precede Gauges. Only an emitted driver cover can replace
+        # a duplicate pod. Both exterior draws keep their original materials.
+        for pod in self.pods:
+            if not any(pod.duplicates(cluster) for cluster in self.clusters):
+                add(self.cabin, "glassgaugepod_fh4", 0, "glass", pod.vertices, pod.indices)
+
+
+def _fork_rear_wheel(sections, *, shared, kind):
+    if shared and kind == "Brakes" and "rear_wheel" not in sections:
+        # The common rim and tyre precede both rotors. Fork their
+        # lists before the first brake, even if only LF is present.
+        wheel = sections["wheel"]
+        sections["rear_wheel"] = replace(
+            wheel,
+            lod_vertices=wheel.lod_vertices.copy(),
+            lod0_vertices=wheel.lod0_vertices.copy(),
+            subsections=wheel.subsections.copy(),
+        )
+
+
+def _door_origin(bindings, door_bones, kind, model, mesh, part, mat, *, dial=None):
+    if dial is not None:
+        return None
+    if door_bones is not None:
+        return fh4_doors.door_origin(bindings, kind, model, mesh, part, mat)
+    return fh4_glass.door_origin(bindings, kind, model, mesh, part, mat)
+
+
+def _emit_deferred_cockpit(deferred_cockpit, driver_meshes, sheets, hubs, bindings, door_bones):
+    for kind, part, mat, name, tech, model, mesh, shift in deferred_cockpit:
+        xyz, vertices, indices, badge = mesh_data(model, mesh, mat, part, shift, sheets, chrome=tech == "chrome")
+        if not len(indices) or (kind == "Dash" and detached_dash(xyz, indices, hubs)):
+            continue
+        origin = _door_origin(bindings, door_bones, kind, model, mesh, part, mat)
+        section, material = driver_binding(
+            kind, part, mat, name, "cockpit_badge" if badge else tech, render_pass=mesh.render_pass
+        )
+        driver_meshes.add(section, material, model, mesh, vertices, indices, origin=origin)
+
+
+def read_parts(
+    lib,
+    scene,
+    tyres,
+    spec,
+    sheets,
+    sections,
+    cabin,
+    pivots,
+    *,
+    has_clips,
+    hidden,
+    inputs,
+    backing=None,
+    archive=None,
+    door_panes=None,
+    door_bones=None,
+    forzavista=None,
+    aero=None,
+):
+    displays = []
+    driver_meshes = _DriverMeshes(cabin)
+    deferred_cockpit = []
+    backing = [] if backing is None else backing
+    hubs = [(m.transform[3][0], 0, -m.transform[3][2]) for m in scene.part_wheels.models]
+    parts = list(models(lib, scene, tyres, spec, hidden=hidden))
+    fh4_forzavista.collect(lib, parts, forzavista)
+    panes = inner_panes(parts)
+    panels, inserts, bindings = _window_panels(parts, panes, archive, door_panes, door_bones)
+    pivots.update(dial_bindings(parts, inputs))
+    sheets.plan(parts, panes)
+    shared = _shared_rim(scene, tyres)
+    parts.reverse()
+    while parts:
+        kind, model, mask, shift, rear = parts.pop()
+        assembly = fh4_forzavista.model_assembly(model)
+        backing_section = PANELS[kind.casefold()] if kind in fh4_backing.BUMPER_ROLES else "body"
+        first = len(getattr(sections.get(backing_section), "subsections", ()))
+        _fork_rear_wheel(sections, shared=shared, kind=kind)
+        for mesh, part, mat, lods, driver in selected_meshes(kind, model, mask, panes):
+            name = "rear_wheel" if rear else section_for_mesh(kind, part, model, mesh, pivots, articulated=has_clips)
+            tech, lods, deferred = _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets)
+            if panels and kind in ("Windows", "InteriorWindows") and tech == "window":
+                name = panels.get(pane_position(part, mat.params.shader_name), name)
+            if not tech or tech.startswith("blur"):
+                continue
+            if deferred:
+                # Emit after exterior draws so exterior swatch cell indices stay byte-identical.
+                deferred_cockpit.append((kind, part, mat, name, tech, model, mesh, shift))
+                continue
+            # Save UV0 before the sheet maps it to a generic interior swatch.
+            digital = (
+                driver
+                and kind == "Gauges"
+                and mat.params.shader_name.lower() in ("digitalgauge", "digitalgauge_clearcoat")
+            )
+            face = sheets.private_gauge
+            private = (
+                face is not None
+                and mesh is face.mesh
+                and driver
+                and kind == "Gauges"
+                and tech == "interior"
+                and lods == [1]
+            )
+            decoded = decode(model, mesh, shift) if digital or private else None
+            xyz, vertices, indices, badge = mesh_data(
+                model, mesh, mat, part, shift, sheets, lamp_lens=tech == "detail_glass_fh4", decoded=decoded
+            )
+            if not len(indices) or (kind == "Dash" and detached_dash(xyz, indices, hubs)):
+                continue
+            if badge:
+                tech = "cockpit_badge"
+            dial = (
+                face.vertex_uv(mesh, model.uvs[0][decoded[2] : decoded[2] + len(xyz)], indices)
+                if private and indices is decoded[3] and len(xyz) == len(decoded[0])
+                else None
+            )
+            origin = _door_origin(bindings, door_bones, kind, model, mesh, part, mat, dial=dial)
+            ext_name = (
+                fh4_aero.section_for_bone(aero, model, mesh) or name
+                if lods and not rear and kind not in ("Wheels", "TireCompound", "Brakes")
+                else name
+            )
+            if tech.startswith("indicator_") and "|" in mesh.name:
+                for side, used, local in indicator_faces(xyz, indices):
+                    subset = [vertices[i] for i in used]
+                    for lod in lods:
+                        add(sections, ext_name, lod, side, subset, local, origin=origin)
+                continue
+            lid_bind = _lid_bind(kind, ext_name, tech, model, mesh) if lods else None
+            for lod in lods:
+                add(
+                    sections,
+                    ext_name,
+                    lod,
+                    tech,
+                    vertices,
+                    indices,
+                    emblem=getattr(mat, "wheel_emblem", None),
+                    assembly=assembly,
+                    lid_bind=lid_bind,
+                    origin=origin,
+                    dial=dial,
+                )
+            if driver and kind == "Dash" and part in inputs and part in pivots:
+                add(cabin, part + "_min", 0, tech, vertices, indices)
+                continue
+            if driver:
+                section, material = driver_binding(
+                    kind, part, mat, name, tech, render_pass=mesh.render_pass, source=(model, mesh)
+                )
+                driver_meshes.add(section, material, model, mesh, vertices, indices, origin=origin, dial=dial)
+                if digital:
+                    start = decoded[2]
+                    uv = np.asarray(model.uvs[0][start : start + len(xyz)])
+                    displays.append((section, cabin[section].subsections[-1], uv, indices))
+        backing.extend(fh4_backing.collect(kind, model, mask, sections.get(backing_section), first))
+    _emit_deferred_cockpit(deferred_cockpit, driver_meshes, sheets, hubs, bindings, door_bones)
+    driver_meshes.finish()
+    return displays

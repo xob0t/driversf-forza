@@ -213,7 +213,7 @@ class Native(unittest.TestCase):
         q = np.array([[0, 0, 0, 1], [0, 0, -math.sin(angle), math.cos(angle)]])
         track = Obj(orientation=Obj(controls=q))
         pivots = dict.fromkeys(["tach", "speed"], (0, 0, 0))
-        with patch.object(probe, "motion", return_value=(1, track, np.eye(4))):
+        with patch.object(probe.clips, "motion", return_value=(1, track, np.eye(4))):
             result = dict(
                 probe.gauges(probe.dial_inputs(None, 180, 9000), pivots, {"speed_min": None, "tach_min": None})
             )
@@ -226,16 +226,16 @@ class Native(unittest.TestCase):
         clip = (1, Obj(orientation=Obj(controls=controls)), np.eye(4))
         scales = {"speed": (150, 1 / 150), "tach": (8, 1 / 8)}
         with patch.object(probe.fh4_gsf, "read_archive", return_value=scales):
-            with patch.object(probe, "motion", return_value=clip):
+            with patch.object(probe.clips, "motion", return_value=clip):
                 inputs = probe.dial_inputs(None, 180, None)
                 self.assertAlmostEqual(inputs["speed"][2], 180 / 1.609344)
                 self.assertIn("printed", inputs["speed"][3])
                 self.assertEqual(inputs["tach"][2], 8000)
                 self.assertIn("GSF", inputs["tach"][3])
-            with patch.object(probe, "motion", side_effect=[ValueError("missing"), clip]):
+            with patch.object(probe.clips, "motion", side_effect=[ValueError("missing"), clip]):
                 self.assertEqual(set(probe.dial_inputs(None, None, None)), {"tach"})
             with (
-                patch.object(probe, "motion", side_effect=ValueError("missing")),
+                patch.object(probe.clips, "motion", side_effect=ValueError("missing")),
                 self.assertRaisesRegex(ValueError, "missing"),
             ):
                 probe.dial_inputs(None, 180, None)
@@ -253,7 +253,7 @@ class Native(unittest.TestCase):
         )
         parts = [("Dash", model, 2, 0, False)]
         inputs = {"speed", "tach"}
-        with patch.object(probe, "role", return_value="gauge_emissive"):
+        with patch.object(probe.clips, "role", return_value="gauge_emissive"):
             self.assertEqual(set(probe.dial_bindings(parts, inputs)), inputs)
             model.meshes.append(mesh("speed_1", 2))
             self.assertEqual(set(probe.dial_bindings(parts, inputs)), {"tach"})
@@ -460,8 +460,8 @@ class Native(unittest.TestCase):
         def dims():
             wheels = [Obj(bone_name=k, transform=[None, None, None, v]) for k, v in p.items()]
             with (
-                patch.object(probe, "tyre_size", return_value=(0.4, 0.3)),
-                patch.object(probe, "tyre_centre", return_value=(0, 0, 0)),
+                patch.object(probe.wheels, "tyre_size", return_value=(0.4, 0.3)),
+                patch.object(probe.wheels, "tyre_centre", return_value=(0, 0, 0)),
             ):
                 return probe.dimensions(Obj(part_wheels=Obj(models=wheels)), [])
 
@@ -557,8 +557,8 @@ class Native(unittest.TestCase):
         points = np.eye(3)
         sheets = probe.Sheets(None)
         with (
-            patch.object(probe, "decode", return_value=(points, points, 1, np.arange(3))),
-            patch.object(probe, "swatch", return_value=(255, 255, 255)),
+            patch.object(probe.mesh, "decode", return_value=(points, points, 1, np.arange(3))),
+            patch.object(probe.sheets, "swatch", return_value=(255, 255, 255)),
             patch.object(sheets, "texture", return_value=Image.fromarray(mask)) as texture,
         ):
             # E63 S: (1 - 0.5) * 2.75 wraps to 12/32. Scaling before
@@ -608,8 +608,8 @@ class Native(unittest.TestCase):
         model = Obj(uvs=[stored.copy()])
         sheets = probe.Sheets(None)
         with (
-            patch.object(probe, "decode", return_value=(points, normals, 0, faces)),
-            patch.object(probe, "swatch", return_value=(30, 20, 10)),
+            patch.object(probe.mesh, "decode", return_value=(points, normals, 0, faces)),
+            patch.object(probe.sheets, "swatch", return_value=(30, 20, 10)),
             patch.object(sheets, "texture", return_value=Image.fromarray(mask)) as texture,
         ):
             xyz, _, indices, atlas = probe.mesh_data(model, None, mat, "glassrint", 0, sheets)
@@ -678,8 +678,8 @@ class Native(unittest.TestCase):
 
         def clip(part, uv):
             with (
-                patch.object(probe, "decode", return_value=(points, normals, 0, faces)),
-                patch.object(probe, "swatch", return_value=(57, 43, 40)),
+                patch.object(probe.mesh, "decode", return_value=(points, normals, 0, faces)),
+                patch.object(probe.sheets, "swatch", return_value=(57, 43, 40)),
                 patch.object(sheets, "texture", return_value=Image.fromarray(mask)),
             ):
                 xyz, _, indices, atlas = probe.mesh_data(Obj(uvs=[uv]), mesh, mat, part, 0, sheets)
@@ -717,8 +717,8 @@ class Native(unittest.TestCase):
             sheets = probe.Sheets(None)
             with (
                 self.subTest(name=name),
-                patch.object(probe, "decode", return_value=(points, points, 0, np.arange(3))),
-                patch.object(probe, "swatch", return_value=(30, 20, 10)),
+                patch.object(probe.mesh, "decode", return_value=(points, points, 0, np.arange(3))),
+                patch.object(probe.sheets, "swatch", return_value=(30, 20, 10)),
                 patch.object(sheets, "texture", return_value=Image.fromarray(np.array(mask, np.uint8))) as texture,
             ):
                 self.assertTrue(probe.driver_draw("InteriorWindows", "glassrint", mesh, mat, set()))
