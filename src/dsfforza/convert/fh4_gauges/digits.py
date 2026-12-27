@@ -10,7 +10,7 @@ from xml.etree import ElementTree as ET
 import numpy as np
 
 from dsfforza.convert import digital_dash
-from dsfforza.convert.fh4_gauges.canvas import _eval_node, _make_eval_state, _text_node_outside_box
+from dsfforza.convert.fh4_gauges.canvas import _eval_node, _make_eval_state, _pad_box_bc3, _text_node_outside_box
 from dsfforza.convert.fh4_gauges.geometry import (
     _clip_poly_cell,
     _consistent_uv_winding,
@@ -231,11 +231,14 @@ def _analog_gear_island_inner(
             continue
         if skipped and last_st is not None:
             ly, lx = np.nonzero(live_mask)
-            diff_box = (
-                (ox + int(lx.min())) / scale,
-                (oy + int(ly.min())) / scale,
-                (ox + int(lx.max()) + 1) / scale,
-                (oy + int(ly.max()) + 1) / scale,
+            diff_box = _pad_box_bc3(
+                (
+                    (ox + int(lx.min())) / scale,
+                    (oy + int(ly.min())) / scale,
+                    (ox + int(lx.max()) + 1) / scale,
+                    (oy + int(ly.max()) + 1) / scale,
+                ),
+                scale,
             )
             if not all(
                 _text_node_outside_box(tn, tpx, tpy, last_st, diff_box, use_font_y_bounds=True)

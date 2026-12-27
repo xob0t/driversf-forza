@@ -20,6 +20,7 @@ from zipfile import ZipFile
 import numpy as np
 
 from dsfforza.convert import fh4_gauges as gauges
+from dsfforza.convert.fh4_gauges import canvas as fh4_canvas
 from dsfforza.convert.fh4_gauges import resources as res
 from dsfforza.formats import carbin
 
@@ -67,7 +68,7 @@ def _pack_vfont(
 def _horizon_a_glyphs(*, include_accent: bool = False) -> dict[str, tuple[float, np.ndarray]]:
     """Monospace linear-positive glyphs for `Horizon_A` (digits `0..9`, `R`, punctuation)."""
     glyphs: dict[str, tuple[float, np.ndarray]] = {}
-    chars = list("0123456789R.,:-+° /DNPC")
+    chars = list("0123456789R.,:-+° /DNPCF")
     for idx, ch in enumerate(chars):
         adv = 0.45 if ch in "0123456789" else 0.46
         x0 = 0.54 + 0.03 * (idx % 5)
@@ -476,6 +477,163 @@ class NonDsfTextSkipTests(unittest.TestCase):
                 images={"needle": needle_spr},
             )
         )
+
+    def test_animated_descendant_transform_and_unqualified_name_rejected(self):
+        xy = np.array([[520.0, 260.0], [660.0, 260.0], [660.0, 420.0], [520.0, 420.0]], dtype=float)
+        ix = np.array([[0, 1, 2], [0, 2, 3]], dtype=int)
+        _, sub, uv = _make_mesh(xy, ix)
+        gear_xml = (
+            '<f:FastTextBlock x:Name="Text_Gear" Text="{Binding Gear}" FontFamily="DG1_Arial" '
+            'Foreground="White" TextAlignment="Center" Canvas.Left="560" Canvas.Top="280" Width="60" FontSize="44"/>'
+        )
+        sb_grow = """
+        <Storyboard x:Key="GrowSb">
+          <DoubleAnimationUsingKeyFrames Storyboard.TargetName="Grow" Storyboard.TargetProperty="ScaleY">
+            <LinearDoubleKeyFrame KeyTime="0" Value="1"/>
+            <LinearDoubleKeyFrame KeyTime="0:0:1" Value="10"/>
+          </DoubleAnimationUsingKeyFrames>
+        </Storyboard>
+        """
+        # 1. Animated descendant <ScaleTransform x:Name="Grow"/> (on-crop disjoint AND off-crop) must reject.
+        for top in (370, 500):
+            odo_xname = (
+                f'<f:FastTextBlock Text="{{Binding Odometer}}" FontFamily="DG1_Arial" '
+                f'Foreground="White" TextAlignment="Right" Canvas.Left="525" Canvas.Top="{top}" '
+                f'Width="130" FontSize="18" RenderTransformOrigin="0.5,0.5">'
+                "<f:FastTextBlock.RenderTransform>"
+                '<ScaleTransform x:Name="Grow" ScaleX="1" ScaleY="1"/>'
+                "</f:FastTextBlock.RenderTransform>"
+                "</f:FastTextBlock>"
+            )
+            self.assertIsNone(_run_find(_page(gear_xml + odo_xname, resources=sb_grow), sub, uv, ix, fonts=self.fonts))
+
+        # 2. Animated descendant with unqualified Name="Grow" must also reject.
+        odo_unqual_desc = (
+            '<f:FastTextBlock Text="{Binding Odometer}" FontFamily="DG1_Arial" '
+            'Foreground="White" TextAlignment="Right" Canvas.Left="525" Canvas.Top="370" '
+            'Width="130" FontSize="18" RenderTransformOrigin="0.5,0.5">'
+            "<f:FastTextBlock.RenderTransform>"
+            '<ScaleTransform Name="Grow" ScaleX="1" ScaleY="1"/>'
+            "</f:FastTextBlock.RenderTransform>"
+            "</f:FastTextBlock>"
+        )
+        self.assertIsNone(
+            _run_find(_page(gear_xml + odo_unqual_desc, resources=sb_grow), sub, uv, ix, fonts=self.fonts)
+        )
+
+        # 3. Unqualified Name="Grow" directly on FastTextBlock targeted by storyboard must reject.
+        odo_unqual_self = (
+            '<f:FastTextBlock Name="Grow" Text="{Binding Odometer}" FontFamily="DG1_Arial" '
+            'Foreground="White" TextAlignment="Right" Canvas.Left="525" Canvas.Top="370" Width="130" FontSize="18"/>'
+        )
+        self.assertIsNone(
+            _run_find(_page(gear_xml + odo_unqual_self, resources=sb_grow), sub, uv, ix, fonts=self.fonts)
+        )
+
+    def test_dg2_lcd_fallback_glyph_bounds_and_missing_glyph_fail_closed(self):
+        # Build DG2_LCD (only 23 glyphs: lacks °, +, C, F; max_bot = 0.851 - 0.04 = 0.811 em)
+        # with fontsettings.xml fallback="Horizon_A" whose 'C' extends down to bot = 0.878 - (-0.052) = 0.930 em
+        # and has wider advance 0.72 em.
+        dg2_chars = list("0123456789R.,:- /DNP")
+        dg2_glyphs: dict[str, tuple[float, np.ndarray]] = {}
+        for idx, ch in enumerate(dg2_chars):
+            x0 = 0.54 + 0.02 * (idx % 5)
+            tri_a = np.array([[x0, 0.04, 0.0, 1.0], [x0 + 0.14, 0.04, 0.0, 1.0], [x0 + 0.14, 0.72, 0.0, 1.0]])
+            tri_b = np.array([[x0, 0.04, 0.0, 1.0], [x0 + 0.14, 0.72, 0.0, 1.0], [x0, 0.72, 0.0, 1.0]])
+            dg2_glyphs[ch] = (0.525, np.stack([tri_a, tri_b]))
+        ha_glyphs = _horizon_a_glyphs()
+        # Give Horizon_A's 'C' a deeper bottom (y=-0.052 -> bot = 0.878418 - (-0.052) = 0.9304 em) and wide advance 0.72.
+        deep_c = np.stack(
+            [
+                np.array([[0.55, -0.052, 0.0, 1.0], [0.95, -0.052, 0.0, 1.0], [0.95, 0.72, 0.0, 1.0]]),
+                np.array([[0.55, -0.052, 0.0, 1.0], [0.95, 0.72, 0.0, 1.0], [0.55, 0.72, 0.0, 1.0]]),
+            ]
+        )
+        ha_glyphs["C"] = (0.72, deep_c)
+        xml = """<FontSettings><FontIncludes>
+          <Include lang="*">
+            <FontName name="Horizon_A" fileName="Horizon_A.vfont" default="true" preload="true"/>
+          </Include>
+          <Include lang="default">
+            <FontName name="DG2_LCD" fileName="DG2_LCD-BOLD.vfont" fallback="Horizon_A" preload="true"/>
+          </Include>
+        </FontIncludes></FontSettings>"""
+        with tempfile.TemporaryDirectory() as tmp:
+            zpath = Path(tmp) / "Fonts.zip"
+            with ZipFile(zpath, "w") as zf:
+                zf.writestr("fontsettings.xml", xml)
+                h_a, p_a = _pack_vfont("Horizon_A", ha_glyphs)
+                zf.writestr("Horizon_A.vfont", h_a)
+                zf.writestr("Horizon_A.vfont0", p_a)
+                h_d, p_d = _pack_vfont("DG2_LCD", dg2_glyphs, ascent=0.851)
+                zf.writestr("DG2_LCD-BOLD.vfont", h_d)
+                zf.writestr("DG2_LCD-BOLD.vfont0", p_d)
+            res._load_dg_fonts.cache_clear()
+            renderable, all_fonts = res._load_dg_fonts(zpath)
+            res._load_dg_fonts.cache_clear()
+
+        dg2 = renderable["DG2_LCD"]
+        self.assertIsNotNone(dg2.fallback)
+        self.assertEqual(dg2.fallback.family, "Horizon_A")
+        # Vertical bound for ExternalTemp must reflect Horizon_A fallback's deeper 'C' (~0.930 em), not DG2_LCD (0.811 em).
+        _, max_bot = fh4_canvas._font_y_bounds_em(dg2, "{Binding ExternalTemp}")
+        self.assertGreater(max_bot, 0.92)
+        # Horizontal span must include Horizon_A fallback's 0.72 em 'C' advance, not just DG2_LCD's 0.525 em.
+        span = fh4_canvas._bounded_text_span("{Binding ExternalTemp}", dg2, 100.0)
+        self.assertIsNotNone(span)
+        self.assertAlmostEqual(span, 6 * 0.72 * 100.0, places=2)
+
+        # Without a declared fallback, missing °/C/F on a full-digit DG2_LCD font must FAIL CLOSED (never drop missing glyphs).
+        dg2_no_fb = gauges._Font("DG2_LCD", dg2.ascent, dg2.glyphs, set(), fallback=None)
+        self.assertIsNone(fh4_canvas._bounded_text_span("{Binding ExternalTemp}", dg2_no_fb, 100.0))
+        self.assertEqual(
+            fh4_canvas._font_y_bounds_em(dg2_no_fb, "{Binding ExternalTemp}"),
+            (res._DG_MIN_TOP_EM, res._DG_MAX_BOT_EM),
+        )
+
+        # End-to-end check: ExternalTemp placed above Text_Gear so DG2_LCD's own 0.811 em bottom would clear
+        # Text_Gear + 4 BC3 texels, but Horizon_A fallback's 0.930 em 'C' enters the BC3-padded gear box -> rejected.
+        xy = np.array([[500.0, 220.0], [700.0, 220.0], [700.0, 420.0], [500.0, 420.0]], dtype=float)
+        ix = np.array([[0, 1, 2], [0, 2, 3]], dtype=int)
+        _, sub, uv = _make_mesh(xy, ix)
+        # Island height = 200 -> Gear candidate scale = 64/200 = 0.32 -> BC3 pad = 4 / 0.32 = 12.5 canvas px.
+        # Text_Gear at Top=300, sz=40 (DG2_LCD ascent=0.851, max y=0.72 -> glyph top = 300 + 40*(0.851-0.72) = 305.24).
+        # BC3-padded gear top = 305.24 - 12.5 = 292.74.
+        # ExternalTemp at Top=236, sz=64: DG2_LCD bot = 236 + 64*0.811 = 287.9 (< 292.74),
+        # while Horizon_A fallback 'C' bot = 236 + 64*0.9304 = 295.5 (> 292.74 -> MUST REJECT!).
+        gear_xml = (
+            '<f:FastTextBlock x:Name="Text_Gear" Text="{Binding Gear}" FontFamily="DG2_LCD" '
+            'Foreground="White" TextAlignment="Center" Canvas.Left="570" Canvas.Top="300" Width="60" FontSize="40"/>'
+        )
+        temp_hit = (
+            '<f:FastTextBlock x:Name="Text_Temp" Text="{Binding ExternalTemp}" FontFamily="DG2_LCD" '
+            'Foreground="White" TextAlignment="Right" Canvas.Left="520" Canvas.Top="236" Width="160" FontSize="64"/>'
+        )
+        self.assertIsNone(_run_find(_page(gear_xml + temp_hit), sub, uv, ix, fonts=all_fonts))
+        # Moving ExternalTemp up by 6 px (Top=230 -> fallback bot = 289.5 < 292.74) clears the BC3-padded box -> accepted.
+        temp_clear = temp_hit.replace('Canvas.Top="236"', 'Canvas.Top="230"')
+        self.assertIsNotNone(_run_find(_page(gear_xml + temp_clear), sub, uv, ix, fonts=all_fonts))
+
+    def test_skipped_non_dsf_text_enforces_bc3_4px_block_isolation(self):
+        # Island height = 170 -> Gear scale = 64 / 170 = 0.37647 -> 4 atlas texels = 10.625 canvas px.
+        xy = np.array([[500.0, 230.0], [700.0, 230.0], [700.0, 400.0], [500.0, 400.0]], dtype=float)
+        ix = np.array([[0, 1, 2], [0, 2, 3]], dtype=int)
+        _, sub, uv = _make_mesh(xy, ix)
+        gear_xml = (
+            '<f:FastTextBlock x:Name="Text_Gear" Text="{Binding Gear}" FontFamily="DG1_Arial" '
+            'Foreground="White" TextAlignment="Center" Canvas.Left="570" Canvas.Top="250" Width="60" FontSize="44"/>'
+        )
+        # Gear glyph bottom (Horizon_A ascent=0.8784, min_y=0.04) = 250 + 44*0.8384 = 286.89.
+        # Odometer min_top_em = 0.8784 - 0.58 = 0.2984 -> at sz=24, glyph top = top + 7.16.
+        # At Top=284: gap = (284 + 7.16) - 286.89 = 4.27 canvas px = 1.61 atlas texels (< 4 texels -> shares BC3 block -> REJECT!).
+        odo_too_close = (
+            '<f:FastTextBlock x:Name="Odo" Text="{Binding Odometer}" FontFamily="DG1_Arial" '
+            'Foreground="White" TextAlignment="Right" Canvas.Left="520" Canvas.Top="284" Width="160" FontSize="24"/>'
+        )
+        self.assertIsNone(_run_find(_page(gear_xml + odo_too_close), sub, uv, ix, fonts=self.fonts))
+        # At Top=294: gap = (294 + 7.16) - 286.89 = 14.27 canvas px = 5.37 atlas texels (>= 4 texels -> BC3 isolated -> ACCEPT!).
+        odo_bc3_clear = odo_too_close.replace('Canvas.Top="284"', 'Canvas.Top="294"')
+        self.assertIsNotNone(_run_find(_page(gear_xml + odo_bc3_clear), sub, uv, ix, fonts=self.fonts))
 
 
 if __name__ == "__main__":
