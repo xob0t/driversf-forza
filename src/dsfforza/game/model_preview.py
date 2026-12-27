@@ -103,6 +103,8 @@ def _material(mat: car_render.Material) -> dict:
 def _draw_ranges(scene: car_render.Scene, order: np.ndarray):
     # Keep the MODL extra=0x7 order used by _peel_modl_ordered, including
     # distinct submodels which share a material but straddle another pass.
+    if not len(order):
+        return
     indices = scene.mat[order]
     split = indices[1:] != indices[:-1]
     if scene.trans_order is not None:

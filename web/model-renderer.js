@@ -345,7 +345,6 @@ function programFor(gl, vertex, fragment) {
     return program;
   } catch (error) {
     gl.deleteProgram(program);
-    releaseContext(gl);
     throw error;
   }
 }
@@ -369,7 +368,7 @@ function studioTarget(gl) {
       pixel = vec4(srgb(pow(clamp(rgb,0.0,1.0),vec3(1.25)))*c.a,c.a);
     }`);
   const format = gl.getExtension("EXT_color_buffer_float") ? gl.RGBA16F : gl.RGBA8;
-  const supported = f => gl.getInternalformatParameter(gl.RENDERBUFFER, f, gl.SAMPLES);
+  const supported = f => gl.getInternalformatParameter(gl.RENDERBUFFER, f, gl.SAMPLES) ?? [];
   const depthSamples = supported(gl.DEPTH_COMPONENT24);
   const canvasSamples = gl.getParameter(gl.SAMPLES);
   const samples = supported(format).find(n => n <= canvasSamples && depthSamples.includes(n)) ?? 0;
@@ -390,18 +389,26 @@ function studioTarget(gl) {
   function begin(width, height) {
     gl.bindFramebuffer(gl.FRAMEBUFFER, target);
     if (width === w && height === h) return;
-    w = width;
-    h = height;
-    attach(colour, format, gl.COLOR_ATTACHMENT0);
-    attach(depth, gl.DEPTH_COMPONENT24, gl.DEPTH_ATTACHMENT);
-    check();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, resolve);
-    gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texImage2D(gl.TEXTURE_2D, 0, format, w, h, 0, gl.RGBA, format === gl.RGBA8 ? gl.UNSIGNED_BYTE : gl.HALF_FLOAT, null);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
-    check();
+    try {
+      w = width;
+      h = height;
+      attach(colour, format, gl.COLOR_ATTACHMENT0);
+      attach(depth, gl.DEPTH_COMPONENT24, gl.DEPTH_ATTACHMENT);
+      check();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, resolve);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texImage2D(gl.TEXTURE_2D, 0, format, w, h, 0, gl.RGBA, format === gl.RGBA8 ? gl.UNSIGNED_BYTE : gl.HALF_FLOAT, null);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+      check();
+    } catch (error) {
+      // A resize can invalidate the old attachments as well. Retry even at
+      // the same size and leave the canvas available for Unlit inspection.
+      w = h = undefined;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      throw error;
+    }
     gl.bindFramebuffer(gl.FRAMEBUFFER, target);
   }
   function display() {
@@ -428,8 +435,15 @@ export function createRenderer(canvas, bytes) {
   const model = unpackModel(bytes);
   const gl = canvas.getContext("webgl2", { alpha: true, antialias: true });
   if (!gl) throw new Error("Enable WebGL 2 in your browser to view this model.");
-  const program = programFor(gl, VERTEX, FRAGMENT);
-  const studio = studioTarget(gl);
+  let program, studio;
+  try {
+    program = programFor(gl, VERTEX, FRAGMENT);
+    studio = studioTarget(gl);
+  } catch (error) {
+    if (program) gl.deleteProgram(program);
+    releaseContext(gl);
+    throw error;
+  }
   gl.useProgram(program);
   const buffer = gl.createBuffer();
   const textures = new Map();
@@ -469,9 +483,15 @@ export function createRenderer(canvas, bytes) {
       gl.generateMipmap(gl.TEXTURE_2D);
     }
     upload(null, false);
+    // A selector can share its offset with an earlier ordinary trim.
+    // Give the shared texture its carbon filter independent of draw order.
     for (const { texture, weave } of materials) {
-      if (texture) upload(texture, Boolean(weave));
-      if (weave) upload(weave, true);
+      if (!weave) continue;
+      if (texture) upload(texture, true);
+      upload(weave, true);
+    }
+    for (const { texture } of materials) {
+      if (texture) upload(texture, false);
     }
     gl.uniform1i(uniforms.weaveMap, 1);
     gl.activeTexture(gl.TEXTURE1);
@@ -573,7 +593,8 @@ export function createRenderer(canvas, bytes) {
     const { width, height } = canvas;
     const cam = camera(bounds, width / height, view);
     gl.useProgram(program);
-    if (!view.unlit) studio.begin(width, height);
+    if (view.unlit) gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    else studio.begin(width, height);
     gl.viewport(0, 0, width, height);
     gl.enable(gl.DEPTH_TEST);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);

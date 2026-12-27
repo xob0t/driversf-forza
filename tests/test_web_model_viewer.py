@@ -162,6 +162,28 @@ const renderer = createRenderer({width:900,height:480,getContext:()=>gl},bytes);
 for (const unlit of [false,true,false]) renderer.render({...garageView,zoom:1,pan:[0,0],unlit});
 const lit = [false,...kinds,"glass","display"]; // RGB transmission, then additive reflection
 assert.deepEqual(frames,[lit,[true,"paint","trim_alpha","optics_mul","glass"],lit]);
+
+// A failed resolve allocation must not poison a retry or the Unlit canvas.
+let bound, checks=0;
+gl.bindFramebuffer=(_,fb)=>{ bound=fb; };
+gl.createFramebuffer=()=>({});
+gl.getInternalformatParameter=()=>null;
+gl.checkFramebufferStatus=()=>++checks===2 ? 0 : 1;
+const retry = createRenderer({width:900,height:480,getContext:()=>gl},bytes);
+const view = {...garageView,zoom:1,pan:[0,0],unlit:false};
+assert.throws(()=>retry.render(view), /studio buffers/);
+assert.equal(bound,null);
+retry.render({...view,unlit:true});
+assert.equal(bound,null);
+retry.render(view);
+assert.equal(checks,4);
+assert.equal(bound,null);
+let released=false;
+gl.getInternalformatParameter=()=>{ throw Error("init failed"); };
+gl.isContextLost=()=>false;
+gl.getExtension=name=>name==="WEBGL_lose_context" ? {loseContext(){released=true;}} : null;
+assert.throws(()=>createRenderer({getContext:()=>gl},bytes), /init failed/);
+assert.ok(released);
 """)
 
     def test_shader_failure_releases_context(self):

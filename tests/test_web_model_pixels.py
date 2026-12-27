@@ -59,7 +59,16 @@ def _materials():
         ("mul", replace(opt, mode="mul", scale=(0.8, 2, 1), bias=(0.2, 0, 0))),
         ("refl", replace(opt, mode="refl", direct=0.8)),
     ]:
-        yield kind, cr.Material("optics_" + kind, tex, white, optics=settings)
+        variant = (
+            "FM4"
+            if settings.is_fm4
+            else "lamp"
+            if settings.is_lamp_glass
+            else "textured"
+            if settings.is_textured
+            else "base"
+        )
+        yield f"optics {kind} {variant}", cr.Material("optics_" + kind, tex, white, optics=settings)
 
 
 def _case(name, mat):
@@ -156,6 +165,7 @@ document.body.textContent = JSON.stringify(results);
                 if variants:
                     self.assertEqual(variants[2:], [lit, unlit])  # switching back clears the stripe
         by_name = {case[0]: values for case, values in zip(cases, pixels, strict=True)}
+        self.assertEqual(len(by_name), len(cases))
         # Same atlas alpha over paint, same diffuse budget and transmission.
         np.testing.assert_allclose(by_name["paint decal"][2:4], by_name["gold artwork"][:2], atol=1)
         self.assertNotEqual(by_name["paint decal"][1], by_name["paint decal"][3])
