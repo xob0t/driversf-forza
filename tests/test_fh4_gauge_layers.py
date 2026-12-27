@@ -17,6 +17,12 @@ from dsfforza.convert.fh4_gauge_layers import native_crop
 from dsfforza.formats import carbin
 
 _IMAGE = '<Image x:Name="Art" Source="art" Stretch="Fill" Width="2" Height="1" />'
+_FUEL_FILL = """
+    <ColorAnimationUsingKeyFrames Storyboard.TargetName="Fuel"
+            Storyboard.TargetProperty="(Shape.Fill).(SolidColorBrush.Color)">
+        <EasingColorKeyFrame KeyTime="0" Value="#FFFF0000"/>
+    </ColorAnimationUsingKeyFrames>
+"""
 _PIXELS = np.array([[[128, 32, 0, 128], [12, 20, 60, 255]]], np.uint8)
 
 
@@ -821,6 +827,44 @@ class LiveGearIslandTests(unittest.TestCase):
         # Unknown animated property on an off-crop target -> rejected.
         sb.findall(".//{*}EasingDoubleKeyFrame")[-1].set("Value", "200")
         sb.find(".//{*}DoubleAnimationUsingKeyFrames").set("Storyboard.TargetProperty", "(UIElement.Clip)")
+        self.assertIsNone(self._find(page, with_capture=False))
+
+    def test_fill_color_keyframes_only_exempt_from_off_crop_bounds(self):
+        page = self._build_xaml(include_static=False)
+        sample = _page(
+            '<Rectangle x:Name="Fuel" Fill="White" Canvas.Left="750" Canvas.Top="400" Width="20" Height="20"/>',
+            resources=f'<Storyboard x:Key="Fuel">{_FUEL_FILL}</Storyboard>',
+        )
+        bar = sample.find(".//{*}Rectangle")
+        sb = sample.find(".//{*}Storyboard")
+        page.find("{*}Canvas").append(bar)
+        page.find("{*}Page.Resources").append(sb)
+        color = sb[0]
+        fill = color.get("Storyboard.TargetProperty")
+        self.assertIsNotNone(self._find(page, with_capture=False))
+
+        # The gear crop starts at x=796. An intersecting fill still needs a colour evaluator.
+        bar.set("Canvas.Left", "780")
+        self.assertIsNone(self._find(page, with_capture=False))
+        bar.set("Canvas.Left", "750")
+        width = ElementTree.SubElement(
+            sb, gauges._UI + "DoubleAnimation", {"Storyboard.TargetName": "Fuel", "Storyboard.TargetProperty": "Width"}
+        )
+        for order in ((color, width), (width, color)):
+            sb[:] = order
+            width.set("To", "40")
+            self.assertIsNotNone(self._find(page, with_capture=False))
+            width.set("To", "50")
+            self.assertIsNone(self._find(page, with_capture=False))
+            width.set("Storyboard.TargetProperty", "(UIElement.Clip)")
+            self.assertIsNone(self._find(page, with_capture=False))
+            width.set("Storyboard.TargetProperty", "Width")
+
+        sb.remove(width)
+        color.set("Storyboard.TargetProperty", "(UIElement.Effect).(local:TintEffect.Tint)")
+        self.assertIsNone(self._find(page, with_capture=False))
+        color.set("Storyboard.TargetProperty", fill)
+        color.tag = gauges._UI + "DoubleAnimationUsingKeyFrames"
         self.assertIsNone(self._find(page, with_capture=False))
 
     def test_hardening_unsized_image_opacity_repeat_and_text_checks(self):
@@ -2515,6 +2559,12 @@ class Part5bLiveTachLedTests(unittest.TestCase):
 
         # Baseline valid.
         self.assertIsNotNone(self._find_archive(build(), sub, uv, ix, {}))
+        # A fuel fill can change off the LED island, but cannot be frozen over the LED.
+        fuel = '<Rectangle x:Name="Fuel" Fill="White" Canvas.Top="210" Width="20" Height="20"/>'
+        page = build(extra_tracks=_FUEL_FILL, extra_child=fuel)
+        self.assertIsNotNone(self._find_archive(page, sub, uv, ix, {}).tach)
+        page.find("{*}Canvas/{*}Rectangle").set("Canvas.Left", "110")
+        self.assertIsNone(self._find_archive(page, sub, uv, ix, {}))
         # Invalid MaxRpm.
         for bad in ('MaxRpm="0"', 'MaxRpm="0.0"', 'MaxRpm="-1000"', 'MaxRpm="8000.5"', 'MaxRpm="70000"', ""):
             self.assertIsNone(self._find_archive(build(max_rpm=bad), sub, uv, ix, {}), bad)
