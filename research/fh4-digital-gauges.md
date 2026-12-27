@@ -1796,3 +1796,82 @@ In `fh4_gauges.Panel.bind`, directly after `_strip_moved_faces(sections, removed
   - `POR_918Spyder_14` (306): before shows speckled Z-fighting around the 69
     tilted tach LEDs; after shows **0 Z-fighting** and **0 sky pinholes**
     across all 15 cockpit frames with clean RPM LEDs.
+
+## Solid fill colour and off-crop bounds (Part 6, #935, confirmed-static)
+
+A scan of all 485 stock XAML pages found 626 tracks with exactly this
+presentation-namespace tag and property path, with no plain
+`ColorAnimation` or alternate spelling.
+
+```xml
+<ColorAnimationUsingKeyFrames Storyboard.TargetName="Fuel_08"
+    Storyboard.TargetProperty="(Shape.Fill).(SolidColorBrush.Color)">
+```
+
+The path ends at the colour of the fill brush. Even an alpha change
+cannot extend the shape beyond its geometry. Previously this track set
+`anim_map[target]["other"]`, so an unrelated rectangle could prevent
+`_animated_outside` from proving separation. Skip just this pair in
+`_record_geom_anim`. A simultaneous width or transform track still
+contributes its full envelope, and an unknown track still prevents culling
+in either order. The 27 tint-effect tracks and two gradient-stop tracks
+remain unsupported. `_page_context` still records the target, so
+`_eval_rect` and `_eval_tach_rect` reject an intersecting animated fill.
+
+### Finder and source captures
+
+Replay `fh4_gauges.find` on the 367 stock cars with both XAML and selected
+digital Gauges meshes. Use the cached UV triangles from the static-island
+survey, the shipped UI swatches, capture where present and all DG fonts.
+Comparing the complete serialized finder results (including array bytes)
+against `e6d3d539` gives **64 → 68** panel cars. All 64 prior plans are
+identical. The four additions use the existing 512 × 512 tach atlas and
+authored `MaxRpm=8000`.
+
+| Car | Solid fill tracks | Live islands / layers | Zero-RPM red samples within one byte |
+| --- | ---: | ---: | --- |
+| `FIA_695Abarth_16` | 1 | 9 / 24 | 623 / 623 at 640 × 360, 618 exact |
+| `CHE_777_CorvetteFD_13` | 114 | 1 / 10 | 12,443 / 12,530 at 1280 × 720, 12,019 exact, max error 3 |
+| `JEE_DebertiWrangler_13` | 114 | 1 / 10 | No shipped capture |
+| `NIS_118_240SXFD_95` | 114 | 1 / 10 | No shipped capture |
+
+For each accepted island, evaluate `_tach_island` at the capture scale.
+All its live layers start at zero, so compare the base red channel to
+`digitalGaugeCapture` at texel centres covered by the triangle union
+(`_mask`), before BC3 compression. The Fiat's tenth light remains blocked
+by the full rotation envelope of `Tach_Black`. Rotation bounds are
+unchanged. The Holden `HOL_530_MalooFD_16` image with `Opacity="0.2"`
+still needs a capture explanation before expanding that scope.
+
+### Packed cars and DriverEye
+
+Paired `fh4 fleet --host-free --jobs 1` builds in `out/before` and
+`out/after` used the four rows above in order, then `MAZ_MX5_16`.
+All ten runs of `port_car.run_lint` reported zero problems. VEHC kinds
+0 and 2 are byte-identical throughout. Kind 1 grew by 282,624, 262,144,
+266,240 and 266,240 bytes respectively. The Mazda's whole CHNK and all
+six unzipped package members are byte-identical.
+
+On ocean, `render_compare diff` with merge-plan IDs 304–308 reported
+four changed and one unchanged (`out/rc/p6`). The four FH4 cars lack
+FH1/FM4 reference caches, so region scoring was unavailable. Direct
+1280 × 720 `car_render` comparisons with `entry="interior"`,
+`physical=True` and `render_compare.cockpit_camera` changed 183, 519,
+469 and 512 pixels, all on the shift lights, and zero on the Mazda.
+
+### In-game check (confirmed-runtime)
+
+Run the host-free packages on Wine + DXVK with `-Remote ocean`,
+`-ProbeIds '304,305' -HoldMph '0,40,100,150' -ShotSeconds 3 -BurstShots 2`.
+Compare `ocean-20261227-063758` against `ocean-20261227-064320`.
+
+- Fiat 304, before `observe-16`, after `observe-20` and `observe-28`.
+  Nine white dots go dark at rest, then light green, amber and red.
+  The tenth stays white at the right end.
+- Corvette 305, before `observe-70`, after `observe-59`, `observe-66`
+  and `observe-71`. The white strip goes dark at rest, shows three lit
+  points at the 100 mph hold and all ten at 150 mph.
+
+Neither strip showed visible Z-fighting in the burst pairs. The probe
+logs road speed, so these frames check live switching and visibility.
+The RPM thresholds come from the XAML tracks.
