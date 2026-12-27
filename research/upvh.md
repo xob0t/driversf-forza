@@ -936,6 +936,38 @@ No tip field or packed entry changed. All 676,142 ordered source triangle
 references agree. The 12 Xbox negative controls and 12 FH4 cars without
 stock exhaust locators remain empty.
 
+**FH4 exhaust identity (#1257 Stage 1, confirmed-static).** Two inputs
+to the primary search need different exclusions. This corrects the Trim
+entry in [Exhaust identity](fh4-import.md#exhaust-identity-1179-confirmed-static).
+
+* On `AST_DB5Bond_64`, `Chassis/exhaustTrim_a.modelbin` is the separate
+  Bond gadget. It contributed eight body draws across LODs 1–4 and a
+  third tip at x = +266.3 mm. Drop the `exhausttrim` token. Both pipes
+  in `Chassis/exhaust_a.modelbin` remain at +385.9 and +476.1 mm. The
+  two stock `carLocator_Exhaust` rows have x = +387.5 and +478.2 mm
+  after the X flip.
+* On `bmw_isetta_62`, `Suspension/suspension_a.modelbin` calls the
+  rear shock `ExhaustR_a_LODS0` (material `metal_anodized`). The
+  `exhaustr` panel mapping puts it straight into the exhaust section.
+  Checking only the mixed-section tag leaves that marker at +14.0 mm.
+  Keep suspension draws out of both paths. Use the ordinary body
+  section for a suspension draw mapped to exhaust and preserve other
+  sections. The single marker now comes from `Chassis/exhaust_a.modelbin`
+  at +388.0 mm. Its rearward box still falls 81.4 mm short in x of
+  the side-facing stock locator (+469.4 mm). Identifying the chassis
+  pipe does not resolve its opening geometry.
+
+Replay `6735d2e5` and the two exclusions with `fh4 stock --all`, the
+database axle layout, stock rake and `Placement(0, 0)`. Across 759
+players, exhaust draws fall from 9,271 to 9,262, tips from 1,627 to
+1,626 and first-four targets from 1,603 to 1,602. The other 757 cars
+retain identical draws, full-precision tips and ordered source bands.
+On both runs, every `_bands` entry matches the corresponding packed
+`find_tips` result and has source triangles. The DB5 loses a 324-triangle
+band and keeps both 318-triangle bands. The Isetta replaces 109 shock
+triangles with 166 chassis exhaust triangles. Both host-free archives
+confirm the predicted role-77 positions. No particle playback was tested.
+
 **Still fitted.** Neither game's data supplies the fallback distances.
 `_openings` cuts the connected band by triangle maximum (40 mm) and its
 box by corner projection (120 mm). `_loop_fits_opening` limits the rim's
