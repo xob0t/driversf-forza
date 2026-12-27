@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from dsfforza.convert import fh4, fh4_doors, fh4_glass
+from dsfforza.convert.forza2dsf import conversion
 from dsfforza.convert.forza2dsf.car import SceneInputs
 from dsfforza.formats import carbin, fh4_skeleton, upvh
 
@@ -122,6 +123,101 @@ class DoorBindingsAndOrigin(unittest.TestCase):
             mesh = model.meshes[0]
             part = mesh.name.split("_")[0].lower()
             self.assertIsNone(fh4_doors.door_origin(bindings, kind, model, mesh, part, model.materials[0]))
+
+    def test_rear_origins_only_reach_rigid_inward_glass(self):
+        door = _part("Doors", "doorlr", "carpaint_standard", bone="boneDoorLR")
+        bindings = fh4_doors.door_bindings([door], set(), object())
+        self.assertEqual(set(bindings), {"boneDoorLR"})
+
+        def origin(row):
+            kind, model, _ = row
+            mesh = model.meshes[0]
+            return fh4_doors.door_origin(bindings, kind, model, mesh, mesh.name.split("_")[0], model.materials[0])
+
+        pane = _part("InteriorWindows", "glasslmint", "car_window_interior", bone="boneDoorLR")
+        self.assertEqual(origin(pane).bone, "boneDoorLR")
+        self.assertIsNone(origin(door))
+        self.assertIsNone(origin(_part("Windows", "glasslm", "car_window", bone="boneDoorLR")))
+        pane[1].meshes[0].skinning_elements_count = 1
+        self.assertIsNone(origin(pane))
+        pane[1].meshes[0].skinning_elements_count = 0
+        pane[1].skeleton.bones[0].transform[0, 3] = 0.25
+        self.assertIsNone(origin(pane))
+        self.motion.side_effect = ValueError("missing clip")
+        self.assertEqual(fh4_doors.door_bindings([door], set(), object()), {})
+
+
+class CabinDoorGlass(unittest.TestCase):
+    def setUp(self):
+        self.panels = {
+            role: SimpleNamespace(pair=pair, part=1, record=SimpleNamespace(hinge=0))
+            for role, pair in ((31, (8, 9)), (32, (6, 7)), (54, (22, 25)), (55, (20, 23)))
+        }
+        self.damage = SimpleNamespace(
+            panels_with=lambda roles: [self.panels[r] for r in roles if r in self.panels],
+            swinging={p.pair for p in self.panels.values()},
+            assignment=lambda *_: {},
+        )
+        bones = frozenset("boneDoor" + side for side in ("LF", "RF", "LR", "RR"))
+        self.car = SimpleNamespace(body=[], scene=SceneInputs([], {}, [], door_bones=bones))
+
+    @staticmethod
+    def pane(name, part, side, *, exterior=False):
+        kind, shader = ("Windows", "car_window") if exterior else ("InteriorWindows", "car_window_interior")
+        draw = fh4_glass.DoorDraw(0, "window.modelbin", 0, kind, part, shader, "boneDoor" + side, ())
+        sub = fh4_glass.DoorSection("window", int(exterior), 4, (0, 1, 0, 1) * 2, [0, 1, 2], draw)
+        return SimpleNamespace(name=name, subsections=[sub])
+
+    def bindings(self):
+        opts = conversion.ConvertOptions(damage=True, host_free_hierarchy=True)
+        return conversion._interior_glass_bindings(self.damage, self.car, opts, None)
+
+    def test_small_exterior_aliases_in_body_without_ordinary_door_panes(self):
+        for side in ("LF", "RF"):
+            self.car.body.append(self.pane("body", f"glass{side.lower()}small", side, exterior=True))
+            self.car.scene.cockpit.append(self.pane("glass" + side, f"glass{side.lower()}int", side))
+        self.assertEqual(self.bindings(), ({"glassLF": bytes((8, 9, 0, 1)), "glassRF": bytes((6, 7, 0, 1))}, None))
+        self.car.body.clear()
+        self.assertEqual(self.bindings(), ({}, None))
+
+    def test_rear_mid_and_quarter_glass_follow_bones_without_affecting_exterior(self):
+        self.car.scene.cockpit = [
+            self.pane("glassLM", "glasslmint", "LR"),
+            self.pane("glassLR", "glasslrint", "LR"),
+            self.pane("window_glassrmsmall", "glassrmsmallint", "RR"),
+            self.pane("glassRR", "glassrrint", "RR"),
+        ]
+        left, right = bytes((22, 25, 0, 1)), bytes((20, 23, 0, 1))
+        self.assertEqual(
+            self.bindings(), ({"glassLM": left, "glassLR": left, "window_glassrmsmall": right, "glassRR": right}, None)
+        )
+        self.assertEqual(
+            set(fh4_doors.swinging_doors(self.damage, self.car.scene.door_bones)), {"boneDoorLF", "boneDoorRF"}
+        )
+
+    def test_missing_held_and_incomplete_rear_panels_keep_fallback(self):
+        self.car.scene.cockpit = [self.pane("glassLR", "glasslrint", "LR"), self.pane("glassRR", "glassrrint", "RR")]
+        self.panels[54].record.hinge = -1
+        self.panels[55].part = None
+        self.assertEqual(self.bindings(), ({}, None))
+        del self.panels[54]
+        self.panels[55].part = 1
+        self.damage.swinging.clear()
+        self.assertEqual(self.bindings(), ({}, None))
+
+    def test_preserve_existing_links_fixed_quarters_and_non_door_glass(self):
+        mixed = self.pane("glassLM", "glasslmint", "LR")
+        mixed.subsections.append(carbin.SubSection("window", 0, 4, (0, 1, 0, 1) * 2, [3, 4, 5]))
+        self.car.scene.cockpit = [
+            mixed,
+            self.pane("glassF", "glassfint", "LR"),
+            self.pane("glassR", "glassrint", "RR"),
+            self.pane("glassT", "glasstint", "LR"),
+            self.pane("glassRR", "glassrrint", "RR"),
+        ]
+        skin = {"glassRR": bytes((0, 17, 0, 1))}
+        fh4_doors.cabin_door_glass(self.damage, self.car, skin)
+        self.assertEqual(skin, {"glassRR": bytes((0, 17, 0, 1))})
 
 
 class DoorHingesAndRake(unittest.TestCase):

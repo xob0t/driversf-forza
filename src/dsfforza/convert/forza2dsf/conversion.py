@@ -296,12 +296,14 @@ def _interior_glass_bindings(dmg, car: ForzaCar, opts: ConvertOptions, host_link
                 if glass_name(name) in missing:
                     skin.setdefault(name, binding)
 
-    if car.scene is None or not car.scene.door_panes:
+    if car.scene is None:
         return skin, None
-    from dsfforza.convert import fh4_glass
+    from dsfforza.convert import fh4_doors, fh4_glass
 
     doors = fh4_glass.cabin_panes(dmg, car.scene.door_panes)
     skin.update(doors)
+    if getattr(car.scene, "door_bones", None):
+        fh4_doors.cabin_door_glass(dmg, car, skin)
     return skin, doors or None
 
 
