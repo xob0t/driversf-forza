@@ -1601,6 +1601,79 @@ def test_chase_exterior_keeps_original_lamp_bindings_and_companion_optics():
     assert chase.exterior_sections([reverse], 1)[0].subsections[0] is reverse.subsections[0]
 
 
+def _screen_quad(name, y, *materials):
+    # The front glass and panel have opposite winding on their shared edge.
+    s = _quad_section(name, [(1, y, 0), (-1, y, 0), (-1, y + 1, 0), (1, y + 1, 0)], materials)
+    s.lod_vertices = s.lod0_vertices
+    for sub in s.subsections:
+        sub.lod = 1
+    return s
+
+
+def test_chase_exterior_keeps_a_painted_windscreen_strip_in_a_mixed_cabin():
+    from dsfforza.convert.cockpit import chase
+
+    glass = _screen_quad("lexanF", 0, "window")
+    mixed = _screen_quad("interior", 1, "interior", "body", "black", "tail_light", "body")
+    _, strip, backing, lamp, coarse = mixed.subsections
+    coarse.lod = 2
+    backing.indices = [2, 1, 0, 3, 2, 0]
+    # The main carbin supplies both sides of the strip (#1205).
+    mixed.lod_vertices.extend(mixed.lod_vertices[:])
+    strip.indices += [i + 4 for i in backing.indices]
+    retained, outside = chase.exterior_sections([mixed, glass], 1)
+    assert outside is glass
+    assert retained.lod_vertices is mixed.lod_vertices
+    assert retained.subsections == [strip, lamp]
+    assert retained.subsections[0] is strip and retained.subsections[1] is lamp
+    assert len(mixed.subsections) == 5
+    assert chase.exterior_sections([mixed, glass], 2) == [glass]
+    assert chase.exterior_sections([_screen_quad("interior", 2, "body"), glass], 1) == [glass]
+
+
+def test_chase_panel_preserves_source_indices_and_excludes_disconnected_floor():
+    from dsfforza.convert.cockpit import chase
+
+    glass = _screen_quad("glassF", 0, "window")
+    # The glass alone subdivides the seam at x=0 (F430GT LOD4).
+    glass.lod_vertices.append(carbin.Vertex((0, 1, 0), (0, 0), (0, 0), (0, 0, 1)))
+    glass.subsections[0].indices = [0, 1, 2, 0, 2, 4, 0, 4, 3]
+    panel = _screen_quad("interior", 1, "plastic2")
+    panel.lod_vertices.extend(_screen_quad("interior", -2, "plastic2").lod_vertices)
+    sub = panel.subsections[0]
+    sub.indices = [4, 5, 6, 4, 6, 7, *sub.indices]
+    partial = {}
+    drawn, _ = chase.exterior_sections([panel, glass], 1, partial=partial)
+    assert drawn.subsections[0] is sub and partial == {id(sub): {2, 3}}
+    occluder, _ = chase.exterior_sections([panel, glass], 1)
+    assert occluder.subsections[0].triangles() == sub.triangles()[2:]
+    assert len(sub.triangles()) == 4
+
+
+def test_chase_exterior_keeps_only_bound_livery_badges():
+    from dsfforza.convert.cockpit import chase
+
+    panel = _screen_quad("interior", 1, "liveryBadge", "interior")
+    badge = panel.subsections[0]
+    assert chase.exterior_sections([panel], 1) == []
+    (kept,) = chase.exterior_sections([panel], 1, decals={id(badge): object()})
+    assert len(kept.subsections) == 1 and kept.subsections[0] is badge
+
+
+def test_chase_panel_behind_a_solid_hatch_but_not_behind_a_decal():
+    from dataclasses import replace
+
+    from dsfforza.convert.cockpit import chase
+
+    glass = _screen_quad("glassF", 0, "window")
+    lining = _screen_quad("interior", 1, "black")
+    cover = _screen_quad("trunk", 1, "black")
+    cover.lod_vertices = [replace(v, position=(*v.position[:2], 1)) for v in cover.lod_vertices]
+    assert chase.exterior_sections([glass, lining, cover], 1) == [glass, cover]
+    cover.subsections[0].material = "liveryBadge"
+    assert chase.exterior_sections([glass, lining, cover], 1)[1].subsections == lining.subsections
+
+
 def test_chase_lamp_cuts_only_the_occluding_part_of_the_new_housing():
     from dsfforza.convert.cockpit import chase
     from dsfforza.convert.dsf_common import Placement

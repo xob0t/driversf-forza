@@ -934,10 +934,14 @@ def convert(
     from dsfforza.convert import generated_lights
 
     chase_body = None
+    partial_panels = {}
     if opts.chase_cabin and cf is not None and cf.lod0_atlases:
         from dsfforza.convert.cockpit.chase import exterior_sections
 
-        chase_body = (exterior_sections(stock_body, opts.exterior_lod), opts.exterior_lod)
+        outside = exterior_sections(
+            stock_body, opts.exterior_lod, partial=partial_panels, decals=tex_ext.decals if tex_ext else ()
+        )
+        chase_body = (outside, opts.exterior_lod)
 
     lamps = light_entries = None
     if opts.lights:
@@ -1232,6 +1236,12 @@ def convert(
         `cabin_sections` (one of its cullings) the cockpit's cabin, on the interior entry's
         materials, replaces the main carbin's LOD-1 cabin."""
         body_sections = chase_body[0] if cabin_sections else car.body
+
+        def keep_panel(_section, sub, k, _tri):
+            indices = partial_panels.get(id(sub))
+            return indices is None or k in indices
+
+        keep = keep_panel if cabin_sections and partial_panels else None
         # Clean exterior entry: body in part 0, the wheel in the part(s) the wheel records'
         # LOD links name (the last part on the Desanne).
         ext_modl_entry = child(child(exterior, "NONR"), "MODL")
@@ -1256,6 +1266,7 @@ def convert(
                     ext_builder,
                     opts.exterior_lod,
                     sections=body_sections,
+                    keep=keep,
                     textures=tex_ext,
                     merge=opts.merge_submodels,
                     skin=skin,
@@ -1271,6 +1282,7 @@ def convert(
                     opts.exterior_lod,
                     place,
                     wheel=False,
+                    keep=keep,
                     textures=tex_ext,
                     merge=opts.merge_submodels,
                     skin=skin,

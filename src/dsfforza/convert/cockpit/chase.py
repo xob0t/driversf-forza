@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import copy
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.cockpit import chase_lamps
@@ -208,17 +208,150 @@ def cabin_sections(static: dict, replaced_displays: dict | None = None) -> list:
     return out
 
 
-def exterior_sections(body, lod: int) -> list:
+def _edges(tri):
+    a, b, c = tri
+    return (a, b), (b, c), (c, a)
+
+
+def _screen_rim(glass, lod):
+    """Vertices of the upper rim of a front or rear screen, in Forza space."""
+    from dsfforza.formats.carbin import pool_arrays
+
+    pool = glass.lod0_vertices if lod == 0 else glass.lod_vertices
+    edges = {
+        edge
+        for sub in glass.subsections
+        if sub.lod == lod and fm.classify(sub.material)[0] == fm.GLASS
+        for tri in sub.triangles()
+        for edge in _edges(tri)
+    }
+    if not edges:
+        return None
+    pos, normal = pool_arrays(pool)[:2]
+    # In Forza (+Y up, nose at -Z) the top boundary runs towards +X
+    # on the front window and -X at the rear. Interior edges cancel.
+    sign = 1 if fm.glass_name(glass.name) == "glassf" else -1
+    rim = {i for a, b in edges if (b, a) not in edges and sign * (pos[b, 0] - pos[a, 0]) > 0 for i in (a, b)}
+    if not rim:
+        return None
+    ids = sorted(rim)
+    return sign, pos[ids], normal[ids], _position_error(pool)
+
+
+def _position_error(pool):
+    # Length of one decoded int16 step, as in active_aero._position_quant_bound.
+    # Unquantised positions must match exactly.
+    return math.hypot(*(getattr(pool, "position_step", None) or ()))
+
+
+def _joins_screen(tri, pos, normal, screen, error):
+    import numpy as np
+
+    sign, points, normals, step = screen
+    for i, j in _edges(tri):
+        # The panel traverses the shared rim in reverse.
+        if not (sign * pos[i, 0] >= 0 >= sign * pos[j, 0]) or pos[i, 0] == pos[j, 0]:
+            continue
+        distances = np.linalg.norm(points[None] - pos[[i, j], None], axis=2)
+        a, b = distances.argmin(axis=1)
+        if a == b or max(distances[0, a], distances[1, b]) > error + step:
+            continue
+        if (normal[i] + normal[j]) @ (normals[a] + normals[b]) > 0:
+            return True
+    return False
+
+
+def _panel_triangles(pool, sub, screens, shell):
+    """Find an exterior panel spanning the car centreline along a screen's upper
+    rim (#1205). The two meshes may subdivide the same seam differently.
+    Opposite edge traversal and agreeing normals distinguish the continuation
+    from the inside backing (research/cockpit.md, "Window panels in the cabin")."""
+    import numpy as np
+
+    from dsfforza.convert.damage.parts import part_components
+    from dsfforza.convert.vehicle_cameras import first_hit
+    from dsfforza.formats.carbin import pool_arrays
+
+    tris = sub.tri_array()
+    if not len(tris):
+        return set()
+    pos, normal = pool_arrays(pool)[:2]
+    # A strip crosses x=0. Only its centre seam needs to be matched.
+    x = pos[tris, 0]
+    middle = np.flatnonzero((x.min(axis=1) <= 0) & (x.max(axis=1) >= 0))
+    error = _position_error(pool)
+    seeds = {k for k in middle if any(_joins_screen(tris[k], pos, normal, screen, error) for screen in screens)}
+    # An inner frame can meet the same rim (Delta hatch lining, NSX
+    # engine partition). Its outside is already closed by the retained shell.
+    seeds = {k for k in seeds if first_hit(shell(), pos[tris[k]].mean(axis=0), normal[tris[k]].mean(axis=0)) is None}
+    if not seeds:
+        return set()
+    # Weld coincident edges within this draw. This keeps both faces and spans
+    # UV seams, without taking disconnected pieces such as the DBR9 floor.
+    _, welded = np.unique(pos, axis=0, return_inverse=True)
+    groups = part_components([[tuple(sorted(e)) for e in _edges(t)] for t in welded.ravel()[tris].tolist()])
+    panels = {groups[k] for k in seeds}
+    return {i for i, g in enumerate(groups) if g in panels}
+
+
+def _outside_subs(section, lod, screens, partial, decals, shell):
+    lamps = {id(u) for u in chase_lamps.lamp_subsections(section, lod)}
+    pool = section.lod0_vertices if lod == 0 else section.lod_vertices
+    for u in section.subsections:
+        if u.lod != lod:
+            continue
+        if id(u) in lamps or (u.material.lower() == "liverybadge" and id(u) in decals):
+            yield u
+            continue
+        # The interior technique is the far cabin itself. It shares the
+        # window seam too, e.g. the roof lining of the Supra 2.0 GT.
+        if not screens or u.material.lower() in ("interior", "liverybadge"):
+            continue
+        keep = _panel_triangles(pool, u, screens, shell)
+        if not keep:
+            continue
+        if len(keep) != len(u.triangles()):
+            if partial is None:
+                # Occlusion only. No material bindings needed here.
+                u = replace(u, index_type=4, indices=[v for k, t in enumerate(u.triangles()) if k in keep for v in t])
+            else:
+                partial[id(u)] = keep
+        yield u
+
+
+def exterior_sections(body, lod: int, *, partial=None, decals=()) -> list:
     """Replace only cabin geometry. LampPlan, native optics and texturing key on
-    id(sub), so the filtered section must share its original subsections and pool."""
+    id(sub) and triangle index. Record partial draws for add_geometry's keep
+    callback, retaining the original subsections and vertex pools."""
+    from functools import cache
+
+    from dsfforza.formats.carbin import pool_arrays
+
+    @cache
+    def shell():
+        import numpy as np
+
+        # Decals sit on top of the panel. In particular the Viper's
+        # liveryBadge is 4.65 mm above its windscreen strip.
+        return np.concatenate(
+            [
+                pool_arrays(s.vertices_for(u))[0][u.tri_array()]
+                for s in body
+                if s.name.lower() not in LOD1_CABIN
+                for u in s.subsections
+                if u.lod == lod and fm.classify(u.material)[0] != fm.SKIP and u.material not in fm.ALPHA_TESTED
+            ]
+        )
+
+    screens = [rim for s in body if fm.glass_name(s.name) in ("glassf", "glassr") and (rim := _screen_rim(s, lod))]
     out = []
     for section in body:
         if section.name.lower() not in LOD1_CABIN:
             out.append(section)
-        elif subs := chase_lamps.lamp_subsections(section, lod):
-            lamps = copy.copy(section)
-            lamps.subsections = subs
-            out.append(lamps)
+        elif subs := list(_outside_subs(section, lod, screens, partial, decals, shell)):
+            retained = copy.copy(section)
+            retained.subsections = subs
+            out.append(retained)
     return out
 
 
