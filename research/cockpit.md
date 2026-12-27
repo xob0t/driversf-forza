@@ -2054,7 +2054,7 @@ in `convert/cockpit/displays.py` (with new `convert/cockpit/arms.py`):
    - `_poly_hits_hud` uses the separating axis theorem on the finite
      projected hull and each closed rectangle. Contact counts as overlap.
 4. **3D posed cockpit-arms keep-out & fist overhang (`cockpit/arms.py`,
-   `POD_WHEEL_CLEAR = 0.0506 m`):** Measured from `skel_ica` (`UPCB+0x7e10`, 46
+   “Posed hand sweep” below):** Measured from `skel_ica` (`UPCB+0x7e10`, 46
    joints, inverse-bind quaternion at `0x7e40 + j * 0x70 + 0x50` and translation
    at `+0x60`, matching runtime skeleton `+0x80`) + `tanner_in_car_arms.matxml`
    (`SBMC 70134165f8d95a2d`, `VB 40f238b981e4da2d`, 2,343 verts, 3,598 tris)
@@ -2131,6 +2131,111 @@ in `convert/cockpit/displays.py` (with new `convert/cockpit/arms.py`):
    - Only 4 pure design choices not determined by DSF/Forza data stay unchanged
      and marked `TODO(fit, #505)`: `POD_BEZEL` (`0.006`), `POD_DEPTH` (`0.15`),
      `POD_COWL_SUPPORT` (`0.5`), and `POD_COWL_BASE_FRAC` (`0.25`).
+
+**Posed hand sweep (#505, confirmed-static).**
+
+The 50.6 mm measurement above describes a 177 mm vanilla rim. On a Forza
+wheel, `arms.posed_arms` uses the same `fix_arm` pose for the 868 rasterized
+triangles and the two hand hulls (104 right and 108 left vertices). Only
+the hands turn rigidly in this model. The forearms and upper arms still
+contribute their posed triangles to the rest-view depth buffer.
+
+For each posed hand vertex `p` in Forza space, wheel centre `C` and unit
+steering axis `a` towards the driver, `displays._hand_sweep` gives
+`z = (p - C) · a` and `r = |(p - C) × a|`. Both are invariant under rotation
+about the column. A triangle's radial distance is a convex function of its
+barycentric weights, so its maximum occurs at a vertex. The wheel-plane
+disc therefore uses `max(R, r_hand)`, where `R` is the car's rim radius and
+`r_hand = max(r)`. Only a missing pose (`hands=False`) uses the old
+`R + 50.6 mm` fallback.
+
+**Depth check.** We also solved all 31 cars with the outer silhouette of the
+full 360° rigid sweep, retaining each vertex's axial position. In a plane
+one unit of axial depth from the eye, the circle at axial depth `d` projects
+to a circle with centre `-eye_perp / d` and radius `r / |d|`, where
+`eye_perp` is the driver's transverse offset from the column. At each axial
+slice the furthest point of a hand hull lies on an edge. Along a projected
+edge the circle centre and projected transverse vertex vector interpolate
+linearly. For each ray, squared radius minus squared distance to the circle
+centre is thus quadratic in edge fraction. Test the endpoints and any
+interior maximum on the 624 hand edges, together with the rim disc.
+The simpler wheel-plane mask selected **identical housing vertices on 31/31**
+with the same camera, passes and size search. The masks can differ away
+from those placements. This checks a rigid sweep at the solver eye, without
+modelling hand release, regripping or moving forearms.
+
+**Roster, millimetres.** Scanned 552 FM4 and 167 FH1 cached cockpit carbins
+with the merged FM4 database and host-free cameras. Of 44 wheel displays,
+13 also have dash displays. All 31 wheel-only pods placed clear of the HUD
+before and after. Values below are rounded to 0.001 mm after solving.
+The same 868 posed triangles went to the rasterizer on every car before
+and after (bitwise comparison). On Ocean the median cost of posing and
+computing the guard rose from 0.449 to 0.481 ms per wheel over 25
+alternating passes of the 31 wheels.
+
+| Car | R | r_hand | r_hand − R | min z | max z |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ACU_66_ARX02a_09` | 115.561 | 166.780 | 51.219 | -41.475 | 121.415 |
+| `ACU_66_JHARX02a_09` | 115.561 | 166.780 | 51.219 | -41.475 | 121.415 |
+| `AST_007_AMRLola_09` | 118.510 | 170.153 | 51.643 | -38.931 | 121.408 |
+| `AST_009_AMROne_11` | 110.686 | 161.912 | 51.226 | -41.475 | 121.415 |
+| `AST_6_AMRLola_11` | 118.510 | 170.153 | 51.643 | -38.931 | 121.408 |
+| `AUD_14_R10_10` | 132.739 | 183.937 | 51.199 | -41.475 | 121.415 |
+| `AUD_2_R10_08` | 132.739 | 183.937 | 51.199 | -41.475 | 121.415 |
+| `AUD_2_R15TDI_09` | 124.386 | 175.594 | 51.208 | -41.475 | 121.415 |
+| `AUD_2_R15_11` | 123.417 | 174.626 | 51.209 | -41.475 | 121.415 |
+| `CHE_55_FLM09_10` | 123.448 | 175.179 | 51.731 | -38.067 | 121.123 |
+| `CHE_89_FLM09_10` | 123.448 | 175.179 | 51.731 | -38.067 | 121.123 |
+| `CHE_99_FLM09_10` | 123.448 | 175.179 | 51.731 | -38.067 | 121.123 |
+| `HON_18_NSX_05` | 166.267 | 218.082 | 51.816 | -34.766 | 118.970 |
+| `HON_33_Lola_11` | 123.876 | 175.577 | 51.702 | -38.389 | 121.243 |
+| `LEX_1_SC430_10` | 146.159 | 197.952 | 51.793 | -37.066 | 120.660 |
+| `MAS_MC12Corsa_08` | 169.054 | 220.810 | 51.756 | -37.635 | 120.939 |
+| `MAZ_16_B09_09` | 121.284 | 173.033 | 51.749 | -37.853 | 121.035 |
+| `MAZ_16_B09_10` | 121.284 | 173.033 | 51.749 | -37.853 | 121.035 |
+| `MAZ_Furai_08` | 119.077 | 170.889 | 51.813 | -34.797 | 118.710 |
+| `NIS_12_GTR_10` | 166.458 | 217.625 | 51.167 | -41.472 | 121.416 |
+| `NIS_12_Skyline_03` | 164.511 | 216.326 | 51.815 | -36.405 | 120.277 |
+| `NIS_23_GTR_08` | 166.458 | 217.625 | 51.167 | -41.472 | 121.416 |
+| `NIS_24_GTR_08` | 168.057 | 219.223 | 51.166 | -41.475 | 121.415 |
+| `NIS_3_FairladyZ_03` | 162.512 | 214.260 | 51.748 | -34.886 | 117.637 |
+| `NIS_3_GTR_08` | 166.655 | 217.822 | 51.167 | -41.475 | 121.415 |
+| `NIS_46_FairladyZ_05` | 163.161 | 214.874 | 51.713 | -34.903 | 117.111 |
+| `PAN_11_LMP_03` | 160.677 | 212.469 | 51.792 | -37.040 | 120.642 |
+| `PEU_10_908_11` | 118.214 | 169.764 | 51.550 | -39.604 | 121.544 |
+| `PEU_9_908_09` | 118.256 | 169.806 | 51.550 | -39.604 | 121.544 |
+| `TOY_25_SC430_08` | 146.159 | 197.952 | 51.793 | -37.066 | 120.660 |
+| `TOY_6_SC430_08` | 146.159 | 197.952 | 51.793 | -37.066 | 120.660 |
+
+Only `LEX_1_SC430_10` moves. Its old lower-left bezel corner falls in
+pixel (147, 149) of the 256² search buffer. That pixel's centre ray crosses
+the wheel plane 50.985 mm outside the rim, beyond the old guard and inside
+the posed 51.793 mm overhang. The depth-preserving sweep also rejects
+that sample. This predicts rejection by the solver's corner-pixel test.
+It does not establish visible clipping in a straight-ahead view.
+The replacement's closest tested
+sample is 57.614 mm beyond the rim. The screen moves from right to left,
+107.3 × 52.5 to 75.9 × 37.2 mm at 1.079 to 0.828 m from the eye
+(`alpha` 26/64 to 24/64). Both Toyotas with the same steering geometry,
+all GT-Rs, the Skyline, FLM09s, small LMP wheels and Panoz keep their
+placements. Repeating the comparison for the alternate cache-only camera
+travels on the R15 and Honda Lola also leaves both placements unchanged.
+
+**Paired builds.** `out/base505` and `out/after505`, cache-only, one worker.
+`out/rc/pod505` found only the Lexus changed (score 4.758 both ways, no
+new findings). The added cockpit region changes in day and dark, with
+cabin changes through the glass in rear three-quarter (6.4%), front
+(4.9%) and front three-quarter (4.5%) views in day and day-lit.
+`HON_33_Lola_11`, `NIS_12_GTR_10`, `PAN_11_LMP_03` and the non-pod
+`MER_CL65AMG_10` have identical drawn data. The four housing dimensions
+and support choices above and `dsf_dial_bezel` colour remain under #505.
+
+**Confirmed-runtime, Lexus #1 SC430.** Ocean DriverEye with HUD, ID 1,
+`ocean-20261227-040430` (before, shots 17/21/27) and
+`ocean-20261227-041153` (after, shots 20/23/30). The single-car packages
+used the same vehicle chunks as the five-car builds. At 0, 80 and 160 mph
+the relocated display is visible left of the wheel, clear of the hand,
+the hint text and the resource bar in the sampled frames.
 
 **Translated camera survey (#505, `a2281db8`, offline).** Scanned the 719
 cached cockpit carbins (552 FM4 including DLC and 167 FH1) with the merged
@@ -2788,7 +2893,7 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 | Rule | Value | Class | Why it stays | Issue |
 | --- | --- | --- | --- | --- |
 | `geometry.PARK_MID` | fuel/oil/water/temp/volt at `mid`, others at `min` | derived (#504) | replaced by `eval_gauge_ticks` + `parked_gauge_param` + `parked_needle` from FM4/FH1 XEX (`GasTankSize`, `FuelLoad=1.0`, idle intake `3.675 - 14.7 = -11.025 psi`, `GetMaxBoost`, `0 HP`, `MaxRotation × param`) | #504 |
-| `POD_BEZEL` (6 mm), `POD_DEPTH` (15 cm), `POD_COWL_SUPPORT` (0.5), `POD_COWL_BASE_FRAC` (0.25), Enhanced 4:3 (`52.5°`/`60°` hFOV) | | design (TODO) | 4 pure housing/support design parameters not determined by DSF/Forza data, plus Enhanced 4:3 narrowed-FOV viewport crossings; projection (`DSF_HFOV_DEG` 70°, `DSF_SPEED_HFOV_DEG` 100°, `DSF_ASPECT` 16:9, active `DSF_NEAR_CLIP` 0.1604 m, vanilla 4:3 HUD normalisation `1/1280` & `1/720`), swept speed-FOV `HUD_RECTS` (`SDFF[0]` `SDF4`, incl. `~ HINT`), level `y <= 0` eye horizon (`p434 = eye.y`), cabin tub forward bulkhead `_cabin_front_z`, exact frustum-clipped dash depth + `4/4096` DSF int16 quantisation guards (`DSF_POS_STEP`), 3D IK arms (`cockpit/arms.py`, `POD_WHEEL_CLEAR` 0.0506 m), planar size-to-distance scaling, and open-cockpit detection derived (#505) | #505 |
+| `POD_BEZEL` (6 mm), `POD_DEPTH` (15 cm), `POD_COWL_SUPPORT` (0.5), `POD_COWL_BASE_FRAC` (0.25), Enhanced 4:3 (`52.5°`/`60°` hFOV) | | design (TODO) | 4 pure housing/support design parameters not determined by DSF/Forza data, plus Enhanced 4:3 narrowed-FOV viewport crossings; projection (`DSF_HFOV_DEG` 70°, `DSF_SPEED_HFOV_DEG` 100°, `DSF_ASPECT` 16:9, active `DSF_NEAR_CLIP` 0.1604 m, vanilla 4:3 HUD normalisation `1/1280` & `1/720`), swept speed-FOV `HUD_RECTS` (`SDFF[0]` `SDF4`, incl. `~ HINT`), level `y <= 0` eye horizon (`p434 = eye.y`), cabin tub forward bulkhead `_cabin_front_z`, exact frustum-clipped dash depth + `4/4096` DSF int16 quantisation guards (`DSF_POS_STEP`), 3D IK arms (`cockpit/arms.py`, per-wheel radius from both posed fists), planar size-to-distance scaling, and open-cockpit detection derived (#505) | #505 |
 | `VIRTUAL_MIN_AREA`, `VIRTUAL_MAX_TILT_DEG`, `VIRTUAL_MIN_SIGHT`, `FACE_FRONT_DEPTH`, `_touching_groups` 1 cm, `VIRTUAL_INSET`, dial proportions/colours | | removed 2026-11-19 | virtual dials removed | #505, #507 |
 | Dash-scene clock & standalone race counters (`dash_scene.apply_state`): `TEXT_CLOCK` `"12:00"`, lap/place/lap-time defaults (blanked in DSF via `BLANK_TEXT`) | | fitted (TODO) | `g_fDigiData` holds rpm/speed/gear only (`FUN_00891670`); fuel, water/oil/oil-pressure bars & texts, external temp (°F/°C), odometer/trip (mi/km), G-accel and boost are now derived from FM4/FH1 XEX (`Undriven digital-dash readouts` above) | #506 |
 | `LIT_DIFFERENCE`, `SEGMENT_*`, `STATIC_DETAIL`, `STATIC_SHARE`, `CELL_BLUR`, `CELL_SHOWN`, `EDGE_SHOWN`, `PIECE_SIZE`, `MAX_BAR_COLUMNS`, `PALETTE`, morphology radii on unsupported mixed tracks | | fitted (TODO) | 43 hand-keyframed MFD L-bars (`Tach_Dial` non-monotonic `position.x/y` jitter), 2 non-monotonic rotating `METER_TACH` (`fh1/KOE_Agera_11`, `fh1/VIP_Viper_13`), 2 2D `GEARED_RPM_PROGRESS_BAR` (`LAM_Reventon_08`, `LAM_ReventonRoadster_09`), and 2 FM4 `opacity+RGB` `METER_SHIFT_LIGHTS` (`WIE_GTMF5_10`/`11`) still use the sampled fallback (down from 102 `METER_TACH` + 3 `METER_SHIFT_LIGHTS`); strictly monotonic continuous-wipe tachometers (`#506` PR B, +45 `METER_TACH` scenes -> 60/115 native via `FORZA_DashboardWipe*` v3, plus 2 needle-only scenes skipping fallback), `_shown_box` legacy-only clipping, sRGB flag, `SHIFT_LIGHTS_REDLINE_FRAC = 0.9` + `frac > 1.0` `FLASH` trigger, `Dash.number()`, vfont curves/metrics, `BAR_LIT_FROM`/`BAR_MAX`, `NEEDLE_ASPECT`, undriven readouts, and Anark Xenos EDRAM blend/resolve (#813) are derived | #506 |
