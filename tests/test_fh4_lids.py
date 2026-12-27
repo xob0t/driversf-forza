@@ -1,5 +1,6 @@
-"""FH4 exterior rigid lid companions and final damage votes (#1161)."""
+"""FH4 exterior lid companions and final damage votes (#1161, #1218)."""
 
+import struct
 import unittest
 from collections import Counter
 from dataclasses import replace
@@ -53,7 +54,7 @@ class SourceLids(unittest.TestCase):
         _draw(sections, "trunk", _bind(section="trunk"))
         self.assertEqual(list(fh4.lid_accessories(list(sections.values()), body, 3)), [])
 
-    def test_no_skinning_roots_descendants_or_invalid_indices(self):
+    def test_no_unresolved_skinning_roots_descendants_or_invalid_indices(self):
         for bone in ("root", "<root>", "boneTrunkSpindle", "boneMirrorLF", "boneDoorLF"):
             self.assertIsNone(_bind(bone=bone))
         for index in (-1, 1):
@@ -69,6 +70,112 @@ class SourceLids(unittest.TestCase):
             self.assertIsNone(_bind(tech=tech), tech)
         door = _draw({}, "body", _bind(), origin=object())
         self.assertIsInstance(door, fh4_glass.DoorSection)
+
+
+class SkinnedLids(unittest.TestCase):
+    def setUp(self):
+        self.transform = np.eye(4)
+        self.transform[3, 2] = 1.5
+        self.bones = [
+            SimpleNamespace(name="<root>", parent_index=-1),
+            SimpleNamespace(name="boneTrunk", parent_index=0, transform=self.transform),
+            SimpleNamespace(name="boneWingLF", parent_index=1),
+            SimpleNamespace(name="boneWingRF", parent_index=4),
+            SimpleNamespace(name="boneWing", parent_index=1),
+        ]
+        # Signed base, index-buffer subrange and a hole. Vertex 1 belongs to another draw.
+        ib = SimpleNamespace(stride=2, length=4, stream=struct.pack("<4H", 0, 5, 7, 8))
+        self.mesh = SimpleNamespace(
+            bone_index=0,
+            skinning_elements_count=2,
+            skinning_data_buffer_id=7,
+            start_index_location=1,
+            index_count=3,
+            base_vertex_location=-5,
+        )
+        self.data = bytearray(struct.pack("<IIH2xI", 4, 32, 8, 34))
+        self.data.extend(struct.pack("<4e", 0.1, 2, 0.9, 3))
+        self.data.extend(struct.pack("<4e", 1, 0, 0, 0))
+        self.data.extend(struct.pack("<4e", 1, 2, 0, float("nan")))
+        self.data.extend(struct.pack("<4e", 1, 3, 0, 0))
+        self.model = SimpleNamespace(
+            skeleton=SimpleNamespace(bones=self.bones), index_buffer=ib, skin_buffers={0: b"", 7: self.data}
+        )
+
+    def bind(self, *, kind="Trunk", part="wing", tech="chrome", aero=None):
+        return fh4._lid_bind(kind, "body", tech, self.model, self.mesh, part=part, aero=aero)
+
+    def test_half_weights_padding_and_exact_emitted_owner(self):
+        left, _, right, _ = struct.unpack_from("<4e", self.data, 16)
+        self.assertNotEqual(left + right, 1)
+        bind = self.bind()
+        self.assertEqual(bind, _bind(transform=self.transform))
+        sections = {}
+        wing = _draw(sections, "body", bind)
+        _draw(sections, "trunk", _bind(section="trunk"))
+        body = list(sections.values())
+        self.assertEqual(list(fh4.lid_accessories(body, body, 3)), [])
+        _draw(sections, "trunk", _bind(section="trunk", transform=self.transform), lod=1)
+        self.assertEqual(list(fh4.lid_accessories(body, body, 3)), [(wing, 5)])
+        self.assertIsNone(self.bind(kind="Hood"))
+        self.bones[1].name = "BONEHOOD"
+        self.assertEqual(self.bind(kind="Hood"), _bind("Hood", bone="boneHood", transform=self.transform))
+
+    def test_mixed_root_cycle_and_distinct_lids(self):
+        for parent in (0, 3, 9, -1):
+            self.bones[4].parent_index = parent
+            self.assertIsNone(self.bind())
+        self.bones[2].parent_index = 0
+        self.bones[4].parent_index = 0
+        self.assertIsNone(self.bind())
+        self.bones[2].parent_index = 1
+        for name in ("boneHood", "boneTrunk"):
+            self.bones[4].name = name
+            self.assertIsNone(self.bind())
+
+    def test_active_bone_or_parent_and_other_routes(self):
+        for name in ("boneWingRF", "boneWing", "boneTrunk"):
+            self.assertIsNone(self.bind(aero=SimpleNamespace(affected_bones={name})))
+        self.assertIsNotNone(self.bind(aero=SimpleNamespace(affected_bones={"other"})))
+        self.assertIsNone(self.bind(part="vent"))
+        self.assertIsNone(self.bind(tech="lights_body"))
+        self.assertIsNone(self.bind(kind="Doors"))
+
+    def test_invalid_weights_and_bones_in_last_referenced_vertex(self):
+        for w in (0, -1, float("nan"), float("inf")):
+            struct.pack_into("<2e", self.data, 40, w, 3)
+            self.assertIsNone(self.bind())
+        for index in (0, -1, 5, 2.5, float("nan"), float("inf")):
+            struct.pack_into("<2e", self.data, 40, 1, index)
+            self.assertIsNone(self.bind())
+
+    def test_bad_layout_and_buffer_bounds(self):
+        self.model.index_buffer.stream = self.model.index_buffer.stream[:-1]
+        self.assertIsNone(self.bind())
+        self.model.index_buffer.stride = 4
+        self.model.index_buffer.stream = struct.pack("<4I", 0, 5, 7, 8)
+        self.assertIsNotNone(self.bind())
+        for field, value in (
+            ("base_vertex_location", -6),
+            ("base_vertex_location", -4),
+            ("start_index_location", 2),
+            ("index_count", 0),
+            ("skinning_data_buffer_id", 8),
+        ):
+            old = getattr(self.mesh, field)
+            setattr(self.mesh, field, value)
+            self.assertIsNone(self.bind(), field)
+            setattr(self.mesh, field, old)
+        for pos, value in ((12, 35), (8, 4), (4, 31), (0, 3)):
+            bad = self.data.copy()
+            struct.pack_into("<I", bad, pos, value)
+            self.model.skin_buffers[7] = bad
+            self.assertIsNone(self.bind(), pos)
+        for data in (None, self.data[:15], self.data[:-1]):
+            self.model.skin_buffers[7] = data
+            self.assertIsNone(self.bind())
+        del self.mesh.skinning_data_buffer_id
+        self.assertIsNone(self.bind())
 
 
 def _assignment(*, fast=False, missing=False, scene=True):
