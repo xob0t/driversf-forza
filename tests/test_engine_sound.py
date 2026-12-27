@@ -660,3 +660,21 @@ def test_car_namespace_and_fresh_ids_are_id_neutral_and_disjoint():
         assert "exhausted" in str(err)
     else:
         raise AssertionError("expected ValueError when slice is exhausted")
+
+
+def test_package_delattr_syncs_with_submodules_on_patch_cleanup():
+    orig = es._decoded
+    sentinel = object()
+    try:
+        del es._decoded
+        assert "_decoded" not in es.__dict__
+        assert "_decoded" not in es.forza.__dict__
+        with mock.patch.object(es, "_decoded", sentinel, create=True):
+            assert es._decoded is sentinel
+            assert es.forza._decoded is sentinel
+        assert "_decoded" not in es.__dict__
+        assert "_decoded" not in es.forza.__dict__
+    finally:
+        es._decoded = orig
+    assert es._decoded is orig
+    assert es.forza._decoded is orig

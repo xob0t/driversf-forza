@@ -77,7 +77,9 @@ def fallback_for(report: dict, options: list[str]) -> tuple[list[str], str] | No
         return out, "without --damage (src/dsfforza/convert/damage.py failed)"
     if ("cockpit" in text.lower()) and "--no-cockpit" not in options:
         return options + ["--no-cockpit"], "with the host's interior (--no-cockpit; the Forza cockpit failed)"
-    if ("engine_sound.py" in text or "forza_audio.py" in text) and "--no-forza-sound" not in options:
+    if (
+        re.search(r"engine_sound(?:[\\/]\w+)?\.py", text) or "forza_audio.py" in text
+    ) and "--no-forza-sound" not in options:
         return options + ["--no-forza-sound"], "with the host's sound (--no-forza-sound; the Forza sound failed)"
     return None
 
