@@ -874,6 +874,59 @@ gains another joint. The AMG GT R variants retain one centre point.
 These cases and the four-marker limit on larger layouts remain open.
 No particle playback was tested.
 
+**Open boundaries and downturned lips (#529 Part 2, 2026-12-27, confirmed-static).**
+
+Two reach tests can use the mesh directly. They previously shared the
+40 mm triangle cut with the fallback boxes.
+
+* In `_physical_exits`, compare the furthest raw corner of the piece with
+  the furthest welded rim point along the open boundary's unit normal
+  `n`. The rounded key in `_welded` specifies a Cartesian cell of side
+  `WELD`. Its mean stays in that cell. A corner and its mean can differ
+  by at most `WELD` on each axis, so the support of the difference box
+  along `n` is `WELD * (abs(nx) + abs(ny) + abs(nz))`. Reject a larger
+  protrusion. This bound applies only to open boundaries. A cavity can
+  have a real outer lip beyond the bore.
+* For a unique downturned cavity, project the welded positions from
+  `_piece_vpos` onto the nominal rear or side flow. Start at **all** rim
+  vertices attaining the rim maximum. Follow triangle edges in either
+  direction that does not decrease the projection. Require **every**
+  vertex attaining the whole piece maximum to be reachable. Compare
+  values from the same projection table exactly, including ties. This
+  admits multi-edge bevels and rejects a recessed bend if reaching an
+  extreme requires reversing. An uninterrupted monotone extension also
+  passes, regardless of length. The synthetic two-branch test accepts
+  a 60 mm extension but rejects a 10 mm one behind a 5 mm reversal.
+
+**Replay against `c359067c`.** Repeat the #1257 stock replay above on
+the same loaded geometry before and after. All 116 downturned attempts
+(60 Xbox, 56 FH4) pass with exact equality, including the 7.632 mm
+bevel on FM4 `HUM_H1Alpha_06` and both FH4 Impala lips. Of 73 open
+boundaries, 55 pass. The largest accepted protrusion is 0.007955 mm
+(FM4 Dart) and the smallest rejected is 3.528102 mm (FH4 Lotus Eleven).
+The Ranger Raptor and Pro2 keep their outlets. The 232 240SX joints
+remain 137–138 mm short. Eleven additional candidates fail on FH4
+(`AUD_TypeD_39` two, `INT_LoadstarHW_69` six, `LOT_Eleven_56` three).
+None changes the selected tips or their damage bindings.
+
+| Stock source | Cars | Full-precision tips before / after | First four packed entries per car before / after | Changed ordered source arrays |
+| --- | ---: | ---: | ---: | ---: |
+| FH1 + FM4 | 721 | 1,492 / 1,492 | 1,488 / 1,488 | 0 |
+| FH4 | 759 | 1,627 / 1,627 | 1,603 / 1,603 | 0 |
+
+No tip field or packed entry changed. All 676,142 ordered source triangle
+references agree. The 12 Xbox negative controls and 12 FH4 cars without
+stock exhaust locators remain empty.
+
+**Still fitted.** Neither game's data supplies the fallback distances.
+`_openings` cuts the connected band by triangle maximum (40 mm) and its
+box by corner projection (120 mm). `_loop_fits_opening` limits the rim's
+outermost point (40 mm) and centre (120 mm) behind that end. The Xbox
+plateau above does not survive FH4. The [#529 audit](https://github.com/xob0t/driversf-forza/issues/529#issuecomment-8119461325)
+at `263cec72` counted 16,301 triangle ends within 1 mm of the first cut
+and 3,588 band corners within 1 mm of the second. Geometry substitutes
+changed outputs on 4–497 cars. Keep all four uses under `TODO(fit, #529)`.
+
 **Fitted-rule audit (2026-11-05, updated 2026-12-27).** Classes as in
 `wheels.md`, with the roster evidence above for #529 and #684.
 
@@ -883,8 +936,9 @@ No particle playback was tested.
 | `SECTION` (`exhaus*`) | derived | Forza's section names | |
 | Nominal flow back or sideways (`BACK`, `_outward`), then open-rim plane centroid and Stokes outward normal (`_rim_loops`, `_choose_rims`) | derived / choice | Stokes vector area on concave-cavity / open-tube rim loops + ray-clear visibility; lower-half body-triangle profile (window-free); roster gaps for `SIDE_GAP`, `RIM_OUTWARD`, `RIM_DEPTH_RATIO`, `RIM_PLANARITY`, `RIM_TWIN_SHARE`; numeric `RIM_DIHEDRAL`, `RIM_RAY_CLEAR`, `RIM_DOT_FLOOR` | #529, #684 |
 | Opening size, thickness, relative / absolute body inset, rear stagger, `SIDE_GAP` | choice | Roster gaps above. Recheck mixed flows from the rear and use the piece edges for side eligibility. | #529 |
-| Downturned end cavity | derived / choice | Unique physical bore, closest cardinal axis down, rim reaches the end band. Measured in the rim plane. | #529, #1257 |
-| `DEPTH`, `BOX_DEPTH` | fitted | Band and corner cuts. `DEPTH` also checks reach past bevels and open boundaries. No separation for box tips and muffler Y-junctions. | #529 |
+| Downturned end cavity | derived / choice | Unique physical bore, closest cardinal axis down, nondecreasing welded paths to all piece extremes. Measured in the rim plane. | #529, #1257 |
+| Open boundary reach in `_physical_exits` | derived | Support of the weld cell difference box along the rim normal. | #529 |
+| `DEPTH`, `BOX_DEPTH` | fitted | Band and corner cuts, outer and centre rim reaches. No separation for box tips and muffler Y-junctions. | #529 |
 | `TWIN_ASPECT` (2.0) | derived | Geometric packing of two tangent circles of diameter `h` side by side (`w >= 2h`) | #529 |
 | Trim tube dimensions, wall majority, `PIPE_WALL` (`cos 45°`), `PIPE_MEAN_WALL`, `PIPE_MAX_GAP`, height and rear/side position, lamp containment, `PIPE_SKIP_*` | derived / choice | 45° radial/axial wall boundary, roster gaps for cylindrical mean (`0.426–0.504`) and angular enclosure (`36.5–46.4°`), containment in the piece itself and Forza part names | #529 |
 | Markers per tip, the twin split at the quarter widths, neighbour merging, outside-in doubling (`targets`, `set_count`) | choice | geometric definitions over Forza's tips and the host's records | |

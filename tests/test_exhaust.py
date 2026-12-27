@@ -525,12 +525,10 @@ def test_direct_mouth_requires_a_unique_clear_end_rim():
     (piece,) = exhaust._pieces(vid)
     loops = exhaust._rim_loops(tris, vid, piece)
     d = np.asarray(exhaust.BACK)
-    end = float((tris @ d).max())
-    rim = exhaust._downturned_mouth(loops, d, end)
+    rim = exhaust._downturned_mouth(loops, d)
     assert rim is not None
-    assert exhaust._downturned_mouth([rim], d, end + 0.001) is rim
-    assert exhaust._downturned_mouth([rim], d, end + exhaust.DEPTH + 0.001) is None
-    assert exhaust._downturned_mouth([rim, replace(rim, centre=-rim.centre)], d, end) is None
+    assert exhaust._lip_reaches_end(rim, d, tris[piece], vid[piece])
+    assert exhaust._downturned_mouth([rim, replace(rim, centre=-rim.centre)], d) is None
     for rejected in (
         replace(rim, blocked=True),
         replace(rim, depth=0.0),
@@ -538,7 +536,40 @@ def test_direct_mouth_requires_a_unique_clear_end_rim():
         replace(rim, normal=d),
         replace(rim, planarity=1.0),
     ):
-        assert exhaust._downturned_mouth([rejected], d, end) is None
+        assert exhaust._downturned_mouth([rejected], d) is None
+
+
+def test_downturned_lip_must_reach_every_extreme_without_reversing():
+    # A horizontal mouth, viewed along -z. Both branches end at the same
+    # projection. The second must be reachable even when the first is clear.
+    base = _bore(end=0.0)
+    pts = base.pts[:, [0, 2, 1]]
+    rim = replace(base, pts=pts, normal=np.array([0.0, -1.0, 0.0]))
+    lip = pts[3]
+
+    def direct(step, reach):
+        bevel = lip + [0.0, 0.005, -0.005]
+        bend = lip + [0.0, -0.005, -step]
+        tris = np.array(
+            [
+                pts[:3],
+                pts[[0, 2, 3]],
+                [lip, pts[0], bevel],
+                [bevel, pts[0], lip + [0.01, 0.01, -reach]],
+                [lip, pts[2], bend],
+                [bend, pts[2], lip + [-0.01, -0.01, -reach]],
+            ]
+        )
+        vid = exhaust._welded(tris)
+        loop = replace(rim, vids=frozenset(vid[:2].ravel()))
+        (piece,) = exhaust._pieces(vid)
+        openings = exhaust._openings(tris, vid, piece, (exhaust.BACK, 0.0), [loop])
+        return any(o.chosen for o in openings)
+
+    assert direct(0.005, 0.010)  # two-edge bevel
+    assert direct(0.0, 0.010)  # level edge
+    assert direct(0.005, 0.060)  # uninterrupted extension beyond the old cut
+    assert not direct(-0.005, 0.010)  # recedes first, despite ending inside the old cut
 
 
 def test_direct_mouth_retains_only_incident_source_triangles():
@@ -731,6 +762,26 @@ def test_named_only_fallback_accepts_top_exits_and_tracks_source():
     np.testing.assert_allclose(tip.direction, [0, 1, 0], atol=1e-9)
     ((entry, source),) = exhaust_mounts._bands(body, place)
     assert entry == exhaust_mounts._entry(tip) and source
+
+
+def test_open_boundary_reach_uses_weld_cell_projected_onto_the_normal():
+    # For a diagonal exit the cell spans sqrt(2) * WELD along its normal.
+    base = _bore(end=0.0)
+    normal = np.array([1.0, 0.0, -1.0]) / math.sqrt(2)
+    pts = base.pts.copy()
+    pts[:, 0] /= math.sqrt(2)
+    pts[:, 2] = pts[:, 0]
+
+    def exits(distance):
+        tris = np.array([pts[:3], pts[1:], [pts[0], pts[1], distance * normal]])
+        vid = exhaust._welded(tris)
+        loop = replace(base, kind="open", pts=pts, normal=normal, vids=frozenset(vid[:2].ravel()))
+        (piece,) = exhaust._pieces(vid)
+        return exhaust._physical_exits(tris, vid, [(piece, [(exhaust.BACK, 0.0)], [loop])])
+
+    bound = math.sqrt(2) * exhaust.WELD
+    assert len(exits(0.99 * bound)) == 1
+    assert not exits(1.01 * bound)
 
 
 def test_fallback_reach_precedes_cavity_preference_and_concentric_culling():

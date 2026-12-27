@@ -86,7 +86,7 @@ ROLE = 0x4D  # UPVH marker role of an exhaust (FUN_0088E310)
 MAX_MARKERS = 4  # slots at spec+0x39A0, 0x2C each, up to the role-0x57 array at +0x3A50
 MARKER_TYPE = 3
 SECTION = re.compile(r"exhaus", re.IGNORECASE)  # exhaustLa, exhaustRa, exhausta; `exhausb` on five FM4 cars
-WELD = 1e-3  # m: vertices this close are one (pieces are found by shared vertices)
+WELD = 1e-3  # m: Cartesian cell width for the rounded vertex keys in _welded
 # Candidate gaps in metres, measured with each test omitted on the 722 cached models
 # (research/upvh.md, "Exhaust markers", #529). Keep the two reach tests independent:
 # an end can be near the curved bumper there but well ahead of the rearmost tip.
@@ -97,8 +97,8 @@ MIN_SIZE, MAX_SIZE = 0.03, 0.45  # larger side: 0.0234 to 0.0337 and 0.4412 to 0
 MIN_THICK = 0.01  # smaller side: 0.0037 to 0.0191
 # Geometric packing of two side-by-side circular pipes of diameter h: width >= 2h.
 TWIN_ASPECT = 2.0  # an opening this many times wider than tall can take two markers
-# TODO(fit, #529): fallback cuts for pieces without a unique downturned mouth
-# at the end. Box tips and Y-junctions have no gap (research/upvh.md, #529).
+# TODO(fit, #529): neither game supplies the band/corner cuts or corresponding
+# outer/centre rim reaches. The Xbox plateau doesn't hold on FH4 (research/upvh.md).
 DEPTH = 0.04  # m: the rear end of a piece that counts as its opening
 BOX_DEPTH = 0.12  # m: the part of the opening's triangles that gives its cross-section
 # Side-exit inset measured against lower-half body triangles (window-free):
@@ -236,7 +236,7 @@ def _triangles(sections, place, *, sources=None) -> np.ndarray:
 
 
 def _welded(tris: np.ndarray) -> np.ndarray:
-    """(n, 3) vertex ids, vertices within WELD of each other sharing one."""
+    """(n, 3) vertex ids, vertices in the same rounded cell sharing one."""
     keys = np.ascontiguousarray(np.round(tris.reshape(-1, 3) / WELD).astype(np.int64))
     if not len(keys):
         return np.empty((0, 3), dtype=np.intp)
@@ -400,8 +400,8 @@ def _openings(tris: np.ndarray, vid: np.ndarray, piece: np.ndarray, flow, loops:
     d = np.asarray(direction)
     out = tris[piece] @ d  # (n, 3): how far out each corner is along the flow
     end = out.max()
-    rim = _downturned_mouth(loops, d, float(end))
-    if rim is not None:
+    rim = _downturned_mouth(loops, d)
+    if rim is not None and _lip_reaches_end(rim, d, tris[piece], vid[piece]):
         # Use the actual lip for overlap, and only its incident triangles for
         # damage ownership. The end-on projection can have zero height.
         part = _incident(piece, vid, [rim])
@@ -823,12 +823,11 @@ def _physical_mouth(lp: _RimLoop) -> bool:
     return lp.depth >= max(MIN_THICK, RIM_DEPTH_RATIO * span_max)
 
 
-def _downturned_mouth(loops: list[_RimLoop], d: np.ndarray, end: float) -> _RimLoop | None:
-    """A single downward-facing bore terminating the piece along nominal flow.
+def _downturned_mouth(loops: list[_RimLoop], d: np.ndarray) -> _RimLoop | None:
+    """A single downward-facing bore eligible for the lip reach test.
 
     A rear or side projection can measure the bend instead of the aperture when the
-    closest cardinal direction to the rim normal is down. Allow the outer bevel to protrude
-    within the same end band as in _loop_fits_opening.
+    closest cardinal direction to the rim normal is down.
     """
     mouths = [lp for lp in loops if _is_mouth(lp, d)]
     if len(mouths) != 1:
@@ -837,9 +836,40 @@ def _downturned_mouth(loops: list[_RimLoop], d: np.ndarray, end: float) -> _RimL
     if rim.kind != "cavity" or rim.planarity > RIM_PLANARITY:
         return None
     x, y, z = rim.normal
-    if -y <= max(abs(x), abs(z)) or end - float((rim.pts @ d).max()) > DEPTH:
+    if -y <= max(abs(x), abs(z)):
         return None
     return rim
+
+
+def _lip_reaches_end(rim: _RimLoop, d: np.ndarray, t: np.ndarray, pvid: np.ndarray) -> bool:
+    """Can the outermost lip reach every piece extreme without turning back?
+
+    Follow welded edges along nominal flow, including level edges. This admits
+    multi-edge bevels and rejects bends requiring a reversal. An uninterrupted
+    monotone extension is indistinguishable from a bevel by this test (#529).
+    """
+    projection = {v: float(p @ d) for v, p in _piece_vpos(t, pvid).items()}
+    lip = max(projection[v] for v in rim.vids)
+    reached = {v for v in rim.vids if projection[v] == lip}
+    end = max(projection.values())
+    targets = {v for v, value in projection.items() if value == end}
+    if targets <= reached:
+        return True
+
+    outward: dict[int, list[int]] = defaultdict(list)
+    for a, b, c in pvid.tolist():
+        for u, v in ((a, b), (b, c), (c, a)):
+            if projection[u] <= projection[v]:
+                outward[u].append(v)
+            if projection[v] <= projection[u]:
+                outward[v].append(u)
+    stack = list(reached)
+    while stack:
+        for v in outward[stack.pop()]:
+            if v not in reached:
+                reached.add(v)
+                stack.append(v)
+    return targets <= reached
 
 
 def _loop_fits_opening(lp: _RimLoop, part_vids: set[int], d: np.ndarray, end: float) -> bool:
@@ -1058,8 +1088,13 @@ def _physical_exits(tris, vid, pieces) -> list[_Opening]:
             if lp.planarity > RIM_PLANARITY or not _physical_mouth(lp):
                 continue
             end = float((lp.pts @ lp.normal).max())
-            if lp.kind == "open" and (tris[piece] @ lp.normal).max() - end > DEPTH:
-                continue
+            if lp.kind == "open":
+                # A raw corner and its welded mean share a Cartesian cell.
+                # Their difference is at most WELD on each axis (#529).
+                protrusion = (tris[piece] @ lp.normal).max() - end
+                tolerance = WELD * np.abs(lp.normal).sum()
+                if protrusion > tolerance:
+                    continue
             part = _incident(piece, vid, [lp])
             o = _Opening(direction, gap, lp.pts.min(0), lp.pts.max(0), end, part, [lp], [lp])
             candidates.append(o)
