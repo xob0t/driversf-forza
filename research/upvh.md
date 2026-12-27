@@ -784,17 +784,107 @@ with 0 / 1 / 2 / 3 / 4 role-77 markers, 289 in total.
   [#1179](https://github.com/xob0t/driversf-forza/issues/1179). The
   importer and the broader box and multi-branch problem remain open.
 
-**Fitted-rule audit (2026-11-05, updated 2026-12-26).** Classes as in
+**Rim overlap and exits outside the rear and side cuts (#1257, 2026-12-27, confirmed-static).**
+
+The box cut and the mouth answer different questions. On FH4
+`LEX_LFA_10` the lower band spans x = ±49 mm and y = 139–235 mm. Both
+upper bands reach down to 224 mm. Their box corners overlap, but the
+projected rim polygons are disjoint. On `FUN_F9_18` one band contains
+two parallel rims centred at x = ±32 mm. An area average across both
+puts the marker between the bores.
+
+* Run the #684 fitting and sibling tests before occlusion, still requiring
+  a pipe-sized band. For parallel siblings, project into the plane normal
+  to the sum of their area vectors. Two convex hulls overlap in area if
+  their intervals overlap strictly on every edge normal of both hulls.
+  Combine only connected components of this relation. A split component
+  takes its own incident triangles for damage binding. Concentric rings
+  still give one centre. A sibling pair already separated in this plane
+  can project onto itself in a cardinal view.
+* For occlusion, keep the outermost-first order and compare hulls in
+  x/y or z/y. Retain the band overlap test because a broken loop can
+  touch two separate cuts (FM4 RX-7 Spirit R). If the sibling guard
+  keeps a box, a fitting outline can still give its footprint (Zonda
+  Cinque). A partial patch missing the box axis cannot bound the
+  opening represented by that box (Minor Traveller). Use the rectangle
+  there and on bands without rims.
+* A planar cavity within the existing relative reach can replace an
+  overlapping empty shroud. Require no fitting rim at all on the shroud.
+  Restore it if every replacement fails the final cuts. On the Cayenne
+  the recessed outer tubes end 163 mm ahead of the rearmost boxes and
+  fail rear stagger. The four exterior tips survive. The LEGO F40's
+  489 mm frame fails the size test and the three bores behind it survive.
+* With at least one resolved rim, reject empty fittings except a missing
+  L/R counterpart. Reflect x between opposite sides and require the
+  centres to agree within the rimmed opening's larger dimension. A box
+  crossing x = 0 has no distinct side. Preserve ambiguous fitting loops.
+  Reject open ends facing against every selected cavity. On the 600LT
+  the open ends face (0, −0.898, −0.439) and both cavities face about
+  (0, 0.828, −0.560), giving a negative dot product.
+* FH4 Impala lip vertices end 1.747 mm short of both bevels. Replace
+  the exact extreme-vertex test above with the existing `DEPTH` reach
+  test. Both cavity normals have y = −0.996. This reuses a fitted cut
+  under #529. No new distance or angular cutoff was introduced.
+* Only when the named geometry gives no result, check planar physical
+  mouths without requiring a rear or side direction. Keep the forward,
+  visibility, dimension and depth tests. An open boundary must reach
+  the piece end along its normal. Apply relative inset before preferring
+  cavities. The Pro2's two open ends have a 2.05 m gap and its engine-bay
+  cavity a 2.36 m gap. With open ends alone, a mirrored pair of inward
+  transverse inlets on pipe-sized runs identifies the axis to recut
+  outwards. On the FH1 Sagaris this moves the measurement from the
+  muffler joints at x = ±302 mm to the exterior at −795 and +792 mm.
+  Trim tubes found by `find_pipes` never take this fallback.
+
+**Replay against `b94b26dc`.** Use `fh4 stock --all`, `read_car` with the
+database axle layout and stock rake, or `load_car` for each cached Xbox
+main carbin. Compare `Placement(0, 0)` on the same sections, LODs, vertices
+and indices before and after. Local evidence in `out/1257/` includes
+`before.jsonl`, `after.jsonl` and the `v5-*.jpg` projections. Targets count
+the first four as in `hierarchy_gen._detect_exhausts`.
+
+| Source | Cars with 0 / 1 / 2 / 3 / 4 / >4 tips | Tips | Targets |
+| --- | --- | ---: | ---: |
+| FH4 before | 40 / 194 / 360 / 14 / 140 / 11 | 1,596 | 1,560 |
+| FH4 after | 17 / 205 / 369 / 12 / 147 / 9 | 1,627 | 1,603 |
+| Xbox before | 18 / 180 / 413 / 6 / 104 / 0 | 1,440 | 1,440 |
+| Xbox after | 12 / 173 / 411 / 7 / 116 / 2 | 1,492 | 1,488 |
+
+The ordered marker bytes from `_bands` agree with `_entry(find_tips(...))`
+per tip on 759/759 FH4 and 721/721 Xbox cars, each with source triangles.
+All 12 FH4 cars without exhaust locators and all 12 Xbox negative controls
+remain empty. Positions change on 66 FH4 cars (59 counts) and 33 Xbox
+cars (all counts). Another 25 FH4 and 27 Xbox cars change band triangle
+counts alone. The five-car paired build changes only FH1 Firebird Trans
+Am 1977, two role-77 records to four, with no changed drawn regions.
+
+**Limits from the projections.** The LP7004 family still selects one
+bezel. Its outer piece has a fitting cavity (planarity 0.1816, recess
+91.8 mm on the base car), so the empty-shroud exception cannot apply.
+The 3-Eleven's two small bores sit behind the band. The Divo and 2JetZ
+retain five candidates. The F-150 Trophy Truck cavities have planarity
+0.186 and 0.197. The 232 240SX's upward boundaries fall 137–138 mm short
+of the extremes along their normals. Neither car yields a tip.
+
+On FH4 the A6GCS loses a lower outlet whose loop faces forward
+(`nz = 0.413`). The 300S still misses the upper pipe, the Bone Shaker
+loses the front pair (`nz = 0.105`) and keeps an inlet, and the Double
+Cab keeps a bend at x = 649 mm instead of the lip at 730 mm. The 8CTF
+gains another joint. The AMG GT R variants retain one centre point.
+These cases and the four-marker limit on larger layouts remain open.
+No particle playback was tested.
+
+**Fitted-rule audit (2026-11-05, updated 2026-12-27).** Classes as in
 `wheels.md`, with the roster evidence above for #529 and #684.
 
 | Rule | Class | Note | Issue |
 | --- | --- | --- | --- |
 | `ROLE` 0x4D, `MAX_MARKERS` 4, `MARKER_TYPE` 3, the flow along the marker's -z, `quaternion` | derived | FUN_0088E310, FUN_00881DD0; vanilla markers (139/289 tilted to rim normal) | |
 | `SECTION` (`exhaus*`) | derived | Forza's section names | |
-| Nominal flow back or sideways (`BACK`, `_outward`), then open-rim plane centroid and Stokes outward normal (`_rim_loops`, `_refine_tip`) | derived / choice | Stokes vector area on concave-cavity / open-tube rim loops + ray-clear visibility; lower-half body-triangle profile (window-free); roster gaps for `SIDE_GAP`, `RIM_OUTWARD`, `RIM_DEPTH_RATIO`, `RIM_PLANARITY`, `RIM_TWIN_SHARE`; numeric `RIM_DIHEDRAL`, `RIM_RAY_CLEAR`, `RIM_DOT_FLOOR` | #529, #684 |
+| Nominal flow back or sideways (`BACK`, `_outward`), then open-rim plane centroid and Stokes outward normal (`_rim_loops`, `_choose_rims`) | derived / choice | Stokes vector area on concave-cavity / open-tube rim loops + ray-clear visibility; lower-half body-triangle profile (window-free); roster gaps for `SIDE_GAP`, `RIM_OUTWARD`, `RIM_DEPTH_RATIO`, `RIM_PLANARITY`, `RIM_TWIN_SHARE`; numeric `RIM_DIHEDRAL`, `RIM_RAY_CLEAR`, `RIM_DOT_FLOOR` | #529, #684 |
 | Opening size, thickness, relative / absolute body inset, rear stagger, `SIDE_GAP` | choice | Roster gaps above. Recheck mixed flows from the rear and use the piece edges for side eligibility. | #529 |
-| Downturned end cavity | derived / choice | Unique physical bore, closest cardinal axis down, rim owns all extreme vertices. Measured in the rim plane. | #529 |
-| `DEPTH`, `BOX_DEPTH` | fitted | Fallback for other pieces. No separation for box tips and muffler Y-junctions. | #529 |
+| Downturned end cavity | derived / choice | Unique physical bore, closest cardinal axis down, rim reaches the end band. Measured in the rim plane. | #529, #1257 |
+| `DEPTH`, `BOX_DEPTH` | fitted | Band and corner cuts. `DEPTH` also checks reach past bevels and open boundaries. No separation for box tips and muffler Y-junctions. | #529 |
 | `TWIN_ASPECT` (2.0) | derived | Geometric packing of two tangent circles of diameter `h` side by side (`w >= 2h`) | #529 |
 | Trim tube dimensions, wall majority, `PIPE_WALL` (`cos 45°`), `PIPE_MEAN_WALL`, `PIPE_MAX_GAP`, height and rear/side position, lamp containment, `PIPE_SKIP_*` | derived / choice | 45° radial/axial wall boundary, roster gaps for cylindrical mean (`0.426–0.504`) and angular enclosure (`36.5–46.4°`), containment in the piece itself and Forza part names | #529 |
 | Markers per tip, the twin split at the quarter widths, neighbour merging, outside-in doubling (`targets`, `set_count`) | choice | geometric definitions over Forza's tips and the host's records | |
