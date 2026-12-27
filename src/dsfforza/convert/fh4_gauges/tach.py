@@ -15,16 +15,20 @@ from dsfforza.convert.fh4_gauge_layers import _over
 from dsfforza.convert.fh4_gauges.canvas import (
     _UNSUPPORTED_ELEM_ATTRS,
     _UNSUPPORTED_TEXT_ATTRS,
+    _analog_tx_ty,
     _canvas_children_ok,
+    _eval_needle_image,
     _GearEvalState,
     _image_resolved_dims,
     _is_centre_origin,
     _is_empty_path,
     _make_eval_state,
+    _node_name,
     _rect_or_image_outside,
     _resolve_rgba8,
     _resolve_text_style,
     _sort_children_zindex,
+    _subtree_has_target,
     _subtree_outside_crop,
     _text_node_outside_crop,
     _text_transform,
@@ -32,6 +36,7 @@ from dsfforza.convert.fh4_gauges.canvas import (
 from dsfforza.convert.fh4_gauges.geometry import _elem_transformed_bounds, _locate_island
 from dsfforza.convert.fh4_gauges.resources import (
     _NAME,
+    _NON_DSF_TEXT_BINDINGS,
     _PAGE,
     _SIZE,
     _TACH_MAX_LAYERS,
@@ -47,6 +52,7 @@ from dsfforza.convert.fh4_gauges.resources import (
     _mask,
     _sample_dx11_image,
     _sample_dx11_rect,
+    _speed_font_metrics,
     _valid_image_stretch,
     _vfont_coverage,
     _xaml_colour,
@@ -115,6 +121,12 @@ class _TachEvalState:
     plan: _TachPlan
     ops: list[_TachOp]
     has_base: bool = False
+    composite: bool = False
+    needle_op_idx: dict[str, int] | None = None
+
+    def __post_init__(self):
+        if self.needle_op_idx is None:
+            self.needle_op_idx = {}
 
 
 def _tach_static_skip(name: str, vis: str, op: float, st: _GearEvalState) -> bool:
@@ -150,6 +162,43 @@ def _eval_tach_rect_live(
     return True
 
 
+def _eval_tach_analog_leaf_vis(
+    node: ET.Element, tag: str, px: float, py: float, name: str, vis: str, op: float, st: _GearEvalState
+) -> tuple[bool, bool, str, float]:
+    """Evaluate AnalogGear visibility/opacity on a composite leaf. Returns `(ok, skipped, vis, op)`."""
+    assert st.analog_gear is not None and st.analog_t is not None
+    vis = st.analog_gear.eval_visibility(name, st.analog_t, vis)
+    op = st.analog_gear.eval_double(name, "op", st.analog_t, op)
+    if not (math.isfinite(op) and 0.0 <= op <= 1.0):
+        return False, False, vis, op
+    if vis != "Visible" or op == 0.0:
+        if not _rect_or_image_outside(node, tag, px, py, name, st):
+            st.record_analog_hit()
+        return True, True, vis, op
+    return True, False, vis, op
+
+
+def _eval_tach_rect_geom(
+    node: ET.Element, px: float, py: float, name: str, st: _GearEvalState, *, is_ag: bool
+) -> tuple[tuple[float, float, float, float], tuple[int, int, int], bool] | None:
+    rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
+    rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
+    rad_x, rad_y = float(node.get("RadiusX", 0)), float(node.get("RadiusY", 0))
+    if not all(math.isfinite(v) for v in (rx, ry, rw, rh, rad_x, rad_y)) or rw < 0 or rh < 0:
+        return None
+    has_stroke = "Stroke" in node.attrib
+    if has_stroke and node.get("Stroke") != node.get("Fill"):
+        return None
+    ov_tx, ov_ty = _analog_tx_ty(name, st, node, "Rectangle") if is_ag else (None, None)
+    bounds = _elem_transformed_bounds(node, "Rectangle", rx, ry, rw, rh, override_tx=ov_tx, override_ty=ov_ty)
+    col = _xaml_colour(node.get("Fill"))
+    if bounds is None or col is None:
+        return None
+    if rad_x != 0.0 or rad_y != 0.0:
+        return None
+    return bounds, col, has_stroke
+
+
 def _eval_tach_rect(
     node: ET.Element,
     px: float,
@@ -166,30 +215,27 @@ def _eval_tach_rect(
     chain = (*anc_chain, (name, vis, op))
     self_managed = name in tst.plan.tracks or name in tst.plan.flash_t0
     is_live = self_managed or any(nm in tst.plan.tracks or nm in tst.plan.flash_t0 for nm, _, _ in anc_chain)
-    if not self_managed and _tach_static_skip(name, vis, op, st):
+    is_ag = tst.composite and not is_live and st.is_analog_target(name)
+    if is_ag:
+        ok, skipped, vis, op = _eval_tach_analog_leaf_vis(node, "Rectangle", px, py, name, vis, op, st)
+        if not ok or skipped:
+            return ok
+    elif not self_managed and _tach_static_skip(name, vis, op, st):
         return True
     if _rect_or_image_outside(node, "Rectangle", px, py, name, st):
         return True
-    if name in tst.plan.unsupported or (name in st.all_targets and not self_managed):
+    if name in tst.plan.unsupported or (name in st.all_targets and not self_managed and not is_ag):
         return False
-    rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
-    rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
-    rad_x, rad_y = float(node.get("RadiusX", 0)), float(node.get("RadiusY", 0))
-    if not all(math.isfinite(v) for v in (rx, ry, rw, rh, rad_x, rad_y)) or rw < 0 or rh < 0:
+    geom = _eval_tach_rect_geom(node, px, py, name, st, is_ag=is_ag)
+    if geom is None:
         return False
-    has_stroke = "Stroke" in node.attrib
-    if has_stroke and node.get("Stroke") != node.get("Fill"):
-        return False
-    bounds = _elem_transformed_bounds(node, "Rectangle", rx, ry, rw, rh)
-    col = _xaml_colour(node.get("Fill"))
-    if bounds is None or col is None:
-        return False
+    bounds, col, has_stroke = geom
+    if is_ag:
+        st.record_analog_hit()
     nx0, ny0, nx1, ny1 = st.box_n
     clipped = (max(nx0, bounds[0]), max(ny0, bounds[1]), min(nx1, bounds[2]), min(ny1, bounds[3]))
     if clipped[2] <= clipped[0] or clipped[3] <= clipped[1]:
         return True
-    if rad_x != 0.0 or rad_y != 0.0:
-        return False
     if not is_live:
         if vis != "Visible":
             return False
@@ -197,16 +243,13 @@ def _eval_tach_rect(
             tst.ops.append(_TachOp("static", ("fill", col)))
             tst.has_base = True
             return True
-        if not tst.has_base or (
-            has_stroke and (not math.isfinite(sw := float(node.get("StrokeThickness", 1.0))) or sw != 0.0)
-        ):
-            return False
-        tst.ops.append(_TachOp("static", ("rect", col, bounds, clipped, op)))
-        return True
     if not tst.has_base or (
         has_stroke and (not math.isfinite(sw := float(node.get("StrokeThickness", 1.0))) or sw != 0.0)
     ):
         return False
+    if not is_live:
+        tst.ops.append(_TachOp("static", ("rect", col, bounds, clipped, op)))
+        return True
     return _eval_tach_rect_live(col, bounds, clipped, chain, tst)
 
 
@@ -241,6 +284,9 @@ def _resolve_tach_image(
     rx: float,
     ry: float,
     st: _GearEvalState,
+    *,
+    override_tx: float | None = None,
+    override_ty: float | None = None,
 ) -> tuple[np.ndarray, tuple[float, float, float, float]] | str | None:
     """Resolve Image bounds, cull off-crop before loading explicit-sized Sources, and validate Stretch."""
     img: np.ndarray | None = None
@@ -256,7 +302,7 @@ def _resolve_tach_image(
         if dims is None:
             return None
         rw, rh = dims
-    bounds = _elem_transformed_bounds(node, "Image", rx, ry, rw, rh)
+    bounds = _elem_transformed_bounds(node, "Image", rx, ry, rw, rh, override_tx=override_tx, override_ty=override_ty)
     if bounds is None:
         return None
     bx0, by0, bx1, by1 = bounds
@@ -275,6 +321,26 @@ def _resolve_tach_image(
     return img, bounds
 
 
+def _eval_tach_image_composite_needle(
+    node: ET.Element, px: float, py: float, name: str, vis: str, op: float, tst: _TachEvalState
+) -> bool:
+    st = tst.base_st
+    if vis != "Visible" or not tst.has_base:
+        return False
+    if _rect_or_image_outside(node, "Image", px, py, name, st):
+        return True
+    # _eval_needle_image expects st.rgb non-None; provide a lightweight placeholder during op collection.
+    prev_rgb = st.rgb
+    if st.rgb is None:
+        ox, oy, xe, ye = st.crop_s
+        st.rgb = np.zeros((ye - oy, xe - ox, 3), np.uint8)
+    ok = _eval_needle_image(node, name, px, py, op, st)
+    st.rgb = prev_rgb
+    if ok and tst.needle_op_idx is not None:
+        tst.needle_op_idx[name] = len(tst.ops)
+    return ok
+
+
 def _eval_tach_image(
     node: ET.Element,
     px: float,
@@ -291,27 +357,67 @@ def _eval_tach_image(
     chain = (*anc_chain, (name, vis, op))
     self_managed = name in tst.plan.tracks or name in tst.plan.flash_t0
     is_live = self_managed or any(nm in tst.plan.tracks or nm in tst.plan.flash_t0 for nm, _, _ in anc_chain)
-    if not self_managed and _tach_static_skip(name, vis, op, st):
+    if tst.composite and not is_live and name in st.needle_targets:
+        return _eval_tach_image_composite_needle(node, px, py, name, vis, op, tst)
+    is_ag = tst.composite and not is_live and st.is_analog_target(name)
+    if is_ag:
+        ok, skipped, vis, op = _eval_tach_analog_leaf_vis(node, "Image", px, py, name, vis, op, st)
+        if not ok or skipped:
+            return ok
+    elif not self_managed and _tach_static_skip(name, vis, op, st):
         return True
     if _rect_or_image_outside(node, "Image", px, py, name, st):
         return True
-    if name in tst.plan.unsupported or (name in st.all_targets and not self_managed):
+    if name in tst.plan.unsupported or (name in st.all_targets and not self_managed and not is_ag):
         return False
     rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
     if not (math.isfinite(rx) and math.isfinite(ry)) or not tst.has_base:
         return False
-    resolved = _resolve_tach_image(node, rx, ry, st)
+    ov_tx, ov_ty = _analog_tx_ty(name, st, node, "Image") if is_ag else (None, None)
+    resolved = _resolve_tach_image(node, rx, ry, st, override_tx=ov_tx, override_ty=ov_ty)
     if resolved == "outside":
+        if is_ag:
+            st.record_analog_hit()
         return True
     if resolved is None:
         return False
     img, bounds = resolved
+    if is_ag:
+        st.record_analog_hit()
     if not is_live:
         if vis != "Visible":
             return False
         tst.ops.append(_TachOp("static", ("img", img, bounds, op)))
         return True
     return _eval_tach_image_live(img, bounds, chain, tst)
+
+
+def _eval_tach_text_composite_binding(
+    text: str,
+    font: _Font,
+    left: float,
+    top: float,
+    w: float,
+    sz: float,
+    align: str,
+    sx: float,
+    st: _GearEvalState,
+) -> bool:
+    if text == "{Binding Speed}":
+        if st.speed_slot is None or align != "Right" or _speed_font_metrics(font) is None:
+            return False
+        assert st.speed_blocks is not None
+        st.speed_blocks.append((font, left, top, w, sz, sx))
+        st.speed_z = st.next_z()
+        return True
+    if text == "{Binding Gear}":
+        if not st.skip_gear or st.analog_gear is not None:
+            return False
+        assert st.gear_blocks is not None
+        st.gear_blocks.append((font, left, top, w, sz, align, sx))
+        st.gear_z = st.next_z()
+        return True
+    return False
 
 
 def _eval_tach_text(
@@ -344,6 +450,13 @@ def _eval_tach_text(
         return False
     if op == 0.0 and name not in st.controlled_targets:
         return True
+    text = node.get("Text", "")
+    if tst.composite and text in _NON_DSF_TEXT_BINDINGS:
+        if _subtree_has_target(node, st.all_targets):
+            return False
+        assert st.skipped_texts is not None
+        st.skipped_texts.append((node, px, py))
+        return True
     ff = node.get("FontFamily") or st_props.get("FontFamily")
     align = node.get("TextAlignment") or st_props.get("TextAlignment") or "Left"
     fg = _xaml_colour(node.get("Foreground") or st_props.get("Foreground"))
@@ -358,9 +471,10 @@ def _eval_tach_text(
     if name in st.all_targets or other or sy != 1.0 or skew_x != 0.0 or (sx != 1.0 and not _is_centre_origin(rto)):
         return False
     font = st.fonts.get(ff or "")
-    text = node.get("Text", "")
     if font is None or fg is None or not tst.has_base or align not in ("Center", "Right"):
         return False
+    if tst.composite and text in {"{Binding Speed}", "{Binding Gear}"}:
+        return _eval_tach_text_composite_binding(text, font, left, top, w, sz, align, sx, st)
     if len(text) != 1 or text not in font.glyphs:
         return False
     tst.ops.append(_TachOp("static", ("text", font, text, left, top, w, sz, align, sx, fg, op)))
@@ -380,6 +494,9 @@ def _eval_tach_canvas_bg(
 ) -> bool:
     bg = node.get("Background", "Transparent")
     if bg in {"Transparent", "#00000000"}:
+        if tst.composite and node is root and not tst.has_base:
+            tst.ops.append(_TachOp("static", ("fill", (0, 0, 0))))
+            tst.has_base = True
         return True
     if is_tach_canvas:
         return False
@@ -421,9 +538,19 @@ def _eval_tach_canvas(
     if name in tst.plan.unsupported:
         return name not in st.geom_targets and _subtree_outside_crop(node, px, py, st)
     if not is_tach_canvas:
-        if name in st.startup_hidden or (op == 0.0 and name not in st.controlled_targets):
+        if tst.composite and st.is_analog_target(name):
+            assert st.analog_gear is not None and st.analog_t is not None
+            if set(st.analog_gear.tracks[name]) - {"vis"} or op != 1.0:
+                return False
+            vis = st.analog_gear.eval_visibility(name, st.analog_t, vis)
+            if vis != "Visible":
+                if not _subtree_outside_crop(node, px, py, st):
+                    st.record_analog_hit()
+                return True
+            st.record_analog_hit()
+        elif name in st.startup_hidden or (op == 0.0 and name not in st.controlled_targets):
             return True
-        if name in st.startup_visible and op == 1.0:
+        elif name in st.startup_visible and op == 1.0:
             vis = "Visible"
         elif name in st.all_targets or vis != "Visible" or op != 1.0:
             return name not in st.geom_targets and _subtree_outside_crop(node, px, py, st)
@@ -453,7 +580,7 @@ def _eval_tach_node(
     tst: _TachEvalState,
 ) -> bool:
     tag = node.tag.split("}")[-1]
-    name = node.get(_NAME, tag)
+    name = _node_name(node, tag) if tst.composite else node.get(_NAME, tag)
     if tag == "StoryboardController":
         return True
     if tag == "VisualStateManager.VisualStateGroups":
@@ -608,6 +735,8 @@ def _build_tach_island_layers(
     box_n: tuple[int, int, int, int],
     scale: float,
     tri_mask: np.ndarray,
+    *,
+    allow_empty_live: bool = False,
 ) -> tuple[np.ndarray, list[tuple[tuple[int, int, int, int], dash_tracks.Track, np.ndarray]]] | None:
     ox, oy, x_end, y_end = crop_s
     tw, th = x_end - ox, y_end - oy
@@ -617,7 +746,7 @@ def _build_tach_island_layers(
         if op.kind == "static" and op.payload[0] == "fill":
             last_fill = idx
     active_ops = _merge_identical_live_ops(ops[last_fill:] if last_fill >= 0 else ops)
-    if not any(o.kind == "live" for o in active_ops):
+    if not allow_empty_live and not any(o.kind == "live" for o in active_ops):
         return None
     for op in active_ops:
         if op.kind == "static" and not _apply_static_op_srgb(base_rgb, op.payload, crop_s, box_n, scale):
@@ -660,7 +789,7 @@ def _build_tach_island_layers(
         track = dash_tracks.Track(slide, None, plan.max_rpm, square_alpha=False)
         layers_rev.append(((x0, x1, y0, y1), track, tile))
     if not any_visible_on_tris or not layers_rev:
-        return None
+        return (base_rgb, []) if allow_empty_live else None
     layers_rev.reverse()
     return base_rgb, layers_rev
 
@@ -756,6 +885,7 @@ class _TachGroup:
     bases: tuple[_TachBaseTile, ...]
     layers: tuple[_TachLayerRecord, ...]
     islands: tuple[_TachIsland, ...]
+    extra_placements: tuple[tuple[tuple[int, int], _TachBaseTile], ...] = ()
 
 
 def _shelf_pack_rects(
@@ -783,13 +913,16 @@ def _pack_tach_group(
     *,
     right_limit: int,
     reserved_y: int,
+    extra_layers: list[list[tuple[tuple[int, int, int, int], dash_tracks.Track, np.ndarray]]] | None = None,
+    extra_bases: list[tuple[float, int, int, np.ndarray]] | None = None,
 ) -> _TachGroup | None:
     """Deduplicate identical base crops / live layer sequences and BC3-pack into 512x512."""
     # Deduplicate layer sequences so symmetric/shared-UV LED islands share identical layer ranges.
     global_layers: list[tuple[tuple[int, int, int, int], dash_tracks.Track, np.ndarray]] = []
     seq_to_range: dict[tuple, tuple[int, int]] = {}
     island_ranges: list[tuple[int, int]] = []
-    for _, (_, _, _, layers) in matched:
+    all_layer_seqs = [layers for _, (_, _, _, layers) in matched] + list(extra_layers or ())
+    for layers in all_layer_seqs:
         seq_key = tuple((box, track.pack(), tile.shape, tile.tobytes()) for box, track, tile in layers)
         rng = seq_to_range.get(seq_key)
         if rng is None:
@@ -806,7 +939,10 @@ def _pack_tach_group(
     base_list: list[tuple[float, int, int, np.ndarray]] = []
     base_map: dict[tuple, int] = {}
     island_base_idx: list[int] = []
-    for _, (scale, (ox, oy), base_rgb, _) in matched:
+    all_base_specs = [(scale, ox, oy, base_rgb) for _, (scale, (ox, oy), base_rgb, _) in matched] + list(
+        extra_bases or ()
+    )
+    for scale, ox, oy, base_rgb in all_base_specs:
         bkey = (scale, ox, oy, base_rgb.shape, base_rgb.tobytes())
         bidx = base_map.get(bkey)
         if bidx is None:
@@ -837,6 +973,7 @@ def _pack_tach_group(
         th, tw = tile.shape[:2]
         layer_recs.append(_TachLayerRecord(box, track, tile, (px + 1, px + 1 + tw, py + 1, py + 1 + th)))
 
+    n_std = len(matched)
     islands: list[_TachIsland] = []
     for k, ((section, sub, selected, xy, sel_tris), (scale, (ox, oy), _, _)) in enumerate(matched):
         b_tile = bases[island_base_idx[k]]
@@ -847,7 +984,10 @@ def _pack_tach_group(
         uv4 = np.column_stack((u_base, v_base, pts_u[:, 0] - _PAGE[0] / 2.0, pts_u[:, 1] - _PAGE[1] / 2.0))
         first, last = island_ranges[k]
         islands.append(_TachIsland(section, sub, selected, uv4, first, last, scale))
-    return _TachGroup(max_rpm, bases, tuple(layer_recs), tuple(islands))
+    extra_placements = tuple(
+        (island_ranges[n_std + k], bases[island_base_idx[n_std + k]]) for k in range(len(extra_layers or ()))
+    )
+    return _TachGroup(max_rpm, bases, tuple(layer_recs), tuple(islands), extra_placements)
 
 
 def _bind_tach(
@@ -856,6 +996,8 @@ def _bind_tach(
     rgba: np.ndarray,
     quads: list,
     removed: dict[tuple[int, int], np.ndarray],
+    *,
+    extra_active: bool = False,
 ) -> tuple[int, int, list[dash_tracks.Track], list[tuple]]:
     tach_tris = 0
     bound_islands = 0
@@ -889,7 +1031,7 @@ def _bind_tach(
         )
         tach_tris += len(chosen)
         bound_islands += 1
-    if not tach_tris:
+    if not tach_tris and not extra_active:
         return 0, 0, [], []
     for base in tach.bases:
         _blit_padded_rgb(rgba, base.dst_x, base.dst_y, base.pixels)

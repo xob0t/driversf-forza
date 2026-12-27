@@ -2110,3 +2110,195 @@ of 2 of the 9 `#1258` + Part 8A cars (`VW_SciroccoR_11` and
 | 311 | `MAZ_MX5_16` | CONTROL (existing `Gauges` static + gear) | `+0 B` (identical) | `0` |
 | 1 | `VW_SciroccoR_11` | NEW `Horizon_A` live speed (`kmh`, post-`#1258`) | `+274,432 B` | `3,755` |
 | 1 | `MER_C63AMGCoupe_16` | NEW `AnalogGear` live gear (post-`#1258`) | `+266,240 B` | `5,106` |
+
+## Tight-sliced `Gear`/`AnalogGear`, composite single UV islands, curved per-triangle UV slicing, and local swept-disk needle planarity (Part 9A-1, #935, confirmed-static)
+
+`convert.fh4_gauges` generalizes UV island slicing and composition on the
+512 × 512 Volt / `FORZA_Dashboard` atlas without changing atlas dimensions
+or shader ABI, lifting post-rebase production `read_parts` coverage across
+all 485 FH4 XAML cars from **116 -> 132** (**+16 new cars**, **+7 upgraded
+cars**, **109 unchanged byte-identical**, **0 lost**, **0 atlas overlaps**)
+and `Gauges`-only coverage from **77 -> 88** (**+11 new**, **+6 upgraded**,
+**0 lost**).
+
+### Derived rules (zero fitting)
+
+1. **Full-line-arrangement per-triangle 5D barycentric UV slicing
+   (`geometry.py`: `_slice_tris_into_cutouts`, `_split_poly_by_line`,
+   `_unique_cutout_lines`)**:
+   - Clips each 3D triangle individually in exact 5D `(u, v, X, Y, Z)`
+     barycentric coordinates against the deduplicated set of all cutout
+     boundary lines `(a, b, c)` (axis-aligned rectangles for tight
+     `Gear`/`AnalogGear` cutouts and slanted parallelograms for `Speed`
+     digit columns). Because every triangle is split by the same global line
+     arrangement, shared edges across adjacent regions split at identical 3D
+     points with zero T-junctions and exact 3D surface interpolation even on
+     curved meshes.
+   - Rejects the island cleanly (`return None`) if any non-zero-3D-area face
+     is UV-degenerate, guaranteeing both 100% 3D area conservation and zero
+     unmatched T-junctions along shared edges.
+   - Removes the unnecessary global `_is_planar_3d(pos3_all)` gate on
+     UV-sliced `Speed` / `Gear` / `AnalogGear` quads, immediately fixing
+     `AUD_S1_15` (`Gauges`) and `VW_TouaregR50_08` (`Dash`) curved digital
+     speedometers (`speed_3d: False -> True`).
+2. **Tight-sliced `Gear` and `AnalogGear` UV cutouts (`digits.py`,
+   `canvas.py`)**:
+   - Instead of replicating an entire tall UV island 7× vertically
+     (`H_cell <= 64 px`), cuts only the tight glyph / animated diff bbox
+     (`±1 / scale` bilinear guard) onto `GEAR (6, 0)` while leaving the
+     untouched complement on `STATIC (5, 0)` (or `FORZA_Dashboard` base when
+     paired with `TachOp`).
+   - Enforces strict 4 × 4 BC3 block disjointness (`_pad_box_bc3`, `0`
+     cross-cell bleed) against all coexisting cutouts, all occupied backing
+     tiles (strip columns must stay strictly right of `max(ox1)` across
+     `occupied`), and non-DSF skipped texts (`_check_skipped_texts_clear`;
+     for `AnalogGear`, restricts skipped text checks to texts entering the
+     tile's `box_n` under actual font Y-bounds so distant non-DSF labels like
+     `MER_C63AMG_12`'s `Text_Clock` do not spuriously block the cutout).
+   - Unlocks tall single-gear islands (`AUD_R8Plus_13`, `BEN_TurboR_92`,
+     `BMW_Z4_11`, `INF_Q50ER_14`, `MER_AMGGTR_17`, `MER_AMGGTR_RETAIL_17`,
+     `MER_AMGGT_15`, `MER_C63AMG_12`, `POR_MacanTurbo_19`).
+3. **Composite multi-feature single UV islands (`canvas.py`, `digits.py`,
+   `needle.py`, `tach.py`, `__init__.py`)**:
+   - Evaluates all live features on a shared backing crop in one pass
+     (`_eval_composite_backing_nontach` / `_eval_composite_backing_tach`),
+     tracking painter Z-order (`z_seq`) and enforcing strict pairwise
+     disjointness (`_check_composite_disjointness`):
+     - Establishes baseline standalone shift-light LED coverage before
+       packing optional non-tach composites (`_find_islands`), retrying
+       composites at `0.5×` or dropping them if they would otherwise reduce
+       LED coverage (`_tach_group_preserves`).
+     - `Gear` / `AnalogGear` + `Speed` on one island (`AUD_RS6_15`,
+       `AUD_RS7_13`, `MER_SL65AMG_09`, `MER_SL65AMG_HE_09`, `MER_Unimog_17`,
+       `POR_Panamera_17`, `SUB_WRXSTI_15`, `ben_bentayga_16`); running
+       non-tach composite packing before `speed_needle` packing reserves
+       right-side columns so `POR_Panamera_17`'s `AnalogSpeed` needle scales
+       cleanly to `0.5×` and all three features (`AnalogSpeed` needle +
+       `Moire` Gear + `Moire` Speed) fit on one 512 × 512 atlas.
+     - `Speed` + `AnalogSpeed` 2D needle on one island (`FER_F142_10`,
+       `FER_F151_11`, `fer_488gtb_16`): because DSF's `+2.5 mm` lifted 2D
+       needle sweeps in front of the dial, a live feature painted *before*
+       the needle in XAML Z-order reproduces exact XAML painter's order
+       (`_check_needle_z_clear`); any live feature painted *after* the needle
+       must remain strictly clear of the needle's swept annulus
+       (`_box_clear_of_annulus`, still allowing digits inside a hollow center
+       ring). Post-needle static overlays track painted alpha independently
+       of backing RGB (`post_needle_painted` in `canvas.py`, dual `(0, 255)`
+       sentinel buffers in `_tach_static_post_needle_clear`), so any
+       post-needle cover matching the dial colour still fails closed.
+     - `AnalogGear` / `AnalogSpeed` / `Tach` 2D needle + `TachOp` (`tach.py`
+       composite mode, with `allow_empty_live=True` for corner-invisible
+       `TachOp` ops on `Gauges`-only `MER_E63AMG_13`).
+4. **Swept-disk local needle planarity and border-clamped BC3 crops
+   (`geometry.py`, `needle.py`)**:
+   - `_needle_plane` checks full-island planarity first (preserving exact
+     byte-for-byte parity on globally planar dials like `FER_F12_13`) and,
+     when outer rim/bezel vertices bend out of plane, narrows `_is_planar_3d`
+     and the `<= 0.1 mm` UV→3D affine residual check to triangles
+     intersecting the needle's swept disk (`_tris_intersecting_disk`). Note:
+     `POR_992_19`'s needle island reaches `y = 724.409` (`> 720`) and
+     currently fails the OOB UV guard in `needle.py:395-396` before reaching
+     the local plane fallback.
+   - `_clamped_bc3_crop` + `_pad_clamped_rgb` clamp `render_s` to
+     `[0, _PAGE * scale]` and edge-pad (`mode="edge"`, matching DX11
+     `CLAMP`), unblocking `FER_488Pista_19`'s right-edge `AnalogSpeed`
+     needle (`hi_x = 1279.43`, BC3 pad `644 > 640` at `0.5×`).
+5. **`.with_suffix(".swatchbin")` image resolution (`__init__.py`)**:
+   - Replaces `.removesuffix(".png")` with
+     `PurePosixPath(path).with_suffix(".swatchbin")` so `.jpg` XAML image
+     references (`CAD_ATSV_16_DGResources.jpg`) resolve without `KeyError`.
+
+### 485-XAML roster replay and capture verification (Part 9A-1)
+
+#### Post-rebase production `read_parts` (`4b73cd18` vs Part 9A-1)
+
+Full replay across all 485 FH4 XAML archives (`470` with selected stock
+`Gauges` + fixed `Dash` meshes via `fh4.parts.read_parts`, `0` errors):
+
+- **Coverage**: **116 -> 132** panel cars (**+16 new**, **+7 upgraded**
+  [`5` atlas/feature upgrades + `2` curved-mesh `speed_3d: False -> True`
+  upgrades], **109 unchanged byte-identical**, **0 lost**, **0 atlas
+  overlaps**):
+  - `static`: `4 -> 4`, `gear`: `57 -> 74 (+17)`, `speed` 3D-working:
+    `16 -> 29 (+13)`, `speed_needle` 3D-working: `5 -> 9 (+4)`,
+    `tach_needle`: `0 -> 0`, `tach`: `45 -> 45`.
+- **16 newly unlocked cars** (10 `Gauges` + 6 post-Part-8A `Dash`):
+  - **6 `Dash` cars**:
+    - `AUD_RS6_15` (`Horizon_A` tight gear `1.0×` `20w@492` + `Horizon_A`
+      km/h speed `0.5×`)
+    - `AUD_RS7_13` (`Horizon_A` tight gear `1.0×` `20w@492` + `Horizon_A`
+      km/h speed `0.5×`)
+    - `MER_AMGGTR_17`, `MER_AMGGTR_RETAIL_17` (`AnalogGear` tight `1.0×`,
+      `176w@336`)
+    - `MER_AMGGT_15` (`AnalogGear` tight `1.0×`, `176w@336`)
+    - `SUB_WRXSTI_15` (`Moire` tight gear `1.0×` `56w@456` + `Moire` mph
+      speed `1.0× / 0.5×`)
+  - **10 `Gauges` cars**:
+    - `AUD_R8Plus_13` (`DG4_PF_Ronda_Seven` tight gear, `1.0×`, `20w@492`)
+    - `BEN_TurboR_92` (`AnalogGear` tight, `1.0×`, `132w@380`; capture check
+      `7,020/7,020` w1, max err `1`)
+    - `BMW_Z4_11` (`Horizon_A` tight gear, `1.0×`, `40w@472`; backing capture
+      `5,096/5,096` w1)
+    - `INF_Q50ER_14` (`AnalogGear` tight, `1.0×`, `44w@468`)
+    - `MER_C63AMG_12` (`AnalogGear` tight, `0.5×`, `144w@368`; capture check
+      `5,291/5,291` w1, max err `1`)
+    - `MER_SL65AMG_09`, `MER_SL65AMG_HE_09` (`Horizon_A` tight gear `24w@488`
+      + `Horizon_A` km/h speed on one island)
+    - `MER_Unimog_17` (`Horizon_A` tight gear `48w@464` + `Horizon_A` km/h
+      speed on one island; studio backing capture `29,977/30,704`)
+    - `POR_MacanTurbo_19` (`DG5_QuartzMS` tight gear, `0.5×`, `36w@476`; studio
+      capture `1,530/1,530` w1, max err `1`)
+    - `ben_bentayga_16` (`AnalogGear` tight `28w@484` + `Horizon_A` km/h speed
+      `0.5×` on one island; backing capture `82,167/82,256`)
+- **7 upgraded existing cars**:
+  - `AUD_S1_15` (`Gauges`) & `VW_TouaregR50_08` (`Dash`): curved `Horizon_A`
+    km/h speed (`speed_3d: False -> True`)
+  - `FER_488Pista_19`: adds `AnalogSpeed` needle (`0.5×`, border-clamped crop)
+    alongside existing `Moire` gear
+  - `FER_F142_10`, `FER_F151_11`, `fer_488gtb_16`: add `Horizon_A` km/h speed
+    + `AnalogSpeed` 2D needle (`1.0×`) on one composite island alongside
+    existing `Moire` gear (capture backing median error `0`)
+  - `POR_Panamera_17`: adds `Moire` tight gear (`28w@484`) + `Moire` km/h
+    speed on island 2 alongside `0.5×` `AnalogSpeed` needle on island 1
+- Note on `MER_E63AMG_13`: in `Gauges`-only replay (`481f144e`), Part 9A-1
+  unlocked its `Gauges` `AnalogGear` display (`77 -> 88`, `+11` new, `+6`
+  upgraded, `0` lost); in post-Part-8A production `read_parts`, `MER_E63AMG_13`
+  is unchanged (`0 px` delta) because its 16-layer `Dash` shift-LED panel
+  already wins.
+
+### Paired 8-car post-rebase `fh4 fleet --host-free` builds and `render_compare diff`
+
+Matched 8-car paired builds on `ocean` (`4b73cd18` before vs Part 9A-1 after)
+covering 6 newly unlocked/upgraded cars (`AUD_R8Plus_13`, `MER_SL65AMG_09`,
+`FER_F142_10`, `POR_Panamera_17`, `ben_bentayga_16`, and newly unlocked
+post-Part-8A `Dash` car `MER_AMGGTR_17`) plus 2 untouched controls
+(`MAZ_MX5_16`, `FER_F12_13`):
+
+- `port_car.run_lint`: `0` new lint problems across all 16 builds (pre-existing
+  exterior `kind 0`/`kind 2` `lamp optics` findings on `AUD_R8Plus_13`,
+  `POR_Panamera_17`, `ben_bentayga_16`, `MER_AMGGTR_17`, and `MAZ_MX5_16` are
+  byte-identical before vs after).
+- VEHC kind `0 / 1 / 2` and `.dsfcar` member audit:
+  - Both untouched controls (`MAZ_MX5_16` and `FER_F12_13`) are **100%
+    byte-identical** across all 6 `.dsfcar` members and all 3 VEHC kinds
+    (`0` DriverEye changed pixels).
+  - Newly unlocked cars (`AUD_R8Plus_13`, `MER_SL65AMG_09`,
+    `ben_bentayga_16`, `MER_AMGGTR_17`): VEHC kinds `0` and `2` are
+    byte-identical; only VEHC kind `1` changes (`+266,240 B` to
+    `+270,336 B`).
+  - Upgrades (`FER_F142_10`, `POR_Panamera_17`): VEHC kind `2` is
+    byte-identical; `FER_F142_10` changes kind `0` by `+0 B` (expected
+    `UPVH`/`VO3D` gauge calibration) and kind `1` by `+24,576 B`;
+    `POR_Panamera_17` leaves kind `0` byte-identical and changes kind `1` by
+    `+20,480 B` (both reusing the existing 512 × 512 digital atlas).
+- `render_compare diff` (merge plan IDs 304–311): **`6 changed (0 drawn
+  differently, 1 alike), 2 unchanged`** (`MER_SL65AMG_09`: `19.583 ->
+  19.583`; the other 5 changed FH4 cars lack FM4/FH1 reference caches).
+- Offline 1280 × 720 physical `DAY` DriverEye cockpit renders:
+  `AUD_R8Plus_13` `2,646 px`, `MER_SL65AMG_09` `624 px`, `FER_F142_10`
+  `6,731 px`, `POR_Panamera_17` `3,693 px`, `ben_bentayga_16` `6,778 px`,
+  `MER_AMGGTR_17` `6,689 px`, `MAZ_MX5_16` `0 px`, `FER_F12_13` `0 px`.
+
+Remaining open in #935: Part 9A-2 (`1024×512` / `2048×2048` atlas packing for
+larger clusters), Part 9A-3 (`ScaleY`, `TachText`, and `Center`-aligned
+`Speed`), and Part 9A-4 / 9B (Mustang-class animated tach bars).

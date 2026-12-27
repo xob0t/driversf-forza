@@ -621,18 +621,46 @@ class _GearEvalState:
     startup_hidden: frozenset[str] = frozenset()
     startup_visible: frozenset[str] = frozenset()
     needle_target: str | None = None
+    needle_targets: frozenset[str] = frozenset()
     needle_hits: list | None = None
+    needle_hit_names: list[str] | None = None
     post_needle_rgb: np.ndarray | None = None
+    post_needle_rgbs: dict[str, np.ndarray] | None = None
+    post_needle_painted: dict[str, np.ndarray] | None = None
     skipped_texts: list[tuple[ET.Element, float, float]] | None = None
+    skip_gear: bool = False
+    defer_skip_check: bool = False
+    z_seq: int = 0
+    gear_z: int | None = None
+    speed_z: int | None = None
+    needle_z: dict[str, int] | None = None
+    analog_z_min: int | None = None
+    analog_z_max: int | None = None
 
     def __post_init__(self):
         self.gear_blocks = []
         self.speed_blocks = []
         self.needle_hits = []
+        self.needle_hit_names = []
+        self.post_needle_rgbs = {}
+        self.post_needle_painted = {}
+        self.needle_z = {}
         self.skipped_texts = []
+        if self.needle_target is not None:
+            self.needle_targets = self.needle_targets | {self.needle_target}
 
     def is_analog_target(self, name: str) -> bool:
         return self.analog_gear is not None and self.analog_t is not None and name in self.analog_gear.tracks
+
+    def next_z(self) -> int:
+        self.z_seq += 1
+        return self.z_seq
+
+    def record_analog_hit(self) -> None:
+        self.analog_hits += 1
+        z = self.next_z()
+        self.analog_z_min = z if self.analog_z_min is None else min(self.analog_z_min, z)
+        self.analog_z_max = z if self.analog_z_max is None else max(self.analog_z_max, z)
 
 
 def _make_eval_state(crop_s, box_n, scale, fonts, all_fonts, page_ctx, resolve, gear_char="", **kw) -> _GearEvalState:
@@ -671,6 +699,39 @@ def _analog_tx_ty(name: str, st: _GearEvalState, node: ET.Element, tag: str) -> 
     return tx, ty
 
 
+def _mark_post_needle_mask(st: _GearEvalState, mask: np.ndarray) -> None:
+    if not st.post_needle_painted:
+        return
+    for buf in st.post_needle_painted.values():
+        buf |= mask
+
+
+def _mark_post_needle_rect(
+    st: _GearEvalState,
+    bounds: tuple[float, float, float, float],
+    clipped: tuple[float, float, float, float],
+    op: float,
+) -> None:
+    if not st.post_needle_painted or op <= 0.0:
+        return
+    ox, oy, x_end, y_end = st.crop_s
+    th, tw = y_end - oy, x_end - ox
+    ex0, ey0, ex1, ey1 = clipped
+    if clipped == st.box_n:
+        _mark_post_needle_mask(st, np.ones((th, tw), dtype=bool))
+        return
+    se = [v * st.scale for v in (ex0, ey0, ex1, ey1)]
+    if any(abs(v - round(v)) > 1e-6 for v in se):
+        tmp = np.zeros((th, tw, 3), np.uint8)
+        _composite_dx11_rect(tmp, (255, 255, 255), bounds, st.crop_s, st.scale, op)
+        _mark_post_needle_mask(st, tmp[..., 0] > 0)
+        return
+    ix0, iy0, ix1, iy1 = (int(round(v)) for v in se)
+    mask = np.zeros((th, tw), dtype=bool)
+    mask[iy0 - oy : iy1 - oy, ix0 - ox : ix1 - ox] = True
+    _mark_post_needle_mask(st, mask)
+
+
 def _fill_rect_pixels(
     st: _GearEvalState,
     col: tuple[int, int, int],
@@ -682,15 +743,18 @@ def _fill_rect_pixels(
     ex0, ey0, ex1, ey1 = clipped
     if op == 1.0 and clipped == st.box_n:
         st.rgb = np.full((y_end - oy, x_end - ox, 3), col, np.uint8)
+        _mark_post_needle_rect(st, bounds, clipped, op)
         return True
     if st.rgb is None:
         return False
     se = [v * st.scale for v in (ex0, ey0, ex1, ey1)]
     if any(abs(v - round(v)) > 1e-6 for v in se):
         _composite_dx11_rect(st.rgb, col, bounds, st.crop_s, st.scale, op)
+        _mark_post_needle_rect(st, bounds, clipped, op)
         return True
     ix0, iy0, ix1, iy1 = (int(round(v)) for v in se)
     _over(st.rgb[iy0 - oy : iy1 - oy, ix0 - ox : ix1 - ox], np.array((*col, 255), np.uint8), op)
+    _mark_post_needle_rect(st, bounds, clipped, op)
     return True
 
 
@@ -719,28 +783,35 @@ def _eval_rect(node: ET.Element, px: float, py: float, name: str, op: float, st:
     if bounds is None or col is None:
         return False
     if is_ag:
-        st.analog_hits += 1
+        st.record_analog_hit()
     nx0, ny0, nx1, ny1 = st.box_n
     clipped = (max(nx0, bounds[0]), max(ny0, bounds[1]), min(nx1, bounds[2]), min(ny1, bounds[3]))
     if clipped[2] <= clipped[0] or clipped[3] <= clipped[1]:
         return is_ag and not has_stroke
-    # Identical colour over an already-uniform buffer is an exact no-op even on fractional or rounded edges.
+    # Identical colour over an already-uniform buffer is an exact no-op on backing RGB,
+    # unless a live 2D needle was already recorded in painter order (an overlay matching the
+    # backing colour still occludes the needle in WPF).
     if st.rgb is not None and (st.rgb == np.array(col, np.uint8)).all():
+        if st.post_needle_painted and op > 0.0:
+            if rad_x != 0.0 or rad_y != 0.0:
+                return False
+            _mark_post_needle_rect(st, bounds, clipped, op)
         return True
     if rad_x != 0.0 or rad_y != 0.0:
         return False
     if op == 1.0 and clipped == st.box_n:
         ox, oy, x_end, y_end = st.crop_s
         st.rgb = np.full((y_end - oy, x_end - ox, 3), col, np.uint8)
+        _mark_post_needle_rect(st, bounds, clipped, op)
         return True
     if has_stroke and (not math.isfinite(sw := float(node.get("StrokeThickness", 1.0))) or sw != 0.0):
         return False
     return _fill_rect_pixels(st, col, bounds, clipped, op)
 
 
-def _eval_needle_image(node: ET.Element, px: float, py: float, op: float, st: _GearEvalState) -> bool:
+def _eval_needle_image(node: ET.Element, name: str, px: float, py: float, op: float, st: _GearEvalState) -> bool:
     """Validate and record a live AnalogSpeed/Tach rotating Image needle without baking it into st.rgb."""
-    if op != 1.0 or st.rgb is None or st.needle_hits is None:
+    if op != 1.0 or st.rgb is None or st.needle_hits is None or st.needle_hit_names is None:
         return False
     # Reject OpacityMask or any non-RenderTransform property-element child on the needle Image.
     if any(child.tag != f"{_UI}Image.RenderTransform" for child in node):
@@ -761,15 +832,68 @@ def _eval_needle_image(node: ET.Element, px: float, py: float, op: float, st: _G
     if not _valid_image_stretch(node, rw, rh, sw, sh):
         return False
     st.needle_hits.append((rx, ry, rw, rh, rto[0], rto[1], sx, sy, tx, ty, img))
-    st.post_needle_rgb = st.rgb.copy()
+    st.needle_hit_names.append(name)
+    snap = st.rgb.copy()
+    st.post_needle_rgb = snap
+    if st.post_needle_rgbs is not None:
+        st.post_needle_rgbs[name] = snap
+    if st.post_needle_painted is not None:
+        st.post_needle_painted[name] = np.zeros(st.rgb.shape[:2], dtype=bool)
+    if st.needle_z is not None:
+        st.needle_z[name] = st.next_z()
     return True
+
+
+def _mark_post_needle_image_aligned(
+    st: _GearEvalState,
+    src: np.ndarray,
+    iy0: int,
+    iy1: int,
+    ix0: int,
+    ix1: int,
+    op: float,
+) -> None:
+    if not st.post_needle_painted or op <= 0.0:
+        return
+    nx0, ny0 = st.box_n[0], st.box_n[1]
+    ox, oy, x_end, y_end = st.crop_s
+    if st.scale == 1.0:
+        mask = np.zeros((y_end - oy, x_end - ox), dtype=bool)
+        mask[iy0 - ny0 : iy1 - ny0, ix0 - nx0 : ix1 - nx0] = src[..., 3] > 0
+        _mark_post_needle_mask(st, mask)
+        return
+    nat_m = np.zeros(((y_end - oy) * 2, (x_end - ox) * 2), dtype=bool)
+    nat_m[iy0 - ny0 : iy1 - ny0, ix0 - nx0 : ix1 - nx0] = src[..., 3] > 0
+    _mark_post_needle_mask(st, nat_m.reshape(y_end - oy, 2, x_end - ox, 2).any((1, 3)))
+
+
+def _mark_post_needle_image_dx11(
+    st: _GearEvalState,
+    img: np.ndarray,
+    bx0: float,
+    by0: float,
+    bw: float,
+    bh: float,
+    op: float,
+) -> None:
+    if not st.post_needle_painted or op <= 0.0:
+        return
+    alpha_img = np.empty_like(img)
+    alpha_img[..., :3] = img[..., 3:4]
+    alpha_img[..., 3] = img[..., 3]
+    ox, oy, x_end, y_end = st.crop_s
+    tmp = np.zeros((y_end - oy, x_end - ox, 3), np.uint8)
+    _composite_dx11_image(tmp, alpha_img, bx0, by0, bw, bh, st.crop_s, st.scale, op)
+    _mark_post_needle_mask(st, tmp[..., 0] > 0)
 
 
 def _eval_image(node: ET.Element, px: float, py: float, name: str, op: float, st: _GearEvalState) -> bool:
     if node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
         return False
-    if st.needle_target is not None and name == st.needle_target:
-        return _eval_needle_image(node, px, py, op, st)
+    if name in st.needle_targets:
+        if _rect_or_image_outside(node, "Image", px, py, name, st):
+            return True
+        return _eval_needle_image(node, name, px, py, op, st)
     if _rect_or_image_outside(node, "Image", px, py, name, st):
         return True
     is_ag = st.is_analog_target(name)
@@ -794,7 +918,7 @@ def _eval_image(node: ET.Element, px: float, py: float, name: str, op: float, st
     if bw <= 0 or bh <= 0:
         return False
     if is_ag:
-        st.analog_hits += 1
+        st.record_analog_hit()
     if bx1 <= nx0 or bx0 >= nx1 or by1 <= ny0 or by0 >= ny1:
         return True
     img = st.resolve(node.attrib["Source"])
@@ -821,8 +945,46 @@ def _eval_image(node: ET.Element, px: float, py: float, name: str, op: float, st
             nat = np.repeat(np.repeat(st.rgb, 2, axis=0), 2, axis=1)
             _over(nat[iy0 - ny0 : iy1 - ny0, ix0 - nx0 : ix1 - nx0], src, op)
             st.rgb[:] = np.rint(nat.reshape(y_end - oy, 2, x_end - ox, 2, 3).mean((1, 3))).astype(np.uint8)
+        _mark_post_needle_image_aligned(st, src, iy0, iy1, ix0, ix1, op)
         return True
-    return _composite_dx11_image(st.rgb, img, bx0, by0, bw, bh, st.crop_s, st.scale, op)
+    ok = _composite_dx11_image(st.rgb, img, bx0, by0, bw, bh, st.crop_s, st.scale, op)
+    if ok:
+        _mark_post_needle_image_dx11(st, img, bx0, by0, bw, bh, op)
+    return ok
+
+
+def _eval_text_binding(
+    text: str,
+    font: _Font,
+    left: float,
+    top: float,
+    w: float,
+    sz: float,
+    align: str,
+    sx: float,
+    st: _GearEvalState,
+) -> tuple[bool, str | None, float | None]:
+    """Resolve live binding or single-char literal text. Returns `(ok, char_or_None_to_skip, pen)`."""
+    if text == "{Binding Speed}":
+        if st.speed_slot is None or align != "Right" or _speed_font_metrics(font) is None:
+            return False, None, None
+        assert st.speed_blocks is not None
+        st.speed_blocks.append((font, left, top, w, sz, sx))
+        st.speed_z = st.next_z()
+        if st.speed_slot < 0 or not st.speed_char:
+            return True, None, None
+        step = sz * font.glyphs["0"].advance
+        return True, st.speed_char, round(w - step) - st.speed_slot * step
+    if text == "{Binding Gear}":
+        if st.analog_gear is not None or (st.speed_slot is not None and st.speed_slot >= 0 and not st.skip_gear):
+            return False, None, None
+        assert st.gear_blocks is not None
+        st.gear_blocks.append((font, left, top, w, sz, align, sx))
+        st.gear_z = st.next_z()
+        return (True, None, None) if st.skip_gear else (True, st.gear_char, None)
+    if len(text) == 1 and text in font.glyphs:
+        return True, text, None
+    return False, None, None
 
 
 def _eval_text(node: ET.Element, px: float, py: float, op: float, st: _GearEvalState) -> bool:
@@ -866,25 +1028,9 @@ def _eval_text(node: ET.Element, px: float, py: float, op: float, st: _GearEvalS
     font = st.fonts.get(ff or "")
     if font is None or fg is None or st.rgb is None or align not in ("Center", "Right"):
         return False
-    pen: float | None = None
-    if text == "{Binding Speed}":
-        if st.speed_slot is None or align != "Right" or _speed_font_metrics(font) is None:
-            return False
-        st.speed_blocks.append((font, left, top, w, sz, sx))
-        if st.speed_slot < 0 or not st.speed_char:
-            return True
-        step = sz * font.glyphs["0"].advance
-        pen = round(w - step) - st.speed_slot * step
-        ch = st.speed_char
-    elif text == "{Binding Gear}":
-        if st.speed_slot is not None or st.analog_gear is not None:
-            return False
-        st.gear_blocks.append((font, left, top, w, sz, align, sx))
-        ch = st.gear_char
-    elif len(text) == 1 and text in font.glyphs:
-        ch = text
-    else:
-        return False
+    ok, ch, pen = _eval_text_binding(text, font, left, top, w, sz, align, sx, st)
+    if not ok or ch is None:
+        return ok
     cov = _vfont_coverage(
         font,
         ch,
@@ -900,6 +1046,8 @@ def _eval_text(node: ET.Element, px: float, py: float, op: float, st: _GearEvalS
         pen=pen,
     )
     st.rgb[:] = np.rint(st.rgb * (1.0 - cov[..., None]) + np.array(fg, float) * cov[..., None]).astype(np.uint8)
+    if st.post_needle_painted and op > 0.0:
+        _mark_post_needle_mask(st, cov > 0.0)
     return True
 
 
@@ -919,7 +1067,7 @@ def _eval_leaf_visibility(
             return False, None
         if vis != "Visible" or op == 0.0:
             if not _rect_or_image_outside(node, tag, px, py, name, st):
-                st.analog_hits += 1
+                st.record_analog_hit()
             return True, None
         return True, op
     if name in st.startup_hidden:
@@ -1091,6 +1239,7 @@ def _eval_canvas_bg(node: ET.Element, root: ET.Element, px: float, py: float, cx
     if px + cx < nx1 and px + cx + cw > nx0 and py + cy < ny1 and py + cy + ch > ny0:
         if px + cx <= nx0 and px + cx + cw >= nx1 and py + cy <= ny0 and py + cy + ch >= ny1:
             st.rgb = np.full((y_end - oy, x_end - ox, 3), col, np.uint8)
+            _mark_post_needle_mask(st, np.ones((y_end - oy, x_end - ox), dtype=bool))
             return True
         return False
     return True
@@ -1108,9 +1257,9 @@ def _eval_canvas(node: ET.Element, root: ET.Element, px: float, py: float, name:
         vis = st.analog_gear.eval_visibility(name, st.analog_t, vis)
         if vis != "Visible":
             if not _subtree_outside_crop(node, px, py, st):
-                st.analog_hits += 1
+                st.record_analog_hit()
             return True
-        st.analog_hits += 1
+        st.record_analog_hit()
     else:
         if name in st.startup_hidden or (op == 0.0 and name not in st.controlled_targets):
             return True
@@ -1131,7 +1280,7 @@ def _eval_canvas(node: ET.Element, root: ET.Element, px: float, py: float, name:
         if child.tag != f"{_UI}Canvas.RenderTransform"
     ):
         return False
-    return _skipped_texts_clear_live(st) if node is root else True
+    return (_skipped_texts_clear_live(st) if not st.defer_skip_check else True) if node is root else True
 
 
 def _resolve_rgba8(node: ET.Element, st: _GearEvalState) -> np.ndarray | None:

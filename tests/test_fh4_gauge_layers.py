@@ -1415,17 +1415,20 @@ class LiveSpeedIslandTests(unittest.TestCase):
         for bad_align in ("Center", "Left"):
             self.assertIsNone(self._find(self._build_xaml(align=bad_align), sub))
 
-        # Non-planar 3D mesh (1 mm out-of-plane bend) rejected in both provides() and bind().
+        # Curved / non-planar 3D mesh (1 mm out-of-plane bend along diagonal):
+        # Part 9A-1 clips each 3D triangle individually in 5D barycentric (u, v, X, Y, Z)
+        # coordinates, so curved panels slice cleanly with exact 3D surface interpolation.
         bent = self.pos3.copy()
         bent[2, 2] += 0.001
         bent_sec, bent_sub = self._make_section(pos3=bent)
         panel = self._find(self._build_xaml(), bent_sub)
         self.assertIsNotNone(panel)
-        self.assertEqual(panel.provides({"dash": bent_sec}), ())
+        self.assertEqual(panel.provides({"dash": bent_sec}), ("speed",))
         sections = cull_sections([bent_sec], {(0, 0): {0, 1}})
         fit = panel.bind(self.fit, sections)
-        self.assertIs(fit, self.fit)
-        self.assertEqual(len(sections[0].subsections[0].indices), 6)
+        self.assertIsNot(fit, self.fit)
+        self.assertEqual(sections[0].subsections, [])
+        self.assertEqual({q.slot for q in fit.digital_plan.quads}, {(5, 0), (2, 0), (2, 1), (2, 2)})
 
     def test_vo3d_p605_plumbing_digital_only_vs_analog_speedo(self):
         from types import SimpleNamespace

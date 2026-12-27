@@ -11,7 +11,7 @@ from xml.etree import ElementTree as ET
 import numpy as np
 
 from dsfforza.convert import decals, digital_dash
-from dsfforza.convert.fh4_gauges.resources import _NAME, _PLANAR_MAX_DEV_M, _SIZE, _UI
+from dsfforza.convert.fh4_gauges.resources import _NAME, _PAGE, _PLANAR_MAX_DEV_M, _SIZE, _UI
 from dsfforza.convert.forza2dsf.materials import POSITION_SCALE
 
 # Exact DSF int16 position quantization lattice (forza2dsf.POSITION_SCALE = 4096 -> 1/4096 m = 0.2441 mm):
@@ -373,6 +373,10 @@ def _is_planar_3d(pts3: np.ndarray) -> bool:
     return float(np.abs(c @ vh[-1]).max()) <= _PLANAR_MAX_DEV_M
 
 
+def _tri_area_3d(p3: np.ndarray) -> float:
+    return float(0.5 * np.linalg.norm(np.cross(p3[1] - p3[0], p3[2] - p3[0])))
+
+
 def _emit_sliced_quad(
     polys: list[np.ndarray],
     slot: tuple[int, int],
@@ -402,6 +406,217 @@ def _emit_sliced_quad(
     if not tris:
         return None, 0
     return digital_dash.Quad(corners, uvs, slot, tris, single_sided=True), len(tris)
+
+
+def _emit_sliced_quad_uv4(
+    polys: list[np.ndarray],
+    slot: tuple[int, int],
+    uv_scale: float,
+    uv_ox: int,
+    uv_oy: int,
+    dst_x: int,
+    dst_y: int,
+) -> tuple[digital_dash.Quad | None, int]:
+    """Emit a FORZA_Dashboard Quad with 4-component (u_base, v_base, page_x - 640, page_y - 360)."""
+    corners: list[tuple[float, float, float]] = []
+    uvs: list[tuple[float, float, float, float]] = []
+    tris: list[list[int]] = []
+    hx, hy = _PAGE[0] / 2.0, _PAGE[1] / 2.0
+    for poly in polys:
+        if len(poly) < 3 or _poly_area_2d(poly) <= 1e-9:
+            continue
+        base = len(corners)
+        for v in poly:
+            corners.append((float(v[2]), float(v[3]), float(v[4])))
+            uvs.append(
+                (
+                    (float(v[0]) * uv_scale - uv_ox + dst_x) / _SIZE,
+                    (float(v[1]) * uv_scale - uv_oy + dst_y) / _SIZE,
+                    float(v[0]) - hx,
+                    float(v[1]) - hy,
+                )
+            )
+        for j in range(1, len(poly) - 1):
+            tris.append([base, base + j, base + j + 1])
+    if not tris:
+        return None, 0
+    return digital_dash.Quad(corners, uvs, slot, tris, single_sided=True), len(tris)
+
+
+def _split_poly_by_line(poly: np.ndarray, a: float, b: float, c: float) -> list[np.ndarray]:
+    """Split convex polygon along line a*x + b*y = c into 1 or 2 non-empty halves."""
+    vals = a * poly[:, 0] + b * poly[:, 1] - c
+    if np.all(vals <= 0.0) or np.all(vals >= 0.0):
+        return [poly]
+    out: list[np.ndarray] = []
+    p_lo = _clip_poly_halfplane(poly, a, b, c)
+    if len(p_lo) >= 3 and _poly_area_2d(p_lo) > 1e-9:
+        out.append(p_lo)
+    p_hi = _clip_poly_halfplane(poly, -a, -b, -c)
+    if len(p_hi) >= 3 and _poly_area_2d(p_hi) > 1e-9:
+        out.append(p_hi)
+    return out
+
+
+def _unique_cutout_lines(
+    cutouts: list[tuple[float, float, float, float, float]],
+) -> list[tuple[float, float, float]]:
+    """Collect deduplicated cutting lines `(a, b, c)` (`a*x + b*y = c`) for all cutouts."""
+    lines: list[tuple[float, float, float]] = []
+
+    def add(a: float, b: float, c: float) -> None:
+        for ea, eb, ec in lines:
+            if abs(ea - a) <= 1e-9 and abs(eb - b) <= 1e-9 and abs(ec - c) <= 1e-9:
+                return
+        lines.append((a, b, c))
+
+    for y_lo, y_hi, s_slope, s_lo, s_hi in cutouts:
+        add(0.0, 1.0, y_lo)
+        add(0.0, 1.0, y_hi)
+        add(1.0, s_slope, s_lo)
+        add(1.0, s_slope, s_hi)
+    return lines
+
+
+def _slice_tris_into_cutouts(
+    section,
+    orig_xy: np.ndarray,
+    orig_verts: np.ndarray,
+    chosen: np.ndarray,
+    cutouts: list[tuple[float, float, float, float, float]],
+) -> tuple[list[np.ndarray], list[list[np.ndarray]], list[float]] | None:
+    """Per-triangle 5D barycentric full-line-arrangement slicer with zero T-junctions.
+
+    Each cutout is `(y_lo, y_hi, s_slope, s_lo, s_hi)` covering `y in [y_lo, y_hi]` and
+    `x + s_slope * y in [s_lo, s_hi]`. Cutouts must be pairwise disjoint.
+    Returns `None` if any non-zero-3D-area face is UV-degenerate (avoiding both dropped
+    surface area and unmatched T-junctions along shared edges).
+    """
+    lines = _unique_cutout_lines(cutouts)
+    comp_polys: list[np.ndarray] = []
+    cut_polys: list[list[np.ndarray]] = [[] for _ in cutouts]
+    cut_areas = [0.0 for _ in cutouts]
+    for tri in chosen:
+        v_idx = np.searchsorted(orig_verts, tri)
+        xy_tri = orig_xy[v_idx]
+        p3_tri = np.asarray([section.lod0_vertices[int(vi)].position for vi in tri], dtype=float)
+        tri5 = np.hstack((xy_tri, p3_tri))
+        if _poly_area_2d(xy_tri) <= 1e-9:
+            if _tri_area_3d(p3_tri) <= 1e-12:
+                continue
+            return None
+        polys = [tri5]
+        for a, b, c in lines:
+            nxt: list[np.ndarray] = []
+            for p in polys:
+                nxt.extend(_split_poly_by_line(p, a, b, c))
+            polys = nxt
+        for p in polys:
+            area = _poly_area_2d(p)
+            if len(p) < 3 or area <= 1e-9:
+                continue
+            cx = float(p[:, 0].mean())
+            cy = float(p[:, 1].mean())
+            hit = -1
+            for k, (ylo, yhi, slope, slo, shi) in enumerate(cutouts):
+                sv = cx + slope * cy
+                if ylo <= cy <= yhi and slo <= sv <= shi:
+                    hit = k
+                    break
+            if hit >= 0:
+                cut_polys[hit].append(p)
+                cut_areas[hit] += area
+            else:
+                comp_polys.append(p)
+    return comp_polys, cut_polys, cut_areas
+
+
+def _pt_tri_dist2_2d(px: float, py: float, tri: np.ndarray) -> float:
+    """Exact squared Euclidean distance from 2D point `(px, py)` to closed triangle `tri` `(3, 2)`."""
+    a, b, c = tri[0], tri[1], tri[2]
+    c0 = (b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0])
+    c1 = (c[0] - b[0]) * (py - b[1]) - (c[1] - b[1]) * (px - b[0])
+    c2 = (a[0] - c[0]) * (py - c[1]) - (a[1] - c[1]) * (px - c[0])
+    if (c0 >= 0.0 and c1 >= 0.0 and c2 >= 0.0) or (c0 <= 0.0 and c1 <= 0.0 and c2 <= 0.0):
+        return 0.0
+    best = math.inf
+    for u, v in ((a, b), (b, c), (c, a)):
+        dx, dy = float(v[0] - u[0]), float(v[1] - u[1])
+        l2 = dx * dx + dy * dy
+        t = 0.0 if l2 <= 1e-18 else max(0.0, min(1.0, ((px - float(u[0])) * dx + (py - float(u[1])) * dy) / l2))
+        qx, qy = float(u[0]) + t * dx, float(u[1]) + t * dy
+        best = min(best, (px - qx) ** 2 + (py - qy) ** 2)
+    return best
+
+
+def _tris_intersecting_disk(xy_tris: np.ndarray, piv_x: float, piv_y: float, radius: float) -> np.ndarray:
+    """Boolean mask of 2D triangles `(N, 3, 2)` intersecting closed disk `(piv_x, piv_y, radius)`."""
+    r2 = radius * radius
+    return np.array([_pt_tri_dist2_2d(piv_x, piv_y, tri) <= r2 for tri in xy_tris], dtype=bool)
+
+
+def _boxes_disjoint(
+    a: tuple[float, float, float, float], b: tuple[float, float, float, float], pad: float = 0.0
+) -> bool:
+    """True when 2D AABBs `a` and `b` are separated by at least `pad` along X or Y."""
+    return a[2] + pad <= b[0] or a[0] >= b[2] + pad or a[3] + pad <= b[1] or a[1] >= b[3] + pad
+
+
+def _box_clear_of_annulus(
+    box: tuple[float, float, float, float],
+    piv_x: float,
+    piv_y: float,
+    r_min: float,
+    r_max: float,
+    pad: float = 0.0,
+) -> bool:
+    """True when AABB `box` lies strictly outside circular annulus `[r_min - pad, r_max + pad]`."""
+    x0, y0, x1, y1 = box
+    # Check strictly outside outer disk (point-to-AABB distance >= r_max + pad).
+    dx = max(x0 - piv_x, 0.0, piv_x - x1)
+    dy = max(y0 - piv_y, 0.0, piv_y - y1)
+    if math.hypot(dx, dy) >= r_max + pad:
+        return True
+    # Check strictly inside hollow center ring (farthest AABB corner <= r_min - pad).
+    if r_min - pad <= 0.0:
+        return False
+    far = max(math.hypot(cx - piv_x, cy - piv_y) for cx in (x0, x1) for cy in (y0, y1))
+    return far <= r_min - pad
+
+
+def _clamped_bc3_crop(
+    lo_n: np.ndarray, hi_n: np.ndarray, scale: float
+) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int], tuple[int, int, int, int]] | None:
+    """Return `(crop_s, render_s, box_n)` with BC3-aligned `crop_s` and Canvas-clamped `render_s`.
+
+    When the island lies at least 1 scaled texel inside `[0, _PAGE]`, `render_s == crop_s`
+    (identical to un-clamped BC3 crops). When an island touches the 1280x720 Canvas boundary
+    (e.g. `FER_488Pista_19`), `render_s` clamps to `[0, _PAGE * scale]` and `_pad_clamped_rgb`
+    edge-repeats the exterior border matching DX11 `CLAMP` addressing.
+    """
+    ox = (math.floor(float(lo_n[0] * scale) - 1.0) // 4) * 4
+    oy = (math.floor(float(lo_n[1] * scale) - 1.0) // 4) * 4
+    x_end = ((math.ceil(float(hi_n[0] * scale) + 1.0) + 3) // 4) * 4
+    y_end = ((math.ceil(float(hi_n[1] * scale) + 1.0) + 3) // 4) * 4
+    max_w, max_h = int(_PAGE[0] * scale), int(_PAGE[1] * scale)
+    rx0, ry0 = max(0, ox), max(0, oy)
+    rx1, ry1 = min(max_w, x_end), min(max_h, y_end)
+    if rx1 <= rx0 or ry1 <= ry0:
+        return None
+    step = round(1.0 / scale)
+    box_n = (rx0 * step, ry0 * step, rx1 * step, ry1 * step)
+    return (ox, oy, x_end, y_end), (rx0, ry0, rx1, ry1), box_n
+
+
+def _pad_clamped_rgb(
+    rgb: np.ndarray, crop_s: tuple[int, int, int, int], render_s: tuple[int, int, int, int]
+) -> np.ndarray:
+    """Edge-pad `rgb` rendered on `render_s` out to BC3-aligned `crop_s` (no-op when equal)."""
+    if crop_s == render_s:
+        return rgb
+    ox, oy, x_end, y_end = crop_s
+    rx0, ry0, rx1, ry1 = render_s
+    return np.pad(rgb, ((ry0 - oy, y_end - ry1), (rx0 - ox, x_end - rx1), (0, 0)), mode="edge")
 
 
 def _locate_island(sections, isl) -> tuple[int, int] | None:
