@@ -513,3 +513,116 @@ merged with IDs 1 to 6 under `out/needle-pose-v2`:
   `BMW_E46M3_05` idle tach moves from >9,000 rpm to ~900 rpm;
   `FER_F12tdf_15` tach hub centers on the yellow dial; and
   `MAZ_Miata_94` (control) renders unchanged.
+
+## Digital gauges Part 8B: `fontsettings.xml` fallback, transparent-canvas zero-init, and non-DSF text skip (#935, confirmed-static)
+
+Three derived rules in `convert/fh4_gauges/` (`resources.py`, `canvas.py`,
+`digits.py`, `__init__.py`) extend FH4 digital-gauge coverage on stock `Gauges`
+by **+6** new and **+4** upgraded cars (**67 → 73** on LOD1 cockpit `Gauges`,
+**63** bit-for-bit identical, **0** hash drift, **0** regressions) and on
+combined `Gauges` + `Dash` from **102 → 117** (**+15** new, **+4** upgraded,
+**98** bit-for-bit identical, **0** regressions), with zero fitted constants:
+
+1. **Derived `DG1_Arial -> Horizon_A.vfont` and `fontsettings.xml` fallback
+   chains at `dy = 0.000` (`resources._parse_fontsettings`,
+   `resources._load_dg_fonts`)**:
+   - Reading `media/ui/Fonts.zip/fontsettings.xml` directly shows `<Include
+     lang="default">` declares `DG1_ArialBold` (`DG1_ArialBold.vfont`),
+     `DG2_LCD` (`fallback="Horizon_A"`), `Moire` (`fallback="Horizon_C"`),
+     `DG4_PF_Ronda_Seven`, and `DG5_QuartzMS`, while `<Include lang="*">`
+     declares `Horizon_A` (`Horizon_A.vfont`, `fallback="Horizon_RU_A"`,
+     `default="true"`, `baselineadjust = 0.0`). Because `DG1_Arial` has no
+     declaration in `fontsettings.xml`, FH4 falls back to `Horizon_A.vfont` at
+     `dy = 0.000` (single-page `.vfont`, `242` glyphs, `ascent = 0.878418`,
+     monospace digits `0..9` at `0.450195 em`, zero digit kerning, zero
+     `x == 0` vertices; verified `1,379/1,379` within 1 byte on
+     `MAS_MC12Corsa_06` and `MER_Unimog_17`).
+   - `_load_dg_fonts` parses `fontsettings.xml`, wires each font's zero-offset
+     `fallback` chain (`DG2_LCD -> Horizon_A -> Horizon_RU_A`, `Moire ->
+     Horizon_C -> Horizon_RU_C`, and `default="true"` `Horizon_A` for DG fonts
+     omitting `fallback`), and binds `DG1_Arial` to the unique `default="true"`
+     font only when `DG1_Arial` is absent from `lang="default"` / `lang="*"`
+     and `baselineadjust == 0.0`. `DG1_ArialBold.vfont` (internal family
+     `"DG1_Arial"`, whose FM6/FM7 external `+0.105` offset is not in FH4 data)
+     stays excluded from rendering (`v.family in _RENDER_VFONTS`).
+   - `_font_y_bounds_em`, `_font_overhang_em`, and `_bounded_text_span` resolve
+     missing glyphs through `font.fallback` instead of dropping them, and fail
+     closed (`(_DG_MIN_TOP_EM, _DG_MAX_BOT_EM)` / `None`) if any required
+     glyph is absent from the font + fallback chain. `_BINDING_SPECS` retains
+     only the 7 FH4 bindings with verified format bounds from
+     `research/fh4-digital-gauges.md` (`Gear`, `Speed`, `Time`, `BoostText`,
+     `ExternalTemp`, `TripMeter`, `Odometer`).
+2. **Transparent-canvas zero-init (`canvas._eval_canvas_bg`)**:
+   - Across 485 FH4 XAML pages, `419` root `<Canvas>` elements declare
+     `Background="Transparent"`, `"#00000000"`, or omit `Background`. FH4
+     clears `DigitalGaugeTexture` to `(0, 0, 0, 0)` before painting XAML, and
+     the `digitalgauge` / `digitalgauge_clearcoat` pixel shaders sample `.xyz`
+     only (`research/fh4-digital-gauges.md`). Initializing `st.rgb` to zeros
+     when evaluating the root canvas allows alpha-blended first layers such as
+     `BG_merged` or `Graphics` to composite directly via premultiplied
+     source-over.
+3. **Skip unreferenced non-DSF-channel text bindings with BC3-block-isolated
+   live-channel disjointness (`resources._NON_DSF_TEXT_BINDINGS`,
+   `canvas._eval_text`, `canvas._pad_box_bc3`, `canvas._skipped_texts_clear_live`,
+   `digits._analog_gear_island_inner`)**:
+   - DSF (`Driver.exe 0x00891670`, `mod_dash.cpp`) has no runtime channels for
+     `Odometer`, `TripMeter`, `Time`, `ExternalTemp`, `BoostText`, `FuelText`,
+     `CurLapTime`, `LastLapTime`, `BestLapTime`, or `LapMin` (`{Binding Gear}`,
+     `{Binding Speed}`, and `{Binding TachText}` remain live channels and are
+     never skipped). Bindings absent from `_BINDING_SPECS` (`FuelText`,
+     `*LapTime`, `LapMin`) have no horizontal character-count bound and can
+     only pass via length-independent vertical or half-plane separation.
+   - `_subtree_has_target` rejects any text element whose own or descendant
+     `x:Name` or unqualified `Name` (such as an animated `<ScaleTransform>`) is
+     referenced by any storyboard target.
+   - Every skipped non-DSF binding is required to clear a phase-invariant
+     4-atlas-texel (`4.0 / scale`) BC3-block margin around the live channel:
+     the union AABB of all 7 gear glyphs (`_gear_block_box`), all 3 live speed
+     digit slots (`_speed_block_box` plus strict rejection inside
+     `_render_speed_slot_column`), `AnalogGear`'s changing pixel box
+     (`diff_mask & tri_mask`), or the outer/inner radii (`r_max + pad` /
+     `r_min - pad`) of an `AnalogSpeed` needle's swept annulus
+     (`_needle_swept_annulus`).
+
+### Roster survey, BC3 isolation, and paired verification (Part 8B)
+
+- **367-car `Gauges` + XAML survey** (784 FH4 archives, `d1c9b5b6` before vs
+  after):
+  - **`Gauges`-only**: **67 → 73** (`63` bit-for-bit identical, `0` hash drift,
+    `0` regressions), **+6** new (`AUD_S1_15` `Horizon_A` kmh speed,
+    `BUG_VeyronSS_11` `AnalogGear`, `KOE_CC8_02` `Horizon_A` mph speed,
+    `MIN_Convertible_18` `Horizon_A` gear, `MIN_Countryman_18` `Horizon_A`
+    gear, `POR_Panamera_17` `AnalogSpeed` needle) and **+4** upgraded
+    (`FER_458Speciale_15` +`AnalogSpeed` needle, `NIS_GTR_12` / `NIS_GTR_17` /
+    `NIS_GTR_RETAIL_17` +`Horizon_A` live mph speed).
+  - **Combined `Gauges` + `Dash`**: **102 → 117** (`98` bit-for-bit identical,
+    `0` hash drift, `0` regressions, **+15** new incl. `BMW_X5M_11`,
+    `MER_C63AMGCoupe_16`, `MER_G65AMG_13`, `MER_XClass_18`, `MIN_JCWGP_13`,
+    `MIN_JohnCooperWorks_09`, `TOY_LandCruiserArctic_16`, `VW_SciroccoR_11`,
+    `VW_TouaregR50_08`; **+4** upgraded).
+  - Cars conservatively filtered by the 4-texel BC3 isolation guard and
+    verified-only `_BINDING_SPECS`: `BEN_TurboR_92` (`1.6 px`), `MER_C63AMG_12`
+    (`0.2 px`), `INF_Q50ER_14` (`3.8 px`), `AUD_R8Plus_13` (unbounded
+    `BestLapTime` fallback descender within 4 texels of `Text_Gear`), and
+    `CHE_777_CorvetteFD_13` (`CurPlace`/`MaxPlaces`/`FuelText` unverified
+    format lengths; keeps its existing `10L` tach unchanged).
+- **BC3 isolation**: `0` cross-cell bleed pixels on all changed `Gauges` cars
+  after DXT5 encode/decode.
+- **Paired host-free `fh4 fleet` builds & `render_compare diff`**
+  (`KOE_CC8_02`, `NIS_GTR_17`, `FER_458Speciale_15`, `POR_Panamera_17`,
+  `BUG_VeyronSS_11`, plus unchanged controls `MAZ_MX5_16` and `POR_911GT3RS_16`):
+  - `0 problem(s)` lint on all builds before and after; VEHC kind 2
+    byte-identical on every car; both controls (`MAZ_MX5_16`,
+    `POR_911GT3RS_16`) 100% byte-identical across all 3 VEHC kinds and `.dsfcar`
+    members (`0 px` offline DriverEye diff).
+  - `render_compare diff`: `BUG_VeyronSS_11` `17.629 -> 17.629` (`gauges
+    cockpit day 3%`, `dark 2%`), `KOE_CC8_02` `29.106 -> 29.101`; the other
+    FH4-only cars lack FM4/FH1 reference caches.
+  - Offline 1280 × 720 DriverEye (`entry="interior"`, `physical=True`) pixel
+    diffs: `KOE_CC8_02` `2,240 px`, `NIS_GTR_17` `1,360 px`,
+    `FER_458Speciale_15` `6,722 px`, `POR_Panamera_17` `9,688 px`,
+    `BUG_VeyronSS_11` `472 px`, `MAZ_MX5_16` `0 px`, `POR_911GT3RS_16` `0 px`.
+  - Note: in full `fh4 fleet` builds, `AUD_S1_15` (`0.138 mm > 0.100 mm`
+    `_PLANAR_MAX_DEV_M`) and `MIN_Convertible_18` (`0/2` gear tris visible
+    from driver eye) are cleanly skipped by existing 3D planarity and
+    visibility-culling guards in `Panel.bind`.

@@ -8,6 +8,7 @@ from xml.etree import ElementTree as ET
 
 import numpy as np
 
+from dsfforza.convert import digital_dash
 from dsfforza.convert.fh4_gauge_layers import _over
 from dsfforza.convert.fh4_gauges.geometry import (
     _animated_outside,
@@ -19,20 +20,26 @@ from dsfforza.convert.fh4_gauges.geometry import (
     _parse_transform_group,
 )
 from dsfforza.convert.fh4_gauges.resources import (
-    _BINDING_MAX_CHARS,
+    _BINDING_SPECS,
     _DG_ALL_FAMILIES,
     _DG_MAX_BOT_EM,
     _DG_MAX_OVERHANG_EM,
+    _DG_MIN_TOP_EM,
+    _DIGIT_CHARS,
+    _GEAR_CHARS,
     _LOCAL,
     _NAME,
+    _NON_DSF_TEXT_BINDINGS,
     _STYLE_REF,
     _UI,
     _composite_dx11_image,
     _composite_dx11_rect,
     _Font,
+    _Glyph,
     _speed_font_metrics,
     _valid_image_stretch,
     _vfont_coverage,
+    _vfont_glyph_xy,
     _xaml_colour,
 )
 from dsfforza.convert.fh4_gauges.storyboards import _AnalogGearPlan
@@ -66,6 +73,85 @@ def _is_centre_origin(value: str | None) -> bool:
     return float(parts[0]) == 0.5 and float(parts[1]) == 0.5
 
 
+def _node_name(node: ET.Element, default: str = "") -> str:
+    """Return a XAML element's `x:Name` or unqualified `Name`, falling back to `default`."""
+    return node.get(_NAME) or node.get("Name") or default
+
+
+def _subtree_has_target(node: ET.Element, targets: set[str] | frozenset[str]) -> bool:
+    """True when `node` or any descendant carries an `x:Name` or unqualified `Name` in `targets`."""
+    return any(el.get(_NAME) in targets or el.get("Name") in targets for el in node.iter())
+
+
+def _font_chain(font: _Font) -> list[_Font]:
+    chain: list[_Font] = []
+    cur: _Font | None = font
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(cur)
+        cur = cur.fallback
+    return chain
+
+
+def _resolve_glyph(font: _Font, ch: str) -> tuple[_Font, _Glyph] | None:
+    """Resolve `ch` through `font` and its declared `fontsettings.xml` fallback chain."""
+    for cur in _font_chain(font):
+        g = cur.glyphs.get(ch)
+        if g is not None:
+            return cur, g
+    return None
+
+
+def _resolve_binding_glyphs(font: _Font, text: str) -> tuple[bool, list[tuple[_Font, _Glyph]] | None]:
+    """Resolve every glyph of `_BINDING_SPECS[text]` through `font`'s fallback chain.
+
+    Returns `(False, None)` when `text` has no spec or `font` is a synthetic partial test font
+    lacking `0..9`; `(True, None)` when a real font cannot resolve a required glyph (fail closed);
+    `(True, pairs)` when every required glyph resolved cleanly.
+    """
+    spec = _BINDING_SPECS.get(text)
+    if spec is None or not (font.glyphs.keys() >= _DIGIT_CHARS):
+        return False, None
+    pairs: list[tuple[_Font, _Glyph]] = []
+    for ch in spec[1]:
+        hit = _resolve_glyph(font, ch)
+        if hit is None:
+            return True, None
+        pairs.append(hit)
+    return True, pairs
+
+
+def _font_y_bounds_em(font: _Font | None, text: str = "") -> tuple[float, float]:
+    """Return `(min_top_em, max_bot_em)` relative to Canvas.Top derived from `.vfont` + fallback chain."""
+    if font is None or not font.glyphs:
+        return _DG_MIN_TOP_EM, _DG_MAX_BOT_EM
+    if text:
+        if text.startswith("{Binding "):
+            checked, pairs = _resolve_binding_glyphs(font, text)
+            if checked:
+                if pairs is None:
+                    return _DG_MIN_TOP_EM, _DG_MAX_BOT_EM
+                items = pairs
+            else:
+                items = [(cur, g) for cur in _font_chain(font) for g in cur.glyphs.values()]
+        else:
+            resolved = [_resolve_glyph(font, ch) for ch in text]
+            if any(hit is None for hit in resolved):
+                return _DG_MIN_TOP_EM, _DG_MAX_BOT_EM
+            items = [hit for hit in resolved if hit is not None]
+    else:
+        items = [(cur, g) for cur in _font_chain(font) for g in cur.glyphs.values()]
+    min_top = math.inf
+    max_bot = 0.0
+    for cur, g in items:
+        if g.triangles.size:
+            ys = g.triangles[..., 1]
+            min_top = min(min_top, cur.ascent - float(ys.max()))
+            max_bot = max(max_bot, cur.ascent - float(ys.min()))
+    return (0.0 if not math.isfinite(min_top) else min_top), (max_bot if max_bot > 0.0 else _DG_MAX_BOT_EM)
+
+
 def _text_outside_crop(
     ff: str | None,
     left: float,
@@ -75,17 +161,19 @@ def _text_outside_crop(
     align: str,
     sx: float,
     skew_x: float,
-    box_n: tuple[int, int, int, int],
+    box_n: tuple[float, float, float, float],
     *,
     rto_centre: bool,
     vert_extent: float,
+    min_top_em: float = 0.0,
+    max_bot_em: float = _DG_MAX_BOT_EM,
     check_y: bool = True,
 ) -> bool:
     """True when an un-rotated DG FastTextBlock cannot reach `box_n` regardless of string length."""
     if ff not in _DG_ALL_FAMILIES or abs(skew_x) >= 89.0:
         return False
     nx0, ny0, nx1, ny1 = box_n
-    if check_y and (top >= ny1 or top + sz * _DG_MAX_BOT_EM <= ny0):
+    if check_y and (top + sz * min_top_em >= ny1 or top + sz * max_bot_em <= ny0):
         return True
     if (sx != 1.0 or skew_x != 0.0) and not rto_centre:
         return False
@@ -99,14 +187,15 @@ def _text_outside_crop(
 
 
 def _font_overhang_em(font: _Font) -> float:
-    """Exact max horizontal glyph overhang past [0, advance] in em, derived directly from `.vfont` vertices."""
+    """Exact max horizontal glyph overhang past [0, advance] in em across `.vfont` + fallback chain."""
     if not font.glyphs:
         return _DG_MAX_OVERHANG_EM
     over = 0.0
-    for g in font.glyphs.values():
-        if g.triangles.size:
-            gx = np.abs(g.triangles[..., 0]) - 0.5
-            over = max(over, float(-gx.min()), float(gx.max() - g.advance))
+    for cur in _font_chain(font):
+        for g in cur.glyphs.values():
+            if g.triangles.size:
+                gx = np.abs(g.triangles[..., 0]) - 0.5
+                over = max(over, float(-gx.min()), float(gx.max() - g.advance))
     return max(0.0, over)
 
 
@@ -114,14 +203,69 @@ def _bounded_text_span(text: str, font: _Font | None, sz: float) -> float | None
     if font is None:
         return None
     if text.startswith("{Binding "):
-        max_chars = _BINDING_MAX_CHARS.get(text)
-        if max_chars is None or not font.glyphs:
+        spec = _BINDING_SPECS.get(text)
+        if spec is None or not font.glyphs:
             return None
-        max_adv = max(g.advance for g in font.glyphs.values())
-        return (max_chars * max_adv + max(0, max_chars - 1) * font.max_pos_kern) * sz
-    if not all(ch in font.glyphs for ch in text):
+        max_chars, charset = spec
+        checked, pairs = _resolve_binding_glyphs(font, text)
+        if checked:
+            if pairs is None:
+                return None
+            max_adv = max(g.advance for _, g in pairs)
+            pos_kern = max(
+                (
+                    cur.max_pos_kern
+                    for cur, _ in pairs
+                    if any(len(p) == 2 and p[0] in charset and p[1] in charset for p in cur.pairs)
+                ),
+                default=0.0,
+            )
+        else:
+            max_adv = max(g.advance for g in font.glyphs.values())
+            pos_kern = font.max_pos_kern
+        return (max_chars * max_adv + max(0, max_chars - 1) * pos_kern) * sz
+    resolved = [_resolve_glyph(font, ch) for ch in text]
+    if any(hit is None for hit in resolved):
         return None
-    return (sum(font.glyphs[ch].advance for ch in text) + max(0, len(text) - 1) * font.max_pos_kern) * sz
+    adv_sum = sum(hit[1].advance for hit in resolved if hit is not None)
+    pos_kern = max((hit[0].max_pos_kern for hit in resolved if hit is not None), default=0.0)
+    return (adv_sum + max(0, len(text) - 1) * pos_kern) * sz
+
+
+def _bounded_text_x_bounds(
+    text: str,
+    font: _Font | None,
+    left: float,
+    w: float,
+    sz: float,
+    align: str,
+    sx: float,
+    skew_x: float,
+    *,
+    rto_centre: bool,
+    vert_extent: float,
+) -> tuple[float, float] | None:
+    """Provable horizontal `[lo_x, hi_x]` envelope for literal or bounded-binding text."""
+    if abs(skew_x) >= 89.0 or ((sx != 1.0 or skew_x != 0.0) and not rto_centre):
+        return None
+    span = _bounded_text_span(text, font, sz)
+    if span is None:
+        return None
+    mid_x = left + w / 2.0
+    # Derived .vfont overhang + local round() pen shift (<= 0.5 * sx) + 1-px AA margin + skew shear.
+    over_em = _font_overhang_em(font)
+    pad_x = over_em * sz * sx + 0.5 * sx + 1.0 + abs(math.tan(math.radians(skew_x))) * vert_extent
+    if w == 0.0:
+        # Auto-width FastTextBlock: any anchor in [left-span, left+span] scaled by sx around rto_x in [0, 1]
+        # stays inside [left - (1 + sx) * span - pad_x, left + (1 + sx) * span + pad_x].
+        return left - (1.0 + sx) * span - pad_x, left + (1.0 + sx) * span + pad_x
+    if align == "Right":
+        return mid_x + sx * (w / 2.0 - span) - pad_x, mid_x + sx * (w / 2.0) + pad_x
+    if align == "Center":
+        return mid_x - sx * (span / 2.0) - pad_x, mid_x + sx * (span / 2.0) + pad_x
+    if align == "Left":
+        return mid_x - sx * (w / 2.0) - pad_x, mid_x + sx * (span - w / 2.0) + pad_x
+    return None
 
 
 def _bounded_text_outside_crop(
@@ -133,44 +277,27 @@ def _bounded_text_outside_crop(
     align: str,
     sx: float,
     skew_x: float,
-    box_n: tuple[int, int, int, int],
+    box_n: tuple[float, float, float, float],
     *,
     rto_centre: bool,
     vert_extent: float,
 ) -> bool:
     """Provable horizontal bound for literal or bounded-binding text using `.vfont` glyph advances."""
-    if abs(skew_x) >= 89.0 or ((sx != 1.0 or skew_x != 0.0) and not rto_centre):
-        return False
-    span = _bounded_text_span(text, font, sz)
-    if span is None:
-        return False
-    mid_x = left + w / 2.0
-    # Derived .vfont overhang + local round() pen shift (<= 0.5 * sx) + 1-px AA margin + skew shear.
-    over_em = _font_overhang_em(font)
-    pad_x = over_em * sz * sx + 0.5 * sx + 1.0 + abs(math.tan(math.radians(skew_x))) * vert_extent
-    if w == 0.0:
-        # Auto-width FastTextBlock: any anchor in [left-span, left+span] scaled by sx around rto_x in [0, 1]
-        # stays inside [left - (1 + sx) * span - pad_x, left + (1 + sx) * span + pad_x].
-        lo_x, hi_x = left - (1.0 + sx) * span - pad_x, left + (1.0 + sx) * span + pad_x
-    elif align == "Right":
-        lo_x, hi_x = mid_x + sx * (w / 2.0 - span) - pad_x, mid_x + sx * (w / 2.0) + pad_x
-    elif align == "Center":
-        lo_x, hi_x = mid_x - sx * (span / 2.0) - pad_x, mid_x + sx * (span / 2.0) + pad_x
-    elif align == "Left":
-        lo_x, hi_x = mid_x - sx * (w / 2.0) - pad_x, mid_x + sx * (span - w / 2.0) + pad_x
-    else:
+    xb = _bounded_text_x_bounds(
+        text, font, left, w, sz, align, sx, skew_x, rto_centre=rto_centre, vert_extent=vert_extent
+    )
+    if xb is None:
         return False
     nx0, _, nx1, _ = box_n
-    return hi_x <= nx0 or lo_x >= nx1
+    return xb[1] <= nx0 or xb[0] >= nx1
 
 
-def _text_node_outside_crop(node: ET.Element, px: float, py: float, st: _GearEvalState) -> bool:
-    name = node.get(_NAME, "FastTextBlock")
-    if name in st.geom_targets or node.attrib.keys() & _UNSUPPORTED_TEXT_ATTRS:
-        return False
+def _text_node_params(node: ET.Element, px: float, py: float, st: _GearEvalState):
+    if _subtree_has_target(node, st.geom_targets) or node.attrib.keys() & _UNSUPPORTED_TEXT_ATTRS:
+        return None
     st_props = _resolve_text_style(node, st)
     if st_props is None or st_props.keys() & _UNSUPPORTED_TEXT_ATTRS:
-        return False
+        return None
     ff = node.get("FontFamily") or st_props.get("FontFamily")
     align = node.get("TextAlignment") or st_props.get("TextAlignment") or "Left"
     rto = node.get("RenderTransformOrigin") or st_props.get("RenderTransformOrigin")
@@ -189,25 +316,47 @@ def _text_node_outside_crop(node: ET.Element, px: float, py: float, st: _GearEva
         or sx <= 0
         or sy <= 0
     ):
+        return None
+    return ff, align, rto, left, top, w, sz, h_decl, sx, sy, skew_x
+
+
+def _text_node_outside_box(
+    node: ET.Element,
+    px: float,
+    py: float,
+    st: _GearEvalState,
+    box_n: tuple[float, float, float, float],
+    *,
+    use_font_y_bounds: bool = False,
+) -> bool:
+    params = _text_node_params(node, px, py, st)
+    if params is None:
         return False
-    g_max = sz * _DG_MAX_BOT_EM
+    ff, align, rto, left, top, w, sz, h_decl, sx, sy, skew_x = params
+    font = st.all_fonts.get(ff or "")
+    text = node.get("Text", "")
+    font_min_top, font_max_bot = _font_y_bounds_em(font, text)
+    min_top_em = font_min_top if use_font_y_bounds else min(0.0, font_min_top)
+    max_bot_em = font_max_bot if use_font_y_bounds else _DG_MAX_BOT_EM
+    g_top = sz * min_top_em
+    g_max = sz * max_bot_em
     h_max = max(h_decl, g_max)
     if w == 0.0:
-        _, ny0, _, ny1 = st.box_n
+        _, ny0, _, ny1 = box_n
         if ff not in _DG_ALL_FAMILIES or sy != 1.0 or skew_x != 0.0:
             return False
-        if top >= ny1 or top + g_max <= ny0:
+        if top + g_top >= ny1 or top + g_max <= ny0:
             return True
         return _bounded_text_outside_crop(
             node.get("Text", ""),
-            st.all_fonts.get(ff or ""),
+            font,
             left,
             0.0,
             sz,
             align,
             sx,
             0.0,
-            st.box_n,
+            box_n,
             rto_centre=_is_centre_origin(rto),
             vert_extent=h_max,
         )
@@ -218,40 +367,99 @@ def _text_node_outside_crop(node: ET.Element, px: float, py: float, st: _GearEva
         rto_pt = _parse_rto_str(rto)
         if rto_pt is None or not (0.0 <= rto_pt[1] <= 1.0):
             return False
-        # Exact affine envelope for y' = (1 - sy)*py + sy*y with py in [top, top+h_max], y in [top, top+g_max].
-        y_lo = top - (sy - 1.0) * h_max if sy > 1.0 else top
+        # Exact affine envelope for y' = (1 - sy)*py + sy*y with py in [top, top+h_max], y in [top+g_top, top+g_max].
+        y_lo = top + sy * g_top - (sy - 1.0) * h_max if sy > 1.0 else top + sy * g_top
         y_hi = top + sy * g_max if sy > 1.0 else top + h_max
-        _, ny0, _, ny1 = st.box_n
+        _, ny0, _, ny1 = box_n
         if y_lo >= ny1 or y_hi <= ny0:
             return True
         return _bounded_text_outside_crop(
             node.get("Text", ""),
-            st.all_fonts.get(ff or ""),
+            font,
             left,
             w,
             sz,
             align,
             sx,
             skew_x,
-            st.box_n,
+            box_n,
             rto_centre=rto_c,
             vert_extent=max(h_max, sy * h_max),
         )
-    if _text_outside_crop(ff, left, top, w, sz, align, sx, skew_x, st.box_n, rto_centre=rto_c, vert_extent=h_max):
+    if _text_outside_crop(
+        ff,
+        left,
+        top,
+        w,
+        sz,
+        align,
+        sx,
+        skew_x,
+        box_n,
+        rto_centre=rto_c,
+        vert_extent=h_max,
+        min_top_em=min_top_em,
+        max_bot_em=max_bot_em,
+    ):
         return True
     return _bounded_text_outside_crop(
         node.get("Text", ""),
-        st.all_fonts.get(ff or ""),
+        font,
         left,
         w,
         sz,
         align,
         sx,
         skew_x,
-        st.box_n,
+        box_n,
         rto_centre=rto_c,
         vert_extent=h_max,
     )
+
+
+def _text_node_bounds(
+    node: ET.Element, px: float, py: float, st: _GearEvalState
+) -> tuple[float, float, float, float] | None:
+    """Return conservative 2D Canvas AABB `(x0, y0, x1, y1)` for a bounded DG FastTextBlock."""
+    params = _text_node_params(node, px, py, st)
+    if params is None:
+        return None
+    ff, align, rto, left, top, w, sz, h_decl, sx, sy, skew_x = params
+    if ff not in _DG_ALL_FAMILIES:
+        return None
+    font = st.all_fonts.get(ff or "")
+    text = node.get("Text", "")
+    min_top_em, max_bot_em = _font_y_bounds_em(font, text)
+    g_top, g_max = sz * min_top_em, sz * max_bot_em
+    h_max = max(h_decl, g_max)
+    if sy != 1.0:
+        rto_pt = _parse_rto_str(rto)
+        if rto_pt is None or not (0.0 <= rto_pt[1] <= 1.0):
+            return None
+        y0 = top + sy * g_top - (sy - 1.0) * h_max if sy > 1.0 else top + sy * g_top
+        y1 = top + sy * g_max if sy > 1.0 else top + h_max
+        vert_extent = max(h_max, sy * h_max)
+    else:
+        y0, y1, vert_extent = top + g_top, top + g_max, h_max
+    xb = _bounded_text_x_bounds(
+        node.get("Text", ""),
+        font,
+        left,
+        w,
+        sz,
+        align,
+        sx,
+        skew_x,
+        rto_centre=_is_centre_origin(rto),
+        vert_extent=vert_extent,
+    )
+    if xb is None:
+        return None
+    return xb[0], y0, xb[1], y1
+
+
+def _text_node_outside_crop(node: ET.Element, px: float, py: float, st: _GearEvalState) -> bool:
+    return _text_node_outside_box(node, px, py, st, st.box_n)
 
 
 def _is_empty_path(node: ET.Element, name: str, st: _GearEvalState) -> bool:
@@ -300,7 +508,7 @@ def _rect_or_image_outside(node: ET.Element, tag: str, px: float, py: float, nam
 def _subtree_outside_crop(node: ET.Element, px: float, py: float, st: _GearEvalState) -> bool:
     """True if every drawable element in `node`'s subtree is strictly outside `st.box_n`."""
     tag = node.tag.split("}")[-1]
-    name = node.get(_NAME, tag)
+    name = _node_name(node, tag)
     if tag in {"StoryboardController", "VisualStateManager.VisualStateGroups"}:
         return True
     if tag == "Path":
@@ -415,11 +623,13 @@ class _GearEvalState:
     analog_speed_target: str | None = None
     speed_needle_hits: list | None = None
     post_needle_rgb: np.ndarray | None = None
+    skipped_texts: list[tuple[ET.Element, float, float]] | None = None
 
     def __post_init__(self):
         self.gear_blocks = []
         self.speed_blocks = []
         self.speed_needle_hits = []
+        self.skipped_texts = []
 
     def is_analog_target(self, name: str) -> bool:
         return self.analog_gear is not None and self.analog_t is not None and name in self.analog_gear.tracks
@@ -615,7 +825,7 @@ def _eval_image(node: ET.Element, px: float, py: float, name: str, op: float, st
     return _composite_dx11_image(st.rgb, img, bx0, by0, bw, bh, st.crop_s, st.scale, op)
 
 
-def _eval_text(node: ET.Element, px: float, py: float, name: str, op: float, st: _GearEvalState) -> bool:
+def _eval_text(node: ET.Element, px: float, py: float, op: float, st: _GearEvalState) -> bool:
     if node.attrib.keys() & _UNSUPPORTED_TEXT_ATTRS:
         return False
     st_props = _resolve_text_style(node, st)
@@ -626,6 +836,13 @@ def _eval_text(node: ET.Element, px: float, py: float, name: str, op: float, st:
     ):
         return False
     if _text_node_outside_crop(node, px, py, st):
+        return True
+    text = node.get("Text", "")
+    if text in _NON_DSF_TEXT_BINDINGS:
+        if _subtree_has_target(node, st.all_targets) or (st.speed_slot is not None and st.speed_slot >= 0):
+            return False
+        assert st.skipped_texts is not None
+        st.skipped_texts.append((node, px, py))
         return True
     ff = node.get("FontFamily") or st_props.get("FontFamily")
     align = node.get("TextAlignment") or st_props.get("TextAlignment") or "Left"
@@ -638,12 +855,17 @@ def _eval_text(node: ET.Element, px: float, py: float, name: str, op: float, st:
     sx, sy, skew_x, other = _text_transform(node)
     if not all(math.isfinite(v) for v in (left, top, w, sz, sx, sy, skew_x)) or w <= 0 or sz <= 0 or sx <= 0:
         return False
-    if name in st.all_targets or other or sy != 1.0 or skew_x != 0.0 or (sx != 1.0 and not _is_centre_origin(rto)):
+    if (
+        _subtree_has_target(node, st.all_targets)
+        or other
+        or sy != 1.0
+        or skew_x != 0.0
+        or (sx != 1.0 and not _is_centre_origin(rto))
+    ):
         return False
     font = st.fonts.get(ff or "")
     if font is None or fg is None or st.rgb is None or align not in ("Center", "Right"):
         return False
-    text = node.get("Text", "")
     pen: float | None = None
     if text == "{Binding Speed}":
         if st.speed_slot is None or align != "Right" or _speed_font_metrics(font) is None:
@@ -711,7 +933,7 @@ def _eval_leaf_visibility(
 
 def _eval_node(node: ET.Element, root: ET.Element, px: float, py: float, st: _GearEvalState) -> bool:
     tag = node.tag.split("}")[-1]
-    name = node.get(_NAME, tag)
+    name = _node_name(node, tag)
     if tag == "StoryboardController":
         return True
     if tag == "VisualStateManager.VisualStateGroups":
@@ -732,13 +954,128 @@ def _eval_node(node: ET.Element, root: ET.Element, px: float, py: float, st: _Ge
     if tag == "Image":
         return _eval_image(node, px, py, name, op, st)
     if tag == "FastTextBlock":
-        return _eval_text(node, px, py, name, op, st)
+        return _eval_text(node, px, py, op, st)
     return False
+
+
+def _gear_block_box(block: tuple[_Font, float, float, float, float, str, float]) -> tuple[float, float, float, float]:
+    font, left, top, w, sz, align, sx = block
+    xs_lo, ys_lo, xs_hi, ys_hi = [], [], [], []
+    for ch in _GEAR_CHARS:
+        cx, cy, _, _, _ = _vfont_glyph_xy(font, ch, left=left, top=top, width=w, size=sz, align=align, scale_x=sx)
+        xs_lo.append(float(cx.min()))
+        ys_lo.append(float(cy.min()))
+        xs_hi.append(float(cx.max()))
+        ys_hi.append(float(cy.max()))
+    return min(xs_lo), min(ys_lo), max(xs_hi), max(ys_hi)
+
+
+def _speed_block_box(
+    block: tuple[_Font, float, float, float, float, float],
+) -> tuple[float, float, float, float] | None:
+    font, left, top, w, sz, sx = block
+    metrics = _speed_font_metrics(font)
+    if metrics is None:
+        return None
+    baseline = top + sz * font.ascent
+    s_slope = sx * metrics.slant_em
+    step_local = sz * metrics.advance
+    pen_0 = round(w - step_local)
+    centre = w / 2.0
+    s_orig_0 = left + centre + sx * (pen_0 - centre) + s_slope * baseline
+    s_slot_w = sx * step_local
+    s_0_lo = s_orig_0 + sx * sz * (metrics.u_min - metrics.gap_em / 2.0)
+    s_0_hi = s_orig_0 + sx * sz * (metrics.u_max + metrics.gap_em / 2.0)
+    s_2_lo = s_0_lo - 2.0 * s_slot_w
+    y_top = baseline - sz * metrics.y_max
+    y_bot = baseline - sz * metrics.y_min
+    xs = (s_2_lo - s_slope * y_top, s_0_hi - s_slope * y_top, s_2_lo - s_slope * y_bot, s_0_hi - s_slope * y_bot)
+    return min(xs), y_top, max(xs), y_bot
+
+
+def _needle_swept_annulus(hit: tuple) -> tuple[float, float, float, float] | None:
+    """Return `(piv_x, piv_y, r_min, r_max)` for the covered texels of an AnalogSpeed needle sprite."""
+    rx, ry, rw, rh, rto_x, rto_y, sx, sy, tx, ty, sprite = hit
+    ys, xs = np.nonzero(digital_dash.needle_mask(sprite))
+    if not len(xs):
+        return None
+    sh, sw = sprite.shape[:2]
+    piv_x = rx + rto_x * rw + tx
+    piv_y = ry + rto_y * rh + ty
+    px_s, py_s = sw * rto_x, sh * rto_y
+    scale_x, scale_y = rw * abs(sx) / sw, rh * abs(sy) / sh
+    dx_far = np.maximum(np.abs(xs - px_s), np.abs(xs + 1 - px_s)) * scale_x
+    dy_far = np.maximum(np.abs(ys - py_s), np.abs(ys + 1 - py_s)) * scale_y
+    r_max = float(np.hypot(dx_far, dy_far).max())
+    dx_near = np.maximum(0.0, np.maximum(xs - px_s, px_s - (xs + 1))) * scale_x
+    dy_near = np.maximum(0.0, np.maximum(ys - py_s, py_s - (ys + 1))) * scale_y
+    r_min = float(np.hypot(dx_near, dy_near).min())
+    return piv_x, piv_y, r_min, r_max
+
+
+def _pad_box_bc3(box: tuple[float, float, float, float], scale: float) -> tuple[float, float, float, float]:
+    """Expand a live Canvas box by one 4x4 BC3 block (4 atlas texels) on every side.
+
+    Phase-invariant: guarantees zero shared 4x4 BC3 blocks at every atlas strip/cell placement.
+    """
+    pad = 4.0 / scale
+    x0, y0, x1, y1 = box
+    return x0 - pad, y0 - pad, x1 + pad, y1 + pad
+
+
+def _text_clear_of_needle(node: ET.Element, px: float, py: float, st: _GearEvalState, hit: tuple) -> bool:
+    ann = _needle_swept_annulus(hit)
+    if ann is None:
+        return False
+    piv_x, piv_y, r_min, r_max = ann
+    pad = 4.0 / st.scale
+    outer_box = (piv_x - r_max - pad, piv_y - r_max - pad, piv_x + r_max + pad, piv_y + r_max + pad)
+    if _text_node_outside_box(node, px, py, st, outer_box, use_font_y_bounds=True):
+        return True
+    if r_min - pad <= 0.0:
+        return False
+    tb = _text_node_bounds(node, px, py, st)
+    if tb is None:
+        return False
+    x0, y0, x1, y1 = tb
+    return max(math.hypot(cx - piv_x, cy - piv_y) for cx in (x0, x1) for cy in (y0, y1)) <= r_min - pad
+
+
+def _skipped_texts_clear_live(st: _GearEvalState) -> bool:
+    """Confirm every skipped non-DSF text binding is BC3-block-disjoint from live channels."""
+    if not st.skipped_texts:
+        return True
+    for block in st.gear_blocks or ():
+        gbox = _pad_box_bc3(_gear_block_box(block), st.scale)
+        if not all(
+            _text_node_outside_box(tn, tpx, tpy, st, gbox, use_font_y_bounds=True) for tn, tpx, tpy in st.skipped_texts
+        ):
+            return False
+    if st.speed_slot == -1:
+        for block in st.speed_blocks or ():
+            sbox = _speed_block_box(block)
+            if sbox is None:
+                return False
+            sbox = _pad_box_bc3(sbox, st.scale)
+            if not all(
+                _text_node_outside_box(tn, tpx, tpy, st, sbox, use_font_y_bounds=True)
+                for tn, tpx, tpy in st.skipped_texts
+            ):
+                return False
+    for hit in st.speed_needle_hits or ():
+        if not all(_text_clear_of_needle(tn, tpx, tpy, st, hit) for tn, tpx, tpy in st.skipped_texts):
+            return False
+    return True
 
 
 def _eval_canvas_bg(node: ET.Element, root: ET.Element, px: float, py: float, cx: float, cy: float, st) -> bool:
     bg = node.get("Background", "Transparent")
     if bg in {"Transparent", "#00000000"}:
+        if node is root and st.rgb is None:
+            # FH4 clears DigitalGaugeTexture to (0, 0, 0, 0) before painting XAML, and the
+            # digitalgauge / digitalgauge_clearcoat PS samples .xyz only.
+            ox, oy, x_end, y_end = st.crop_s
+            st.rgb = np.zeros((y_end - oy, x_end - ox, 3), np.uint8)
         return True
     col = _xaml_colour(bg)
     if col is None:
@@ -788,11 +1125,13 @@ def _eval_canvas(node: ET.Element, root: ET.Element, px: float, py: float, name:
     cx, cy = float(node.get("Canvas.Left", 0)), float(node.get("Canvas.Top", 0))
     if not (math.isfinite(cx) and math.isfinite(cy)) or not _eval_canvas_bg(node, root, px, py, cx, cy, st):
         return False
-    return all(
+    if not all(
         _eval_node(child, root, px + cx, py + cy, st)
         for child in _sort_children_zindex(node)
         if child.tag != f"{_UI}Canvas.RenderTransform"
-    )
+    ):
+        return False
+    return _skipped_texts_clear_live(st) if node is root else True
 
 
 def _resolve_rgba8(node: ET.Element, st: _GearEvalState) -> np.ndarray | None:
@@ -837,7 +1176,7 @@ def _canvas_children_ok(node: ET.Element, name: str, st: _GearEvalState) -> bool
             c.tag == rt_tag
             and not saw_rt
             and name not in st.geom_targets
-            and not any(e.get(_NAME) in st.all_targets for e in c.iter())
+            and not _subtree_has_target(c, st.all_targets)
         ):
             saw_rt = True
             if _parse_transform_group(c) != (1.0, 1.0, 0.0, 0.0, False):
