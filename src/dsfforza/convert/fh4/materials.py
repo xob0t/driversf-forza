@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 from PIL import Image
 
-from dsfforza.convert import fh4_lamps, paint
+from dsfforza.convert import fh4_forzavista, fh4_lamps, paint
 from dsfforza.convert import forza_materials as fm
 
 # Geometry groups for this scene. Main and driver-eye meshes come from the same car.
@@ -471,7 +471,7 @@ def role(kind, part, mat, *, sheets=None):
         return "drlbrakered"
     if gauge_art(mat, sheets):
         return "gauge_emissive"
-    if name in ART and name != "gayge_001" and ART[name][0] in mat.params.parameters:
+    if (name in ART and name != "gayge_001" and ART[name][0] in mat.params.parameters) or symbol_art(mat, sheets):
         return "cockpit_badge"
     if lamp := emitter_role(kind, part, name, mat.params):
         return lamp
@@ -511,8 +511,7 @@ def cockpit_backfacing_role(kind, part, mesh, mat, *, sheets=None):
         return None
     if stem == "chrome" and fm.is_cockpit_exterior(section_name(kind, part)):
         return "chrome"
-    # Require a resolved diffuse swatch so bare-metal shaders without a colour
-    # decoder (ext_simplemetal / m_ch2normglossalphaemissive) never fall back to white.
+    # Require a resolved swatch so incomplete metal bindings never fall back to white.
     if sheets is None or swatch(sheets.ns, mat) is None:
         return None
     if stem in ("blackglass", "gls_limotint"):
@@ -552,8 +551,20 @@ def swatch(ns, mat):
     # Cockpit trim samples the sheet, including the black_glass technique.
     if mat.params.shader_name == "car_limotintglass":
         return (0, 0, 0)
+    if (rgb := fh4_forzavista.surface_swatch(ns, mat)) is not None:
+        return rgb
     keys = ns["ShaderParameterName"]
     params = mat.params.parameters
+    # carpaint_standard [14].y selects [1]. [14].w replaces it with
+    # CH1, [15].x keeps the unique base. See fh4-paint.md, Wheel paint source.
+    if (
+        mat.params.shader_name == "carpaint_standard"
+        and keys.PaintColorGroupColorParam in params
+        and getattr(params.get(keys.ColorGroupSwitchBool), "value", None) is True
+        and getattr(params.get(keys.CH1DiffuseTextureSwitchBool), "value", None) is False
+        and getattr(params.get(keys.UniqueBaseColorSwitchBool), "value", None) is False
+    ):
+        return tuple(round(paint.linear_to_srgb(x) * 255) for x in params[keys.PaintColorGroupColorParam].value[:3])
     # Named diffuse constants from the reference reader, then the glass tint.
     for k in (
         keys.DiffuseColorAColorParam,
@@ -595,6 +606,20 @@ def gauge_art(mat, sheets=None):
             return True
     texture = mat.params.parameters.get(DIFFUSE)
     return texture is not None and "gauges_diff" in texture.path.lower()
+
+
+def symbol_art(mat, sheets=None):
+    # int_symbols [6].x can replace RGB, but t16.a always supplies coverage.
+    # int_ch1diffusemap [3].z selects coverage for cutouts (opaque for bays).
+    shader = mat.params.shader_name
+    if shader not in ("int_symbols", "int_ch1diffusemap") or mat.name.lower().partition("|")[0] == "gayge_001":
+        return False
+    if shader == "int_ch1diffusemap" and getattr(mat.params.parameters.get(2797540840), "value", None) is not True:
+        return False
+    if sheets is not None:
+        return id(mat) in sheets.surfaces
+    key = DIFFUSE if shader == "int_symbols" else 82358208
+    return bool(getattr(mat.params.parameters.get(key), "path", None))
 
 
 EXTERIOR = 0x01

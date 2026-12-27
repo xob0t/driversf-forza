@@ -97,6 +97,67 @@ _INTERIOR = {
 }
 
 
+_METALS = {
+    "m_ch2normglossalphaemissive",
+    "int_m_ch2normglossalphaemissive",
+    "int_m_ch1normglossalphaemissive",
+    "int_ch2_dualmetal_rtintmap",
+}
+
+
+def _map_average(ns, field, *, mask=False):
+    # Repeated LODs and multiple assemblies share these source textures.
+    # reader() creates a new namespace per car. Retain only the linear mean.
+    path = getattr(field, "path", None)
+    if not path:
+        return None
+    averages = ns.setdefault("surface_averages", {})
+    key = path.casefold(), mask
+    if key not in averages:
+        decode = cal._mean_mask if mask else cal._mean_texture_lin
+        averages[key] = decode(ns, path, {})
+    return averages[key]
+
+
+def surface_swatch(ns, mat):
+    """Shared opaque base inputs for the driving and SLOD palettes (fh4-paint.md)."""
+    shader = mat.params.shader_name
+    fields = mat.params.parameters
+
+    def value(key):
+        return getattr(fields.get(key), "value", None)
+
+    if shader in ("fabric_alcantara", "fabric_suede_custom"):
+        # CB0[0][0], before the CH2 fibre, normal and view-dependent terms.
+        colour = value(520862240)
+        return reflectance(colour, (0, 0, 0)) if colour else None
+    if shader == "ext_simplemetal":
+        a, b = value(em.COLOUR), value(2475239088)
+        return reflectance((0, 0, 0), np.multiply(a[:3], b[:3])) if a and b else None
+    if shader not in _METALS:
+        return None
+    ch1 = shader == "int_m_ch1normglossalphaemissive"
+    if ch1 and value(em.EMISSION) is True:
+        # Preserve the enabled [3] lamp colour (e.g. MX-5 turn signals).
+        return None
+    colour, multiplier = value(em.COLOUR), value(em.MULTIPLIER)
+    if value(em.DIFFUSE_MAP if ch1 else em.CH2_DIFFUSE) is True:
+        colour = _map_average(ns, fields.get(1284940182))
+    if not colour or not multiplier:
+        return None
+    f0 = np.multiply(colour[:3], multiplier[:3])
+    if value(em.LERP if ch1 else em.CH2_LERP) is True:
+        low = value(em.FIRST)
+        if not low:
+            return None
+        if not np.array_equal(low[:3], f0):
+            weight = _map_average(ns, fields.get(em.GLOSS), mask=True)
+            if weight is None:
+                return None
+            f0 = low[:3] + weight * (f0 - low[:3])
+    return reflectance((0, 0, 0), f0)
+
+
 def swatch(ns, mat):
     from dsfforza.convert import fh4
 
@@ -113,8 +174,6 @@ def swatch(ns, mat):
         d, f, scale = _INTERIOR[shader]
         if value(d) and value(f) and (scale is None or value(scale)):
             return reflectance(value(d), product(f, scale) if scale else value(f))
-    elif shader == "ext_simplemetal" and value(em.COLOUR) and value(2475239088):
-        return reflectance((0, 0, 0), product(em.COLOUR, 2475239088))
     elif shader in ("ch2diffnormglossalphaemissive", "m_ch2normglossalphaemissive", "m_ch1normglossalphaemissive"):
         if value(em.COLOUR) and value(em.MULTIPLIER):
             diffuse = value(4015836681) if shader.startswith("ch2") else (0, 0, 0)
@@ -135,12 +194,71 @@ _NDO_DIFFUSE = 94634471  # int_ch1_normdiffuseopacity [7].x
 _NDO_TILING = 142355561  # [4].xy
 
 
-def _colour_sheet(ns, shader, fields, cache):
+def driving_binding(mat):
+    """Group identical unlit shader inputs, including colour overrides and UV scale."""
+    shader = getattr(mat.params, "shader_name", None)
+    fields = mat.params.parameters
+    if shader == "int_ch1diffusemap":
+        keys = (_MAP_TEXTURE, _MAP_TILING, 2475239088, em.BADGE_METAL_SWITCH, em.USE_OPACITY)
+    elif shader == "int_symbols":
+        keys = (em.BADGE_DIFFUSE_MAP, em.BADGE_DIFFUSE_TILING, em.MULTIPLIER, _SYMBOL_COLOUR)
+        if getattr(fields.get(_SYMBOL_COLOUR), "value", None) is True:
+            keys += (3877557170,)
+    elif shader == "undercarriage":
+        keys = (em.BADGE_DIFFUSE_MAP, em.GLOSS, em.FIRST, em.MULTIPLIER, 3118343840, 1391041955)
+    else:
+        return None
+    inputs = []
+    for key in keys:
+        field = fields.get(key)
+        path = getattr(field, "path", None)
+        value = path.casefold() if path else getattr(field, "value", None)
+        if value is None:
+            return None
+        inputs.append(value)
+    return shader, tuple(inputs)
+
+
+def driving_sheet(ns, mat, cache):
+    """Driving bindings checked by driving_binding. Opaque passes ignore source alpha."""
+    shader = mat.params.shader_name
+    fields = mat.params.parameters
+    if shader != "undercarriage":
+        sheet = _colour_sheet(ns, shader, fields, cache, driving=True)
+        if sheet is not None and shader == "int_ch1diffusemap" and not fields[em.USE_OPACITY].value:
+            sheet[0][:, :, 3] = 255
+        return sheet
+
+    # PS 126-128, 630-636. The same red mask blends F0 and gloss,
+    # then gloss pulls F0 towards the shader's dielectric 0.04.
+    decoded = cal._decode_diffuse_lin(ns, fields[em.BADGE_DIFFUSE_MAP].path, cache)
+    mask = cal._decode_mask_channel(ns, fields[em.GLOSS].path, channel=0, cache=cache)
+    if decoded is None or mask is None:
+        return None
+    rgb, alpha = decoded
+    if mask.shape != alpha.shape:
+        mask = np.asarray(Image.fromarray(mask).resize(alpha.shape[::-1], Image.Resampling.BILINEAR))
+    weight = mask[:, :, None] / 255
+    low = np.asarray(fields[em.FIRST].value[:3])
+    f0 = low + weight * (rgb * fields[em.MULTIPLIER].value[:3] - low)
+    a, b = fields[3118343840].value, fields[1391041955].value
+    gloss = a + weight * (b - a)
+    f0 += gloss * (0.04 - f0)
+    alpha.fill(255)
+    return cal._compose_rgba_tile(np.clip(rgb, 0.02, 0.8), f0, alpha), (1, 1)
+
+
+def _colour_sheet(ns, shader, fields, cache, *, driving=False):
     """Single-sample RGB and coverage. int_symbols always uses the texture alpha."""
     metal = False
+    constant = None
     if shader in ("int_symbols", "w_int_symbols"):
-        if fields[_SYMBOL_COLOUR].value is not False or fields[_SYMBOL_LIGHT].value is not False:
+        if not driving and (fields[_SYMBOL_COLOUR].value is not False or fields[_SYMBOL_LIGHT].value is not False):
             return None
+        # Static unlit branch (controller = 0). [6].x substitutes [0].rgb
+        # without changing t16.a, e.g. Mustang red and blue buttons.
+        if fields[_SYMBOL_COLOUR].value:
+            constant = fields[3877557170].value[:3]
         texture, scale, specular = em.BADGE_DIFFUSE_MAP, em.BADGE_DIFFUSE_TILING, em.MULTIPLIER
     elif shader == "int_ch1diffusemap":
         texture, scale, specular = _MAP_TEXTURE, _MAP_TILING, 2475239088
@@ -150,7 +268,7 @@ def _colour_sheet(ns, shader, fields, cache):
         texture, scale, specular = em.PAINT_DIFFUSE, _NDO_TILING, 707099360
         if fields[em.BADGE_METAL_SWITCH].value is not False:
             return None
-    if not _art_path(fields[texture].path):
+    if not driving and not _art_path(fields[texture].path):
         return None
     tiling = fields[scale].value
     f0 = np.asarray(fields[specular].value[:3])
@@ -159,7 +277,9 @@ def _colour_sheet(ns, shader, fields, cache):
         return None
     rgb, alpha = decoded
     if shader != "int_ch1_normdiffuseopacity":
-        if metal:
+        if constant is not None:
+            rgb = np.broadcast_to(constant, rgb.shape)
+        elif metal:
             rgb *= f0
             f0 = 0
         else:
@@ -812,24 +932,32 @@ def collect(lib, parts, draws):
     if draws is None:
         return
     opaque = set()
+    cache = {}
     resolve = _strut_resolver(lib)
     for name, model, mesh in candidates(parts, strut_owner=resolve):
         mat = model.materials[mesh.material_id]
         if mat.name.lower().split("|")[0] == "backfacinggeo":
             continue
-        xyz, nrm, _, indices = fh4.decode(model, mesh)
-        used, local = np.unique(indices, return_inverse=True)
         # Older SLOD engines include the bay in the same model. The material
         # suffix identifies the source assembly, e.g. frame|enginebay_a.
         bundled_bay = name == "engine" and mat.name.lower().endswith("|enginebay_a")
+        opaque.add((name, id(model)))
+        # A shared LODS0 photo (MX-5) would replace the textured driving
+        # bay with a white SLOD swatch. Keep its original UVs in the full entry.
+        shader = getattr(getattr(mat, "params", None), "shader_name", None)
+        if shader in ("int_ch1diffusemap", "undercarriage") and driving_binding(mat):
+            sheet = driving_sheet(lib.ns, mat, cache)
+            if sheet is not None and (regions := list(_art_draws(name, model, mesh, sheet, tiled=True))):
+                draws.extend(replace(d, bundled_bay=bundled_bay) for d in regions)
+                continue
+        xyz, nrm, _, indices = fh4.decode(model, mesh)
+        used, local = np.unique(indices, return_inverse=True)
         # fh4_paint.apply already checked the complete slot, group 29 bit and
         # constant carpaint_standard switches. Even a named carpaint can be fixed.
         rgb = None if getattr(mat, "primary_paint", False) else swatch(lib.ns, mat)
         draws.append(Draw(name, xyz[used], nrm[used], local, rgb, bundled_bay))
-        opaque.add((name, id(model)))
 
     # Artwork must never take ownership or evict a driving bay by itself.
-    cache = {}
     for name, model, mesh in candidates(parts, render_pass=ART_PASS, strut_owner=resolve):
         if (name, id(model)) not in opaque:
             continue
