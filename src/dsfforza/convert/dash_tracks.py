@@ -2029,12 +2029,15 @@ def _confirm_off_patch(
         d for d in dash.drawables() if d[-2] not in anim_all and d[-2] not in exclude_set and d[-2] not in extracted
     ]
     vx0, vx1, vy0, vy1 = view
-    unocc_cache: dict[float, np.ndarray] = {}
+    unocc_cache: dict[tuple[int, ...], np.ndarray] = {}
+    origin_box = ((0.0, 0.0), (0.0, 0.0), (0.0, 0.0))
 
     def get_unocc(z_min: float) -> np.ndarray:
-        key = round(z_min, 3)
+        # Match dash_scene.drawables() painter-order sort (-d[1][3, 2], draw_idx): only static
+        # drawables strictly in front of the model's transformed origin Z can occlude it.
+        above = [d for d in static_d if float(d[1][3, 2]) < z_min - 1e-9]
+        key = tuple(d[-1] for d in above)
         if key not in unocc_cache:
-            above = [d for d in static_d if float(d[1][3, 2]) < z_min - 1e-4]
             if not above:
                 unocc_cache[key] = shown
             else:
@@ -2062,12 +2065,13 @@ def _confirm_off_patch(
                 for n in chain
             ):
                 continue
-            bx, by, bz = _interval_world_box(local_box, chain, node_static, tracks_by_elem, ta, tb)
+            bx, by, _ = _interval_world_box(local_box, chain, node_static, tracks_by_elem, ta, tb)
+            _, _, oz = _interval_world_box(origin_box, chain, node_static, tracks_by_elem, ta, tb)
             rx0 = max(vx0, math.floor(ds.PRES_W / 2.0 + bx[0]) - 1)
             rx1 = min(vx1, math.ceil(ds.PRES_W / 2.0 + bx[1]) + 1)
             ry0 = max(vy0, math.floor(ds.PRES_H / 2.0 - by[1]) - 1)
             ry1 = min(vy1, math.ceil(ds.PRES_H / 2.0 - by[0]) + 1)
-            if rx1 > rx0 and ry1 > ry0 and get_unocc(bz[0])[ry0 - vy0 : ry1 - vy0, rx0 - vx0 : rx1 - vx0].any():
+            if rx1 > rx0 and ry1 > ry0 and get_unocc(oz[0])[ry0 - vy0 : ry1 - vy0, rx0 - vx0 : rx1 - vx0].any():
                 return False
     return True
 

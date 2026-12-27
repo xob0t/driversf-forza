@@ -3416,3 +3416,161 @@ def test_dual_opacity_rgb_rejects_7ms_endpoint_error_over_black():
     shown = np.ones((ds.PRES_H, ds.PRES_W), bool)
     layers = dt.collect(dash, view, 8000, shown)
     assert "METER_SHIFT_LIGHTS" not in layers.meters and not layers.boxes
+
+
+def test_off_patch_rejects_z_crossing_behind_to_front_of_zero_mask():
+    import struct
+
+    from dsfforza.convert import dash_tracks as dt
+
+    # Animated quad crossing Z = +0.0004 (behind Z=0 opaque mask) to Z = -0.0004 (in front)
+    # during 970..977 ms must not collide in the occluder cache and must stay on fallback.
+    elems = [
+        anark.Elem(0, 0, 0, -1, 0, 7, 0),
+        anark.Elem(1, 0, 0, 0, 1, 1, 0),  # Static opaque mask at Z=0
+        anark.Elem(2, 0, 0, 1, 2, 5, 0),
+        anark.Elem(3, 0, 0, 0, 3, 7, 0),  # METER_TACH
+        anark.Elem(4, 0, 0, 3, 4, 1, 0),  # Z-crossing quad
+        anark.Elem(5, 0, 0, 4, 5, 5, 0),
+    ]
+    objs = {
+        0: anark.Obj(0, 0, "Scene", 0, {}),
+        1: anark.Obj(4, 1, "Mask", 0, {"mesh": 0}),
+        2: anark.Obj(5, 2, "MMask", 0, {"ambient": [0.0, 0.0, 0.0, 1.0]}),
+        3: anark.Obj(0, 3, "TACH", 0, {}),
+        4: anark.Obj(4, 4, "ZQuad", 0, {"mesh": 0}),
+        5: anark.Obj(5, 5, "MZ", 0, {"ambient": [1.0, 0.2, 0.0, 1.0]}),
+    }
+    tracks = [
+        {
+            "elem": 4,
+            "prop": ds.P["position.z"],
+            "keys": [
+                (0, 0.0004, 0, 0.0004, 0, 0.0004),
+                (969, 0.0004, 0, 0.0004, 0, -0.0004),
+                (970, -0.0004, 0, -0.0004, 0, -0.0004),
+                (977, -0.0004, 0, -0.0004, 0, 0.0004),
+                (978, 0.0004, 0, 0.0004, 0, 0.0004),
+                (1000, 0.0004, 0, -1.0, 0, -1.0),
+            ],
+        }
+    ]
+    slides = {
+        3: [
+            {"name": "Master Slide", "comp": 3, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 3,
+                "mode": 9,
+                "start": 0,
+                "dur": 1000,
+                "entries": [
+                    {
+                        "elem": 4,
+                        "active": 1,
+                        "props": [_pack_prop("scale.x", 0.4), _pack_prop("scale.y", 1.0)],
+                        "tracks": [(1, 0)],
+                    }
+                ],
+            },
+        ]
+    }
+    dash = _synthetic_dash(
+        elems,
+        objs,
+        tracks,
+        slides,
+        {"METER_TACH": "parent.TACH", "TACH_MAX": (0x98, struct.pack(">f", 8000.0))},
+        {3: "PROGRESS_BAR"},
+    )
+    dash._base_props[1]["scale.x"] = 10.0
+    dash._base_props[1]["scale.y"] = 6.0
+    patch = _patch()
+    view = (100, 900, 200, 600)
+    shown = dd.coverage([patch], view, 800, 400)
+    layers = dt.collect(dash, view, 8000.0, shown)
+    assert "METER_TACH" not in layers.meters and not layers.wipes
+    plan = dd.build_plan(dash, [patch], 7760.0)
+    assert plan is not None and plan.report["rpm_pixels"] == 4000
+
+
+def test_off_patch_rejects_mesh_origin_z_crossing_with_offset_vertices():
+    import struct
+
+    from dsfforza.convert import dash_tracks as dt
+
+    # Non-quad mesh with local vertices at Z = +10 whose origin moves Z = +1 -> -1 during
+    # 970..977 ms across a Z = 0 opaque mask: painter-order sorts by transformed origin Z (-1 < 0),
+    # not vertex Z (+9 > 0), so _confirm_off_patch must bound origin Z and reject off-patch.
+    elems = [
+        anark.Elem(0, 0, 0, -1, 0, 7, 0),
+        anark.Elem(1, 0, 0, 0, 1, 1, 0),  # Static opaque mask at Z=0
+        anark.Elem(2, 0, 0, 1, 2, 5, 0),
+        anark.Elem(3, 0, 0, 0, 3, 7, 0),  # METER_TACH
+        anark.Elem(4, 0, 0, 3, 4, 1, 0),  # Offset-Z mesh
+        anark.Elem(5, 0, 0, 4, 5, 5, 0),
+    ]
+    objs = {
+        0: anark.Obj(0, 0, "Scene", 0, {}),
+        1: anark.Obj(4, 1, "Mask", 0, {"mesh": 0}),
+        2: anark.Obj(5, 2, "MMask", 0, {"ambient": [0.0, 0.0, 0.0, 1.0]}),
+        3: anark.Obj(0, 3, "TACH", 0, {}),
+        4: anark.Obj(4, 4, "ZMesh", 0, {"mesh": 1}),
+        5: anark.Obj(5, 5, "MZM", 0, {"ambient": [1.0, 0.2, 0.0, 1.0]}),
+    }
+    tracks = [
+        {
+            "elem": 4,
+            "prop": ds.P["position.z"],
+            "keys": [
+                (0, 1.0, 0, 1.0, 0, 1.0),
+                (969, 1.0, 0, 1.0, 0, -1.0),
+                (970, -1.0, 0, -1.0, 0, -1.0),
+                (977, -1.0, 0, -1.0, 0, 1.0),
+                (978, 1.0, 0, 1.0, 0, 1.0),
+                (1000, 1.0, 0, -1.0, 0, -1.0),
+            ],
+        }
+    ]
+    slides = {
+        3: [
+            {"name": "Master Slide", "comp": 3, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 3,
+                "mode": 9,
+                "start": 0,
+                "dur": 1000,
+                "entries": [{"elem": 4, "active": 1, "props": [], "tracks": [(1, 0)]}],
+            },
+        ]
+    }
+    dash = _synthetic_dash(
+        elems,
+        objs,
+        tracks,
+        slides,
+        {"METER_TACH": "parent.TACH", "TACH_MAX": (0x98, struct.pack(">f", 8000.0))},
+        {3: "PROGRESS_BAR"},
+    )
+    dash.fbf["meshes"]["heads"].append(
+        {
+            "a": 0,
+            "verts": [
+                (-20.0, -50.0, 10.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+                (20.0, -50.0, 10.0, 0.0, 0.0, 1.0, 1.0, 0.0),
+                (20.0, 50.0, 10.0, 0.0, 0.0, 1.0, 1.0, 1.0),
+                (-20.0, 50.0, 10.0, 0.0, 0.0, 1.0, 0.0, 1.0),
+            ],
+            "tris": [(0, 1, 2), (0, 2, 3)],
+        }
+    )
+    dash._base_props[1]["scale.x"] = 10.0
+    dash._base_props[1]["scale.y"] = 6.0
+    patch = _patch()
+    view = (100, 900, 200, 600)
+    shown = dd.coverage([patch], view, 800, 400)
+    layers = dt.collect(dash, view, 8000.0, shown)
+    assert "METER_TACH" not in layers.meters and not layers.wipes
+    plan = dd.build_plan(dash, [patch], 7760.0)
+    assert plan is not None and plan.report["rpm_pixels"] == 4000
