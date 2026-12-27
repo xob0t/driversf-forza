@@ -1150,6 +1150,9 @@ def _anim_prop_key(prop: str) -> str | None:
 
 
 def _record_geom_anim(anim_map: dict[str, dict], target: str, track: ET.Element, prop: str) -> None:
+    # Fill colour cannot move a shape. Keep the storyboard target for on-crop rejection (#935).
+    if track.tag == _UI + "ColorAnimationUsingKeyFrames" and prop == "(Shape.Fill).(SolidColorBrush.Color)":
+        return
     entry = anim_map.setdefault(target, {})
     key = _anim_prop_key(prop)
     vals = _track_values(track) if key is not None else None
