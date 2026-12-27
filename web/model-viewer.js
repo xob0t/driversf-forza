@@ -9,7 +9,14 @@ const presets = {
 };
 const clamp = (x, min, max) => Math.max(min, Math.min(max, x));
 
-function controls(canvas, dialog, renderer, signal) {
+function controls(canvas, dialog, renderer, signal, load) {
+  const cockpitButton = dialog.querySelector("[data-camera=cockpit]");
+  const stats = dialog.querySelector(".model-stats");
+  const help = dialog.querySelector("#model-help");
+  const orbitHelp = help.textContent;
+  let scene = renderer, cockpit, exteriorView;
+  let entering = false, loading = false;
+  const inside = () => scene !== renderer;
   const view = { wire: false, unlit: false, colour: 0 };
   let frame = 0;
   const pointers = new Map();
@@ -29,10 +36,13 @@ function controls(canvas, dialog, renderer, signal) {
         canvas.width = width;
         canvas.height = height;
       }
-      renderer.render(view);
+      scene.render(view);
     });
   }
   function orbit(yaw, pitch) {
+    // A drag moves the scene. From inside we turn the head instead of
+    // moving the eye around the car, reversing both angle increments.
+    if (inside()) { yaw = -yaw; pitch = -pitch; }
     view.yaw += yaw;
     view.pitch = clamp(view.pitch + pitch, -Math.PI / 2, Math.PI / 2);
     redraw();
@@ -84,16 +94,56 @@ function controls(canvas, dialog, renderer, signal) {
     const count = swatches.length;
     if (count > 1) selectColour((view.colour + count + delta) % count);
   }
+  function setView(target, pose) {
+    scene = target;
+    const { yaw, pitch, lengths, zoom = 1, pan = [0, 0] } = pose;
+    Object.assign(view, { yaw, pitch, lengths, zoom, pan });
+    cockpitButton.setAttribute("aria-pressed", String(inside()));
+    stats.textContent = scene.triangles.toLocaleString() + " triangles";
+    help.textContent = inside()
+      ? "Drag or use arrows to look around \u00b7 Scroll or pinch to zoom \u00b7 C to return outside"
+      : orbitHelp;
+    redraw();
+  }
+  function setLoading(busy) {
+    loading = busy;
+    cockpitButton.disabled = busy;
+    cockpitButton.textContent = busy ? "Loading\u2026" : "Cockpit";
+  }
+  async function toggleCockpit() {
+    if (inside()) return setView(renderer, exteriorView);
+    if (loading) return;
+    if (!cockpit) {
+      entering = true;
+      setLoading(true);
+      try {
+        const packet = await load(signal, true);
+        if (signal.aborted || !dialog.open) return;
+        cockpit = renderer.loadCockpit(packet.bytes);
+      } catch (error) {
+        if (entering && !signal.aborted) help.textContent = "Could not load cockpit. " + error.message;
+        return;
+      } finally {
+        if (!signal.aborted) setLoading(false);
+      }
+      if (!entering) return;
+    }
+    const { yaw, pitch, lengths, zoom, pan } = view;
+    exteriorView = { yaw, pitch, lengths, zoom, pan };
+    setView(cockpit, cockpit.driverEye);
+    canvas.focus({ preventScroll: true });
+  }
   function action(name) {
+    if (name === "cockpit") return toggleCockpit();
     if (name === "in") return zoom(1.25);
     if (name === "out") return zoom(1 / 1.25);
     if (Object.hasOwn(toggles, name)) {
       view[name] = !view[name];
       toggles[name].setAttribute("aria-pressed", String(view[name]));
     } else {
-      Object.assign(view, { lengths: undefined }, presets[name]);
-      view.zoom = 1;
-      view.pan = [0, 0];
+      entering = false;
+      if (name === "reset" && inside()) return setView(cockpit, cockpit.driverEye);
+      return setView(renderer, presets[name]);
     }
     redraw();
   }
@@ -104,9 +154,10 @@ function controls(canvas, dialog, renderer, signal) {
     // Some layouts type brackets using AltGr or Option.
     const bracket = event.key === "[" || event.key === "]";
     if (event.metaKey || ((event.ctrlKey || event.altKey) && !(bracket && event.altKey))) return;
-    if (event.key.toLowerCase() === "u") {
+    const shortcut = event.key.toLowerCase();
+    if (shortcut === "u" || shortcut === "c") {
       event.preventDefault();
-      if (!event.repeat) action("unlit");
+      if (!event.repeat) action(shortcut === "c" ? "cockpit" : "unlit");
       return;
     }
     const step = Math.PI / 12;
@@ -142,7 +193,7 @@ function controls(canvas, dialog, renderer, signal) {
       const other = [...pointers.values()].find(p => p.pointerId !== e.pointerId);
       const span = p => Math.hypot(other.clientX - p.clientX, other.clientY - p.clientY);
       if (span(prev)) zoom(span(e) / span(prev));
-    } else if (e.shiftKey) {
+    } else if (e.shiftKey && !inside()) {
       view.pan[0] += 2 * dx;
       view.pan[1] -= 2 * dy;
       redraw();
@@ -154,6 +205,8 @@ function controls(canvas, dialog, renderer, signal) {
   const resize = new ResizeObserver(redraw);
   resize.observe(canvas);
   signal.addEventListener("abort", () => {
+    setLoading(false);
+    help.textContent = orbitHelp;
     resize.disconnect();
     cancelAnimationFrame(frame);
     renderer.dispose();
@@ -195,7 +248,7 @@ export async function openModel(title, load) {
   }, { once: true });
   dialog.showModal();
   try {
-    const packet = await load(signal);
+    const packet = await load(signal, false);
     if (signal.aborted || !dialog.open) return;
     const { bytes, title: packageTitle } = packet;
     if (packageTitle) setTitle(packageTitle);
@@ -204,9 +257,8 @@ export async function openModel(title, load) {
       controller.abort();
       message("Graphics context lost. Close the viewer and reopen the model.");
     }, { signal });
-    stats.textContent = renderer.triangles.toLocaleString() + " triangles";
     message("");
-    controls(canvas, dialog, renderer, signal);
+    controls(canvas, dialog, renderer, signal, load);
     canvas.focus({ preventScroll: true });
   } catch (error) {
     if (!signal.aborted) message("Could not load this model. " + error.message);

@@ -1,4 +1,4 @@
-"""Pack a garage scene for the Web Builder's local WebGL viewer.
+"""Pack a garage or driver-eye scene for the Web Builder's local WebGL viewer.
 
 A little-endian u32 gives the byte length of the space-padded UTF-8 JSON
 header. The payload starts on the next 4-byte boundary with drawArrays
@@ -11,6 +11,7 @@ the start of the payload, with RGBA8 rows in the archive decoder's order.
 from __future__ import annotations
 
 import json
+import math
 import struct
 import tempfile
 from dataclasses import asdict
@@ -22,6 +23,8 @@ import numpy as np
 from dsfforza.build import car_compression
 from dsfforza.convert import paint
 from dsfforza.formats import chnk
+from dsfforza.formats.vehicle_mesh import child, payload
+from dsfforza.formats.vo3d import VO3D
 from dsfforza.game import car_render
 
 
@@ -50,20 +53,53 @@ def _palette(chunk: Path) -> list[dict]:
         return entries
 
 
-def _load(vanilla: Path, car_sp: Path) -> tuple[car_render.Scene, list[dict]]:
-    # Like the garage picture, the direct loader reads VEHC kinds 0..2 in
-    # order (spool_id unused), ignoring the package's trailing VSCT. Kind 2
-    # includes the cabin. load_scene also instances the wheels at rest.
+def _driver_eye(upvh: bytes, vo3d: bytes) -> dict:
+    from dsfforza.convert.cockpit.displays import DSF_NEAR_BASE, DSF_NEAR_FOV_SCALE
+    from dsfforza.convert.cockpit.hierarchy import head_camera
+
+    eye, _ = head_camera(upvh, vo3d)
+    v = VO3D.parse(vo3d)
+    # Driver.exe 005B6324 and 005B7971. The target Y is absolute, Z is
+    # negated in model space. The renderer stores the backward direction.
+    x, y, z = -v.get(433), eye[1] - v.get(434), v.get(435)
+    hfov = math.radians(v.get(436))
+    if not 0 < hfov < math.pi or not math.hypot(x, y, z):
+        raise ValueError("Invalid cockpit camera.")
+    return {
+        "position": eye,
+        "yaw": math.atan2(x, z),
+        "pitch": math.atan2(y, math.hypot(x, z)),
+        "hfov": hfov,
+        "near": DSF_NEAR_BASE * DSF_NEAR_FOV_SCALE / hfov,
+    }
+
+
+def _load(vanilla: Path, car_sp: Path, *, cockpit: bool) -> tuple[car_render.Scene, list[dict], dict | None]:
+    def load(chunk: Path):
+        camera = None
+        if cockpit:
+            with chunk.open("rb") as stream:
+                root = chnk.read_chunk(stream, 0, depth=0)
+                full = car_render._parse_vehc_nonr(stream, root.entries[0])
+                nonr = child(full, "NONR")
+                camera = _driver_eye(payload(stream, child(nonr, "UPVH")), payload(stream, child(nonr, "VO3D")))
+        # Kind 1 alone has the driver-facing shell, glass and instruments.
+        # Combining it with kind 2 would duplicate the chase cabin.
+        scene = car_render.load_scene(
+            (vanilla, chunk), 0, entry="interior" if cockpit else "exterior", interior=False, physical=False
+        )
+        return scene, _palette(chunk), camera
+
     with car_sp.open("rb") as stream:
         compressed = car_compression.is_compressed(stream.read(4))
     if not compressed:
-        return car_render.load_scene((vanilla, car_sp), 0, interior=False, physical=False), _palette(car_sp)
+        return load(car_sp)
     # vehicle_mesh.load reopens the chunk by path. In Pyodide the temporary
     # directory is on MEMFS, independent of the player's read-only mount.
     with tempfile.TemporaryDirectory() as folder:
         chunk = Path(folder) / "car.sp"
         chunk.write_bytes(car_compression.decompress_car_sp(car_sp.read_bytes()))
-        return car_render.load_scene((vanilla, chunk), 0, interior=False, physical=False), _palette(chunk)
+        return load(chunk)
 
 
 def _material(mat: car_render.Material) -> dict:
@@ -119,9 +155,9 @@ def _draw_ranges(scene: car_render.Scene, order: np.ndarray):
         yield scene.materials[indices[start]], int(end - start), layer
 
 
-def pack(vanilla: Path, car_sp: Path) -> bytes:
+def pack(vanilla: Path, car_sp: Path, *, cockpit: bool = False) -> bytes:
     """Resolve a raw or DSFZ car.sp against the player's vanilla dngvehicles.sp."""
-    scene, palette = _load(vanilla, car_sp)
+    scene, palette, camera = _load(vanilla, car_sp, cockpit=cockpit)
     order = np.argsort(scene.mat, kind="stable")
     vertices = np.empty((len(order), 3, 9), dtype="<f4")
     vertices[:, :, :3] = scene.pos[order]
@@ -167,6 +203,8 @@ def pack(vanilla: Path, car_sp: Path) -> bytes:
         "materials": materials,
         "palette": palette,
     }
+    if camera is not None:
+        header["driverEye"] = camera
     data = json.dumps(header, separators=(",", ":"), allow_nan=False).encode()
     data += b" " * (-len(data) % 4)
     # Join the contiguous NumPy buffers directly, avoiding another full

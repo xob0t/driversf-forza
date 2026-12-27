@@ -1608,7 +1608,7 @@ async function handleBackdropAbort() {
 
 // An isolated, read-only WORKERFS mount keeps the vanilla archive lazy and
 // leaves the converter's current game, sources and build caches undisturbed.
-export async function previewModel(runtime, { vanilla, car, packaged }) {
+export async function previewModel(runtime, { vanilla, car, packaged, cockpit }) {
   let title = null;
   if (packaged) {
     const bytes = await car.arrayBuffer();
@@ -1627,7 +1627,7 @@ export async function previewModel(runtime, { vanilla, car, packaged }) {
     proxy = runtime.runPython(`
 from pathlib import Path
 from dsfforza.game import model_preview
-model_preview.pack(Path("/preview/dngvehicles.sp"), Path("/preview/car.sp"))
+model_preview.pack(Path("/preview/dngvehicles.sp"), Path("/preview/car.sp"), cockpit=${cockpit ? "True" : "False"})
 `);
     return { bytes: proxy.toJs({ create_proxies: false }), title };
   } finally {

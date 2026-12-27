@@ -409,6 +409,23 @@ The strand selector and weave share the same texture cache. Both use
 `trim.tint.w` as mip bias on the already scaled UVs. See
 [Carbon fibre](forza-materials.md#carbon-fibre).
 
+**Cockpit camera (confirmed static).** On first use, request a second
+packet from the same package. Load only VEHC kind 1 via
+`car_render.load_scene(entry="interior")` for the driver-facing glass,
+dashboard, rest-pose gauges and outer shell. Cache that scene until close
+and share the WebGL program and studio target with the exterior. The two
+vertex buffers and texture sets have independent offsets.
+
+The [parked DriverEye](cockpit.md) uses the first UPVH steering marker
+and VO3D p430 through p436 from kind 0. The camera looks along model +Z
+for a level port, so screen right is -X. The look-at Y is absolute.
+The horizontal field of view stays fixed as the canvas changes aspect
+(Driver.exe 005ABA3E). Use the parked near plane from
+`cockpit.displays` (005B8B0C and 005ABA02). Free look rotates about
+that eye. It does not simulate steering, speed advance, side-look
+translation or live reflections. Checked the packaged 458, Sesto Elemento,
+F430GT #83, RX-7 and Aventador in WebGL, including both seating sides.
+
 **Paint.** Read the full entry's NONR / SPSR / SPSS via
 `paint.palette_set`, preserving SPSP order as in
 [Paint colour](gui-assets.md#paint-colour). Each entry carries

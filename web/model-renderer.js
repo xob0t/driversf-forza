@@ -1,9 +1,9 @@
-// WebGL 2 studio preview of the player's packaged DSF exterior. Packet layout
+// WebGL 2 studio preview of the player's packaged DSF model. Packet layout
 // and material fields come from dsfforza.game.model_preview.pack.
 export function unpackModel(bytes) {
   const length = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0, true);
   const start = 4 + length;
-  const { bounds, vertexCount, materials, palette = [] } = JSON.parse(new TextDecoder().decode(bytes.subarray(4, start)));
+  const { bounds, vertexCount, materials, palette = [], driverEye } = JSON.parse(new TextDecoder().decode(bytes.subarray(4, start)));
   const payload = bytes.subarray(start);
   let vertexBytes = vertexCount * 9 * 4;
   if (!vertexCount || vertexBytes > payload.length || !bounds.flat().every(Number.isFinite)) {
@@ -28,7 +28,7 @@ export function unpackModel(bytes) {
       }
     }
   }
-  return { bounds, vertexCount, materials, palette, vertices: payload.subarray(0, vertexBytes), payload };
+  return { bounds, vertexCount, materials, palette, driverEye, vertices: payload.subarray(0, vertexBytes), payload };
 }
 
 // gui_assets.render_car uses car_render.VANILLA_CAMERA. _View measures
@@ -39,13 +39,23 @@ export const garageView = {
 
 // DSF coordinates are +Y up, +Z forward. Fit every corner of the bounding
 // box to the perspective frustum, reserving a small margin for the viewer UI.
-export function camera([lo, hi], aspect, { yaw, pitch, zoom, lengths }) {
+export function camera([lo, hi], aspect, { yaw, pitch, zoom, lengths }, driverEye) {
   const centre = hi.map((x, i) => (x + lo[i]) / 2);
   const half = hi.map((x, i) => (x - lo[i]) / 2);
   const radius = Math.hypot(...half);
   if (!(radius > 0)) throw new Error("Empty model bounds.");
   const c = Math.cos(yaw), s = Math.sin(yaw), h = Math.cos(pitch), v = Math.sin(pitch);
   const eye = [s * h, v, c * h], right = [c, 0, -s], up = [-s * v, h, -c * v];
+  if (driverEye) {
+    // Driver.exe 005ABA3E: the parked horizontal angle stays fixed on resize.
+    // Rotate around the head, with the far plane beyond the farthest corner.
+    const { position, hfov, near } = driverEye;
+    const far = radius + Math.hypot(...centre.map((x, i) => x - position[i]));
+    const focal = zoom / Math.tan(hfov / 2);
+    return { centre: position, eye, right, up, distance: 0, projection: [
+      focal, aspect * focal, (far + near) / (far - near), -2 * near * far / (far - near),
+    ] };
+  }
   // Keep the garage eye fixed across aspect ratios. Change only the
   // framing. The individual inspection presets retain their 30 degree FOV.
   const fixedDistance = lengths != null;
@@ -444,30 +454,50 @@ export function createRenderer(canvas, bytes) {
     releaseContext(gl);
     throw error;
   }
-  gl.useProgram(program);
-  const buffer = gl.createBuffer();
-  const textures = new Map();
   const uniforms = {};
   for (let i = 0; i < gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS); i++) {
     const { name } = gl.getActiveUniform(program, i);
     uniforms[name] = gl.getUniformLocation(program, name);
   }
+  const shared = { canvas, gl, program, studio, uniforms };
+  let exterior, cockpit;
   function dispose() {
     gl.useProgram(null);
+    cockpit?.dispose();
+    exterior?.dispose();
     studio.dispose();
-    for (const texture of textures.values()) gl.deleteTexture(texture);
-    gl.deleteBuffer(buffer);
     gl.deleteProgram(program);
     releaseContext(gl);
   }
-  const { bounds, vertexCount, materials, palette } = model;
+  try {
+    exterior = uploadScene(shared, model);
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+  function loadCockpit(bytes) {
+    const interior = unpackModel(bytes);
+    if (!interior.driverEye) throw new Error("This package has no driver camera.");
+    cockpit ??= uploadScene(shared, interior);
+    return cockpit;
+  }
+  return { ...exterior, loadCockpit, dispose };
+}
+
+// Both scenes share a context and the studio target. Keep their vertex and
+// texture buffers separate so toggling views never has to decode the car again.
+function uploadScene({ canvas, gl, program, studio, uniforms }, model) {
+  const buffer = gl.createBuffer();
+  const textures = new Map();
+  function dispose() {
+    for (const texture of textures.values()) gl.deleteTexture(texture);
+    gl.deleteBuffer(buffer);
+  }
+  const { bounds, vertexCount, materials, palette, driverEye } = model;
+  gl.useProgram(program);
   try {
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.bufferData(gl.ARRAY_BUFFER, model.vertices, gl.STATIC_DRAW);
-    for (const [index, size, offset] of [[0,3,0],[1,3,3],[2,2,6],[3,1,8]]) {
-      gl.enableVertexAttribArray(index);
-      gl.vertexAttribPointer(index, size, gl.FLOAT, false, 36, offset * 4);
-    }
     // A complete white texture also keeps untextured draws valid in WebGL.
     function upload(texture, carbon) {
       const key = texture?.offset;
@@ -591,7 +621,12 @@ export function createRenderer(canvas, bytes) {
   }
   function render(view) {
     const { width, height } = canvas;
-    const cam = camera(bounds, width / height, view);
+    const cam = camera(bounds, width / height, view, driverEye);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    for (const [index, size, offset] of [[0,3,0],[1,3,3],[2,2,6],[3,1,8]]) {
+      gl.enableVertexAttribArray(index);
+      gl.vertexAttribPointer(index, size, gl.FLOAT, false, 36, offset * 4);
+    }
     gl.useProgram(program);
     if (view.unlit) gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     else studio.begin(width, height);
@@ -636,5 +671,5 @@ export function createRenderer(canvas, bytes) {
     if (!view.unlit) studio.display();
   }
   const swatches = palette.map(({ swatch, stripe, paint }) => ({ rgb: swatch, stripe, metallic: paint.metallic }));
-  return { render, dispose, triangles: vertexCount / 3, swatches };
+  return { render, dispose, triangles: vertexCount / 3, swatches, driverEye };
 }

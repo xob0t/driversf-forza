@@ -53,6 +53,33 @@ for (const aspect of [0.45, 1, 2.5]) {
 }
 """)
 
+    def test_cockpit_projection_and_free_look(self):
+        self.run_module("""
+import assert from "node:assert/strict";
+import { camera } from "./web/model-renderer.js";
+import "./web/model-viewer.js";
+const bounds = [[-1,-1,-2],[1,1,2]];
+const near = 0.160428;
+for (const x of [-0.35,0.35]) for (const aspect of [0.6,4/3,16/9,2.4]) {
+  const driver = {position:[x,0.75,-0.2], hfov:70*Math.PI/180, near};
+  const view = {yaw:-Math.PI,pitch:0,zoom:1};
+  const cam = camera(bounds,aspect,view,driver);
+  assert.deepEqual(cam.centre,driver.position);
+  assert.equal(cam.distance,0);
+  assert.equal(cam.right[0],-1);
+  assert.equal(cam.eye[2],-1);
+  const [fx,fy,a,b] = cam.projection;
+  assert.ok(Math.abs(fx*Math.tan(driver.hfov/2)-1)<1e-10);
+  assert.equal(fy,fx*aspect);
+  assert.ok(Math.abs(a+b/near+1)<1e-10);
+  assert.ok(a+b/2.2<1);
+  const side = camera(bounds,aspect,{yaw:-Math.PI/2,pitch:0,zoom:2},driver);
+  assert.deepEqual(side.centre,cam.centre);
+  assert.equal(side.eye[0],-1);
+  assert.equal(side.projection[0],2*fx);
+}
+""")
+
     def test_carbon_attributes_and_maps_are_scoped_to_the_draw(self):
         self.run_module("""
 import assert from "node:assert/strict";
@@ -192,6 +219,43 @@ assert.throws(()=>createRenderer({getContext:()=>gl},bytes), /init failed/);
 assert.ok(released);
 """)
 
+    def test_switching_cockpit_rebinds_geometry_and_releases_both_scenes(self):
+        self.run_module("""
+import assert from "node:assert/strict";
+import { createRenderer, garageView } from "./web/model-renderer.js";
+const driverEye = {position:[0.3,0.6,0],yaw:Math.PI,pitch:0,hfov:1.2,near:0.16};
+function pack(count,driverEye) {
+  const header = new TextEncoder().encode(JSON.stringify({
+    bounds:[[-1,-1,-2],[1,1,2]],vertexCount:count,driverEye,
+    materials:[{kind:"trim",first:0,count,colour:[1,1,1],shading:{}}],
+  }));
+  const bytes = new Uint8Array(4+header.length+count*36);
+  new DataView(bytes.buffer).setUint32(0,header.length,true);
+  bytes.set(header,4);
+  return bytes;
+}
+let buffer, next=0, centre, position;
+const deleted=[],draws=[];
+const gl = new Proxy({
+  NO_ERROR:0, getError:()=>0, getShaderParameter:()=>true, getProgramParameter:()=>1,
+  getActiveUniform:()=>({name:"centre"}), getUniformLocation:(_,name)=>name,
+  createBuffer:()=>++next, bindBuffer:(_,b)=>buffer=b, deleteBuffer:b=>deleted.push(b),
+  vertexAttribPointer:i=>{if(i===0) position=buffer;},
+  uniform3fv:(name,v)=>{if(name==="centre") centre=v;},
+  drawArrays:(_,first,count)=>draws.push([position,centre,count]),
+}, {get:(o,k)=>o[k] ?? (()=>{})});
+const renderer=createRenderer({width:800,height:450,getContext:()=>gl},pack(3));
+const view={...garageView,zoom:1,pan:[0,0],unlit:true};
+renderer.render(view);
+assert.throws(()=>renderer.loadCockpit(pack(6)),/driver camera/);
+const cockpit=renderer.loadCockpit(pack(6,driverEye));
+cockpit.render({...view,...cockpit.driverEye});
+renderer.render(view);
+assert.deepEqual(draws,[[1,[0,0,0],3],[2,driverEye.position,6],[1,[0,0,0],3]]);
+renderer.dispose();
+assert.deepEqual(deleted.sort(),[1,2]);
+""")
+
     def test_shader_failure_releases_context(self):
         self.run_module("""
 import assert from "node:assert/strict";
@@ -241,6 +305,7 @@ const runtime = {
   },
   runPython(source) {
     assert.match(source, /model_preview.pack/);
+    assert.ok(source.includes(destroyed === 3 ? "cockpit=True" : "cockpit=False"));
     return {
       toJs() { if (fail) throw Error("conversion failed"); return new Uint8Array([42]); },
       destroy() { destroyed++; }
@@ -260,6 +325,7 @@ assert.equal(carTitle({...names, make:"UNKNOWN"}), names.display);
 assert.equal(carTitle({media:"raw"}), "raw");
 const named = buildStoredZipBlob([{path:"car.sp", data:"car!"}, {path:"car.json", data:JSON.stringify({names})}]);
 assert.deepEqual(await previewModel(runtime, {vanilla, car:named, packaged:true}), {...packet, title});
+assert.deepEqual(await previewModel(runtime, {vanilla,car:named,packaged:true,cockpit:true}), {...packet,title});
 const broken = buildStoredZipBlob([{path:"car.json", data:"{"}]);
 assert.equal(packageCarTitle(await broken.arrayBuffer()), null);
 const blank = buildStoredZipBlob([{path:"car.json",data:JSON.stringify({names:{display:""}})}]);
@@ -267,7 +333,7 @@ assert.equal(packageCarTitle(await blank.arrayBuffer()), null);
 fail = true;
 await assert.rejects(previewModel(runtime, {vanilla, car}), /conversion failed/);
 assert.equal(mounted, null);
-assert.equal(destroyed, 4);
+assert.equal(destroyed, 5);
 await assert.rejects(previewModel(runtime, {vanilla, car:buildStoredZipBlob([]), packaged:true}), /No car.sp/);
 assert.equal(mounted, null);
 """)

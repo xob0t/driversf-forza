@@ -34,6 +34,13 @@ camera buttons for orthogonal directions, **Wireframe** to see triangle
 edges and **Reset view** to return to the starting angle. With the canvas
 focused, use arrow keys, +, - and Home. Escape closes the viewer.
 
+Choose **Cockpit** or press **C** with the canvas focused to sit in the
+driver's seat. Drag or use the arrow keys to look around, scroll or pinch
+to zoom, and use **Reset view** or Home to look forward again. Toggle
+**Cockpit** off to restore your previous exterior angle and zoom. The
+cockpit uses the package's parked camera and static instruments. Older
+packages may still show gauges or materials from their original build.
+
 Choose **Unlit** or press **U** with the canvas focused to inspect base
 colours and textures without studio shading or reflections. Toggle it
 again to restore studio lighting. The camera, paint and wireframe setting
@@ -45,7 +52,7 @@ with the canvas focused to cycle through the palette. The colours wrap in
 package order. Changing paint leaves the camera and wireframe in place.
 Reopening starts at the first colour. Nothing is saved to the car.
 
-The WebGL 2 preview runs locally and shows the packaged exterior at rest
+The WebGL 2 preview runs locally and shows the packaged exterior or cockpit at rest
 under studio lighting. It needs neither a VM nor a capture. Use the
 [headless renderer](../research/headless.md) to check actual D3D9 shader
 output at a recorded camera. See [viewer details](../research/web-builder.md#interactive-model-viewer)

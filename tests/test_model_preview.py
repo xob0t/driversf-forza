@@ -1,6 +1,7 @@
 """The WebGL packet contract, using only synthetic geometry and car packages."""
 
 import json
+import math
 import struct
 import tempfile
 from dataclasses import asdict
@@ -12,6 +13,7 @@ from tests.test_car_compression import _make_plain_car_sp
 
 from dsfforza.build import car_compression
 from dsfforza.convert import trims
+from dsfforza.formats.vo3d import VO3D
 from dsfforza.game import car_render as cr
 from dsfforza.game import model_preview
 
@@ -43,7 +45,7 @@ def _unpack(packet: bytes) -> tuple[dict, bytes]:
 
 def test_model_preview_draw_ranges_and_texture_offsets():
     scene = _scene()
-    with mock.patch.object(model_preview, "_load", return_value=(scene, [])):
+    with mock.patch.object(model_preview, "_load", return_value=(scene, [], None)):
         header, payload = _unpack(model_preview.pack(Path("vanilla.sp"), Path("car.sp")))
     assert header["bounds"] == [[-25, -24, -23], [17, 18, 19]]
     assert header["vertexCount"] == 15
@@ -81,7 +83,7 @@ def test_model_preview_keeps_separate_transparent_submodels():
     glass = scene.materials[2]
     glass.texture = scene.materials[1].texture
     glass.glass_texkill = True
-    with mock.patch.object(model_preview, "_load", return_value=(scene, [])):
+    with mock.patch.object(model_preview, "_load", return_value=(scene, [], None)):
         header, _ = _unpack(model_preview.pack(Path("vanilla.sp"), Path("car.sp")))
     draws = header["materials"]
     assert [(d.get("layer"), d["first"], d["count"]) for d in draws] == [
@@ -103,7 +105,7 @@ def test_model_preview_carbon_tangents_and_shared_weave():
         mat.kind = "textured"
         mat.trim = trims.Surface(-1, (0, 0, 0, 1), (0.1, 0, 0, -0.2), (0, 0, 0, 5), (0, 0.2, 0, 0.1), 0.15, 1)
         mat.weave = weave
-    with mock.patch.object(model_preview, "_load", return_value=(scene, [])):
+    with mock.patch.object(model_preview, "_load", return_value=(scene, [], None)):
         header, payload = _unpack(model_preview.pack(Path("vanilla.sp"), Path("car.sp")))
     paint, a, glass, b = header["materials"]
     assert "weave" not in paint and "weave" not in glass
@@ -129,7 +131,7 @@ def test_model_preview_keeps_special_material_parameters():
     wheel.decal = wheel.paint_blend = True
     wheel.paint, wheel.program = paint.paint, "paint"
     wheel.paint_scale = 0.75
-    with mock.patch.object(model_preview, "_load", return_value=(scene, [])):
+    with mock.patch.object(model_preview, "_load", return_value=(scene, [], None)):
         header, _ = _unpack(model_preview.pack(Path("vanilla.sp"), Path("car.sp")))
     _, grille, lens, decal = header["materials"]
     assert grille["kind"] == "trim_alpha" and grille["trim"]["tint"] == [1, 0.5, 0, 0]
@@ -181,7 +183,8 @@ def test_model_preview_raw_and_dsfz_use_the_same_garage_scene():
         for source in (plain, car_compression.compress_car_sp(plain)):
             car.write_bytes(source)
 
-            def load(archive, spool_id, *, interior, physical):
+            def load(archive, spool_id, *, entry, interior, physical):
+                assert entry == "exterior"
                 shared, chunk = archive
                 assert shared == vanilla and chunk.read_bytes() == plain
                 assert spool_id == 0 and not interior and not physical
@@ -194,3 +197,33 @@ def test_model_preview_raw_and_dsfz_use_the_same_garage_scene():
             assert chunk == car or not chunk.exists()
             assert car.read_bytes() == source
         assert packets[0] == packets[1]
+
+
+def test_driver_eye_uses_absolute_target_height_and_parked_fov():
+    v = VO3D(12, {433: 0.25, 434: 0.5, 435: -2, 436: 70}).build()
+    with mock.patch("dsfforza.convert.cockpit.hierarchy.head_camera", return_value=((-0.4, 0.75, -0.1), None)):
+        camera = model_preview._driver_eye(b"", v)
+    assert camera["position"] == (-0.4, 0.75, -0.1)
+    assert math.isclose(camera["yaw"], math.atan2(-0.25, -2))
+    assert math.isclose(camera["pitch"], math.atan2(0.25, math.hypot(0.25, 2)))
+    assert math.isclose(camera["hfov"], math.radians(70))
+    assert math.isclose(camera["near"], 0.160428, abs_tol=1e-6)
+
+
+def test_model_preview_cockpit_uses_only_driver_entry_for_raw_and_dsfz():
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        plain, _, vanilla = _make_plain_car_sp(root, model_id=413, with_names=True)
+        car = root / "car.sp"
+        for source in (plain, car_compression.compress_car_sp(plain)):
+            car.write_bytes(source)
+            with (
+                mock.patch.object(cr, "load_scene", return_value=_scene()) as loader,
+                mock.patch.object(model_preview, "_driver_eye", return_value={"position": [0.4, 0.7, 0]}) as camera,
+            ):
+                header, _ = _unpack(model_preview.pack(vanilla, car, cockpit=True))
+            assert header["driverEye"] == camera.return_value
+            upvh, vo3d = camera.call_args.args
+            assert struct.unpack_from("<I", upvh, 0x14)[0] == struct.unpack_from("<I", vo3d)[0] == 413
+            assert loader.call_args.kwargs == {"entry": "interior", "interior": False, "physical": False}
+            assert car.read_bytes() == source
