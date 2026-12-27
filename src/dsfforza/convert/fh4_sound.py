@@ -1,6 +1,7 @@
 """Render FH4's direct RPM instruments into DSF's two Wwise loop sets."""
 
 import io
+import os
 import struct
 import subprocess
 import wave
@@ -57,20 +58,42 @@ def _unique_layers(event, layers):
     return result
 
 
-def recordings(audio, media, redline):
+_VGMSTREAM_WORKERS_ENV = "DSFFORZA_VGMSTREAM_WORKERS"
+_DEFAULT_DECODE_WORKERS = 4
+
+
+def _decode_workers(max_workers: int | None = None) -> int:
+    """Concurrent vgmstream processes per car: 4 standalone, capped via env in multi-worker fleets."""
+    if max_workers is not None:
+        return min(_DEFAULT_DECODE_WORKERS, max(1, int(max_workers)))
+    env = os.environ.get(_VGMSTREAM_WORKERS_ENV)
+    if env is not None:
+        try:
+            return min(_DEFAULT_DECODE_WORKERS, max(1, int(env.strip())))
+        except ValueError:
+            return 1
+    return _DEFAULT_DECODE_WORKERS
+
+
+def recordings(audio, media, redline, *, max_workers: int | None = None):
     bank, groups = fh4_audio.sources(audio, media)
     data = {"et": bank, "emissions": {}, "missing": {}}
     selected = set(sound.pick_emissions({"emissions": groups, "missing": {}}).values())
     if not forza_audio.DEFAULT_VGMSTREAM.is_file():
         raise FileNotFoundError(forza_audio.DEFAULT_VGMSTREAM)
     vgm = forza_audio.vgmstream_path(None)
+    worker_cap = _decode_workers(max_workers)
     for family in sorted(selected):
         event, layers = groups[family]
         unique = _unique_layers(event, layers)
         # Each vgmstream process reads the bank and writes only to its own
         # stdout. map yields results (and errors) in reference RPM order.
-        with ThreadPoolExecutor(max_workers=min(4, len(unique))) as pool:
-            loops = list(pool.map(partial(decode, executable=vgm), unique))
+        workers = min(worker_cap, len(unique))
+        if workers <= 1:
+            loops = [decode(layer, vgm) for layer in unique]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                loops = list(pool.map(partial(decode, executable=vgm), unique))
         data["emissions"][family] = {
             "bank": layers[0].bank.name,
             "ht": event,
@@ -97,9 +120,9 @@ class _ElectricPlan(sound.Plan):
         return sbak, bytes(header)
 
 
-def plan(stream, entries, dsf, cars, database, media, redline, log=print):
+def plan(stream, entries, dsf, cars, database, media, redline, log=print, *, max_workers: int | None = None):
     try:
-        data = recordings(cars.parent / "audio", media, redline)
+        data = recordings(cars.parent / "audio", media, redline, max_workers=max_workers)
         info = host_select.forza_info(media, {"FH4": database}, "FH4")
         ranking = host_select.rank(info, host_select.survey(dsf), allow_special=True, mode="sound")
         index = sound.vanilla_index(dsf)

@@ -13,6 +13,12 @@
 #define DSFF_SKY_HAS_SSE2 0
 #endif
 
+#if (defined(_MSC_VER) && defined(_M_X64)) || ((defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__))
+#define DSFF_HAS_X64_AVX2_DISPATCH 1
+#else
+#define DSFF_HAS_X64_AVX2_DISPATCH 0
+#endif
+
 namespace dsff_sky {
 
 struct Vec3 {
@@ -380,7 +386,7 @@ inline bool hit_leaf_quad_sse2(
 
 bool cpu_has_avx2();
 
-#if defined(_MSC_VER) && defined(_M_X64)
+#if DSFF_HAS_X64_AVX2_DISPATCH
 int32_t query_range_avx2(
     const SkyBvhView& view,
     const double* pts,

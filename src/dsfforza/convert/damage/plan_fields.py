@@ -113,6 +113,126 @@ def _box_surface_tris(box: Box) -> np.ndarray:
     )
 
 
+class _ArrayTris:
+    """Array-backed HostField.tris sequence avoiding per-triangle Python tuple allocation."""
+
+    __slots__ = ("_corners", "_normals", "_paint", "_pairs")
+
+    def __init__(
+        self,
+        corners: np.ndarray,
+        normals: np.ndarray,
+        pairs: list[tuple[int, int]],
+        paint: np.ndarray,
+    ):
+        self._corners = corners
+        self._normals = normals
+        self._pairs = pairs
+        self._paint = paint
+
+    def __len__(self) -> int:
+        return len(self._corners)
+
+    def __bool__(self) -> bool:
+        return len(self._corners) > 0
+
+    def _item(self, idx: int) -> tuple:
+        c = self._corners[idx]
+        nm = self._normals[idx]
+        return (
+            (
+                (float(c[0, 0]), float(c[0, 1]), float(c[0, 2])),
+                (float(c[1, 0]), float(c[1, 1]), float(c[1, 2])),
+                (float(c[2, 0]), float(c[2, 1]), float(c[2, 2])),
+            ),
+            self._pairs[idx],
+            (float(nm[0]), float(nm[1]), float(nm[2])),
+            bool(self._paint[idx]),
+        )
+
+    def __getitem__(self, idx):
+        if isinstance(idx, slice):
+            return [self._item(i) for i in range(*idx.indices(len(self._corners)))]
+        n = len(self._corners)
+        if idx < 0:
+            idx += n
+        if idx < 0 or idx >= n:
+            raise IndexError(idx)
+        return self._item(idx)
+
+    def __iter__(self):
+        for i in range(len(self._corners)):
+            yield self._item(i)
+
+
+def _attach_tri_caches(
+    f: HostField,
+    corners: np.ndarray,
+    normals: np.ndarray,
+    pairs: list[tuple[int, int]],
+    paint: np.ndarray,
+    *,
+    tri_arrays=None,
+    lo_hi: tuple[np.ndarray, np.ndarray] | None = None,
+) -> None:
+    """Populate HostField._tri_arrays and _tri_meta directly from float64 arrays."""
+    n = len(corners)
+    if tri_arrays is not None:
+        f._tri_arrays = tri_arrays
+        c9 = tri_arrays[1]
+    else:
+        c9 = tuple(np.ascontiguousarray(corners[:, i // 3, i % 3]) for i in range(9))
+        edges = (c9[3] - c9[0], c9[4] - c9[1], c9[5] - c9[2], c9[6] - c9[0], c9[7] - c9[1], c9[8] - c9[2])
+        f._tri_arrays = (
+            n,
+            c9,
+            tuple(np.ascontiguousarray(normals[:, i]) for i in range(3)),
+            edges,
+        )
+    cell = 0.08
+    if lo_hi is not None:
+        lo, hi = lo_hi
+    elif n:
+        ax, ay, az, bx, by, bz, cx, cy, cz = c9
+        lo = np.stack(
+            (
+                np.floor(np.minimum(np.minimum(ax, bx), cx) / cell),
+                np.floor(np.minimum(np.minimum(ay, by), cy) / cell),
+                np.floor(np.minimum(np.minimum(az, bz), cz) / cell),
+            ),
+            axis=1,
+        ).astype(np.int64)
+        hi = np.stack(
+            (
+                np.floor(np.maximum(np.maximum(ax, bx), cx) / cell),
+                np.floor(np.maximum(np.maximum(ay, by), cy) / cell),
+                np.floor(np.maximum(np.maximum(az, bz), cz) / cell),
+            ),
+            axis=1,
+        ).astype(np.int64)
+    else:
+        lo = np.empty((0, 3), dtype=np.int64)
+        hi = np.empty((0, 3), dtype=np.int64)
+    f._tri_meta = (n, cell, lo, hi, pairs, paint)
+
+
+def _panel_norm_tris(
+    panel: Panel, box: Box, layout, centre: np.ndarray, half_size: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, bool] | None:
+    """Normalised triangle corners, unit face normals and paint flag for one BODY panel."""
+    if panel.role not in BODY:
+        return None
+    is_paint = panel.role != 37
+    raw_tris = None if panel.role == 37 else layout.panel_tris.get(panel.role)
+    tri_arr = raw_tris if (raw_tris is not None and len(raw_tris)) else _box_surface_tris(box)
+    cr = np.cross(tri_arr[:, 1] - tri_arr[:, 0], tri_arr[:, 2] - tri_arr[:, 0])
+    clen = np.sqrt((cr * cr).sum(axis=1))
+    valid = clen > 1e-12
+    if not valid.any():
+        return None
+    return (tri_arr[valid] - centre) / half_size, cr[valid] / clen[valid, None], is_paint
+
+
 def _build_host_free_field(panels: dict[tuple, Panel], layout, upvh_data: bytes) -> HostField:
     """Build a donor-free HostField purely from Forza panel boxes and shut-line triangles
     (zero reads of any donor MODL vertex/index buffer, s12, or UV1)."""
@@ -129,7 +249,10 @@ def _build_host_free_field(panels: dict[tuple, Panel], layout, upvh_data: bytes)
     by_pair: dict[tuple[int, int], Grid] = {}
     pair_box_cache: dict[tuple[int, int], Box] = {}
     all_norm: list[tuple[float, float, float]] = []
-    tris: list[tuple] = []
+    nt_chunks: list[np.ndarray] = []
+    nm_chunks: list[np.ndarray] = []
+    tri_pairs: list[tuple[int, int]] = []
+    paint_chunks: list[np.ndarray] = []
 
     for pair, panel in sorted(panels.items()):
         if panel.role == 8:
@@ -150,36 +273,23 @@ def _build_host_free_field(panels: dict[tuple, Panel], layout, upvh_data: bytes)
         all_norm.extend(norm_c)
         by_pair[pair] = Grid(norm_c, list(range(base_idx, base_idx + len(corners))))
 
-        if panel.role not in BODY:
-            continue
-        is_paint = panel.role != 37
-        raw_tris = None if panel.role == 37 else layout.panel_tris.get(panel.role)
-        tri_arr = raw_tris if (raw_tris is not None and len(raw_tris)) else _box_surface_tris(box)
-        e1 = tri_arr[:, 1] - tri_arr[:, 0]
-        e2 = tri_arr[:, 2] - tri_arr[:, 0]
-        cr = np.cross(e1, e2)
-        clen = np.sqrt((cr * cr).sum(axis=1))
-        valid = clen > 1e-12
-        if not valid.any():
-            continue
-        t_ok = tri_arr[valid]
-        n_ok = cr[valid] / clen[valid, None]
-        nt = (t_ok - centre) / half_size
-        nt_list = nt.tolist()
-        nm_list = n_ok.tolist()
-        for tri_c, nm in zip(nt_list, nm_list, strict=True):
-            tris.append(
-                (
-                    (
-                        (tri_c[0][0], tri_c[0][1], tri_c[0][2]),
-                        (tri_c[1][0], tri_c[1][1], tri_c[1][2]),
-                        (tri_c[2][0], tri_c[2][1], tri_c[2][2]),
-                    ),
-                    pair,
-                    (nm[0], nm[1], nm[2]),
-                    is_paint,
-                )
-            )
+        panel_tris = _panel_norm_tris(panel, box, layout, centre, half_size)
+        if panel_tris is not None:
+            nt, n_ok, is_paint = panel_tris
+            nt_chunks.append(nt)
+            nm_chunks.append(n_ok)
+            tri_pairs.extend([pair] * len(nt))
+            paint_chunks.append(np.full(len(nt), is_paint, dtype=bool))
+
+    if nt_chunks:
+        corners_arr = nt_chunks[0] if len(nt_chunks) == 1 else np.concatenate(nt_chunks, axis=0)
+        normals_arr = nm_chunks[0] if len(nm_chunks) == 1 else np.concatenate(nm_chunks, axis=0)
+        paint_arr = paint_chunks[0] if len(paint_chunks) == 1 else np.concatenate(paint_chunks)
+    else:
+        corners_arr = np.empty((0, 3, 3), dtype=np.float64)
+        normals_arr = np.empty((0, 3), dtype=np.float64)
+        paint_arr = np.empty(0, dtype=bool)
+    tris = _ArrayTris(corners_arr, normals_arr, tri_pairs, paint_arr)
 
     f = HostField(
         points=points,
@@ -193,6 +303,7 @@ def _build_host_free_field(panels: dict[tuple, Panel], layout, upvh_data: bytes)
         tris=tris,
     )
     f._pair_box_cache = pair_box_cache
+    _attach_tri_caches(f, corners_arr, normals_arr, tri_pairs, paint_arr)
     return f
 
 
@@ -201,6 +312,13 @@ def _remap_host_free_field(f: HostField, moved: np.ndarray) -> HostField:
 
     def mp(pair: tuple[int, int]) -> tuple[int, int]:
         return (int(moved[0, pair[0]]), int(moved[1, pair[1]]))
+
+    if isinstance(f.tris, _ArrayTris):
+        pair_map = {p: mp(p) for p in set(f.tris._pairs)}
+        new_pairs = [pair_map[p] for p in f.tris._pairs]
+        new_tris = _ArrayTris(f.tris._corners, f.tris._normals, new_pairs, f.tris._paint)
+    else:
+        new_tris = [(corners, mp(pair), nrm, is_paint) for corners, pair, nrm, is_paint in f.tris]
 
     out = HostField(
         points=f.points,
@@ -211,8 +329,23 @@ def _remap_host_free_field(f: HostField, moved: np.ndarray) -> HostField:
         all_grid=f.all_grid,
         uv1=None,
         local=set(),
-        tris=[(corners, mp(pair), nrm, is_paint) for corners, pair, nrm, is_paint in f.tris],
+        tris=new_tris,
     )
+    if isinstance(new_tris, _ArrayTris):
+        old_meta = f.__dict__.get("_tri_meta")
+        lo_hi = (old_meta[2], old_meta[3]) if old_meta is not None and old_meta[0] == len(new_tris) else None
+        old_arrays = f.__dict__.get("_tri_arrays")
+        if old_arrays is not None and old_arrays[0] != len(new_tris):
+            old_arrays = None
+        _attach_tri_caches(
+            out,
+            new_tris._corners,
+            new_tris._normals,
+            new_tris._pairs,
+            new_tris._paint,
+            tri_arrays=old_arrays,
+            lo_hi=lo_hi,
+        )
     old_cache = f.__dict__.get("_pair_box_cache")
     if old_cache is not None:
         out._pair_box_cache = {mp(k): v for k, v in old_cache.items()}

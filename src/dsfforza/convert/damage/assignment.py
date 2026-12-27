@@ -345,6 +345,97 @@ class _AssignmentMixin:
             cached[2] = (q_arr, q_code)
         return cached[2]
 
+    def _repartition_nearest_labels(
+        self,
+        pass1,
+        sub_spans: list[tuple[int, int]],
+        cents_arr: np.ndarray,
+        nrms_arr: np.ndarray,
+        good_arr: np.ndarray,
+        paint_arr: np.ndarray,
+        allowed: set,
+        f: HostField,
+    ) -> list:
+        """Reuse Pass-1 raw votes for triangles outside the removed pairs' 7-cell reach."""
+        if pass1 is None or "_forza_norm" in self.__dict__ or not hasattr(self, "forza_box"):
+            return self._nearest_pairs_arrays(cents_arr, allowed, f, nrms_arr, good_arr, paint_arr)
+        allowed_1, p1_spans, p1_raw = pass1
+        if not (allowed <= allowed_1):
+            return self._nearest_pairs_arrays(cents_arr, allowed, f, nrms_arr, good_arr, paint_arr)
+        want_sids = {sid for sid, _ in sub_spans}
+        kept_raw: list = []
+        matched_spans: list[tuple[int, int]] = []
+        off = 0
+        for sid, cnt in p1_spans:
+            if sid in want_sids:
+                kept_raw.extend(p1_raw[off : off + cnt])
+                matched_spans.append((sid, cnt))
+            off += cnt
+        if matched_spans != sub_spans or len(kept_raw) != len(cents_arr):
+            return self._nearest_pairs_arrays(cents_arr, allowed, f, nrms_arr, good_arr, paint_arr)
+        removed = allowed_1 - allowed
+        if not removed:
+            return kept_raw
+        affected = np.fromiter((pr in removed for pr in kept_raw), dtype=bool, count=len(kept_raw))
+        _, cell, lo_all, hi_all, pairs_all, _ = self._tri_meta(f)
+        by_rem: dict[tuple, list[int]] = defaultdict(list)
+        for ti, pr in enumerate(pairs_all):
+            if pr in removed:
+                by_rem[pr].append(ti)
+        if by_rem:
+            fc = np.asarray(self.forza_box.centre, dtype=np.float64)
+            fhs = np.asarray(self.forza_box.size, dtype=np.float64) / 2.0
+            qk = np.floor(((cents_arr - fc) / fhs) / cell).astype(np.int64)
+            # 7-cell _vote radius + 1 cell margin for floor(q/cell) vs floor(q*(1/cell)) boundaries.
+            pad = 8
+            for idxs in by_rem.values():
+                idx_a = np.asarray(idxs, dtype=np.intp)
+                lo_r = lo_all[idx_a].min(axis=0)
+                hi_r = hi_all[idx_a].max(axis=0)
+                affected |= (
+                    (qk[:, 0] >= int(lo_r[0]) - pad)
+                    & (qk[:, 0] <= int(hi_r[0]) + pad)
+                    & (qk[:, 1] >= int(lo_r[1]) - pad)
+                    & (qk[:, 1] <= int(hi_r[1]) + pad)
+                    & (qk[:, 2] >= int(lo_r[2]) - pad)
+                    & (qk[:, 2] <= int(hi_r[2]) + pad)
+                )
+        if affected.all():
+            return self._nearest_pairs_arrays(cents_arr, allowed, f, nrms_arr, good_arr, paint_arr)
+        if affected.any():
+            aff_idx = np.flatnonzero(affected)
+            updated = self._nearest_pairs_arrays(
+                cents_arr[aff_idx], allowed, f, nrms_arr[aff_idx], good_arr[aff_idx], paint_arr[aff_idx]
+            )
+            for idx_i, pr in zip(aff_idx.tolist(), updated, strict=True):
+                kept_raw[idx_i] = pr
+        return kept_raw
+
+    def _resolve_nearest_labels(
+        self,
+        section,
+        lod: int,
+        pool_cache: dict,
+        sub_spans: list[tuple[int, int]],
+        cents_arr: np.ndarray,
+        nrms_arr: np.ndarray,
+        good_arr: np.ndarray,
+        paint_arr: np.ndarray,
+        allowed: set,
+        f: HostField,
+        exclude,
+        skip_subs,
+    ) -> list:
+        p1_key = ("_pass1_nearest", id(section), lod)
+        if exclude:
+            return self._repartition_nearest_labels(
+                pool_cache.get(p1_key), sub_spans, cents_arr, nrms_arr, good_arr, paint_arr, allowed, f
+            )
+        raw_labels = self._nearest_pairs_arrays(cents_arr, allowed, f, nrms_arr, good_arr, paint_arr)
+        if not skip_subs:
+            pool_cache[p1_key] = (allowed, sub_spans, raw_labels)
+        return raw_labels
+
     def _assign_nearest_fast(
         self,
         section,
@@ -411,10 +502,21 @@ class _AssignmentMixin:
         areas_list = (area_chunks[0] if len(area_chunks) == 1 else np.concatenate(area_chunks)).tolist()
         paint_arr = paint_chunks[0] if len(paint_chunks) == 1 else np.concatenate(paint_chunks)
         allowed = ({p.pair for p in self.panels_with(roles)} & set(f.by_pair) - (exclude or set())) or {self.chassis}
-        labels = [
-            pr or self.chassis
-            for pr in self._nearest_pairs_arrays(cents_arr, allowed, f, nrms_arr, good_arr, paint_arr)
-        ]
+        raw_labels = self._resolve_nearest_labels(
+            section,
+            lod,
+            pool_cache,
+            sub_spans,
+            cents_arr,
+            nrms_arr,
+            good_arr,
+            paint_arr,
+            allowed,
+            f,
+            exclude,
+            skip_subs,
+        )
+        labels = [pr or self.chassis for pr in raw_labels]
         tri_vids = sec_vid_chunks[0] if len(sec_vid_chunks) == 1 else np.concatenate(sec_vid_chunks, axis=0)
         tri_qcodes = sec_qcode_chunks[0] if len(sec_qcode_chunks) == 1 else np.concatenate(sec_qcode_chunks, axis=0)
         q2000_verts = sec_q2000_chunks[0] if len(sec_q2000_chunks) == 1 else np.concatenate(sec_q2000_chunks, axis=0)
