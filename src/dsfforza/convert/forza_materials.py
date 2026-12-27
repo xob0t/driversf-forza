@@ -214,12 +214,35 @@ def with_grey(technique: str, grey: int) -> str:
     return f"{technique}{GREY_SUFFIX}{grey}"
 
 
+def with_colour(technique: str, rgba: tuple[int, int, int, int]) -> str:
+    """Encode a derived procedural sRGB swatch colour into a dsf_* technique name:
+    `dsf_trim_grey#616161` (with source: `dsf_trim_grey#616161~bumper_frame`)."""
+    r, g, b = (max(0, min(255, int(c))) for c in rgba[:3])
+    return f"{technique}{GREY_SUFFIX}{r:02x}{g:02x}{b:02x}"
+
+
+def technique_colour(name: str) -> tuple[int, int, int, int] | None:
+    """(97, 97, 97, 255) for `dsf_trim_grey#616161~bumper_frame`; None without a 6-hex RGB tag."""
+    if not name.startswith("dsf_") or GREY_SUFFIX not in name:
+        return None
+    tag = name.partition(GREY_SUFFIX)[2].partition(SOURCE_SUFFIX)[0]
+    if len(tag) != 6:
+        return None
+    try:
+        return (int(tag[0:2], 16), int(tag[2:4], 16), int(tag[4:6], 16), 255)
+    except ValueError:
+        return None
+
+
 def technique_grey(name: str) -> int | None:
     """156 for "dsf_trim_metal#156"; None without a grey."""
     if not name.startswith("dsf_") or GREY_SUFFIX not in name:
         return None
+    tag = name.partition(GREY_SUFFIX)[2].partition(SOURCE_SUFFIX)[0]
+    if len(tag) > 3:
+        return None
     try:
-        return int(name.partition(GREY_SUFFIX)[2].partition(SOURCE_SUFFIX)[0])
+        return int(tag)
     except ValueError:
         return None
 
@@ -774,6 +797,9 @@ def resolve(section: carbin.Section, sub: carbin.SubSection, classifier=classify
     u0, u1 = u_min_raw * x_scale + x_off, u_max_raw * x_scale + x_off
     v0, v1 = v_min_raw * y_scale + y_off, v_max_raw * y_scale + y_off
     bounds = (u0 if u0 <= u1 else u1, v0 if v0 <= v1 else v1, u1 if u0 <= u1 else u0, v1 if v0 <= v1 else v0)
+    colour = technique_colour(sub.material)
+    if colour is not None:
+        return SubMaterial(sub.material, role, family, "swatch", transform, bounds, colour=colour)
     if technique_scale(sub.material)[0] in (
         "dsf_trim_art",
         "dsf_trim_detail",

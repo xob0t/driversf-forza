@@ -326,47 +326,68 @@ found identical drawn data on all five, including their cockpit entries.
 
 **Retired diffuse fallback and texel scale cap (#508 Part 2A, confirmed-static).**
 `GLOSS_ATLAS_FALLBACK` (`rubber_trim`, `rubber_trim_2`, `bumper_frame`) is retired
-from `trim_art.py` (`keeps_trim` now checks `technique.lower() not in BASE_RGB_TRIMS`),
-and `TEXEL_SCALE_MAX = 4.0` is retired from `forza_materials.texel_scale()`.
+from `trim_art.py` in favour of derived `PROCEDURAL_TRIMS` swatches, and
+`TEXEL_SCALE_MAX = 4.0` is retired from `forza_materials.texel_scale()`.
 
 - **Shader bindings (`shaders_v16.fxobj` + `Shared.zip`):** In FH1 `0x89034` / `0x897a8`
   and FM4 `0x1c1a0`, `rubber_trim` and `rubber_trim_2` (0 occurrences across all 721
-  cached cars) blend `DiffuseColor` (`Normal.xml` `0.15`) with dirt and never fetch
-  `baseSampler` (`nodamage.xds`). In FH1 `0xd9050` and FM4 `0x3ad10`, `bumper_frame`
-  fetches `BumperFrameSampler` (`bumper_frame.xds`: `512x512` DXT1, `196,660` bytes,
-  fetch dword `0x840000FE` = Xenos PWL gamma RGB / linear alpha, byte-identical in FH1
-  and FM4, SHA-256 `e015fc8683d678efbe2dbba306638659db456ebc3e926b82ded7de73dc1a05bf`),
+  cached cars) blend `DiffuseColor` (`Normal.xml` `0.15` -> sRGB `(38, 38, 38, 255)`,
+  overridden per car by `ShaderSettings.xml`) with dirt and never fetch `baseSampler`
+  (`nodamage.xds`). In FH1 `0xd9050` and FM4 `0x3ad10`, `bumper_frame` fetches
+  `BumperFrameSampler` (`bumper_frame.xds`: `512x512` DXT1, `196,660` bytes, fetch
+  dword `0x840000FE` = Xenos PWL gamma RGB / linear alpha, byte-identical in FH1 and
+  FM4, SHA-256 `e015fc8683d678efbe2dbba306638659db456ebc3e926b82ded7de73dc1a05bf`),
   with no diffuse colour or scale parameter in `Normal.xml` or any car's
-  `ShaderSettings.xml`. Native exterior trims (`trims.py` / `decals.py`) already draw
-  `rubber_trim` and `bumper_frame` directly.
+  `ShaderSettings.xml`.
+- **Derived procedural swatch fallback when shared trim media is absent:** Complete
+  builds render `rubber_trim` and `bumper_frame` directly via native exterior shaders
+  (`trims.py` / `decals.py`), so `split_trim_art` skips them via `native`. When
+  shared trim media is omitted in a cache-only build (`port_car.extract_trim_media`),
+  `trim_art.split_trim_art` routes visible `PROCEDURAL_TRIMS` triangles to explicit
+  derived-colour swatches (`fm.with_colour` / `fm.technique_colour`, `#616161` =
+  `(97, 97, 97, 255)` for `bumper_frame`, `#262626` = `(38, 38, 38, 255)` or car
+  `DiffuseColor` for `rubber_trim*`) without sampling `nodamage.xds`, preserving
+  exterior gloss via `Texturing._plan_gloss`. Verified on `fm4/AUD_RS2_95` with
+  `trim_media/bumper_frame.xds` omitted (LODs 1/3/4/5): `115` visible `bumperFrameF` /
+  `bumperFrameR` gloss triangles at `(97, 97, 97, 255)` vs `10` `nodamage.xds`-sampled
+  gloss triangles on `263cec72` (and `0` if `PROCEDURAL_TRIMS` were simply skipped).
 - **Cockpit shell `bumper_frame` (`cockpit/geometry.py`):** Under Xenos PWL decode
   (`xds.decode_rgba` + `_pwl_gamma_to_linear`), `bumper_frame.xds` has linear RGB mean
   `[0.119136, 0.119537, 0.119382]` (`PIL` DXT1 `[0.119577, 0.120266, 0.119824]`),
   both rounding to sRGB `BUMPER_FRAME_COLOR = (97, 97, 97, 255)`. Returning it in
   `_procedural_flat_colour` stops cockpit exterior shells from sampling `nodamage.xds`
   for `bumper_frame` (`rubber_trim` already used `DiffuseColor`).
-- **Uncapped `texel_scale()` (`forza_materials.py`):** Forza's trim/paint shaders
+- **Uncapped `texel_scale()` (`forza_materials.py`):** Forza's trim and paint shaders
   multiply directly by `PaintScale` / `PristinePaintScale` with no `4.0` upper clamp
   (matching `trims.py`, `decals.py`, and `wheels/_rotor_texture.py`), and
   `linear_to_srgb` already clamps output to `[0.0, 1.0]`. Across all 721 cached Xbox
-  cars (`3,927` `(car, technique)` `ShaderSettings.xml` entries), 18 entries exceed
-  `4.0`: 16 `interior` `PristinePaintScale` (`4.597..28.0`), `fm4/POR_2_911GT3Cup_08`
-  `misc` (`PaintScale = 4.821`), and `fm4/TOY_Aygo_11` `rotor` (`PaintScale = 5.0`,
-  0 body subsections).
-- **721-car Xbox survey (`bf850f12` before vs after) and paired 5-car builds:**
-  `0/721` plate placement diffs (`plates.plan`), `0/721` exterior `decals.prepare_body`
-  diffs (LODs 1/3/4/5), `0/721` cockpit carbin LOD-0 `derived_flat_colour` diffs,
-  `647/721` `classified_body` LOD-1 tag updates (`1,864` `rubber_trim`, `576`
-  `bumper_frame`, `7` `misc` on `fm4/POR_2_911GT3Cup_08`), and `793` real cockpit-shell
-  `derived_flat_colour` changes across `430` cars (`787` `bumper_frame` across `430`
-  cars replacing `nodamage.xds` samples up to `(251, 251, 251)` / livery green
-  `(144, 177, 87)` with `(97, 97, 97, 255)`; `5` `misc` on `fm4/POR_2_911GT3Cup_08`
-  using `4.821`; `1` `seatR/interior` on `fm4/POR_914_70` using `5.0`; `0` `rubber_trim`
-  colour diffs). Paired 5-car host-free builds (`POR_2_911GT3Cup_08`,
-  `MAZ_RX7SpiritR_02`, `LAM_Countach_88`, plus controls `FOR_MustangBOSS429_70` and
-  `DEL_DMC12_82`) pass archive lint with `0` problems on all 10 packages;
-  `render_compare diff` reports `1 changed (0 drawn differently, 1 alike), 4 unchanged`
-  (`POR_2_911GT3Cup_08` `2.718 -> 2.718`, `0` exterior region changes).
+  cars (`3,927` `(car, technique)` `ShaderSettings.xml` entries), **27** raw
+  `PaintScale` / `PristinePaintScale` entries exceed `4.0`, of which **18** produce
+  effective `texel_scale() > 4.0`: 16 `interior` `PristinePaintScale` (`4.597..28.0`),
+  `fm4/POR_2_911GT3Cup_08` `misc` (`PaintScale = 4.821`), and `fm4/TOY_Aygo_11`
+  `rotor` (`PaintScale = 5.0`, 0 body subsections); the other 9 raw entries set
+  `PaintScale` on techniques where `texel_scale()` does not read `PaintScale`
+  (`rim`/`rim_v2` x4, `lights_glass` x2, `tail_light2`, `fogwhite`, `reflector`).
+- **721-car Xbox survey (`263cec72` before vs after) and paired 5-car builds:**
+  `0/721` plate placement diffs (`plates.plan`) and `0/721` exterior
+  `decals.prepare_body` diffs (LODs 1/3/4/5) with complete `trim_media`. Evaluating
+  candidate cockpit-shell `derived_flat_colour` values before shell selection and
+  visibility culling changes `787` `bumper_frame` subsections across `430` cars
+  (replacing `nodamage.xds` samples up to `(251, 251, 251)` / livery green
+  `(144, 177, 87)` with `(97, 97, 97, 255)`), `5` `misc` subsections on
+  `fm4/POR_2_911GT3Cup_08` (unclamped `4.821`), and `0` `rubber_trim` colours;
+  `fm4/POR_914_70` has real LOD-0 atlases, so `interior.py` (`cf.lod0_atlases and
+  fm.is_cockpit_cabin(s.name)`) excludes its `seatR` (`interior` `5.0`) from the
+  cockpit shell and flat-material map. On cockpit carbin LOD-0 subsections, raw
+  `derived_flat_colour` calls also change on `fm4/POR_2_911GT3Cup_08` (`a_pillar/misc`)
+  and `fm4/MAS_300S_57` (`a_pillar/interior`), but both are textured and do not enter
+  `_collect_flat_colours`'s flat-material map (`0/721` cockpit LOD-0 flat-map diffs).
+  Paired 5-car host-free builds (`POR_2_911GT3Cup_08`, `MAZ_RX7SpiritR_02`,
+  `LAM_Countach_88`, plus controls `FOR_MustangBOSS429_70` and `DEL_DMC12_82`) pass
+  archive lint with `0` problems on all 10 packages; `render_compare diff` reports
+  `1 changed (0 drawn differently, 1 alike), 4 unchanged` (`POR_2_911GT3Cup_08`
+  `2.718 -> 2.718`, `0` exterior region changes; the other 4 cars are byte-identical
+  after visibility culling removes unseen `bumper_frame` triangles from their shells).
 
 `trim_art.split_trim_art` visits textured and swatch subsections before atlas planning.
 Visibility sampling and the alpha approximation remain `TODO(fit, #508)`:
