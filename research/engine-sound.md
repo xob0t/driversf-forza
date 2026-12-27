@@ -1,6 +1,6 @@
 # Engine sound: giving ports their own Forza engine
 
-Updated 2026-12-26. See “FM4 listener balance” (#497), “Wwise RTPC interpolation” and “Original HT handoffs” (#571).
+Updated 2026-12-27. See “FM4 listener balance” (#497) and “Dynamic full-load RPM gain” (#571).
 
 Can a ported car sound like its Forza self instead of borrowing a vanilla
 DSF car's engine? Yes. Forza's engine loops can be swapped into a vanilla
@@ -860,7 +860,7 @@ Decoded from `Driver.exe` (PC 1.04) and `WWiseDefault.pck`:
     template.
 - **FX (`0x690003`, `AKPLUGINID_PARAMETRICEQ`):** `vehicle_engineload` RTPCs `param=1, 6, 11`
   (`scaling=2`, `-90.22 -> 0.0` = `-24 -> 0 dB`) drive Parametric EQ Bands 1, 2 and 3 Gain;
-  `OutputLevel` (+48) is `0.0 dB` on 732/732 instances.
+  `OutputLevel` (payload +51, runtime +0x40) is `0.0 dB` on 732/732 instances.
 
 ### Wwise RTPC interpolation (#571, #497, confirmed-static)
 
@@ -987,10 +987,8 @@ Subtract `wav_rms_db` from `target_eff_db` per petrol slot, using
 the report's hundredths of a dB. The excess above the 0 dB ceiling
 exceeds 1 dB on 364 slots across 138 cars. The largest is 6.94 dB
 on `FER_360_99`. Subtracting `effective_db` instead gives the same
-counts. `_apply_volume_mix` limits ordinary petrol voices independently,
-so two neighbors can lose different amounts. A common limit could
-reduce overall level. It needs separate evaluation, as does representing
-DSP/GlobalCarVolume as dynamic RTPCs instead of recording-RPM samples.
+counts. See “Headroom and EQ safety” for the full-precision audit
+and “Dynamic full-load RPM gain” for the replacement of static samples.
 
 ### Retained HT handoff intervals (#571, confirmed-static, offline-checked)
 
@@ -1156,7 +1154,162 @@ Decoded from `FH1 default.xex` and surveyed across all 721 cars (FH1, FM4 disc 1
   across the 41 vanilla/Forza pairs; see "Idle engine sound fixes" below for the uniform
   full-load rule (`throttle = 1.0` for all slots).
 
-### Rule (`engine_sound.build_sound`, `_apply_volume_mix`, `retune`)
+### Dynamic full-load RPM gain (#571, confirmed-static and offline, 2026-12-27)
+
+**Why change the representation.** Sampling at recording RPM makes each
+loop keep its gain throughout the handoff. At full throttle the product
+of DSP and GlobalCarVolume (GCV) varies over RPM on 714/718 petrol cars,
+by more than 1 dB on 659. The largest change between neighboring
+recordings is 3.981 dB on `FER_599_06`. On `CHE_CamaroSS_69` exhaust
+DSP falls from 1 to 0.3 by 1,164 RPM, before the first sample at 1,200.
+A static volume misses that transition entirely.
+
+**Routing in Driver.exe 1.04.** All 122 usable templates have six nested
+Layer `vehicle_rpm` volume RTPCs, each with four points, parameter 0,
+scaling 2. At `0x00c8b48d..b498` the reader takes a **u16** count,
+subscribes at `0x00c8b4c6` and advances by 12 times the count at
+`0x00c8b4cf..b4d6`. Each point is two floats and a u32 interpolation
+type. The adjacent association arrays have **u32** counts. Resize the
+existing arrays from the end of each object, then reparse. In addition
+to association points, `same_structure` discounts only those nested
+RPM volume point bytes on RPM crossfade layers. IDs, hierarchy, RTPC
+fields, container volumes and other fixed sizes still have to match.
+
+The Layer adds parameter 0 at `0x00c8bb51..bb62`. The voice ceiling
+at `0x00c7593f..75954` acts on the sum, then `0x00c7597c..75994`
+applies the fade. Keep the joint A+B upper-half mean-power anchor at
+the recording RPMs. For each petrol-only set use its ET-over-HT DSP
+gain and the car's GCV, with the same full-load inputs to
+`ThreePointCurve::Eval` as the anchor. With `r` normalized over audio
+idle to redline and clamped outside, the conversion is
+
+```text
+G(r) = DSP(r, 1) * GCV(r, 1)
+P = max G(r)
+Layer.y(r) = 96.3 * (G(r) / P - 1)
+Sound = round_0.1(anchor + 20 log10(raw_rms * loop.volume * P / decoded_rms)
+                  - exterior_ancestor)
+```
+
+The negative branch of scaling 2 inverts this to the amplitude ratio
+`G/P`. Type 4 therefore interpolates linear gain. The peak is 0 dB on
+the Layer. Keep positive Sound demand so it can cancel attenuation
+away from the peak. Pre-capping Sound at the peak gave 0.255 dB RMS
+A+B error in the headroom audit. A zero gain at a single RPM belongs
+in the curve. A wholly silent set keeps the Sound floor.
+
+**Sampling bound.** Project every source x onto normalized RPM as
+`(x - c_thr) / c_rpm` at throttle 1 and zero torque inputs. A zero
+RPM coefficient gives a constant. Include both ends, merge positions
+indistinguishable as Wwise floats and preserve both sides of any step.
+For `FIA_595_68` and `LOT_Eleven_56` the GCV has x0 = x1 = 0.5.
+Eval returns 1 through that point, then starts the second segment at
+0.85. Put the next value at the next representable RPM. The two
+redline values are 0.70 and 0.77 respectively.
+
+Between breaks let `t` run from 0 to 1. Both factors are linear, so
+`G = (d + t Δd)(g + t Δg)`. Split at any interior stationary point
+`t = -(g Δd + d Δg) / (2 a)` for `a = Δd Δg ≠ 0`. This captures
+the peak. For the chord `C` with endpoints L and R,
+`G/C - 1 = -a t(1-t)/C`. Its maximum magnitude is
+`|a| / (√L + √R)²`, attained at `√L / (√L + √R)` for positive
+endpoints. Bisect if that exceeds
+`|10^(-sign(a) × 0.05/20) - 1|`. The tolerance is half a Sound
+step (tenths of a dB at `0x00c7aa30`). The bound covers chord
+approximation. Float serialization and the scaling lookup are checked
+separately by playback. The largest measured curve error including
+both was 0.049632 dB on `NIS_Skyline2000GTR_71`.
+
+**Controls.** Only FH1/FM4 petrol sets without a motor take this path.
+Hybrid motors share their layers with petrol voices. A petrol envelope
+would also attenuate motor B by up to 3.135 dB on `LEX_CT200h_11` and
+`TOY_Prius_11`, and 1.088 dB on `HON_CRZ_11` (#497). Those three,
+`CHE_Volt_11`, `NIS_Leaf_11` and `TES_RoadsterS_11` kept identical
+SBAK and VSVH bytes. FH4 direct instruments lack these ET fields.
+All 757 resolved stock FH4 sources matched byte for byte on a common
+template (227), including the four electrics.
+
+No selected petrol loop or ancestor has a load-volume RTPC. Other
+paths in those banks do (1,708 Sounds and 39 ActorMixers). Load
+already drives the EQ bands. The low-RPM flag at `0x008b2589..25a7`
+uses 1.1 times p40, and `0x00552f43..2faf` ramps and caps the
+load contribution at unity. No independent torque inputs reach these
+loops. Leave load, throttle and EQ behavior unchanged.
+
+**Playback check.** Rebuild the 721 production manifest cars using the
+recorded donors, RPM spans and loop durations, original ET/HT files,
+cached WAVs and lookahead IMA. Compare serialized banks against
+`93671415`. For the 41 sample-bank `handling_dsf.PAIRS`, use each
+car's own donor (Scirocco 275 instead of 274). Evaluate 1,001 evenly
+spaced RPMs from idle to redline. The reference uses continuous G
+and the same decoded RMS, joint anchor and DSF fades. Pool squared
+pre-fade dB errors for exterior petrol voices with positive fade
+(2,522,867 samples across 718 cars). For each sweep sum independent
+voice powers after the DSF fade, compare in dB where power is nonzero
+and average the mean squared errors equally across cars. The uncapped
+reference removes only the voice ceiling. Values below are RMS dB.
+
+| Population | Active capped before | After | A+B capped before | After | A+B uncapped before | After |
+|---|---:|---:|---:|---:|---:|---:|
+| 718 including hybrids | 0.223595 | 0.029926 | 0.100886 | 0.021682 | 0.429270 | 0.415999 |
+| 715 petrol only | 0.223810 | 0.029713 | 0.101048 | 0.021495 | 0.430158 | 0.416859 |
+| 41 own-bank pairs | 0.246376 | 0.030553 | 0.251292 | 0.023093 | 0.566226 | 0.501246 |
+| `CHE_CamaroSS_69` | 0.954104 | 0.037315 | 1.575973 | 0.034587 | 1.654269 | 0.125954 |
+| `FER_599_06` | 1.088071 | 0.031661 | 0.117501 | 0.023506 | 0.117501 | 0.023507 |
+| `FIA_595_68` | 0.490574 | 0.030769 | 0.144600 | 0.020946 | 0.144600 | 0.020946 |
+| `LOT_Eleven_56` | 0.372361 | 0.026732 | 0.128168 | 0.017648 | 0.632450 | 0.624123 |
+
+Capped sweep error fell on 681/718 and 38/41 pairs. Seven cars tied.
+The largest increase was 0.006951 dB on `BMW_M6_13`. All 715 changed
+banks passed serialization, reparse, structural comparison and lint.
+The 1,430 set curves have 2/3/6 points minimum/median/maximum,
+with counts 456/733/203/37/1 for lengths 2 through 6. Thus 38 sets
+on 38 cars exceed four points (114 of 4,290 serialized Layer arrays).
+SBAK sizes changed by −144 to +72 bytes, −57,816 total. These tests
+exclude listener processing and mastering. Listening on unmuted
+hardware remains open.
+
+### Headroom and EQ safety (#571, confirmed-static and offline)
+
+Of 11,346 petrol slots, 365 across 138 cars demand more than +1 dB
+at recording RPM, 324 of them in the upper half. The rounded manifest
+misses `CHE_CamaroZL1_12` at 6,017 RPM (+1.00574 dB). With independent
+peak normalization, recording RMS cancels apart from encoding error.
+Demand is approximately the anchor plus
+`20 log10(source_peak × loop.volume × DSP × GCV / 0.97)`. On
+`FER_360_99`, donor 150, A at 8,909 RPM has 13.326 dB crest factor,
++11.428 dB anchor, −6.650 dB target and −13.588 dB decoded RMS.
+It demands +6.939 dB. Raising the PCM peak to 1 would recover only
+0.2646 dB and still leave 280 slots over +1 dB before re-encoding.
+
+The static-slot audit compared normalized A+B sweep power with each
+vanilla template. Counts are cars below the indicated levels.
+The thresholds describe the results and do not enter the conversion.
+
+| Limit | 718 median | Below −1 / −3 dB | 41 pairs median | Below −1 / −3 dB |
+|---|---:|---:|---:|---:|
+| Per voice | −0.408 | 251 / 45 | −0.577 | 15 / 1 |
+| Common car shift | −0.712 | 307 / 94 | −0.686 | 17 / 5 |
+| Common set shift | −0.585 | 278 / 55 | −0.636 | 17 / 2 |
+
+A car-wide shift lowers every recording for one voice's excess.
+`FER_360_99` falls from −2.039 to −7.016 dB against vanilla.
+Separate set shifts increase recording-point A−B RMS error from
+0.735 to 1.066 dB across the roster. Keep the runtime ceiling.
+
+ParametricEQ (`0x690003`) has three packed 17-byte bands.
+`0x00cb2d30..2dc6` reads OutputLevel at payload **+51** into
+the runtime parameter object at **+0x40**. Parameter 15 writes it
+at `0x00cb2eb9..2ec4`. All 732 instances contain 0 dB.
+`0x00cb2b9a..2bb3` computes `10^(0.05 × OutputLevel)` and
+`0x00cb2850..2898` multiplies floating PCM without a local ceiling.
+Even allowing −6 dB through the exterior bus chain, restoring all
+demand could put isolated decoded peaks +0.746 dB above unity on
+`FER_360_99` and +0.112 on `DOD_Dart_68`. Equal and opposite Sound
+compensation would change the fade by `boost × (1 − mute_ratio)` dB.
+Downstream clipping safety is unresolved. No EQ boost is applied.
+
+### Original static rule (PR #654, superseded for petrol-only cars)
 
 1. **Independent per-loop peak normalization:** before `encode_ima_many`, normalize every
    loop WAV independently to `PEAK_TARGET = 0.97` (matching vanilla DSF's median `0.968`),

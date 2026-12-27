@@ -1,7 +1,7 @@
 """Data-derived engine sound volume mixing (Part of #571): Wwise v48 dB_96_3
 conversion, Bank.set_volume in-place patching, Forza ThreePointCurve + PhysicsCoeff
 evaluation and ET-over-HT override, same_structure Sound vs Container volume checks,
-independent per-loop peak normalization, Layer vehicle_rpm param=0 RTPC zeroing,
+independent per-loop peak normalization, Layer vehicle_rpm param=0 RTPC gain,
 and render_sweep Wwise gain staging. No game data is read.
 
 uv run python -m tests engine_sound_volume     # or every test: uv run python -m tests
@@ -523,7 +523,103 @@ def test_same_structure_allows_sound_volume_but_catches_container_volume():
     assert problems and "Layer" in problems[0], problems
 
 
-def test_build_sound_peak_normalizes_independently_and_zeroes_layer_rtpc():
+def test_only_nested_layer_rpm_volume_may_resize():
+    raw, _ = _synthetic_bank()
+    for rid, param, scaling in ((es.RPM, 0, 2), (es.RPM, 2, 2), (es.RPM, 0, 1), (1, 0, 2)):
+        host = wb.Bank.parse(raw)
+        layer = next(o for o in host.objects if o.type == 9)
+        (rt,) = layer.info["layers"][0]["rtpcs"]
+        # v48 RTPC header ends in id, param, curve id, scaling, u16 count.
+        body = bytearray(layer.body)
+        struct.pack_into("<IIIB", body, rt["at"] - 15, rid, param, rt["curve_id"], scaling)
+        layer.body = bytes(body)
+        host.reparse()
+        mapping = {o.id: o.id for o in host.objects} | {m: m for m, _ in host.media}
+        new = wb.Bank.parse(host.build())
+        obj = new.by_id()[layer.id]
+        # More than 255 knots exercises both bytes of the count.
+        pts = [(float(i), 0.0, 4) for i in range(257)]
+        es._resize_layer_points(obj, [(rt["at"], len(rt["points"]), "<H", pts)])
+        new = wb.Bank.parse(new.build())
+        assert new.by_id()[layer.id].info["layers"][0]["rtpcs"][0]["points"] == pts
+        problems = es.same_structure(host, new, mapping, host.bank_id)
+        assert (not problems) == ((rid, param, scaling) == (es.RPM, 0, 2))
+
+    # Even a Sound's ordinary pitch array must keep its original size.
+    new = wb.Bank.parse(host.build())
+    sound = next(o for o in new.objects if o.type == 2)
+    (rt,) = sound.info["rtpcs"]
+    es._resize_layer_points(sound, [(rt["at"], len(rt["points"]), "<H", pts)])
+    assert es.same_structure(host, wb.Bank.parse(new.build()), mapping, host.bank_id)
+
+
+def test_full_load_projection_extremum_and_chord_error():
+    # D = 0.2 + 0.8*r, GCV = 1 - 0.5*r. Peak at r = 7/8.
+    dsp = fa.VolumeCurve(c_rpm=0.5, c_thr=0.5, x0=0.5, y0=0.2, x1=0.625, y1=0.4)
+    gcv = fa.VolumeCurve(c_rpm=1, y1=0.75, y2=0.5)
+    peak, pts = es._rpm_volume_curve(dsp, gcv, 1000, 9000)
+    assert math.isclose(peak, 0.9 * 0.5625)
+    assert {1000, 3000, 5000, 8000, 9000} <= {round(x) for x, _, _ in pts}
+    assert any(round(x) == 8000 and y == 0 for x, y, _ in pts)
+    for g in (gcv, fa.VolumeCurve(c_rpm=1, y0=0.3, y1=0.65)):
+        peak, pts = es._rpm_volume_curve(dsp, g, 1000, 9000)
+        r = np.linspace(0, 1, 10001)
+        ref = np.array([dsp.eval(x, 1) * g.eval(x, 1) for x in r])
+        gain = (1 + es.curve_at_many(pts, 1000 + 8000 * r) / 96.3) * peak
+        assert np.max(np.abs(20 * np.log10(gain / ref))) <= 0.05
+
+
+def test_repeated_gcv_knot_holds_through_exact_half_rpm():
+    for end in (0.7, 0.77):  # FIA_595_68 and LOT_Eleven_56
+        gcv = fa.VolumeCurve(c_rpm=1, x0=0.5, x1=0.5, y0=1, y1=0.85, y2=end)
+        peak, points = es._rpm_volume_curve(fa.IDENTITY_VOLUME_CURVE, gcv, 1000, 7000)
+        assert peak == 1
+        assert es.curve_at(points, 4000) == 0
+        after = np.nextafter(np.float32(4000), np.float32(7000))
+        assert abs(es.curve_at(points, after) - 96.3 * (0.85 - 1)) < 1e-5
+        assert abs(es.curve_at(points, 7000) - 96.3 * (end - 1)) < 1e-5
+
+
+def test_sound_demand_cancels_layer_before_voice_ceiling():
+    raw, header = _synthetic_bank()
+    bank = wb.Bank.parse(raw)
+    sets = es.loop_sets(bank, header)
+    loops = [es.ForzaLoop("loop", r, 0, 6000, 1, es.RATE, None) for r in (900, 2200, 4200, 6000)]
+    picked = {k: ("test", loops, loops, [1] * 4, []) for k in sets}
+    decoded = {k: [0.5] * 4 for k in sets}
+    tpl = {k: [(-2, 0)] * 4 for k in sets}
+    gcv = fa.VolumeCurve(c_rpm=1, y0=0.25, y1=1)
+    source = {"idle": 900, "redline": 6000, "emissions": {"test": {}}, "global_volume": gcv}
+    anchor, metrics, volumes = es._apply_volume_mix(bank, sets, picked, decoded, tpl, source, {})
+    assert anchor == 0
+    assert metrics["A"][0]["sound_volume_db"] == 8  # +6 dB peak demand and -2 dB ancestor
+    layer = es._volume_curve({"points": volumes["A"], "scaling": 2}, np.array([900, 6000]))
+    effective = es._voice_db(8 - 2 + layer, np.array([255, 255]))
+    np.testing.assert_allclose(effective, [-6.0412, 0], atol=0.002)
+
+
+def test_motor_banks_match_static_recording_gain_byte_for_byte():
+    from tests import test_electric_sound as electric
+
+    def build(source):
+        sound = es.build_sound(*_synthetic_bank(), source, namespace=1, reserved=set(), tag="motor")
+        return sound.sbak, sound.vsvh
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for source in (electric._hybrid(root), electric._read(root, electric.FH1, electric._disc_files())):
+            actual = build(source)
+            # Independent static reference. Fold the original recording-point
+            # GCV into loop gain and remove the ET curve from the input.
+            curve = source.pop("global_volume")
+            for emission in source["emissions"].values():
+                for loop in emission["loops"]:
+                    r = (loop.rpm - source["idle"]) / (source["redline"] - source["idle"])
+                    loop.volume *= curve.eval(r, 1)
+            assert actual == build(source)
+
+
+def test_build_sound_peak_normalizes_independently_and_writes_layer_gain():
     sbak, vsvh = _synthetic_bank(anc_vol_a=-2.0, anc_vol_b=-3.0)
     t = np.arange(1024) / es.RATE
     sine = np.sin(2 * np.pi * 125.0 * t)
@@ -576,27 +672,29 @@ def test_build_sound_peak_normalizes_independently_and_zeroes_layer_rtpc():
         pk = float(np.abs(pcm).max())
         assert 0.90 <= pk <= 1.0, f"{name}: peak {pk:.3f} not peak-normalized near {es.PEAK_TARGET}"
 
-    # 2. Every Layer vehicle_rpm param=0 RTPC has y == 0.0 at every point (count & interp preserved)
-    zeroed_curves = 0
-    for o in new_bank.objects:
-        for lay in o.info.get("layers", []):
-            for rt in lay["rtpcs"]:
-                if rt["rtpc"] == es.RPM and rt["param"] == 0:
-                    zeroed_curves += 1
-                    assert all(y == 0.0 for _x, y, _i in rt["points"]), rt["points"]
-    assert zeroed_curves == 2
-    assert built.report["curves"]["layer_vol_zeroed"] == 2
+    # 2. The u16 RTPC arrays grew in front of the u32 association arrays.
+    assert new_bank.build() == built.sbak
+    assert built.report["curves"]["layer_vol_dynamic"] == 2
+    owners = es.set_of_objects(new_bank, built.vsvh)
+    for obj in new_bank.objects:
+        for layer in obj.info.get("layers", []):
+            (rt,) = layer["rtpcs"]
+            assert (rt["rtpc"], rt["param"], rt["scaling"]) == (es.RPM, 0, 2)
+            assert struct.unpack_from("<H", obj.body, rt["at"] - 2)[0] == len(rt["points"]) > 4
+            assert len(layer["assoc"]) == 4
+            dsp = dsp_a if owners[obj.id] == "A" else dsp_b
+            for rpm, y, interp in rt["points"]:
+                r = (rpm - 900) / 5100
+                assert interp == 4
+                assert abs(y - 96.3 * (dsp.eval(r, 1) * gcv.eval(r, 1) - 1)) < 1e-5
 
-    # 3. Effective output encodes idle attenuation (slot 0 quieter than slot 3 on both sets);
-    # on Set B (equal crest factor across slots), Sound.volume itself is lower at idle than redline.
+    # 3. Equal recordings have equal static gain. The Layer carries the idle attenuation.
     effs_a = [row["effective_db"] for row in built.report["sets"]["A"]["loops"]]
     vols_b = [row["sound_volume_db"] for row in built.report["sets"]["B"]["loops"]]
     assert effs_a[0] < effs_a[-1] - 6.0, f"idle A effective level should be quieter than redline A: {effs_a}"
-    assert vols_b[0] < vols_b[-1] - 4.0, f"idle B Sound.volume should be quieter than redline B: {vols_b}"
-    # Every slot's total effective gain (v_sound + anc_vol) stays <= 0.0 dB
-    for sname, anc in (("A", -2.0), ("B", -3.0)):
-        for row in built.report["sets"][sname]["loops"]:
-            assert row["sound_volume_db"] + anc <= 0.05, (sname, row)
+    assert len(set(vols_b)) == 1
+    effs_b = [row["effective_db"] for row in built.report["sets"]["B"]["loops"]]
+    assert abs(effs_b[0] - effs_b[-1] - 20 * math.log10(0.5 * 0.7)) < 0.02
 
     # 4. Joint A+B upper-half effective power matches template's upper-half A+B effective power
     tpl_bank = wb.Bank.parse(sbak)
@@ -704,9 +802,11 @@ def test_build_sound_same_emission_on_both_sets_and_zero_idle_dsp_gain():
     built = es.build_sound(sbak, vsvh, forza, namespace=2, reserved=set(), tag="test")
     assert built.report["sets"]["A"]["emission"] == "EngineAmbient"
     assert built.report["sets"]["B"]["emission"] == "EngineAmbient"
-    # Slot 0 has dsp_gain=0.0 -> Sound.volume floors cleanly at -96.3 dB without math domain errors
-    assert built.report["sets"]["A"]["loops"][0]["sound_volume_db"] == -96.3
-    assert built.report["sets"]["B"]["loops"][0]["sound_volume_db"] == -96.3
+    # Zero at idle applies only there. The same recording becomes audible as RPM rises.
+    for name in "AB":
+        first = built.report["sets"][name]["loops"][0]
+        assert first["sound_volume_db"] > -96.3
+        assert first["effective_db"] <= first["wav_rms_db"] - 96.3
     # Upper-half A and B have identical effective levels and combined power matches template (not +3 dB)
     for k in (2, 3):
         ea = built.report["sets"]["A"]["loops"][k]["effective_db"]
