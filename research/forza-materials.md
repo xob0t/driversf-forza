@@ -390,27 +390,58 @@ from `trim_art.py` in favour of derived `PROCEDURAL_TRIMS` swatches, and
   after visibility culling removes unseen `bumper_frame` triangles from their shells).
 
 `trim_art.split_trim_art` visits textured and swatch subsections before atlas planning.
-Visibility sampling and the alpha approximation remain `TODO(fit, #508)`:
+Visibility sampling remains `TODO(fit, #508)`.
 
 - Orthographic depth buffers with 2 cm pixels, 8 level views, 8 at 35 degrees and one overhead.
   Glass does not occlude. The centroid or a corner pulled 25% towards it must be within
   2 cm of the surface, filling holes from a 3x3 neighbourhood. This pass, shared with
   `damage.exposed`, leaves hidden trim for projection when panels detach.
-- At least half of a triangle's samples must have alpha >= 128. Only those samples count.
-  Samples are interior texel centres, falling back to corners and centroid for subpixel
-  triangles. The race shaders have different alpha modes (below). Dropping this filter
-  alone would leave `Texturing._art_swatch` averaging opaque samples and
-  `_convert_texels_batch` replacing light paint-through filler with plain grey.
-  On the 722 records above, the LOD 1 legacy pass rejects 44,326 of
-  1,748,513 triangles on the RGB-only `misc`, `plastic*` and `matte_colors*`
-  bindings and 12,978 of 425,133 on `frame` by the half-coverage test.
-  The two LOD 5 `rotor` draws sample only alpha 255. No cutoff follows
-  from ignoring alpha, multiplying by alpha or blending live paint. A
-  change here needs the swatch and atlas consumers to use the same
-  per-shader operations and a separate check of plate mounting classes.
 
-**One decision per UV chart.** Scale the RGB samples with the same lookup as
-`fm.AtlasCache.get`. Both use the four significant digits stored in material and atlas
+**Chart alpha (#508 Part 2B, confirmed-static).** Rechecked both Xbox
+`media/shaders/cars/shaders_v16.fxobj` technique tables and first colour passes
+with `tools/re/fxl.py`. See **Forza's trim shaders** for addresses. Sample every
+interior texel centre, falling back to corners and centroid for subpixel triangles.
+An empty footprint stays shared. The former half-coverage rule discarded 44,326
+RGB-only and 12,978 frame triangles at LOD 1 in the 722-record audit above.
+
+- `misc`, both plastics, both embossed plastics, `matte`, both `matte_colors` and
+  `rotor` fetch only RGB. Even a white texel at alpha zero contributes its scaled RGB.
+  For example, FH1 `misc` fetches `r6.xyz_`, FM4 `misc` fetches `r7._xyz`.
+- `frame` (FH1 0x8afd8, FM4 0x1cb68) fetches `r8.xyzw`. On the straight-alpha
+  branch, `mul r8.xyz_, r8.xyzz, r8.w` precedes the pristine scale. Follow the
+  same branch as the native `trims.surface` path. The b129/b134 bypasses in the
+  shader table below remain runtime-dependent. Multiply linear RGB by alpha/255
+  and then by `PristinePaintScale` before clamping and encoding once. White at
+  alpha 64 and scale 2 gives sRGB 188, whereas alpha zero always gives black.
+- The five paint blends and `defrost_lines` stay with `decals.TRIMS` and
+  `decals.CUTOUT` even without shared trim media. The latter shader also has a
+  premultiply branch, but needs the cutout pass. The tint lerp on `caliper` and
+  `hub` needs a separate brake binding. Neither occurs in the 721 main bodies.
+
+`chart_rgb` supplies classification, triangle means and picture sheets. Key a
+picture by operation and stored scale so the same UV can also serve a badge or
+paint. Mark the evaluated sheet and swatches opaque before atlas filtering. This
+preserves white RGB through the plain-paint check in both renderers. Gloss sees
+the same green, and DSF still derives the specular mask from the final colour.
+
+**Paired check against `c359067c` (721 Xbox cars).** At converter LODs the
+native `prepare_body` material and index streams matched on every car.
+`classified_body` changed on 401 cars, from 2,953,288 to 3,027,106 moved trim
+triangles. The same streams came from `prepare_body` without `trim_media` for
+all 721 on each side. In the separate no-media builds, 704 cars changed drawn
+data, 17 chunks matched byte for byte, and summed VEHC grew by 2,002,944 bytes.
+Both 721-car merge plans passed lint. Atlas layout can change even when the
+chart classes stay the same because the evaluated sheets have distinct keys.
+
+In the native host-free planner, five centres changed and the Skyline changed
+tilt and depth only. The GTV6 changed only its reported mixed-surface share.
+Matched renders of the six physical changes had zero changed pixels outside
+the union of the plate silhouettes in the affected end views at 1792 x 1008.
+The MC12 Corsa rear plate moved down 50 mm over the red grille strip (#1284).
+See the Part 2B PR for crops and individual mounting checks.
+
+**One decision per UV chart.** Classify the evaluated samples using the four
+significant digits stored in material and atlas
 keys. For example, green 104 and 105 both give 86 at 0.666666, but give 86 and 87
 at the stored 0.6667, two distinct green endpoints. For a solid DXT1 or DXT5 colour block, the endpoint inset in
 `formats.dds._colour_blocks_chunk` is zero. Each endpoint channel is
