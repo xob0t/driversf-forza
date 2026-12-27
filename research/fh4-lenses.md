@@ -686,6 +686,87 @@ Host-free `fh4 fleet` builds (`0 problem(s)` lint on all 12 paired packages +
 | `POR_911TurboS_14` | front | changed | 11 -> 13 | 1/1 -> 2/2 | 0 -> 74 | 0 -> 74 | 0 -> 148 |
 | `MAZ_MX5_16` (control) | rear | identical | 13 -> 13 | 1/1 -> 1/1 | 69 -> 69 | 69 -> 69 | 138 -> 138 (`maxdiff=0`) |
 
+## Passive headlight housings (#1269, confirmed static)
+
+An unlabelled `lighting_*` draw in a `PrimaryLights/headlight*` assembly
+used to acquire `oldhead` when the controller lookup returned no role.
+That includes a known zero. The enum at VA `0x145501640` names index 70
+`Offset_Null` ([controller notes](fh4-emitters.md)). Check the integer
+bound by the shader before using that assembly fallback. Named lamps,
+sided turns, live controllers and the rear assembly rules keep their
+precedence. A missing index or an unknown shader proves nothing.
+
+### Which index the PC shader reads
+
+Read the CBMP records of each `<name>/<name>.shaderbin` in
+`media/_library/Shaders.zip` and disassemble the corresponding
+`<name>CarLightScenario.pc.pso`. The table gives file offsets of the
+hash, the selected component and the changed stock draws.
+
+| Shader | CBMP | Hash | CB0[0] | Draws |
+| --- | --- | ---: | --- | ---: |
+| `lighting_ch1normlitertint` | 0x854 | 1227912096 | [7].x | 431 |
+| `lighting_ch1simple` | 0x780 | 423718142 | [7].x | 396 |
+| `lighting_ch1normlite_ch1mask` | 0x886 | 423718142 | [8].x | 281 |
+| `lighting_ch2normlite_ch1mask` | 0x886 | 423718142 | [8].x | 46 |
+| `lighting_nomaps` | 0x6f6 | 423718142 | [5].x | 30 |
+| `lighting_ch1normlite_ch1mask_ch1opacity` | 0x9ac | 423718142 | [8].x | 12 |
+
+For example, the enabled `lighting_ch1normlitertint` path reads
+`EMISSIVE_OFFSET` at byte 112. Its disabled path writes zero.
+
+```text
+ushr r1.w, CB0[0][7].x, l(2)
+and r2.w, l(3), CB0[0][7].x
+dp4 r1.w, CB3[4][r1.w + 0].xyzw, icb[r2.w + 0].xyzw
+mul r4.xyz, r1.wwww, r5.xyzx
+```
+
+The other five programs use `LIGHT_OFFSET` for the same packed lookup.
+With 70 the multiplier is zero regardless of the mask, tint or gains.
+The surface still reflects through its existing `LIGHTS_FH4` cell.
+
+### Why radiosity stays active
+
+All three `_wrad` variants index with `LIGHT_OFFSET` at [14].x but
+also read the headlight controller directly at `CB3[4][3].y` (index 13).
+For example, in `lighting_ch1normlite_ch1mask_wrad`, lines 193–202,
+the front branch includes these operations after the indexed lookup.
+
+```text
+mul r3.w, CB0[0][13].x, CB3[4][3].y
+mul r6.xyz, r3.wwww, r6.xyzx
+...
+mul r2.w, l(0.062500), CB0[0][13].z
+mul r6.xyz, r2.wwww, r7.xyzx
+mad r3.xyz, r3.xyzx, r1.wwww, r6.xyzx
+```
+
+The final add survives a zero indexed term. The same path appears at
+lines 184–193 of `lighting_ch1simple_wrad` and 194–203 of
+`lighting_ch2normlite_ch1mask_wrad`. Both scales (CBMP hashes
+3362421727 and 2826207697) are 1.0 on all 88 null-index fallback draws
+on 10 cars (48 CH1 mask, 40 simple). On `JAG_FPace_17` this preserves
+the two `metal_satin_A` buckets at LODs 2–4.
+
+### Stock replay
+
+At `263cec72`, replay `selected_meshes` and `Sheets.plan` on the stock
+primary and secondary light models of all 759 player scenes. Compare
+`backing_technique(role(...), params)` per draw and collect the exterior
+LODs of each `HEAD` technique, including emitting lenses. Of 161,872
+draws, only 1,196 on 123 cars changed, all generic `oldhead` to
+`fh4_reflector`. Every one had a planned cell with `backing_pbr`
+(1,164 metallic, 32 dielectric) for `FORZA_FH4LampBacking`. The amber
+scalar colour [1].rgb (hash 3272132913, approximately 0.624, 0.178, 0)
+occurs on 186 of the rtint draws on 21 cars including `MAZ_MX5_16`.
+Colour plays no part in selection.
+
+The exact sets of 758 cars and 3,775 car/LOD pairs with headlights
+were unchanged. `VW_94_IDR_18` had none in either replay. The separate
+`taillightchmsl` fallback selected 66 null-index draws on 15 cars
+in both runs (tracked in #1281).
+
 ## Remaining work
 
 FH4 normal maps, other shader layers and view-dependent coefficients

@@ -181,6 +181,7 @@ def lamp_role(kind, part, name, shader, *, fields=None, controller=None):
             name.endswith(("_head", "(headlight)"))
             or (
                 controller not in ("drlwhite", "fogwhite")
+                and not fh4_lamps.passive_lighting(shader, fields)
                 and (
                     (part.startswith("headlight") and "drl" not in name)
                     or part in {"headlightlbulbs", "headlightrbulbs"}
