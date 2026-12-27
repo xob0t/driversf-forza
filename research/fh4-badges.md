@@ -1,9 +1,9 @@
 # FH4 exterior badges (#1239, confirmed-static)
 
-On the driving path the Civic's CLC badge reaches the ordinary colour
-swatch and the Mustang's pony lacks a resolved colour. Both paths lose
-the coverage texture. This first change is standalone. No car output
-changes until the driving exporter consumes the plan.
+At b94b26dc the driving exporter reduced the Civic's CLC badge to a
+colour swatch and left the Mustang's pony without a resolved colour.
+Both paths lost the coverage texture. The driving exporter now sends
+admitted exterior draws through the existing FORZA_Decal passes.
 
 ## Shader evidence
 
@@ -94,14 +94,6 @@ local AO has (3,3,6). Interpret U/V as D3D wrap (1) and clamp (3).
 Keep RGB and alpha addressing independent in the gutters. This is a
 mip-zero bake, with no claim of equivalent runtime anisotropic filtering.
 
-PR 2 can collect `BadgeDraw(kind, part, model, mesh, mat)` for nonempty
-exterior lods from selected_meshes and call
-`plan_exterior_badges(draws, lib, ns)` once per car, while Library is
-open. Use only `plan.routes.get(id(mesh))` hits. UVs already follow
-decode vertex order and DDS orientation. Use the wheel-emblem spec,
-clip 0.5 for is_cutout and disable clip for opaque cells. Keep the
-original path on a miss. No dependencies on wheel geometry or poses.
-
 Require finite referenced source coordinates and scaled coordinates
 inside [0,1] inclusive, with one common positive active scale. No
 epsilon, per-corner modulo or clamping of geometry. Group equal RGBA
@@ -158,8 +150,8 @@ wall time for the dry run including scene reading and sample PNGs.
 
 ## Predictions checked against baked pixels
 
-The PR contact sheet composites full-resolution bakes on a checkerboard
-before BC3. These are material checks only. No game renders change here.
+The #1268 contact sheet composites full-resolution bakes on a checkerboard
+before BC3. The packed and in-game checks follow below.
 
 | Car and material | Grid | Sample RGBA and exact texel count | Alpha ≥ 128 | Admitted draws |
 | --- | --- | --- | ---: | ---: |
@@ -178,3 +170,145 @@ ink is predicted, and for_badge_031_nrml supplies the silhouette.
 Front LOD0/2/3/4 fit exactly through U = 1. LOD5 reaches 1.002058.
 The simple-metal GT reaches 1.002318. Resolving the grille behind the
 pony and representing seam-crossing meshes remain separate work.
+
+## Driving exporter and precedence (#1239, PR 2)
+
+Sheets.plan collects selected exterior meshes while the stock Library
+is open. Plan once per car. A route requires one of the eight shader
+programs above, complete active inputs and a valid UV window. RTint
+with [9].z clear returns [3] directly, so neither the tint texture nor
+the tint constant is required. Exclude active primary paint, cabin,
+wheel assemblies, door cards and steering wheels. A miss keeps the
+existing role and visibility. A hit overrides a slot name for that
+exterior draw only. Keep the result of _mesh_role for the driver,
+including deferred back faces and draws suppressed in that view.
+
+Stock audit on ocean with the same selection as above, grouped by
+fh4.materials.role before applying the exterior route
+
+| Role | Candidates | Routed | Routed triangles |
+| --- | ---: | ---: | ---: |
+| dsf_trim_art | 8,749 | 5,121 | 374,804 |
+| chrome | 59 | 49 | 2,784 |
+| None | 92 | 49 | 1,458 |
+| body_fh4 | 59 | 43 | 1,610 |
+| cockpit_badge | 13 | 2 | 40 |
+| black_glass | 6 | 3 | 12 |
+| window | 3 | 0 | 0 |
+
+Of the 173 candidates outside trim and chrome, 97 passed, all cutouts.
+None used primary paint (fh4_paint.constant_paint requires
+carpaint_standard). Of 27 backfacingGeo slots, 21 passed. Of 65
+gls_clear slots, 28 passed. RAM_RebelTRX_17 has 22/26 hits, including
+18 backfacingGeo draws inheriting ram_008, 62l_supercharged_001 or
+rebel_trx_001 under mfr_emblems. ASC_KZ1R_12 has 7/13, with all three
+gls_clear draws rejected. AST_DB5Vantage_64 has 14/14, ten named
+carpaint. ALF_P3_34 has 1/5, all named carpaint. The two exterior
+cockpit_badge hits are a MAZ_RX7_85 sill and SUB_WRXSTi_04 bumper.
+No actual backing, glass, lamp or paint shader qualifies.
+
+### From source vertices to VEHC
+
+Keep the section, positions, indices and attachment metadata from
+read_parts. Carry the planner UVs in UV1 on the exterior vertex pool,
+leaving swatch UV0 and driver vertices alone. Crop unused right and
+bottom space to enclosing powers of two, as in decals._pack_slices.
+The DDS keeps the original texel density, padded cells and four BC3
+levels. Multiply UVs by the ratio of planned to stored dimensions.
+Resolve each final subsection's triangle indices after plate and damage
+splits. No overlay geometry is added to an existing draw.
+
+Use decals.spec("wheel_emblem", {}) for badge.fh4 (clip 0.5) and the
+same spec with clip disabled (−1) for badge_opaque.fh4. The stem before
+the dot identifies the cutout in upvh._check_decal_maco. decals.install
+emits one shared ext_badges TEXC in kind 0 and the required MACOs in
+kind 0 (full) and kind 2 (exterior). The existing FORZA_Decal GPCH
+programs apply the same alpha test to clean and damaged depth and
+colour. dsfcar.shader_requirements and physical car_render already
+read these materials. Only FH4 scene sheets carry the extra DDS.
+
+### Stock conversions on ocean
+
+Run fh4.run for each of the 759 host-free stock specifications at
+b94b26dc and with the exporter, without previews or a merged archive.
+Lint the chunks and compare hashes, final MDXN sizes and shader
+requirements on the packaged bytes. Compare the multiset of (cutout,
+LOD, triangle count) per car between the independent plan and read_car.
+Both passes completed with zero conversion or lint errors. All 646
+planned cars changed and the other 113 chunks were byte-identical.
+
+The 5,267 distinct draws (380,708 triangles) include ten meshes with
+multiple LOD bits. They produced 5,290 occurrences (380,762 triangles)
+with no mismatches. LODs 1 through 5 had 1,237 / 1,240 / 1,203 / 1,110 /
+500 occurrences. These include 1,560 LidSection, 161 DoorSection, 53
+DrivingSection, 4 ExhaustDraw and 3,512 ordinary subsections. Stock
+export selects LOD1 for kind 2 and source levels 3/4/5 for kind 0 masks
+4/8/16. The decal reports count 372,360 triangles at selected levels,
+363,101 cutout and 9,259 opaque.
+
+| MDXN bytes | Before | After | Delta |
+| --- | ---: | ---: | ---: |
+| Full | 6,997,624,832 | 7,679,422,464 | +681,797,632 |
+| Driver | 4,092,080,128 | 4,092,080,128 | 0 |
+| Exterior | 4,620,308,480 | 4,626,589,696 | +6,281,216 |
+
+No overflow or mip skips. The DDS total was 675,560,688 bytes. The
+largest sheet was 5,570,688 bytes on MAS_LevanteS_17 (+5,586,944 full).
+The largest full MDXN was 20,709,376 bytes on HON_CRXMugen_84.
+SUB_WRXSTi_04 saved 112,640 exterior bytes by replacing the existing
+CPU cutout with a shader cutout. Only por_550aspyder_56 newly requires
+archive.decal_shaders_v1 (751 to 752 cars). No changes in driver section
+names, materials or index counts, lamp records, dial sweeps or wheel
+decal triangle counts, texture sizes and UIDs. NIS_SilviaSpecR_00 now
+logs an unresolved gls_clear swatch on a formerly suppressed draw.
+Its exterior decal samples the badge DDS.
+
+### Paired render and ownership checks
+
+Run fh4 fleet --host-free on both snapshots with the following eight
+cars. port_car.run_lint returned zero problems on all 16 entries.
+Stage the fleet chunks as render_compare plans and supply the FH4
+scene and atlas for the source view. The DSF side reads the packed
+materials with physical car_render. Run render_compare diff --jobs 3.
+
+| Car | Planned / candidates | Selected triangles | Render differences |
+| --- | ---: | ---: | --- |
+| HON_CivicTypeR_18 | 7/18 | 504 | Front and rear silver H on red |
+| FOR_MustangGT_18 | 8/13 | 18 | Pony, trim visible through cutout, fender lettering |
+| HON_CivicTypeR_97 | 19/19 | 2,492 | Front and rear badges |
+| por_356a_56 | 16/20 | 239 | Badges including Bosch artwork |
+| LOT_Esprit_02 | 3/9 | 448 | Badges on the seven-cell sheet |
+| BMW_E46M3_05 | 6/20 | 40 | Below default view threshold, stripes and opaque M3 visible close up |
+| POR_914_70 | 0/0 | 0 | Unchanged |
+| VW_Beetle_66 | 0/0 | 0 | Unchanged |
+
+After rebasing onto bf850f12, repeat both builds with the four
+slot-name checks added. All 16 original chunks matched their earlier
+builds byte for byte. The eight additional entries passed run_lint.
+render_compare found badge changes on the RAM, Alfa and Ascari.
+The DB5 was below the default threshold. Matched close-ups show the
+DB5 winged boot badge, the Alfa nose crest, the Ascari bonnet graphic
+and the RAM door and supercharger lettering. On the RAM full entry
+the two door draws retain separate (6,7) and (8,9) owner pairs.
+
+For every packed badge triangle in the six changed cars, match the LOD
+mask, three positions and both semantic 9 owner bytes at each vertex
+against the original. All 3,741 matched across exterior mask 2 and
+full masks 4/8/16. The 2018 Civic keeps 258 rear triangles on the boot
+(19,22) and 238 front triangles on the bumper (14,16) at mask 2.
+The Mustang pony also follows (14,16), the Porsche bonnet badge
+(13,15), and BMW fenders (12,14) and (13,15).
+
+This preserves pre-existing assignments, including the 1997 Civic's
+rigid root badges (0,0). Hiding UPVH roles 4 and 5 leaves the H behind
+on both builds. The same test removes the bonnet badge on vanilla 135.
+See #1272 for the panel issue. Out-of-range lettering and missing
+textures remain under #1239.
+
+The PR includes matched close-ups from the packed exterior and full
+entries. In Wine/DXVK run ocean-20261227-124835, nose frames 77, 79,
+81 and 82 show the 2018 Civic H with a stable silver edge and red field.
+No obvious fringe or flicker appeared in those samples. The probe
+reached only the Civic within its time budget. The other comparisons
+are offline. Local evidence in out/1239 includes roster.csv, diff.json,
+checks.log, label.log and the survey and render scripts in logs.tar.gz.
