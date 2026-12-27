@@ -84,7 +84,7 @@ REAR = {
 # Material slots can name the bulb, side or finish after the function.
 # Reject the complete off variant even if another token names the turn.
 TURN = re.compile(
-    r"^(?!.*_off(?:[_ )]|$))(?:.*[_ (+])?"
+    r"^(?!.*[_+]off(?:[_ )+]|$))(?:.*[_ (+])?"
     r"(?:(?:left|right|[lr]|head|bulb)?turn(?:signal(?:bulb)?|light[lr]?|bulb|left|right|[lr]|\d+)?"
     r"|glsturnsignal(?:bulb)?"
     r"|indi(?:cator[slr]?)?"

@@ -662,10 +662,14 @@ The remaining `379 / 759` indicator-less cars (including `MAZ_RX7_90` and
 `SUB_Impreza22b_98`) hit the confirmed-static **FH4 `Offset_Null (70)` source-data
 ceiling**: none carries an active turn controller (`20`/`21`/`22`/`67`/`68`; only
 `MIN_CooperS_65` and `BEN_ContinentalSS_17` have `20`/`21`, both with
-`EMISSIVE_ENABLED=False`) or an explicit active turn label. Because FH4 never
-actuates player turn signals and binds them to `Offset_Null (70)` (`0.0`),
-inferring turn signals from amber RGB alone would conflate blinkers with steady
-amber side markers/reflectors.
+`EMISSIVE_ENABLED=False`) or an explicit active **`offset == 70`** turn label.
+Four of those cars carry turn-named draws bound to other live non-70 controllers
+(`42` draws total: `CHE_CamaroZ28_15` offsets `13`/`15`, `CHE_ColoradoZR2_17`
+offset `13`, `DOD_ChargerDaytona_69` offset `69`, and `TOY_LandCruiserArctic_16`
+offset `48`), whose live controller roles current routing preserves. Because FH4
+never actuates player turn signals and binds unlabelled blinkers to
+`Offset_Null (70)` (`0.0`), inferring turn signals from amber RGB alone would
+conflate blinkers with steady amber side markers/reflectors.
 
 ### Paired 6-car fleet verification (`4c9cdf73` vs after)
 
