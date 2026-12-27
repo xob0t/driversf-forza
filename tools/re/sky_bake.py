@@ -155,15 +155,15 @@ def wheel_fit(wheels, sides=(0.0, 1.0)) -> dict[float, tuple[float, float]]:
             idx = rng.choice(idx, quota, replace=False)
         samples.append((pos[idx], nrm[idx], ao[idx], pos.reshape(-1, 3, 3)))
     a = np.concatenate([s[2] for s in samples])
-    saved = w.WHEEL_SKY_OPEN, w.WHEEL_SKY_SIDE
+    saved = w._sky.WHEEL_SKY_OPEN, w._sky.WHEEL_SKY_SIDE
     out = {}
     try:
         for side in sides:
-            w.WHEEL_SKY_OPEN, w.WHEEL_SKY_SIDE = 1.0, side
+            w._sky.WHEEL_SKY_OPEN, w._sky.WHEEL_SKY_SIDE = 1.0, side
             v = np.concatenate([np.array(w.wheel_sky(pts, nn, tri)) for pts, nn, _, tri in samples])
             out[side] = (float(v @ a / (v @ v)), float(np.corrcoef(v, a)[0, 1]))
     finally:
-        w.WHEEL_SKY_OPEN, w.WHEEL_SKY_SIDE = saved
+        w._sky.WHEEL_SKY_OPEN, w._sky.WHEEL_SKY_SIDE = saved
     return out
 
 

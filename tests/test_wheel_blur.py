@@ -150,7 +150,9 @@ class Disc(unittest.TestCase):
 
     def test_left_out_of_the_wheels_sky(self):
         """The disc must not shade the rim it covers (wheel_skies' voxel march)."""
-        with mock.patch.object(f2d_wheels, "wheel_sky", side_effect=lambda pts, _nrm, tris: [len(tris)] * len(pts)):
+        with mock.patch.object(
+            f2d_wheels._sky, "wheel_sky", side_effect=lambda pts, _nrm, tris: [len(tris)] * len(pts)
+        ):
             f2d_wheels._wheel_sky_cache.clear()
             with_disc = forza2dsf.wheel_skies([self.wheel, self.disc], 1)
             f2d_wheels._wheel_sky_cache.clear()

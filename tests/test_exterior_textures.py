@@ -1336,14 +1336,14 @@ def _wheel_mesh(rng: np.random.Generator, spokes: int, segments: int):
 
 def test_wheel_sky_matches_the_voxel_loop():
     rng = np.random.default_rng(3)
-    block = f2d_wheels.WHEEL_AO_BLOCK
+    block = f2d_wheels._sky.WHEEL_AO_BLOCK
     try:
         for case in range(8):
-            f2d_wheels.WHEEL_AO_BLOCK = (1, 5, 16, block)[case % 4]
+            f2d_wheels._sky.WHEEL_AO_BLOCK = (1, 5, 16, block)[case % 4]
             points, normals, tris = _wheel_mesh(rng, int(rng.integers(0, 9)), int(rng.integers(6, 40)))
             assert forza2dsf.wheel_sky(points, normals, tris) == _wheel_sky_reference(points, normals, tris)
         assert forza2dsf.wheel_sky([], [], []) == _wheel_sky_reference([], [], []) == []
         lone = ([(0.0, 0.0, 0.0)], [(1.0, 0.0, 0.0)], [])
         assert forza2dsf.wheel_sky(*lone) == _wheel_sky_reference(*lone)
     finally:
-        f2d_wheels.WHEEL_AO_BLOCK = block
+        f2d_wheels._sky.WHEEL_AO_BLOCK = block
