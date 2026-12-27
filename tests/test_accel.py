@@ -2921,6 +2921,60 @@ class AccelParityTest(unittest.TestCase):
         self.assertEqual(second_acc, second_py)
         self.assertEqual(first_acc, scalar_py)
 
+    def test_wheel_turn_gaplist_shared_vertex_exact_parity(self):
+        """TurnBvh GapList must preserve exact unclipped quadratic partition at shared vertices
+        and never prune coplanar 1-ULP grazing triangles retained by linear visit_turn/NumPy."""
+        r = np.array([[0.0, 0.1, 0.0, 0.0, 1.0]], dtype=np.float64)
+        t_shared = np.array(
+            [
+                [[0.0, 0.4, 0.4], [-1.0, -0.9, 0.7], [1.0, -0.6, 0.5]],
+                [[0.0, 0.4, 0.4], [0.2, -1.0, 0.0], [0.4, -0.1, -0.7]],
+            ],
+            dtype=np.float64,
+        )
+        pad30 = np.tile(
+            np.array([[[-1.0, 1.0, 0.0], [-1.0, 2.0, 0.0], [-1.0, 1.0, 1.0]]], dtype=np.float64), (30, 1, 1)
+        )
+        b_lin, f_lin = wheels._arch_tree(t_shared)
+        b_bvh, f_bvh = wheels._arch_tree(np.concatenate([t_shared, pad30], axis=0))
+        got_lin = _accel.wheel_turn(r, b_lin, f_lin)
+        got_bvh = _accel.wheel_turn(r, b_bvh, f_bvh)
+        self.assertIsNotNone(got_lin)
+        self.assertIsNotNone(got_bvh)
+        self.assertTrue(
+            np.array_equal(got_bvh, got_lin),
+            f"BVH {float(got_bvh[0]).hex()} != linear {float(got_lin[0]).hex()}",
+        )
+        with _no_accel():
+            want_py = wheels._blocked_turn(r, (b_lin, f_lin))
+        self.assertTrue(
+            np.array_equal(got_bvh, want_py),
+            f"BVH {float(got_bvh[0]).hex()} != python {float(want_py[0]).hex()}",
+        )
+
+        # Coplanar below-origin grazing triangle (retains 2^-52 sliver in linear & NumPy).
+        t_graze = np.array([[[0.6, -0.2, -0.5], [-0.9, -0.4, -0.4], [-0.2, -0.4, -0.6]]], dtype=np.float64)
+        pad31 = np.tile(
+            np.array([[[-10.0, 1.0, 0.0], [-10.0, 2.0, 0.0], [-10.0, 1.0, 1.0]]], dtype=np.float64),
+            (31, 1, 1),
+        )
+        bg_lin, fg_lin = wheels._arch_tree(t_graze)
+        bg_bvh, fg_bvh = wheels._arch_tree(np.concatenate([t_graze, pad31], axis=0))
+        got_g_lin = _accel.wheel_turn(r, bg_lin, fg_lin)
+        got_g_bvh = _accel.wheel_turn(r, bg_bvh, fg_bvh)
+        self.assertIsNotNone(got_g_lin)
+        self.assertIsNotNone(got_g_bvh)
+        self.assertTrue(
+            np.array_equal(got_g_bvh, got_g_lin),
+            f"BVH {float(got_g_bvh[0]).hex()} != linear {float(got_g_lin[0]).hex()}",
+        )
+        with _no_accel():
+            want_g_py = wheels._blocked_turn(r, (bg_lin, fg_lin))
+        self.assertTrue(
+            np.array_equal(got_g_bvh, want_g_py),
+            f"BVH {float(got_g_bvh[0]).hex()} != python {float(want_g_py[0]).hex()}",
+        )
+
 
 class AccelLoaderTest(unittest.TestCase):
     def tearDown(self):
@@ -3610,34 +3664,6 @@ class AccelLoaderTest(unittest.TestCase):
             "linux_x86_64",
         ):
             self.assertIn(token, text)
-
-    def test_wheel_turn_gaplist_shared_vertex_exact_parity(self):
-        """TurnBvh GapList must preserve exact unclipped quadratic partition at shared vertices."""
-        r = np.array([[0.0, 0.1, 0.0, 0.0, 1.0]], dtype=np.float64)
-        t = np.array(
-            [
-                [[0.0, 0.4, 0.4], [-1.0, -0.9, 0.7], [1.0, -0.6, 0.5]],
-                [[0.0, 0.4, 0.4], [0.2, -1.0, 0.0], [0.4, -0.1, -0.7]],
-            ],
-            dtype=np.float64,
-        )
-        pad = np.tile(np.array([[[-1.0, 1.0, 0.0], [-1.0, 2.0, 0.0], [-1.0, 1.0, 1.0]]], dtype=np.float64), (30, 1, 1))
-        b_lin, f_lin = wheels._arch_tree(t)
-        b_bvh, f_bvh = wheels._arch_tree(np.concatenate([t, pad], axis=0))
-        got_lin = _accel.wheel_turn(r, b_lin, f_lin)
-        got_bvh = _accel.wheel_turn(r, b_bvh, f_bvh)
-        self.assertIsNotNone(got_lin)
-        self.assertIsNotNone(got_bvh)
-        self.assertTrue(
-            np.array_equal(got_bvh, got_lin),
-            f"BVH {float(got_bvh[0]).hex()} != linear {float(got_lin[0]).hex()}",
-        )
-        with _no_accel():
-            want_py = wheels._blocked_turn(r, (b_lin, f_lin))
-        self.assertTrue(
-            np.array_equal(got_bvh, want_py),
-            f"BVH {float(got_bvh[0]).hex()} != python {float(want_py[0]).hex()}",
-        )
 
 
 if __name__ == "__main__":

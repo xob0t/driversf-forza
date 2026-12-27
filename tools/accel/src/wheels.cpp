@@ -1161,13 +1161,6 @@ struct TurnBvh {
         const float fdx2 = static_cast<float>(dx2);
         const float eps_x = std::fabs(fx) * 1e-5f + 1e-5f;
 
-        // Minimum origin height over theta in [-pi/2, +pi/2]: p_y(theta) = y*cos - z*sin.
-        // Since d_y(theta) = dy * cos(theta) >= 0 (for dy >= 0), any hit Q has Q.y >= y_orig_min.
-        const double y_orig_min_d = (y >= 0.0) ? -std::fabs(z) : -std::hypot(y, z);
-        const float fy_min = (dy >= 0.0)
-            ? turn_f32_lo(y_orig_min_d - (std::fabs(y_orig_min_d) * 1e-4 + 1e-4))
-            : -1e30f;
-
 #if DSFF_HAS_SSE2
         const __m128 vx = _mm_set1_ps(fx);
         const __m128 vx_lo = _mm_set1_ps(fx - eps_x);
@@ -1176,7 +1169,6 @@ struct TurnBvh {
         const __m128 vdy = _mm_set1_ps(fdy);
         const __m128 vz2 = _mm_set1_ps(fz2);
         const __m128 vdx2 = _mm_set1_ps(fdx2);
-        const __m128 vy_min = _mm_set1_ps(fy_min);
         const __m128 vzero = _mm_setzero_ps();
         const __m128 vsign = _mm_set1_ps(-0.0f);
         const __m128 vrel = _mm_set1_ps(5e-4f);
@@ -1199,7 +1191,7 @@ struct TurnBvh {
                 if (lf.valid_mask >= 0) {
                     const __m128 vlo = _mm_loadu_ps(lf.lo_x);
                     const __m128 vhi = _mm_loadu_ps(lf.hi_x);
-                    __m128 ok = _mm_and_ps(_mm_cmple_ps(vx_lo, vhi), _mm_cmpge_ps(_mm_loadu_ps(lf.hi_y), vy_min));
+                    __m128 ok = _mm_cmple_ps(vx_lo, vhi);
                     int lmask = _mm_movemask_ps(ok) & lf.valid_mask;
                     if (!lmask) continue;
                     const __m128 d0 = _mm_max_ps(vzero, _mm_sub_ps(vlo, vx));
@@ -1269,7 +1261,7 @@ struct TurnBvh {
 #if DSFF_HAS_SSE2
             const __m128 vlo = _mm_loadu_ps(nd.lo_x);
             const __m128 vhi = _mm_loadu_ps(nd.hi_x);
-            __m128 ok = _mm_and_ps(_mm_cmple_ps(vx_lo, vhi), _mm_cmpge_ps(_mm_loadu_ps(nd.hi_y), vy_min));
+            __m128 ok = _mm_cmple_ps(vx_lo, vhi);
             if (!(_mm_movemask_ps(ok) & nd.valid_mask)) continue;
             const __m128 d0 = _mm_max_ps(vzero, _mm_sub_ps(vlo, vx));
             const __m128 a = _mm_add_ps(vydx, _mm_mul_ps(vdy, d0));
@@ -1295,7 +1287,7 @@ struct TurnBvh {
 #else
             for (int c = 0; c < 4; ++c) {
                 if (nd.child[c] == TURN_CHILD_EMPTY) continue;
-                if (fx - eps_x > nd.hi_x[c] || nd.hi_y[c] < fy_min) continue;
+                if (fx - eps_x > nd.hi_x[c]) continue;
                 const float d0 = nd.lo_x[c] - fx;
                 const float a = fydx + fdy * (d0 > 0.0f ? d0 : 0.0f);
                 const float b = fydx + fdy * (nd.hi_x[c] - fx);
