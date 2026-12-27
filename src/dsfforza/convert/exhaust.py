@@ -601,7 +601,7 @@ def _ray_hits_mesh(orig: np.ndarray, direction: np.ndarray, tris: np.ndarray) ->
     return bool((hit_t > RIM_RAY_CLEAR).any())
 
 
-def _piece_vpos(t: np.ndarray, pvid: np.ndarray) -> dict[int, np.ndarray]:
+def _piece_vpos(t: np.ndarray, pvid: np.ndarray, *, preserve_constants: bool = True) -> dict[int, np.ndarray]:
     flat_v = pvid.ravel()
     if not len(flat_v):
         return {}
@@ -615,6 +615,15 @@ def _piece_vpos(t: np.ndarray, pvid: np.ndarray) -> dict[int, np.ndarray]:
             np.bincount(inv, weights=flat_p[:, 2]) / cnt,
         )
     )
+    if preserve_constants:
+        # Summing identical corners then dividing can round differently at
+        # different vertex degrees. Keep level edges and tied extremes exact
+        # under translation along any of the cardinal flow axes (#529).
+        lo = np.full_like(pos_u, np.inf)
+        hi = np.full_like(pos_u, -np.inf)
+        np.minimum.at(lo, inv, flat_p)
+        np.maximum.at(hi, inv, flat_p)
+        np.copyto(pos_u, lo, where=lo == hi)
     return {int(v): pos_u[i] for i, v in enumerate(u_v.tolist())}
 
 
@@ -767,7 +776,9 @@ def _rim_loops(tris: np.ndarray, vid: np.ndarray, piece: np.ndarray) -> list[_Ri
     cross = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
     area = np.linalg.norm(cross, axis=1)
     normals = cross / np.maximum(area, 1e-12)[:, None]
-    vpos = _piece_vpos(t, pvid)
+    # Keep the original means for Stokes normals and marker centres. Only
+    # lip reach compares welded coordinates for exact ties (#529).
+    vpos = _piece_vpos(t, pvid, preserve_constants=False)
     non_convex, concave, convex, open_edges = _classify_edges(pvid, normals, area, vpos)
 
     found: list[_RimLoop] = []
@@ -1093,7 +1104,7 @@ def _physical_exits(tris, vid, pieces) -> list[_Opening]:
                 # Their difference is at most WELD on each axis (#529).
                 protrusion = (tris[piece] @ lp.normal).max() - end
                 tolerance = WELD * np.abs(lp.normal).sum()
-                if protrusion > tolerance:
+                if not protrusion <= tolerance:
                     continue
             part = _incident(piece, vid, [lp])
             o = _Opening(direction, gap, lp.pts.min(0), lp.pts.max(0), end, part, [lp], [lp])

@@ -898,8 +898,26 @@ Two reach tests can use the mesh directly. They previously shared the
   passes, regardless of length. The synthetic two-branch test accepts
   a 60 mm extension but rejects a 10 mm one behind a 5 mm reversal.
 
-**Replay against `c359067c`.** Repeat the #1257 stock replay above on
-the same loaded geometry before and after. All 116 downturned attempts
+**Ties under translation.** Summing identical coordinates and dividing
+by the number of incident corners can change a coordinate by one ULP.
+Different vertex degrees can then turn a level edge into a reversal or
+remove a tied extreme. For reach, `_piece_vpos` takes the common value
+on each axis where the welded corners have equal minimum and maximum.
+Other axes keep the mean. Nominal flow selects a single signed coordinate,
+so this preserves raw ties without a tolerance. Keep the original means
+for measuring rims. Changing them there too moves the FH4 H1 Alpha's
+marker x from 0.8228372370394826 to 0.8228372370394827 m.
+
+With `Placement(0, dz)`, the previous averaging rejected a level edge
+at `dz = -0.30` m (three versus two corners) and missed an unreachable
+tied end at `-0.29` m (three versus one). Both synthetic cases now agree
+with their geometry. On FM4 `HYU_ix20_11` the five- and six-corner
+extremes both remain targets at `dz = 0, 0.14, 0.15, 0.23` m. Previously
+the six-corner target dropped out at all three nonzero offsets.
+
+**Replay against `c359067c` and `48512ae4`.** Repeat the #1257 stock replay
+on the same loaded geometry before and after, initially and again with
+the constant-coordinate fix on the newer base. All 116 downturned attempts
 (60 Xbox, 56 FH4) pass with exact equality, including the 7.632 mm
 bevel on FM4 `HUM_H1Alpha_06` and both FH4 Impala lips. Of 73 open
 boundaries, 55 pass. The largest accepted protrusion is 0.007955 mm
