@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import atexit
 import hashlib
 import io
 import math
@@ -10,7 +11,10 @@ import os
 import struct
 import zipfile
 from collections import defaultdict
+from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import lru_cache
+from threading import Lock
 from uuid import UUID
 
 from dsfforza import REPO
@@ -20,9 +24,9 @@ from dsfforza.convert import fh4_calipers, fh4_emblems, fh4_forzavista, fh4_lamp
 READER = "edb0636ece7ff59473c637618100561837224c424941d395030145ebefaeec84"
 
 
-def reader():
-    """Use the pinned local Blender importer's data classes without running its scene/UI code."""
-    path = REPO / "_ref/ForzaTech-extraction-tools/scripts/carbin_importer.py"
+@lru_cache(maxsize=1)
+def _reader_code(path):
+    """Verify and compile only the pinned importer's class definitions."""
     if not path.is_file():
         raise FileNotFoundError(f"Install ForzaTech-extraction-tools d126767b under _ref, missing {path}")
     source = path.read_text(encoding="utf-8")
@@ -30,6 +34,12 @@ def reader():
         raise ValueError(f"Need ForzaTech-extraction-tools d126767b at {path}")
     tree = ast.parse(source)
     tree.body = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+    return compile(tree, str(path), "exec")
+
+
+def reader():
+    """Create fresh classes and globals for each car's archive and method bindings."""
+    code = _reader_code(REPO / "_ref/ForzaTech-extraction-tools/scripts/carbin_importer.py")
     # Reference importer settings for Horizon, all seven LOD bits, no Blender materials.
     ns = {
         "io": io,
@@ -44,7 +54,7 @@ def reader():
         "shader_processor": 0,
         "requested_level_of_detail": 127,
     }
-    exec(compile(tree, str(path), "exec"), ns)
+    exec(code, ns)
     # The importer keeps views into parent BytesIO streams. Keep the backing bytes alive instead.
     ns["BinaryStream"].__getitem__ = lambda self, key: memoryview(self._stream.getvalue())[key]
     _retain_skin_buffers(ns)
@@ -96,24 +106,83 @@ def stock(scene):
     yield from scene.part_wheels.models
 
 
+def _library_paths(cars):
+    paths = defaultdict(list)
+    for root, directory in [(cars, "cars/_library"), (cars.parent, "_library")]:
+        for name in ("Materials", "Textures", "Shaders"):
+            prefix = f"game:/media/{directory}/{name.lower()}/"
+            paths[prefix].extend(sorted((root / "_library").glob(name + "*.zip")))
+    # The PG library is split by category, e.g. the Megane R26.R
+    # references materialspg/characters/ZeroBlack.materialbin.
+    for category in ("materialspg", "shaderspg", "texturespg"):
+        for path in (cars.parent / "_library" / category).glob("*.zip"):
+            paths[f"game:/media/_library/{category}/{path.stem.lower()}/"].append(path)
+    return paths
+
+
+class _SharedArchives:
+    """Keep one media root warm per worker. Never cache a car or sibling archive."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.stack = ExitStack()
+        self.root = None
+        self.paths = {}
+        self.indices = {}
+
+    def close(self):
+        with self.lock:
+            self._reset()
+
+    def _reset(self):
+        self.stack.close()
+        self.indices.clear()
+        self.paths.clear()
+        self.root = None
+
+    def read(self, cars, key):
+        with self.lock:
+            if cars != self.root:
+                self._reset()
+                self.paths = _library_paths(cars)
+                self.root = cars
+            for prefix, paths in self.paths.items():
+                if key.startswith(prefix):
+                    if prefix not in self.indices:
+                        self.indices[prefix] = self._mount(paths)
+                    hit = self.indices[prefix].get(key[len(prefix) :])
+                    if hit is not None:
+                        archive, member = hit
+                        return archive.read(member)
+                    break
+        return None
+
+    def _mount(self, paths):
+        # Preserve sorted overlay order for split libraries. Publish the
+        # index only when all ZIPs for this directory opened successfully.
+        index = {}
+        with ExitStack() as stack:
+            for path in paths:
+                archive = stack.enter_context(zipfile.ZipFile(path))
+                for name in archive.namelist():
+                    index[name.lower()] = archive, name
+            self.stack.enter_context(stack.pop_all())
+        return index
+
+
+_shared = _SharedArchives()
+atexit.register(_shared.close)
+
+
 class Library:
     """Resolve reference-reader GAME: paths only inside the supplied media ZIPs."""
 
     def __init__(self, stack, cars, archive, ns, media):
         self.ns = ns
         self.stack = stack
-        self.cars = cars
+        self.cars = cars.absolute()
         self.index = {}
         self.mount(archive, "cars/" + media)
-        for root, directory in [(cars, "cars/_library"), (cars.parent, "_library")]:
-            for name in ("Materials", "Textures", "Shaders"):
-                for path in sorted((root / "_library").glob(name + "*.zip")):
-                    self.mount(stack.enter_context(zipfile.ZipFile(path)), directory + "/" + name)
-        # The PG library is split by category, e.g. the Megane R26.R
-        # references materialspg/characters/ZeroBlack.materialbin.
-        for category in ("materialspg", "shaderspg", "texturespg"):
-            for path in (cars.parent / "_library" / category).glob("*.zip"):
-                self.mount(stack.enter_context(zipfile.ZipFile(path)), f"_library/{category}/{path.stem}")
         ns["path_resolver"] = self
         ns["open"] = self.open
         ns["MaterialInstance"].deserialize = self.bind(ns)
@@ -128,6 +197,10 @@ class Library:
 
     def read(self, path):
         key = self.resolve(path)
+        if key.startswith(("game:/media/cars/_library/", "game:/media/_library/")):
+            data = _shared.read(self.cars, key)
+            if data is not None:
+                return data
         if key not in self.index and key.startswith("game:/media/cars/"):
             # Some materials are inherited from another car (Bone Shaker
             # references Twin Mill). Only mount a sibling archive by stem.

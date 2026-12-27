@@ -325,6 +325,47 @@ def heater_geometry(xyz, normals, indices, uv, mask, tiling, *, cutout=False):
     return tiled_uv(xyz, normals, indices, np.asarray(uv, dtype=float))
 
 
+class _MeshPool(carbin._VertexPool):
+    """Keep the reader's NumPy scalar UVs when a caller requests Vertex objects.
+
+    Atlas coordinates were np.float64, solid cells Python floats. In cutout._blend,
+    Python 3.13 sum() compensates only the latter. A one-bit UV change there can
+    cross a texel boundary and change the entire downstream atlas layout.
+    """
+
+    __slots__ = ("numpy_uv",)
+
+    def __init__(self, arrays, numpy_uv):
+        super().__init__(arrays=arrays)
+        self.numpy_uv = numpy_uv
+
+    def _restore_uv(self, vertex, i):
+        if self.numpy_uv[i, 0]:
+            vertex.uv0 = tuple(self._arrays[2][i])
+        if self.numpy_uv[i, 1]:
+            vertex.uv1 = tuple(self._arrays[3][i])
+
+    def _materialize(self):
+        if self._items is None:
+            items = super()._materialize()
+            for i in np.flatnonzero(self.numpy_uv.any(axis=1)):
+                self._restore_uv(items[i], i)
+        return self._items
+
+    def __getitem__(self, index):
+        vertex = super().__getitem__(index)
+        if self._items is None:
+            self._restore_uv(vertex, index)
+        return vertex
+
+    def __getstate__(self):
+        return super().__getstate__(), self.numpy_uv
+
+    def __setstate__(self, state):
+        pool, self.numpy_uv = state
+        super().__setstate__(pool)
+
+
 def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False, chrome=False, decoded=None):
     xyz, nrm, start, indices = decoded if decoded is not None else decode(model, mesh, shift)
     opacity = mat.params.parameters.get(OPACITY)
@@ -359,7 +400,7 @@ def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False, chrome=
     elif mat.params.shader_name == "int_ch1_normdiffuseopacity" and (pattern := sheets.shift_patterns.get(id(mesh))):
         window, pos = pattern
         source = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=float)
-        uv = [tuple(p) for p in (window.pixels(source) + pos) / SIZE]
+        uv = (window.pixels(source) + pos) / SIZE
         badge = True
     elif mat.params.shader_name == WINDSCREEN_LIVERY and opaque_banner(mat):
         stored = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=float)
@@ -369,13 +410,19 @@ def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False, chrome=
         uv = sheets.solid(colour, len(xyz))
     else:
         uv = sheets.uv(mat, model, start, len(xyz), samples=samples, heater=heater, lamp_lens=lamp_lens)
+    numpy_uv = bool(len(xyz)) and isinstance(uv[0][0], np.floating)
+    numpy_uv1 = numpy_uv
+    uv = np.asarray(uv, dtype=float).reshape(len(xyz), 2)
     uv1 = uv
     if (emblem := getattr(mat, "wheel_emblem", None)) is not None:
         # process_mesh applied the mesh transform and flipped V. The CH2
         # vertex shader reads TEXCOORD1, then its PS scales the unflipped UV.
         channel, (sx, sy) = (1, emblem.tiling) if isinstance(emblem, fh4_emblems.Badge) else (0, (1, 1))
-        uv1 = [(u * sx, (1 - v) * sy) for u, v in model.uvs[channel][start : start + len(xyz)]]
-    vertices = [
-        carbin.Vertex(tuple(p), u, v, tuple(n)) for p, n, u, v in zip(xyz.tolist(), nrm.tolist(), uv, uv1, strict=True)
-    ]
+        source = model.uvs[channel][start : start + len(xyz)]
+        numpy_uv1 = bool(len(xyz)) and isinstance(source[0][0], np.floating)
+        uv1 = np.array(source, dtype=float).reshape(len(xyz), 2)
+        uv1[:, 0] *= sx
+        uv1[:, 1] = (1 - uv1[:, 1]) * sy
+    types = np.broadcast_to((numpy_uv, numpy_uv1), (len(xyz), 2))
+    vertices = _MeshPool((xyz, nrm, uv, uv1, None), types)
     return xyz, vertices, indices, badge

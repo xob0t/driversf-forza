@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import PureWindowsPath
 
 import numpy as np
@@ -14,10 +16,10 @@ from dsfforza.formats import carbin
 from .clips import dial_bindings
 from .lids import LidSection, _lid_bind
 from .materials import COCKPIT, EXTERIOR, PANELS, WINDSCREEN_LIVERY, _mesh_role, inner_panes, pane_position, part_type
-from .mesh import decode, indicator_faces, mesh_data, section_for_mesh
+from .mesh import _MeshPool, decode, indicator_faces, mesh_data, section_for_mesh
 from .scene import stock
 from .selection import DRIVER_PANELS, driver_binding, insert_panels, selected_meshes
-from .wheels import _shared_rim, _wheel_models
+from .wheels import _bind_dial_vertices, _shared_rim, _wheel_models
 
 # Stock exterior mesh tokens, including joined L/R draws and the spellings
 # under Chassis/exhaust_a.modelbin. See research/fh4-import.md, "Exhaust identity".
@@ -94,6 +96,70 @@ class ExhaustDraw(carbin.SubSection):
     assembly: str | None = field(compare=False)
 
 
+@dataclass(slots=True)
+class _BackingPoint:
+    position: tuple[float, float, float]
+
+
+class _VertexChunks:
+    """Accumulate draws in index order until the section is complete."""
+
+    def __init__(self):
+        self.chunks = []
+        self.offsets = [0]
+        self.points = {}
+
+    def __len__(self):
+        return self.offsets[-1]
+
+    def extend(self, vertices):
+        self.chunks.append(vertices)
+        self.offsets.append(len(self) + len(vertices))
+
+    def __getitem__(self, index):
+        # Only fh4_backing reads unfinished pools. It hashes the endpoints
+        # of every edge, so unpack just the positions of each draw it visits.
+        if index not in self.points:
+            i = bisect_right(self.offsets, index) - 1
+            xyz = carbin.pool_arrays(self.chunks[i])[0]
+            points = map(_BackingPoint, map(tuple, xyz.tolist()))
+            self.points.update(enumerate(points, self.offsets[i]))
+        return self.points[index]
+
+    def copy(self):
+        # The shared wheel forks before the two axle-specific rotor draws.
+        result = _VertexChunks()
+        result.chunks = self.chunks.copy()
+        result.offsets = self.offsets.copy()
+        return result
+
+    def finish(self):
+        if not self.chunks or not all(isinstance(chunk, _MeshPool) for chunk in self.chunks):
+            return [v for chunk in self.chunks for v in chunk]
+        # FH4 has no trailing AO bytes. Give each section its own arrays even
+        # when the same decoded mesh feeds multiple LODs and the driver view.
+        channels = [carbin.pool_arrays(chunk)[:4] for chunk in self.chunks]
+        arrays = tuple(np.concatenate(group) for group in zip(*channels, strict=True))
+        return _MeshPool((*arrays, None), np.concatenate([chunk.numpy_uv for chunk in self.chunks]))
+
+
+def _finish_sections(sections):
+    for sec in sections:
+        if isinstance(getattr(sec, "lod_vertices", None), _VertexChunks):
+            sec.lod_vertices = sec.lod_vertices.finish()
+            sec.lod0_vertices = sec.lod0_vertices.finish()
+            _bind_dial_vertices(sec)
+
+
+def _add_indicators(sections, name, lods, xyz, vertices, indices, origin):
+    channels = carbin.pool_arrays(vertices)[:4]
+    for side, used, local in indicator_faces(xyz, indices):
+        arrays = tuple(channel[used] for channel in channels)
+        subset = _MeshPool((*arrays, None), vertices.numpy_uv[used])
+        for lod in lods:
+            _add_mesh(sections, name, lod, side, subset, local, origin=origin)
+
+
 def add(
     sections,
     name,
@@ -108,9 +174,13 @@ def add(
     assembly=None,
     lid_bind=None,
     exhaust=False,
+    batch=False,
 ):
     zero = (0.0, 0.0, 0.0)
-    sec = sections.setdefault(name, carbin.Section(name, zero, zero, zero))
+    if name not in sections:
+        factory = _VertexChunks if batch else list
+        sections[name] = carbin.Section(name, zero, zero, zero, factory(), factory())
+    sec = sections[name]
     pool = sec.lod_vertices if lod else sec.lod0_vertices
     args = tech, lod, 4, (0.0, 1.0, 0.0, 1.0) * 2, (indices + len(pool)).tolist()
     if origin is not None:
@@ -127,6 +197,10 @@ def add(
         sub = carbin.SubSection(*args) if emblem is None else fh4_emblems.Emblem(*args, emblem)
     pool.extend(vertices)
     sec.subsections.append(sub)
+
+
+# Standalone add() callers (including right spinners) need a finished section immediately.
+_add_mesh = partial(add, batch=True)
 
 
 def models(lib, scene, tyres, spec, *, hidden=()):
@@ -189,7 +263,7 @@ class _DriverMeshes:
         if section == "glassgaugepod_fh4":
             self.pods.append(GaugeCover.read(model, mesh, vertices, indices))
             return
-        add(self.cabin, section, 0, material, vertices, indices, origin=origin, dial=dial)
+        _add_mesh(self.cabin, section, 0, material, vertices, indices, origin=origin, dial=dial)
         if section == "glassgaugecluster_fh4":
             self.clusters.append(GaugeCover.read(model, mesh, vertices, indices))
 
@@ -198,7 +272,7 @@ class _DriverMeshes:
         # a duplicate pod. Both exterior draws keep their original materials.
         for pod in self.pods:
             if not any(pod.duplicates(cluster) for cluster in self.clusters):
-                add(self.cabin, "glassgaugepod_fh4", 0, "glass", pod.vertices, pod.indices)
+                _add_mesh(self.cabin, "glassgaugepod_fh4", 0, "glass", pod.vertices, pod.indices)
 
 
 def _fork_rear_wheel(sections, *, shared, kind):
@@ -319,15 +393,12 @@ def read_parts(
                 else name
             )
             if tech.startswith("indicator_") and "|" in mesh.name:
-                for side, used, local in indicator_faces(xyz, indices):
-                    subset = [vertices[i] for i in used]
-                    for lod in lods:
-                        add(sections, ext_name, lod, side, subset, local, origin=origin)
+                _add_indicators(sections, ext_name, lods, xyz, vertices, indices, origin)
                 continue
             lid_bind = _lid_bind(kind, ext_name, tech, model, mesh, part=part, aero=aero) if lods else None
             exhaust = ext_name != "exhaust" and _pipe_draw(model, mesh, mat, spec)
             for lod in lods:
-                add(
+                _add_mesh(
                     sections,
                     ext_name,
                     lod,
@@ -342,7 +413,7 @@ def read_parts(
                     dial=dial,
                 )
             if driver and kind == "Dash" and part in inputs and part in pivots:
-                add(cabin, part + "_min", 0, tech, vertices, indices)
+                _add_mesh(cabin, part + "_min", 0, tech, vertices, indices)
                 continue
             if driver:
                 section, material = driver_binding(
@@ -356,4 +427,5 @@ def read_parts(
         backing.extend(fh4_backing.collect(kind, model, mask, sections.get(backing_section), first))
     _emit_deferred_cockpit(deferred_cockpit, driver_meshes, sheets, hubs, bindings, door_bones)
     driver_meshes.finish()
+    _finish_sections((*sections.values(), *cabin.values()))
     return displays

@@ -15,6 +15,7 @@ from dsfforza.convert.forza2dsf.car import CarDims, tyre_centre, tyre_size
 from dsfforza.formats import carbin, panel_animation
 
 from .materials import EXTERIOR
+from .mesh import _MeshPool
 from .scene import member
 from .selection import exterior_lods
 
@@ -167,18 +168,30 @@ def _pitch_vector(vec, c, s):
 
 
 def _pitch_vertices(verts, y_pivot, mid_z, c, s):
-    # Run the scalar formulas on binary64 columns to preserve their operation
-    # order. Rebuild the tuples because other sections can share the input vertices.
-    y = np.asarray([v.position[1] for v in verts], dtype=float)
-    z = np.asarray([v.position[2] for v in verts], dtype=float)
-    ny = np.asarray([v.normal[1] for v in verts], dtype=float)
-    nz = np.asarray([v.normal[2] for v in verts], dtype=float)
-    _, y, z = _pitch_point((None, y, z), y_pivot, mid_z, c, s)
-    _, ny, nz = _pitch_vector((None, ny, nz), c, s)
+    if isinstance(verts, carbin._VertexPool) and verts._arrays is not None:
+        # Apply the scalar formulas column-wise, in Forza space. Compute both
+        # columns from the original binary64 values, even for shared meshes.
+        xyz, nrm, uv, uv1, ao = carbin.pool_arrays(verts)
+        points, normals = xyz.copy(), nrm.copy()
+        _, points[:, 1], points[:, 2] = _pitch_point(xyz.T, y_pivot, mid_z, c, s)
+        _, normals[:, 1], normals[:, 2] = _pitch_vector(nrm.T, c, s)
+        arrays = points, normals, uv, uv1, ao
+        if isinstance(verts, _MeshPool):
+            return _MeshPool(arrays, verts.numpy_uv)
+        return carbin._VertexPool(arrays=arrays, extra_arr=verts._extra_arr)
+    # Corrected needles can supply ordinary lists.
     return [
-        carbin.Vertex((v.position[0], py, pz), v.uv0, v.uv1, (v.normal[0], dy, dz), v.extra)
-        for v, py, pz, dy, dz in zip(verts, y.tolist(), z.tolist(), ny.tolist(), nz.tolist(), strict=True)
+        replace(v, position=_pitch_point(v.position, y_pivot, mid_z, c, s), normal=_pitch_vector(v.normal, c, s))
+        for v in verts
     ]
+
+
+def _bind_dial_vertices(sec):
+    # DialSection tracks identity (#1030). Rebind whenever a pool is replaced.
+    for sub in sec.subsections:
+        if isinstance(sub, DialSection):
+            pool = sec.lod_vertices if sub.lod else sec.lod0_vertices
+            sub.vertices = tuple(pool[sub.offset : sub.offset + len(sub.vertices)])
 
 
 def _pitch_sections(sections, y_pivot, mid_z, c, s, seen):
@@ -191,11 +204,7 @@ def _pitch_sections(sections, y_pivot, mid_z, c, s, seen):
             if not verts:
                 continue
             setattr(sec, attr, _pitch_vertices(verts, y_pivot, mid_z, c, s))
-        # Preserve DialSection identity tracking (#1030) against the pitched vertex pool.
-        for sub in sec.subsections:
-            if isinstance(sub, DialSection):
-                pool = sec.lod_vertices if sub.lod else sec.lod0_vertices
-                sub.vertices = tuple(pool[sub.offset : sub.offset + len(sub.vertices)])
+        _bind_dial_vertices(sec)
 
 
 def _apply_rake_pitch(
