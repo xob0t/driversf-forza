@@ -128,8 +128,9 @@ def test_worktree_setup_validates_accel_stamp_before_copying():
         (main / "tools" / "accel" / "src" / "a.cpp").write_bytes(b"int a = 1;\n")
         (main / "tools" / "accel" / "src" / ".hidden.cpp").write_bytes(b"ignored\n")
         (main / "tools" / "accel" / "build.ps1").write_bytes(b"# build\n")
-        (main / "src" / "dsfforza").mkdir(parents=True)
-        (main / "src" / "dsfforza" / "_accel.py").write_text(f"ABI_VERSION = {_accel.ABI_VERSION}\n", encoding="utf-8")
+        accel = main / "src" / "dsfforza" / "_accel"
+        accel.mkdir(parents=True)
+        (accel / "abi.py").write_text(f"ABI_VERSION = {_accel.ABI_VERSION}\n", encoding="utf-8")
         (main / ".gitignore").write_text("out/\nworktrees/\n", encoding="utf-8")
         _git(main, "init", "-q", "-b", "master")
         _git(main, "add", "-A")

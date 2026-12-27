@@ -2945,8 +2945,8 @@ class AccelLoaderTest(unittest.TestCase):
             _accel.reset()
             with (
                 mock.patch.dict(os.environ, {}, clear=False),
-                mock.patch.object(_accel, "_dll_candidates", return_value=missing),
-                mock.patch.object(_accel, "is_checkout", return_value=True),
+                mock.patch.object(_accel.runtime, "_dll_candidates", return_value=missing),
+                mock.patch.object(_accel.runtime, "is_checkout", return_value=True),
                 mock.patch.object(_accel.sys, "platform", "win32"),
                 mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
             ):
@@ -2979,8 +2979,8 @@ class AccelLoaderTest(unittest.TestCase):
             _accel.reset()
             with (
                 mock.patch.dict(os.environ, {}, clear=False),
-                mock.patch.object(_accel, "_dll_candidates", return_value=(dll,)),
-                mock.patch.object(_accel, "is_checkout", return_value=True),
+                mock.patch.object(_accel.runtime, "_dll_candidates", return_value=(dll,)),
+                mock.patch.object(_accel.runtime, "is_checkout", return_value=True),
                 mock.patch.object(_accel.ctypes, "CDLL", return_value=FakeLib()),
                 mock.patch.object(_accel.sys, "platform", "win32"),
                 mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
@@ -3008,7 +3008,7 @@ class AccelLoaderTest(unittest.TestCase):
             _accel.reset()
             with (
                 mock.patch.dict(os.environ, {}, clear=False),
-                mock.patch.object(_accel, "_dll_candidates", return_value=(dll,)),
+                mock.patch.object(_accel.runtime, "_dll_candidates", return_value=(dll,)),
                 mock.patch.object(_accel.ctypes, "CDLL", side_effect=OSError("bad image")),
                 mock.patch.object(_accel.sys, "platform", "win32"),
                 mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
@@ -3082,8 +3082,8 @@ class AccelLoaderTest(unittest.TestCase):
             _accel.reset()
             with (
                 mock.patch.dict(os.environ, {}, clear=False),
-                mock.patch.object(_accel, "_dll_candidates", return_value=(dll,)),
-                mock.patch.object(_accel, "is_checkout", return_value=True),
+                mock.patch.object(_accel.runtime, "_dll_candidates", return_value=(dll,)),
+                mock.patch.object(_accel.runtime, "is_checkout", return_value=True),
                 mock.patch.object(_accel.ctypes, "CDLL", return_value=FakeLib()),
                 mock.patch.object(_accel.sys, "platform", "win32"),
                 mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
@@ -3103,7 +3103,7 @@ class AccelLoaderTest(unittest.TestCase):
             _accel.reset()
             with (
                 mock.patch.dict(os.environ, {}, clear=False),
-                mock.patch.object(_accel, "_dll_candidates", return_value=(Path(tmp) / "nope.dll",)),
+                mock.patch.object(_accel.runtime, "_dll_candidates", return_value=(Path(tmp) / "nope.dll",)),
                 mock.patch.object(_accel.sys, "platform", "win32"),
                 mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
             ):
@@ -3155,8 +3155,8 @@ class AccelLoaderTest(unittest.TestCase):
             _accel.reset()
             with (
                 mock.patch.dict(os.environ, {}, clear=False),
-                mock.patch.object(_accel, "REPO", checkout),
-                mock.patch.object(_accel, "_dll_candidates", return_value=(dll,)),
+                mock.patch.object(_accel.runtime, "REPO", checkout),
+                mock.patch.object(_accel.runtime, "_dll_candidates", return_value=(dll,)),
                 mock.patch.object(_accel.ctypes, "CDLL", return_value=FakeLib()),
                 mock.patch.object(_accel.sys, "platform", "win32"),
                 mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
@@ -3198,8 +3198,8 @@ class AccelLoaderTest(unittest.TestCase):
             _accel.reset()
             with (
                 mock.patch.dict(os.environ, {}, clear=False),
-                mock.patch.object(_accel, "REPO", release),
-                mock.patch.object(_accel, "_dll_candidates", return_value=(rel_dll,)),
+                mock.patch.object(_accel.runtime, "REPO", release),
+                mock.patch.object(_accel.runtime, "_dll_candidates", return_value=(rel_dll,)),
                 mock.patch.object(_accel.ctypes, "CDLL", return_value=FakeLib()),
                 mock.patch.object(_accel.sys, "platform", "win32"),
                 mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
@@ -3259,7 +3259,7 @@ class AccelLoaderTest(unittest.TestCase):
             _accel.reset()
             with (
                 mock.patch.dict(os.environ, {}, clear=False),
-                mock.patch.object(_accel, "REPO", checkout),
+                mock.patch.object(_accel.runtime, "REPO", checkout),
                 mock.patch.object(_accel.ctypes, "CDLL", return_value=FakeLib()),
                 mock.patch.object(_accel.sys, "platform", "emscripten"),
                 mock.patch.object(_accel.sysconfig, "get_platform", return_value="emscripten-5.0.3-wasm32"),
@@ -3293,7 +3293,7 @@ class AccelLoaderTest(unittest.TestCase):
             _accel.reset()
             with (
                 mock.patch.dict(os.environ, {}, clear=False),
-                mock.patch.object(_accel, "REPO", checkout),
+                mock.patch.object(_accel.runtime, "REPO", checkout),
                 mock.patch.object(_accel.ctypes, "CDLL", return_value=FakeLib()),
                 mock.patch.object(_accel.sys, "platform", "emscripten"),
                 mock.patch.object(_accel.sysconfig, "get_platform", return_value="emscripten-5.0.3-wasm32"),
@@ -3383,7 +3383,7 @@ class AccelLoaderTest(unittest.TestCase):
                 _accel.reset()
                 with (
                     mock.patch.dict(os.environ, {}, clear=False),
-                    mock.patch.object(_accel, "REPO", checkout),
+                    mock.patch.object(_accel.runtime, "REPO", checkout),
                     mock.patch.object(_accel.ctypes, "CDLL", return_value=FakeLib()),
                     mock.patch.object(_accel.sys, "platform", "linux"),
                     mock.patch.object(_accel.platform, "machine", return_value=arch),
@@ -3456,7 +3456,7 @@ class AccelLoaderTest(unittest.TestCase):
             _accel.reset()
             with (
                 mock.patch.dict(os.environ, {}, clear=False),
-                mock.patch.object(_accel, "REPO", checkout),
+                mock.patch.object(_accel.runtime, "REPO", checkout),
                 mock.patch.object(_accel.ctypes, "CDLL", return_value=FakeLib()),
                 mock.patch.object(_accel.sys, "platform", "linux"),
                 mock.patch.object(_accel.platform, "machine", return_value="x86_64"),
@@ -3560,7 +3560,7 @@ class AccelLoaderTest(unittest.TestCase):
             _accel.reset()
             with (
                 mock.patch.dict(os.environ, {"DSFFORZA_ACCEL_PATH": str(custom_so)}, clear=False),
-                mock.patch.object(_accel, "REPO", checkout),
+                mock.patch.object(_accel.runtime, "REPO", checkout),
                 mock.patch.object(_accel.ctypes, "CDLL", return_value=FakeLib(handle=0x1234)),
                 mock.patch.object(_accel.sys, "platform", "linux"),
                 mock.patch.object(_accel.platform, "machine", return_value="x86_64"),

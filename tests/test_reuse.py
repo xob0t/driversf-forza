@@ -467,16 +467,16 @@ def test_restored_sources_require_a_verified_accelerator_for_reuse():
     with (
         tempfile.TemporaryDirectory() as tmp,
         mock.patch.dict(os.environ, {"DSFFORZA_NO_ACCEL": "0", "DSFFORZA_ACCEL_PATH": str(Path(tmp) / "test.dll")}),
-        mock.patch.object(_accel, "_is_supported_platform", return_value=True),
-        mock.patch.object(_accel, "_STATUS", []) as statuses,
-        mock.patch.object(_accel, "_resolve", side_effect=AssertionError("version check loaded a DLL")),
+        mock.patch.object(_accel.runtime, "_is_supported_platform", return_value=True),
+        mock.patch.object(_accel.runtime, "_STATUS", []) as statuses,
+        mock.patch.object(_accel.runtime, "_resolve", side_effect=AssertionError("version check loaded a DLL")),
         mock.patch.object(builder_version, "_git", side_effect=["head", ""] * 6),
     ):
         repo = Path(os.path.relpath(dsfforza.REPO))
         assert builder_version._git_version(repo) == "git head"  # no accelerator
         (Path(tmp) / "test.dll").touch()  # unstamped
         assert not builder_version.reusable(builder_version._git_version(repo))
-        with mock.patch.object(_accel, "stamp_state", side_effect=["current", "stale"]):
+        with mock.patch.object(_accel.runtime, "stamp_state", side_effect=["current", "stale"]):
             assert builder_version._git_version(repo) == "git head"
             assert not builder_version.reusable(builder_version._git_version(repo))
         (Path(tmp) / "test.dll").unlink()

@@ -755,6 +755,14 @@ CAUSES = (
 )
 
 
+def _collapse_accel_frames(text: str) -> str:
+    # The root package has no convert/ prefix. Keep _accel/damage.py distinct
+    # from convert/damage.py both for the cause and for the --damage retry.
+    import re
+
+    return re.sub(r"(dsfforza[\\/]_accel)[\\/]\w+\.py", r"\1.py", text)
+
+
 def cause_of(text: str) -> str:
     """A short failure cause: a known message, else "<dsfforza module>: <exception>"
     from the innermost frame in src/dsfforza/ of the traceback (a package's submodule counts
@@ -764,6 +772,7 @@ def cause_of(text: str) -> str:
     for needle, cause in CAUSES:
         if needle in text:
             return cause
+    text = _collapse_accel_frames(text)
     frames = re.findall(r'dsfforza[\\/](?:\w+[\\/])?(\w+)(?:[\\/]\w+)?\.py", line \d+', text)
     frames = [f for f in frames if f not in ("vehicle_mesh", "chnk")] or frames  # the step, not a helper
     error = re.findall(r"^(\w+(?:Error|Exception|Exit)):", text, re.M)
@@ -782,7 +791,7 @@ def fallback_for(report: dict, options: list[str]) -> tuple[list[str], str] | No
         return None
     import re
 
-    text = (report.get("traceback") or "") + (report.get("error") or "")
+    text = _collapse_accel_frames((report.get("traceback") or "") + (report.get("error") or ""))
     if re.search(r"damage(?:[\\/]\w+)?\.py", text) and "--damage" in options:
         out, skip = [], False
         for o in options:
