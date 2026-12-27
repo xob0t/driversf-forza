@@ -45,6 +45,7 @@ car's NONR fits its 0x6D000 buffer, and keeps the host's sound when none does.
 Commands:
 
     uv run dsff engine_sound convert --car MAZ_RX7_97 --game fh1 --host 227 --out out/sound/MAZ_RX7_97
+    uv run dsff engine_sound cache-tuning  # alongside the existing .fsb and WAV caches
     uv run dsff engine_sound apply out/sound/build/dngvehicles.sp out/sound/build/dngvehicles.sound.sp \\
         --spool 1 --sound out/sound/MAZ_RX7_97
     uv run dsff engine_sound sets 227          # a vanilla bank's loop sets
@@ -729,7 +730,64 @@ def nearest_tuning(car: str, names: list[str]) -> str | None:
     return best[1] if best else None
 
 
-def _engine_tuning(car: str, game: str, isos: list[Path], package: Path | None = None):
+def _disc_folder(root: Path, iso: Path) -> Path:
+    from dsfforza.build.forza_roster import identify
+
+    return root / "tuning" if identify(iso).disc == 1 else root / "tuning" / "disc2"
+
+
+def _cached_pack(root: Path, package: Path, car: str) -> Path:
+    """source.json records a possibly foreign path. Match the original basename
+    in the pack inventory, disambiguating duplicate names by the pack's Data_Car."""
+    from dsfforza.build import _fs
+
+    name = str(package).replace("\\", "/").rsplit("/", 1)[-1].lower()
+    matches = {}
+    for index in (root / "dlc").glob("*/tuning/index.json"):
+        data = _fs.read_json(index, {})
+        folder = index.parent.parent
+        if name in (data.get("source", [""])[0].lower(), folder.name.lower()):
+            matches[folder] = data.get("configs", {})
+    if len(matches) > 1:
+        matches = {p: cfg for p, cfg in matches.items() if car.lower() in cfg}
+    if len(matches) != 1:
+        raise LookupError(f"no unique cached DLC tuning for {car} ({name}) in {root}")
+    return next(iter(matches))
+
+
+def _audio_sources(
+    car: str, game: str, isos: list[Path], package: Path | None, cache: Path, stack: contextlib.ExitStack
+):
+    from dsfforza.formats import forza_audio as fa
+
+    root = cache / game
+    if not isos:
+        tuning = root / "tuning"
+        if not tuning.exists():
+            return []
+        sources = [fa.DirSource(tuning, root)]
+        if package:
+            pack = _cached_pack(root, package, car)
+            sources.append(fa.DirSource(pack / "tuning", pack))
+        if (tuning / "disc2").exists():
+            sources.append(fa.DirSource(tuning / "disc2", root))
+        return sources
+
+    mounts = [(iso, _disc_folder(root, iso)) for iso in isos_for(game, isos)]
+    if package and mounts:
+        pack = root / "dlc" / package_content_id(package)
+        insert_at = 1 if mounts[0][1] == root / "tuning" else 0
+        mounts.insert(insert_at, (package, pack / "tuning"))
+    sources = []
+    for path, folder in mounts:
+        source = stack.enter_context(contextlib.closing(fa.Source(str(path))))
+        fa.cache_tuning(source, folder, dlc=path == package)
+        source.bank_dir = folder.parent if path == package else root
+        sources.append(source)
+    return sources
+
+
+def _engine_tuning(car: str, game: str, isos: list[Path], package: Path | None = None, *, cache: Path = CACHE):
     """(game, sources, Tuning, EngineTuning, substitute note) for a car: its own ET
     file on its game's discs, else on the other game's (CHE_Corvette_60 is an FM4
     car whose ET is on the FH1 disc), else the nearest_tuning of the same make and
@@ -743,7 +801,6 @@ def _engine_tuning(car: str, game: str, isos: list[Path], package: Path | None =
     both shadowing DLC <N>_pri_65.zip / <N>_pri_65/ at priority 65 (0x8242ef30).
     Disc 2 packages also mount at priority 65, so the car's own pack precedes disc 2
     (research/engine-sound.md, "FM4 DLC cars")."""
-    from dsfforza.build.forza_roster import identify
     from dsfforza.formats import forza_audio as fa
 
     order = [game] + [g for g in ("fh1", "fm4") if g != game]
@@ -751,12 +808,12 @@ def _engine_tuning(car: str, game: str, isos: list[Path], package: Path | None =
 
     def load(g):
         if g not in loaded:
-            discs = isos_for(g, isos)
-            sources = [fa.Source(str(p)) for p in discs]
-            if package is not None and g == game and sources:
-                insert_at = sum(1 for p in discs if (info := identify(p)) is not None and info.disc == 1)
-                sources.insert(insert_at, fa.Source(str(package)))
-            loaded[g] = (sources, fa.Tuning(sources) if sources else None)
+            with contextlib.ExitStack() as stack:
+                sources = _audio_sources(car, g, isos, package if g == game else None, cache, stack)
+                if g == game and not sources:
+                    raise LookupError(f"no {game.upper()} disc images or cached tuning in {cache / game}")
+                loaded[g] = (sources, fa.Tuning(sources) if sources else None)
+                stack.pop_all()
         return loaded[g]
 
     choice = None
@@ -820,6 +877,32 @@ def _dsp_volume_for(et, ht, emission: str) -> tuple:
     return fa.IDENTITY_VOLUME_CURVE, "identity"
 
 
+def _engine_bank(sources, name, car, *, cache_only: bool):
+    """Resolve ownership before checking disk. A cache miss on a higher mount
+    must not silently select another mount's recording or a different emission."""
+    from dsfforza.formats import forza_audio as fa
+
+    for source in sources:
+        for bank in source.find_name(name):
+            if fa.BANK_DIR not in bank.path.lower():
+                continue
+            path = source.bank_dir / name
+            if path.is_file():
+                return path
+            if cache_only:
+                # Xbox and Windows names are case-insensitive. The same bank can
+                # be referenced with different case by two HTs on a Linux worker.
+                match = next(source.bank_dir.glob(name, case_sensitive=False), None)
+                if match and match.is_file() and match.name.lower() == name.lower():
+                    return match
+                raise LookupError(f"missing cached bank for {car}: {path}")
+            write_atomic(path, bank.read())
+            return path
+    if cache_only:
+        raise LookupError(f"no cached bank {name} for {car}")
+    return None
+
+
 def forza_engine(
     car: str,
     game: str,
@@ -835,15 +918,14 @@ def forza_engine(
     file (its forza_roster.Source.package), ordered after disc 1 and before disc 2 per FM4's
     VFS mount priority (145/100 > 65); banks taken from the pack are cached apart, under
     <cache>/<game>/dlc/<pack content ID>/. Raises LookupError when the car's audio can't be
-    resolved."""
+    resolved. With no images, use only cached mounts and treat package as the
+    identity saved by scan_cache, never as a local file to open."""
     from dsfforza.formats import forza_audio as fa
 
     game = game.lower()
     isos = [Path(p) for p in isos]
     package = Path(package) if package else None
-    if not isos_for(game, isos):
-        raise LookupError(f"no {game.upper()} disc images")
-    game, sources, tuning, et, substitute = _engine_tuning(car, game, isos, package)
+    game, sources, tuning, et, substitute = _engine_tuning(car, game, isos, package, cache=cache)
     pack = next((s for s in sources if package is not None and s.spec == str(package)), None)
     try:
         out = {
@@ -867,23 +949,21 @@ def forza_engine(
             try:
                 ht, _ = tuning.harmonic(ht_name)
             except KeyError as error:
+                if not isos:
+                    raise LookupError(f"missing cached harmonic tuning {ht_name} for {car}") from error
                 out["missing"][emission] = str(error).strip("'\"")
                 continue
             if ht.bank == "NA.fsb":  # FM4 0x82a793dc..0x82a79410 clears this group's loop count
                 disabled.add(emission)
                 out["missing"][emission] = f"{ht_name}: NA.fsb (disabled)"
                 continue
-            hits = [(s, f) for s in sources for f in s.find_name(ht.bank) if fa.BANK_DIR in f.path.lower()]
-            if not hits:
+            fsb_path = _engine_bank(sources, ht.bank, car, cache_only=not isos)
+            if fsb_path is None:
                 where = "in its pack or " if pack is not None else ""
                 out["missing"][emission] = f"bank {ht.bank} not {where}on the {game.upper()} discs"
                 continue
-            folder = cache / game / "dlc" / package_content_id(package) if hits[0][0] is pack else cache / game
-            fsb_path = folder / ht.bank
-            if not fsb_path.is_file():
-                write_atomic(fsb_path, hits[0][1].read())
             fsb = fa.parse_fsb(fsb_path.read_bytes())
-            wavs = _decoded(fsb_path, fsb, folder / Path(ht.bank).stem, vgmstream)
+            wavs = _decoded(fsb_path, fsb, fsb_path.with_suffix(""), vgmstream)
             by_index = {int(w.name.split("_", 1)[0]): w for w in wavs}
             group = EMISSION_GROUP[emission]
             group_loops = (lp for lp in ht.loops if lp.group == group)
@@ -2724,9 +2804,34 @@ def apply(archive: Path, target: Path, spool: int, sound: Path) -> dict:
     return {"archive": str(target), "entries": done}
 
 
+def _cache_tuning(args) -> None:
+    from dsfforza.build import forza_roster as roster
+    from dsfforza.formats import forza_audio as fa
+
+    images = args.iso or roster.default_images()
+    mounts = []
+    for game in ("fm4", "fh1"):
+        root = args.cache / game
+        for path in isos_for(game, images):
+            mounts.append((path, _disc_folder(root, path), False))
+    if not mounts:
+        raise SystemExit("no FH1 or FM4 disc images")
+    for pack in roster.unique_packages(roster.dlc_packages(args.dlc)):
+        folder = args.cache / "fm4" / "dlc" / package_content_id(pack.path) / "tuning"
+        mounts.append((pack.path, folder, True))
+    for path, folder, dlc in mounts:
+        with contextlib.closing(fa.Source(str(path))) as source:
+            fa.cache_tuning(source, folder, dlc=dlc, refresh=True)
+        print(f"{path.name} -> {folder}")
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
+    warm = sub.add_parser("cache-tuning", help="cache disc and DLC tuning for use with existing FSB/WAV banks")
+    warm.add_argument("--iso", type=Path, action="append", help="repeat for each disc (default: assets/*.iso)")
+    warm.add_argument("--dlc", type=Path, help="FM4 DLC folder or package (default: assets/)")
+    warm.add_argument("--cache", type=Path, default=CACHE, help="sound cache root (default: out/cache/sound)")
     c = sub.add_parser("convert")
     c.add_argument("--car", required=True, help="Forza media name, e.g. MAZ_RX7_97")
     c.add_argument("--game", choices=("fh1", "fm4"), required=True)
@@ -2742,7 +2847,7 @@ def main(argv: list[str] | None = None) -> None:
     c.add_argument(
         "--iso", type=Path, action="append", help="Forza disc images, any file names (default: assets/*.iso)"
     )
-    c.add_argument("--package", type=Path, help="a DLC car's own pack file (FM4 DLC), read before the discs")
+    c.add_argument("--package", type=Path, help="a DLC car's own pack file (FM4 DLC), read between discs 1 and 2")
     c.add_argument("--cache", type=Path, default=CACHE)
     c.add_argument(
         "--set-a",
@@ -2772,7 +2877,9 @@ def main(argv: list[str] | None = None) -> None:
     li.add_argument("--vanilla", type=Path, help="vanilla archive: also check Forza IDs against the reserved ones")
     args = ap.parse_args(argv)
 
-    if args.cmd == "convert":
+    if args.cmd == "cache-tuning":
+        _cache_tuning(args)
+    elif args.cmd == "convert":
         from dsfforza.build.forza_roster import default_images
 
         sbak, vsvh = vanilla_sound(args.dsf, args.host)
