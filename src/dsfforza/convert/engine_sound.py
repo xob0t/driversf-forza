@@ -19,9 +19,8 @@ layers, load and speed RTPCs) and replaces the loops of both sets:
    (periodic FFT resample) to 32 kHz and a whole number of 64-sample ADPCM
    blocks, scaled to the template set's loudness and encoded to Wwise IMA ADPCM.
 3. Crossfade and other vehicle_rpm curves are warped from the template's rpm
-   points (its loops' recording rpms) to the Forza ones, so each crossfade peaks
-   at its loop's Forza recording rpm, as vanilla's do. When the idle recording
-   already ends there, use its HT overlap with the next loop. The pitch curves are
+   recording rpms to the Forza ones. Where a layer retains both neighbours
+   of an HT handoff, its overlap sets the fade interval. The pitch curves are
    1200*log2(rpm / Forza recording rpm) on x points the loops of a crossfade layer
    share (shared_grid), so loops heard together stay in tune with each other, as
    in every vanilla set. VSVH+94/+98 become the ET's audio idle/redline, and
@@ -1162,7 +1161,7 @@ def support(points) -> tuple[float, float]:
 
 
 def shared_grid(
-    members: dict[int, tuple[tuple[float, float], int]], span: tuple[float, float]
+    members: dict[int, tuple[tuple[float, float], int]], span: tuple[float, float], *, references=()
 ) -> dict[int, list[float]] | None:
     """x points for the pitch curves of loops crossfaded in one layer. members: Sound ->
     ((a, b) where its crossfade is above 0, its curve's point count, fixed by the template).
@@ -1171,9 +1170,9 @@ def shared_grid(
     1200 * log2(x / R) by an amount that depends only on the two x values, not on R. Loops that
     play together therefore stay in tune with each other wherever their curves share the same x
     points, as every vanilla set's curves do (one x grid per set). Here they share the knots
-    (span ends, crossfade ends, which are the loops' recording rpms) and the points added
-    between knots, so they agree everywhere both are heard, and each is exact at its own and
-    its neighbours' recording rpm. Points are added where the largest log step remains, as long
+    (span ends, crossfade ends and any required recording RPMs) and the points added
+    between knots, so they agree everywhere both are heard. Points are added where
+    the largest log step remains, as long
     as every loop heard there has a point to spare. Leftover points go below the loop's range
     (x the game never sends while it is heard). None if a loop's knots don't fit its count."""
     v_min, v_top = span
@@ -1183,7 +1182,9 @@ def shared_grid(
         a, b = max(a, v_min), min(b, v_top)
         if a < b:
             heard[sid] = (a, b)
-    raw = sorted({v_min, v_top} | {x for ab in heard.values() for x in ab})
+    raw = sorted(
+        {v_min, v_top} | {x for ab in heard.values() for x in ab} | {r for r in references if v_min < r < v_top}
+    )
     knots = [x for k, x in enumerate(raw) if k == 0 or x - raw[k - 1] > 0.5]
     segments = list(itertools.pairwise(knots))
     on = [[sid for sid, (a, b) in heard.items() if a < x1 and b > x0] for x0, x1 in segments]
@@ -1309,39 +1310,80 @@ def _apply_slot0_rpm_min(
     return True
 
 
-def _idle_overlap(chosen: list[ForzaLoop], idle: float) -> tuple[int, int] | None:
-    """An idle loop whose entire DSF fade would play past its HT limit.
+def _ht_pair(a: ForzaLoop, b: ForzaLoop) -> bool:
+    """Original HT neighbours, in recording order, with an ordered overlap."""
+    return (
+        a.ht_order is not None
+        and b.ht_order == a.ht_order + 1
+        and a.rpm < b.rpm
+        and a.rpm_min < b.rpm_min < a.rpm_max < b.rpm_max
+    )
 
-    FH1 0x82bc4f00..0x82bc4fdc: loop 0 fades from loop 1's rpm_min to its
-    own rpm_max. Only use that interval with the actual neighbouring pair.
-    A skipped recording or a synthetic gap split needs the DSF handoff.
+
+def _ht_windows(chosen: list[ForzaLoop], points: list) -> dict[int, tuple[float, float]]:
+    """Slot i -> common fade interval for i and i+1 in this layer.
+
+    FM4 0x82339618..3971c / FH1 0x82bc4f38..4fdc read the original
+    neighbours even across muted records. The incoming branch wins
+    until the previous maximum, so a triple delays the next fade.
+    A DSF handoff to a skipped or synthetic neighbour must stay fixed.
     """
-    if len(chosen) < 2 or (chosen[0].ht_order, chosen[1].ht_order) != (0, 1):
-        return None
-    first, second = chosen[:2]
-    if first.rpm_min <= idle and first.rpm_min < second.rpm_min < first.rpm_max <= first.rpm < second.rpm:
-        return second.rpm_min, first.rpm_max
-    return None
-
-
-def _idle_curves(slots, overlap, curves):
-    """Move just the first handoff. Preserve DSF interpolation and the next
-    handoff by holding slot 1 at full gain until its old peak. AI layers
-    missing the second recording keep their own wider crossfade."""
-    if not overlap:
-        return {}
-    pair = [next((sid for sid in s.sounds if sid in curves), None) for s in slots[:2]]
-    if None in pair:
-        return {}
-    a, b = pair
-    left, right = curves[a], curves[b]
-    start, end = overlap
-    if len(left) != 3 or len(right) != 3 or end >= right[1][0]:
-        return {}
-    return {
-        a: [left[0], (start, *left[1][1:]), (end, *left[2][1:])],
-        b: [(start, *right[0][1:]), (end, 255.0, 9), *right[1:]],  # Wwise Constant = 9
+    candidates = {
+        i
+        for i, (a, b) in enumerate(itertools.pairwise(chosen))
+        if _ht_pair(a, b) and len(points[i]) == len(points[i + 1]) == 3
     }
+    while True:
+        windows = {}
+        for i in sorted(candidates):
+            left, right = points[i], points[i + 1]
+            start, end = chosen[i + 1].rpm_min, chosen[i].rpm_max
+            # A flat first/last segment can move freely. Otherwise keep
+            # the entire neighbouring fade, including the slot-0 cutoff.
+            if i - 1 in windows:
+                start = max(start, windows[i - 1][1])
+            else:
+                floor = left[0] if left[0][1] == left[1][1] else left[1]
+                start = max(start, floor[0])
+            if i + 1 not in candidates:
+                ceiling = right[2] if right[2][1] == right[1][1] else right[1]
+                end = min(end, ceiling[0])
+            if start >= end:
+                # Restoring this DSF handoff also constrains its neighbours.
+                candidates.remove(i)
+                break
+            windows[i] = start, end
+        else:
+            return windows
+
+
+def _apply_ht_handoffs(slots: list[Slot], chosen: list[ForzaLoop], curves: dict[int, list]) -> int:
+    """Move both sides together, retaining the template's interpolation IDs."""
+    ids = [next((sid for sid in slot.sounds if sid in curves), None) for slot in slots]
+    windows = _ht_windows(chosen, [curves.get(sid, ()) for sid in ids])
+    for i, sid in enumerate(ids):
+        if i - 1 not in windows and i not in windows:
+            continue
+        first, peak, last = curves[sid]
+        x0, x1 = windows.get(i - 1, (first[0], peak[0]))
+        x2, x3 = windows.get(i, (peak[0], last[0]))
+        if first[1] == peak[1]:
+            x1 = x2
+        if last[1] == peak[1]:
+            x2 = x1
+        # Constant (9) holds full gain from the end of the incoming
+        # fade until the outgoing one. A shared peak needs no extra point.
+        plateau = [(x1, peak[1], 9)] if x1 < x2 else []
+        curves[sid] = [(x0, *first[1:]), *plateau, (x2, *peak[1:]), (x3, *last[1:])]
+    return len(windows)
+
+
+def _apply_layer_fades(curves, slots, chosen, slot0_sounds, slot0_min, counts):
+    # Resolve the existing cutoffs first so an HT handoff cannot displace them.
+    for sid, pts in curves.items():
+        counts["slot0_rpm_min"] += _apply_slot0_rpm_min(pts, sid, slot0_sounds, slot0_min)
+    if chosen:
+        counts["ht_handoffs"] += _apply_ht_handoffs(slots, chosen, curves)
 
 
 def retune(
@@ -1353,12 +1395,14 @@ def retune(
     lo_hi_new: tuple[float, float],
     span: tuple[float, float] | None = None,
     slot0_min: dict[str, float] | None = None,
-    idle_overlaps: dict[str, tuple[int, int]] | None = None,
+    selected: dict[str, list[ForzaLoop]] | None = None,
+    *,
+    hybrid: bool = False,
 ) -> dict:
     """Every vehicle_rpm curve and layer crossfade but the loops' pitch warped from the
     template's rpm points to the new ones (a loop set's from its loops' recording rpms, the
-    rest from VSVH+94/+98), so each crossfade peaks at its loop's Forza recording rpm as
-    vanilla's peak at theirs. `slot0_min`: optional per-set Forza rpm_min cutoff above idle
+    rest from VSVH+94/+98). For retained HT neighbours in `selected`, use their
+    authored overlap within the layer's other fades. `slot0_min`: optional per-set Forza rpm_min cutoff above idle
     (FH1 default.xex 0x82bc4f14 mutes a loop below its rpm_min), applied to slot 0's
     crossfade when the other set or the motor covers idle. Then the pitch curves, 1200 * log2(x / R) for
     the new R on x points shared by the loops of each crossfade layer (shared_grid) over
@@ -1380,7 +1424,7 @@ def retune(
         "shared_grid": 0,
         "layer_vol_zeroed": 0,
         "slot0_rpm_min": 0,
-        "idle_overlap": 0,
+        "ht_handoffs": 0,
     }
     pitch = []  # (Sound, its pitch curve)
     groups = []  # per rpm crossfade layer: {Sound: (a, b)}
@@ -1401,11 +1445,9 @@ def retune(
         for layer in (lay for lay in o.info.get("layers", []) if lay["xfade_rtpc"] == RPM):
             group = {}
             curves = {sid: warped(m, pts) for sid, pts, _ in layer["assoc"]}
-            overrides = _idle_curves(sets.get(name), (idle_overlaps or {}).get(name), curves)
-            counts["idle_overlap"] += int(bool(overrides))
+            _apply_layer_fades(curves, sets.get(name), (selected or {}).get(name), slot0_sounds, slot0_min, counts)
             for child, points, at in layer["assoc"]:
-                wpts = overrides.get(child, curves[child])
-                counts["slot0_rpm_min"] += _apply_slot0_rpm_min(wpts, child, slot0_sounds, slot0_min)
+                wpts = curves[child]
                 if len(wpts) == len(points):
                     bank.set_points(o, at, wpts)
                 else:
@@ -1436,7 +1478,11 @@ def retune(
     grid = {}
     for g in _pitch_groups(groups, pitch, owner):
         members = {sid: (ab, sizes[sid]) for sid, ab in g.items() if sid in sizes}
-        xs = shared_grid(members, span) if members else None
+        # electric_sound._pitch_layer adds each petrol voice's own zero
+        # crossing. Share those knots with the motor too, since HT fade
+        # endpoints no longer necessarily include the recording RPMs.
+        refs = [new_rpm[sound_media[sid]] for sid in members] if hybrid else ()
+        xs = shared_grid(members, span, references=refs) if members else None
         grid |= {sid: xs.get(sid) if xs else None for sid in members}
     for o, rt in pitch:
         r = new_rpm[sound_media[o.id]]
@@ -1986,9 +2032,6 @@ def _combustion(bank, vsvh, sets, forza, emissions, report, span, decoded, recor
         for name in sets
         if not covers_idle[name] and (forza.get("motor") or any(covers_idle.values()))
     }
-    idle_overlaps = {
-        name: overlap for name, (_, _, chosen, *_) in picked.items() if (overlap := _idle_overlap(chosen, idle))
-    }
     report["curves"] = retune(
         bank,
         bytes(vsvh),
@@ -1998,7 +2041,8 @@ def _combustion(bank, vsvh, sets, forza, emissions, report, span, decoded, recor
         (max(1, round(idle)), round(redline)),
         span,
         slot0_min=slot0_min or None,
-        idle_overlaps=idle_overlaps,
+        selected={name: chosen for name, (_, _, chosen, *_) in picked.items()},
+        hybrid=bool(forza.get("motor")),
     )
     return anchor_db
 

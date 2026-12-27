@@ -33,6 +33,30 @@ const IGNORED_FORZA_EXTENSIONS = new Set([
 
 const LIGHTWEIGHT_CAR_FILES = new Set(["car.json", "picture.dds", "badge.png", "plate.png", "emblem.dds"]);
 const CAR_MANIFEST_FILE = "car.json";
+
+// A media-derived display name can omit the race number, team or full model.
+// Roster rows and car.json names both carry the garage card's original fields.
+export function carTitle({ make, model, year, display, media }) {
+  if (!make || make === "UNKNOWN" || !model || model === media?.toUpperCase()) return display || media;
+  return `${make} ${model}` + (year ? ` (${year})` : "");
+}
+
+export function packageCarTitle(bytes) {
+  // Optional metadata must not block a valid standalone car.sp preview.
+  try {
+    const manifest = readStoredZipMember(bytes, CAR_MANIFEST_FILE);
+    if (!manifest) return null;
+    const names = JSON.parse(new TextDecoder().decode(manifest))?.names;
+    const { make, model, year, display } = names || {};
+    if (typeof make === "string" && typeof model === "string") {
+      const title = carTitle({ make, model, year: Number.isInteger(year) ? year : null });
+      if (title) return title;
+    }
+    return typeof display === "string" && display ? display : null;
+  } catch {
+    return null;
+  }
+}
 const CAR_PICTURE_FILE = "picture.dds";
 const CAR_GLYPH_FILES = new Set(["badge.png", "plate.png"]);
 const CAR_SCAN_CONCURRENCY = 32;
