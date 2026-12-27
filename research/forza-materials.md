@@ -69,7 +69,7 @@ per-car atlases (`damageSampler` and `DamageLightsSampler` take the damaged vari
 | `rim`, `chrome_rim`, `outer_rim`, `inner_rim`, `wheel_black`, `wheel_emblem` (`wheel`) | `wheel.xds` | textured / swatch | textured | host **Chassis** or gloss copy of Lights in wheel MODL part (`wheels.md`) |
 | `blur_rim`, `blur_lip`, `chrome_blur_*` (wheel) | — | — | skip | dropped on wheel models (`classify_wheel`; DSF speed-blur disc replaces them) |
 | `blur_rim`, `blur_lip`, `chrome_blur_*`, `missing` (body) | — | — | trim | `CCarBodyModel` replaces wheel-blur techniques with `missing` (opaque flat dark trim, #431) |
-| `liveryBadge` | — | — | skip | dropped (`liveryBadge` has unit-square livery UVs that map onto arbitrary atlas strips, e.g. Agera dash/wing) |
+| `liveryBadge` | baseSampler | nodamage | conditional cutout | Stock race artwork on a single factory atlas. Other slots stay unbound (including the multi-atlas Agera). See [factory liveries](forza-decal-re.md#10-factory-liveries-1201). |
 
 - **Shared TRIM (`GLOBAL_Chassis_Simple`):** Samples shared chassis atlas `00122b73d1fa1227`
   (1024 x 512). All converted trims sample its uniform dark block `forza2dsf.TRIM_UV`
