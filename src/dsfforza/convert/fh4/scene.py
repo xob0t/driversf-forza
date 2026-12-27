@@ -8,6 +8,7 @@ import io
 import math
 import os
 import struct
+import sys
 import zipfile
 from collections import defaultdict
 from dataclasses import dataclass
@@ -42,7 +43,8 @@ def _reader_code(signature, pin):
 
 def reader():
     """Create fresh classes and globals for each car's archive and method bindings."""
-    path = REPO / "_ref/ForzaTech-extraction-tools/scripts/carbin_importer.py"
+    override = os.environ.get("DSFF_FH4_READER")
+    path = Path(override) if override else REPO / "_ref/ForzaTech-extraction-tools/scripts/carbin_importer.py"
     if not path.is_file():
         raise FileNotFoundError(f"Install ForzaTech-extraction-tools d126767b under _ref, missing {path}")
     code = _reader_code(_signature(path), READER)
@@ -188,6 +190,19 @@ class Library:
                 return self.handles[path].read(info)
         return None
 
+    @staticmethod
+    def _is_safe_archive(path: Path) -> bool:
+        if not path.is_symlink():
+            return True
+        # Emscripten WORKERFS mounts FH4 archives into flat backing directories and exposes
+        # the canonical `media/` tree via MEMFS symlinks under `/repo/assets/.fh4_raw/`.
+        if sys.platform == "emscripten":
+            try:
+                return path.resolve().is_relative_to(Path("/repo/assets"))
+            except OSError:
+                return False
+        return False
+
     def read(self, path):
         key = self.resolve(path)
         if key not in self.index and key.startswith(("game:/media/cars/_library/", "game:/media/_library/")):
@@ -199,7 +214,7 @@ class Library:
             # references Twin Mill). Only mount a sibling archive by stem.
             media = key.split("/")[3]
             for sibling in self.cars.glob("*.zip"):
-                if sibling.stem.casefold() == media and not sibling.is_symlink():
+                if sibling.stem.casefold() == media and self._is_safe_archive(sibling):
                     self.mount(self.stack.enter_context(zipfile.ZipFile(sibling)), "cars/" + media)
                     break
         if key not in self.index and key.endswith(".swatchbin"):
@@ -216,7 +231,7 @@ class Library:
             raise KeyError(filename) from exc
         matches = []
         for path in self.cars.glob("*.zip"):
-            if filename.startswith(path.stem.casefold() + "_") and not path.is_symlink():
+            if filename.startswith(path.stem.casefold() + "_") and self._is_safe_archive(path):
                 with zipfile.ZipFile(path) as archive:
                     matches.extend(
                         archive.read(n) for n in archive.namelist() if n.rsplit("/", 1)[-1].casefold() == filename

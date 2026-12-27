@@ -5,6 +5,7 @@ import {
   FileListGameSource,
   WarmWorkerPool,
   addSavedForzaHandle,
+  availableSources,
   buildCarDsfcarBlob,
   buildMountSignature,
   buildStoredZipBlob,
@@ -66,6 +67,7 @@ class PyodideWorkerClient {
     this.lastPrepareSig = null;
     this.lastPrepareOpfsVersion = -1;
     this.lastMountedForza = null;
+    this.lastMountedForzaByKind = null;
     this.onLog = onLog;
     this.onProgress = onProgress;
     this.onCrash = onCrash;
@@ -107,6 +109,7 @@ class PyodideWorkerClient {
   invalidateMount() {
     this.lastPrepareSig = null;
     this.lastMountedForza = null;
+    this.lastMountedForzaByKind = null;
   }
 
   call(type, payload, transfer = []) {
@@ -313,7 +316,9 @@ function allForzaFiles() {
   const merged = [];
   const seen = new Set();
   for (const item of [...state.autoForza, ...state.externalForza]) {
-    const key = `${item.name.toLowerCase()}|${item.size}|${item.file.lastModified}`;
+    const key = item.kind === "fh4_media" && item.relPath
+      ? `fh4_media|${item.relPath.toLowerCase()}`
+      : `${item.kind || ""}|${item.name.toLowerCase()}|${item.size}|${item.file.lastModified}`;
     if (seen.has(key)) continue;
     seen.add(key);
     merged.push(item);
@@ -540,21 +545,39 @@ function renderSources(result) {
   $("location").querySelector("summary").title = gs.name + " · " + dom.modeBadge.textContent;
   const discs = result?.discs || [];
   const sources = [...new Set(discs.map(d => d.game.toUpperCase()))];
+  const fh4Info = result?.fh4 || null;
+  if (fh4Info?.cars_found > 0) sources.push("FH4");
   const packs = result?.dlc_packs?.filter(p => p.valid).length || 0;
   if (packs) sources.push(`${packs} DLC`);
   const discNames = discs.map(d => d.where);
+  if (fh4Info?.cars_found > 0) discNames.push(`FH4 (${fh4Info.cars_found} cars)`);
+  else if (fh4Info?.cars && !fh4Info?.db) discNames.push("FH4 media (needs SQLite DB)");
   if (packs) discNames.push(`${packs} DLC`);
   $("disc-list").textContent = discNames.join(" · ");
-  $("source-chips").textContent = sources.join(" · ") || (files.length ? `${files.length} files` : "No Forza data");
+  const fh4Media = files.filter(f => f.kind === "fh4_media");
+  const flatFiles = files.filter(f => f.kind !== "fh4_media");
+  const sourceCount = flatFiles.length + (fh4Media.length ? 1 : 0);
+  $("source-chips").textContent = sources.join(" · ") || (sourceCount ? `${sourceCount} source${sourceCount === 1 ? "" : "s"}` : "No Forza data");
   $("sources").classList.toggle("warn", files.length === 0);
   dom.alertForza.hidden = files.length > 0;
-  dom.forzaCount.textContent = String(files.length);
+  dom.forzaCount.textContent = String(sourceCount);
   dom.btnClearForza.hidden = !state.externalForza.length && !state.pendingForzaHandles.length;
-  dom.forzaList.innerHTML = files.map(f =>
+  const kindLabels = { stfs: "STFS", xiso: "XISO", fh4_db: "SQLite DB", fh4_reader: "FH4 Reader" };
+  const itemsHtml = flatFiles.map(f =>
     `<li>${escapeHtml(f.name)}
-      <span class="src-meta">${formatBytes(f.size)} · ${f.kind === "stfs" ? "STFS" : "XISO"} · ${escapeHtml(f.origin)}</span>
+      <span class="src-meta">${formatBytes(f.size)} · ${kindLabels[f.kind] || "Forza"} · ${escapeHtml(f.origin)}</span>
     </li>`
-  ).join("") || "<li>Add an Xbox 360 ISO or DLC pack, or rescan after copying files into dsfcars/sources/.</li>";
+  );
+  if (fh4Media.length) {
+    const totalBytes = fh4Media.reduce((sum, f) => sum + (f.size || 0), 0);
+    itemsHtml.push(
+      `<li>Forza Horizon 4 media (${fh4Media.length} archives)
+        <span class="src-meta">${formatBytes(totalBytes)} · FH4 · ${escapeHtml(fh4Media[0].origin)}</span>
+      </li>`
+    );
+  }
+  dom.forzaList.innerHTML = itemsHtml.join("") ||
+    "<li>Add a Forza ISO, DLC pack, or Horizon 4 folder + SQLite DB, or copy files into dsfcars/sources/.</li>";
 }
 
 // Keep the active game folder and worker mounts stable throughout a scan, install or build.
@@ -599,6 +622,7 @@ async function refreshRoster(checklist) {
   if (checklist?.gameValid) return runDiscover();
   state.roster = [];
   populateMakeFilter();
+  populateSourceFilter();
   applyFilters();
 }
 
@@ -654,6 +678,7 @@ async function onGameSourceSelected(gameSource) {
   $("btn-results").hidden = true;
   showStudio(false);
   populateMakeFilter();
+  populateSourceFilter();
   applyFilters();
   renderSources();
   showBanner(dom.pickerFallback, "");
@@ -1002,6 +1027,7 @@ async function runDiscover() {
     );
 
     populateMakeFilter();
+    populateSourceFilter();
     applyFilters();
     if (state.roster.length > 0) {
       prebootBuildWorkers();
@@ -1009,6 +1035,7 @@ async function runDiscover() {
   } catch (err) {
     state.roster = [];
     populateMakeFilter();
+    populateSourceFilter();
     applyFilters();
     appendLog(`[discover] ERROR: ${err.message}`);
     showBanner(dom.globalBanner, `Discovery failed: ${err.message}`, "err");
@@ -1028,6 +1055,20 @@ function populateMakeFilter() {
     '<option value="">All Makes</option>' +
     makes.map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join("");
   if (makes.includes(prev)) dom.filterMake.value = prev;
+}
+
+function populateSourceFilter() {
+  const sources = availableSources(state.roster);
+  if (state.source && !sources.includes(state.source)) {
+    state.source = "";
+  }
+  dom.filterSource.hidden = sources.length === 0;
+  dom.filterSource.innerHTML = sources
+    .map(
+      (src) =>
+        `<button type="button" data-value="${escapeHtml(src)}" aria-pressed="${state.source === src}">${escapeHtml(src)}</button>`,
+    )
+    .join("");
 }
 
 function canBuild(car) {
@@ -1472,6 +1513,7 @@ function applyManagerStatusToRoster(status) {
   }
   state.roster = nextRoster;
   populateMakeFilter();
+  populateSourceFilter();
   applyFilters();
 }
 
@@ -1834,6 +1876,7 @@ async function runParallelPrewarm({
     discovery.lastPrepareSig = buildSig;
     discovery.lastPrepareOpfsVersion = state.opfsVersion;
     discovery.lastMountedForza = prewarmRes.mountedForza || [];
+    discovery.lastMountedForzaByKind = prewarmRes.mountedByKind || null;
     appendLog(`[prewarm] Built caches (${(prewarmRes.caches || []).join(", ")}) in ${prewarmRes.seconds}s`);
     return;
   }
@@ -1850,6 +1893,7 @@ async function runParallelPrewarm({
   discovery.lastPrepareSig = buildSig;
   discovery.lastPrepareOpfsVersion = state.opfsVersion;
   discovery.lastMountedForza = plan.mountedForza || [];
+  discovery.lastMountedForzaByKind = plan.mountedByKind || null;
 
   if (state.cancelRequested) return;
 
@@ -1870,6 +1914,7 @@ async function runParallelPrewarm({
     discovery.lastPrepareSig = buildSig;
     discovery.lastPrepareOpfsVersion = state.opfsVersion;
     discovery.lastMountedForza = prewarmRes.mountedForza || [];
+    discovery.lastMountedForzaByKind = prewarmRes.mountedByKind || null;
     appendLog(`[prewarm] Built caches (${(prewarmRes.caches || []).join(", ")}) in ${prewarmRes.seconds}s`);
     return;
   }
@@ -1900,6 +1945,7 @@ async function runParallelPrewarm({
         w.lastPrepareSig = buildSig;
         w.lastPrepareOpfsVersion = state.opfsVersion;
         w.lastMountedForza = prep.mountedForza || [];
+        w.lastMountedForzaByKind = prep.mountedByKind || null;
         slotStates[idx] = { busy: false, text: "ready" };
         renderWorkerSlots(slotStates);
       } catch (err) {
@@ -2262,6 +2308,7 @@ async function startBuild() {
     dom.buildSummaryText.textContent = `Preparing ${activeCount} Pyodide worker${activeCount > 1 ? "s" : ""}...`;
     let mountFirstErr = null;
     const mountedForzaPerSlot = new Array(activeCount);
+    const mountedByKindPerSlot = new Array(activeCount);
     await Promise.allSettled(
       activeWorkers.map(async (w, idx) => {
         try {
@@ -2276,6 +2323,7 @@ async function startBuild() {
             slotStates[idx] = { busy: false, text: "idle (warm)" };
             renderWorkerSlots(slotStates);
             mountedForzaPerSlot[idx] = w.lastMountedForza;
+            mountedByKindPerSlot[idx] = w.lastMountedForzaByKind;
             return;
           }
           slotStates[idx] = { busy: true, text: "mounting sources..." };
@@ -2284,9 +2332,11 @@ async function startBuild() {
           w.lastPrepareSig = buildSig;
           w.lastPrepareOpfsVersion = state.opfsVersion;
           w.lastMountedForza = prep.mountedForza || [];
+          w.lastMountedForzaByKind = prep.mountedByKind || null;
           slotStates[idx] = { busy: false, text: "idle" };
           renderWorkerSlots(slotStates);
           mountedForzaPerSlot[idx] = w.lastMountedForza;
+          mountedByKindPerSlot[idx] = w.lastMountedForzaByKind;
         } catch (err) {
           if (!mountFirstErr) mountFirstErr = err;
           if (idx > 0 && w.crashed) buildWorkerPool.evict(w);
@@ -2298,8 +2348,12 @@ async function startBuild() {
     if (mountFirstErr) throw mountFirstErr;
 
     const mountedForza = mountedForzaPerSlot[0] || [];
-    const mountedIsos = mountedForza.filter((_, idx) => forzaFiles[idx]?.kind === "xiso");
-    const mountedDlc = mountedForza.filter((_, idx) => forzaFiles[idx]?.kind === "stfs");
+    const byKind = mountedByKindPerSlot[0] || null;
+    const mountedIsos = byKind ? byKind.xiso || [] : mountedForza.filter((_, idx) => forzaFiles[idx]?.kind === "xiso");
+    const mountedDlc = byKind ? byKind.stfs || [] : mountedForza.filter((_, idx) => forzaFiles[idx]?.kind === "stfs");
+    const mountedFh4Cars = byKind?.fh4_cars?.[0] || null;
+    const mountedFh4Db = byKind?.fh4_db?.[0] || null;
+    const mountedFh4Reader = byKind?.fh4_reader?.[0] || null;
 
     // Step C: Fan out queue across workers with overlapped parallel disk writes in writable mode.
     const writable = Boolean(state.gameSource.writable);
@@ -2337,6 +2391,9 @@ async function startBuild() {
           cache: "/repo/out/cache",
           isos: mountedIsos,
           dlc_files: mountedDlc,
+          fh4_cars: car.source?.cars || mountedFh4Cars,
+          fh4_db: car.source?.db || mountedFh4Db,
+          fh4_reader: mountedFh4Reader,
           builder: state.currentBuilder,
           render_picture: true,
           render_preview_png: false,
@@ -2931,12 +2988,12 @@ function wireEvents() {
     dom.filterSearch.focus();
     filterFromTop();
   });
-  for (const button of dom.filterSource.children) {
-    button.addEventListener("click", () => {
-      state.source = state.source === button.dataset.value ? "" : button.dataset.value;
-      filterFromTop();
-    });
-  }
+  dom.filterSource.addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-value]");
+    if (!button || !dom.filterSource.contains(button)) return;
+    state.source = state.source === button.dataset.value ? "" : button.dataset.value;
+    filterFromTop();
+  });
   for (const button of dom.filterStatus.children) {
     button.addEventListener("click", () => {
       state.status = button.dataset.value;

@@ -124,7 +124,9 @@ class TestWebBundle(unittest.TestCase):
                     "lua.bootstrap",
                     "locale.strings",
                     "hud.fonts",
+                    "hud.multi_emblem",
                     "archive.lamp_shaders_v4",
+                    "archive.lamp_shaders_v5",
                     "archive.decal_shaders_v1",
                     "archive.trim_shaders_v1",
                     "archive.dash_shaders_v1",
@@ -4384,6 +4386,134 @@ assert.deepEqual(Array.from(new Uint8Array(await blobAfterErr.arrayBuffer())), [
             "prebooting.terminate();",
         ):
             self.assertIn(needle, app_text)
+
+    def test_fh4_sources_dynamic_filters_and_worker_mount(self) -> None:
+        """Dynamic source filters read roster labels with no hardcoded games in index.html;
+        fs-bridge detects FH4 media trees, SQLite DBs, and reader; worker.js mounts FH4
+        archives lazily via flat WORKERFS buckets + MEMFS symlinks."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+
+        html = (REPO / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('<div id="filter-source" role="group" aria-label="Filter by source" hidden></div>', html)
+        self.assertNotIn('<button data-value="FH1"', html)
+        self.assertNotIn('<button data-value="FM4"', html)
+        self.assertNotIn('<button data-value="DLC"', html)
+
+        fs_bridge_url = (REPO / "web" / "fs-bridge.js").resolve().as_uri()
+        worker_url = (REPO / "web" / "worker.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+import {{ File }} from "node:buffer";
+globalThis.File = File;
+
+const fsBridge = await import({json.dumps(fs_bridge_url)});
+const workerMod = await import({json.dumps(worker_url)});
+
+// 1. Dynamic source labels from roster (no hardcoded game list).
+assert.deepEqual(fsBridge.availableSources([]), []);
+assert.deepEqual(
+  fsBridge.availableSources([
+    {{ source_label: "FM4" }},
+    {{ source_label: "FH4" }},
+    {{ source_label: "DLC" }},
+    {{ source_label: "FH4" }},
+    {{ source_label: "" }},
+    {{ source_label: "FH1" }},
+  ]),
+  ["DLC", "FH1", "FH4", "FM4"],
+);
+
+// 2. Canonical FH4 media allowlist preserves MEMFS case and skips irrelevant folders.
+assert.equal(fsBridge.canonicalFh4MediaRelPath("Cars/FOR_MustangSVTCobraR_93.zip"), "media/cars/FOR_MustangSVTCobraR_93.zip");
+assert.equal(fsBridge.canonicalFh4MediaRelPath("cars/_library/Scene/Tires/tire_c.zip"), "media/cars/_library/scene/tires/tire_c.zip");
+assert.equal(fsBridge.canonicalFh4MediaRelPath("_library/MaterialsPG/characters.zip"), "media/_library/materialspg/characters.zip");
+assert.equal(fsBridge.canonicalFh4MediaRelPath("Stripped/StringTables/en.zip"), "media/stripped/stringtables/EN.zip");
+assert.equal(fsBridge.canonicalFh4MediaRelPath("stripped/rc12hires.zip"), "media/stripped/RC12HiRes.zip");
+assert.equal(fsBridge.canonicalFh4MediaRelPath("UI/fonts.zip"), "media/ui/Fonts.zip");
+assert.equal(fsBridge.canonicalFh4MediaRelPath("UI/Textures/HiRes/Data_Bound/anthem.zip"), "media/ui/textures/hires/data_bound/Anthem.zip");
+assert.equal(fsBridge.canonicalFh4MediaRelPath("audio/banks.zip"), null);
+assert.equal(fsBridge.canonicalFh4MediaRelPath("tracks/edinburgh.zip"), null);
+
+// 3. probeForzaFile detects SQLite 3 DBs and carbin_importer.py without breaking STFS/XISO.
+const sqliteBytes = new Uint8Array(4096);
+sqliteBytes.set(new TextEncoder().encode("SQLite format 3\\0"), 0);
+const dbFile = new File([sqliteBytes], "fh4_gamedb.slt", {{ lastModified: 100 }});
+assert.equal(await fsBridge.probeForzaFile(dbFile), "fh4_db");
+const readerFile = new File([new Uint8Array(12000)], "carbin_importer.py", {{ lastModified: 200 }});
+assert.equal(await fsBridge.probeForzaFile(readerFile), "fh4_reader");
+const plainZip = new File([new Uint8Array(4096)], "FOR_Car_93.zip", {{ lastModified: 300 }});
+assert.equal(await fsBridge.probeForzaFile(plainZip), null);
+
+// 4. probePickedForzaFiles collects FH4 media tree via webkitRelativePath + DB.
+const makePicked = (name, rel, data = new Uint8Array(64)) => {{
+  const f = new File([data], name, {{ lastModified: 10 }});
+  Object.defineProperty(f, "webkitRelativePath", {{ value: rel }});
+  return f;
+}};
+const picked = await fsBridge.probePickedForzaFiles([
+  makePicked("FOR_MustangSVTCobraR_93.zip", "ForzaHorizon4/media/cars/FOR_MustangSVTCobraR_93.zip"),
+  makePicked("EN.zip", "ForzaHorizon4/media/stripped/stringtables/EN.zip"),
+  makePicked("Anthem.zip", "ForzaHorizon4/media/ui/textures/hires/data_bound/Anthem.zip"),
+  makePicked("track.zip", "ForzaHorizon4/media/tracks/track.zip"),
+  dbFile,
+], "picked/fh4");
+assert.deepEqual(
+  picked.map((x) => [x.kind, x.relPath || x.name]),
+  [
+    ["fh4_media", "media/cars/FOR_MustangSVTCobraR_93.zip"],
+    ["fh4_media", "media/stripped/stringtables/EN.zip"],
+    ["fh4_media", "media/ui/textures/hires/data_bound/Anthem.zip"],
+    ["fh4_db", "fh4_gamedb.slt"],
+  ],
+);
+
+// 5. worker.js mountUserFiles mounts FH4 archives in flat WORKERFS buckets + MEMFS symlinks
+//    so nested media/cars/ + media/cars/_library/ share no overlapping WORKERFS mounts.
+const mounts = [];
+const symlinks = [];
+const dirs = new Set();
+const fakeFS = {{
+  filesystems: {{ WORKERFS: "WORKERFS" }},
+  mkdirTree(p) {{ dirs.add(p); }},
+  mount(type, opts, p) {{ mounts.push({{ type, p, names: opts.files.map((f) => f.name) }}); }},
+  unmount() {{}},
+  lstat() {{ throw new Error("ENOENT"); }},
+  symlink(target, link) {{ symlinks.push([target, link]); }},
+}};
+workerMod.resetWorkerMountState();
+const mounted = await workerMod.mountUserFiles(fakeFS, [], [
+  {{ kind: "fh4_media", relPath: "media/cars/FOR_MustangSVTCobraR_93.zip", file: makePicked("FOR_MustangSVTCobraR_93.zip", "x") }},
+  {{ kind: "fh4_media", relPath: "media/cars/_library/Materials.zip", file: makePicked("Materials.zip", "x") }},
+  {{ kind: "fh4_media", relPath: "media/_library/Materials.zip", file: makePicked("Materials.zip", "x") }},
+  {{ kind: "fh4_db", name: "fh4_gamedb.slt", file: dbFile }},
+]);
+assert.deepEqual(mounted, ["/repo/assets/main/fh4_gamedb.slt", "/repo/assets/fh4/media/cars"]);
+// Materials.zip appears twice -> must split cleanly into 2 flat WORKERFS buckets without colliding.
+const rawMounts = mounts.filter((m) => m.p.startsWith("/repo/assets/.fh4_raw/"));
+assert.equal(rawMounts.length, 2);
+assert.equal(symlinks.length, 3);
+assert.ok(symlinks.some(([, link]) => link === "/repo/assets/fh4/media/cars/FOR_MustangSVTCobraR_93.zip"));
+assert.ok(symlinks.some(([, link]) => link === "/repo/assets/fh4/media/cars/_library/Materials.zip"));
+assert.ok(symlinks.some(([, link]) => link === "/repo/assets/fh4/media/_library/Materials.zip"));
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
+    def test_fh4_reader_is_opt_in_and_sha256_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_zip = root / "dsfforza.zip"
+            minimal = list(self.bundle.ZIP_FILES)
+            self.bundle.build_dsfforza_zip(out_zip, "v0.0.1", "0" * 40, files=minimal)
+            with zipfile.ZipFile(out_zip) as zf:
+                self.assertNotIn(self.bundle.FH4_READER_REL, zf.namelist())
+
+            bad_reader = root / "carbin_importer.py"
+            bad_reader.write_text("# wrong hash\n", encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                self.bundle.build_dsfforza_zip(out_zip, "v0.0.1", "0" * 40, files=minimal, fh4_reader=bad_reader)
 
 
 if __name__ == "__main__":

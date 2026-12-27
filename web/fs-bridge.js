@@ -5,6 +5,8 @@ const XISO_MAGIC = "MICROSOFT*XBOX*MEDIA";
 // Partition offsets from src/dsfforza/formats/xiso.py (each volume descriptor sits at +0x10000).
 const XISO_DESCRIPTOR_OFFSETS = [0x02090000, 0x0fda0000, 0x18310000, 0x00010000];
 const STFS_MAGICS = new Set(["CON ", "LIVE", "PIRS"]);
+const SQLITE_MAGIC = "SQLite format 3\0";
+const FH4_READER_NAME = "carbin_importer.py";
 
 const IGNORED_FORZA_EXTENSIONS = new Set([
   ".dll",
@@ -197,16 +199,99 @@ async function readAsciiSlice(file, start, length) {
   return out;
 }
 
+export function availableSources(roster) {
+  return Array.from(
+    new Set(
+      (roster || [])
+        .map((car) => (typeof car?.source_label === "string" ? car.source_label.trim() : ""))
+        .filter(Boolean),
+    ),
+  ).sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));
+}
+
+// Canonicalize a path relative to an FH4 `media/` folder into the exact POSIX casing
+// expected by `dsfforza.build.fh4` / `dsfforza.convert.fh4` on case-sensitive Emscripten MEMFS.
+// Returns `media/...` when the file is used by FH4 discovery/conversion, or `null` otherwise.
+export function canonicalFh4MediaRelPath(relFromMedia) {
+  const parts = splitPath(relFromMedia);
+  if (parts.length < 2) return null;
+  const last = parts[parts.length - 1];
+  if (!last.toLowerCase().endsWith(".zip")) return null;
+  const low = parts.map((p) => p.toLowerCase());
+
+  if (low[0] === "cars") {
+    if (parts.length === 2) {
+      return `media/cars/${last}`;
+    }
+    if (low[1] === "_library") {
+      // Preserve folder casing expected by `_library_paths` and `_compound` (`_library/scene/tires`).
+      const mid = parts.slice(2, -1).map((seg) => {
+        const l = seg.toLowerCase();
+        return l === "scene" || l === "tires" ? l : seg;
+      });
+      return ["media", "cars", "_library", ...mid, last].join("/");
+    }
+    return null;
+  }
+
+  if (low[0] === "_library") {
+    if (parts.length === 2) {
+      return `media/_library/${last}`;
+    }
+    if (parts.length === 3 && (low[1] === "materialspg" || low[1] === "shaderspg" || low[1] === "texturespg")) {
+      return `media/_library/${low[1]}/${last}`;
+    }
+    return null;
+  }
+
+  if (low[0] === "stripped") {
+    if (parts.length === 3 && low[1] === "stringtables" && low[2] === "en.zip") {
+      return "media/stripped/stringtables/EN.zip";
+    }
+    if (parts.length === 2) {
+      const m = /^rc([0-9]+)(hires)?\.zip$/i.exec(last);
+      if (m) {
+        return `media/stripped/RC${m[1]}${m[2] ? "HiRes" : ""}.zip`;
+      }
+    }
+    return null;
+  }
+
+  if (low[0] === "ui") {
+    if (parts.length === 2 && low[1] === "fonts.zip") {
+      return "media/ui/Fonts.zip";
+    }
+    if (parts.length === 5 && low[1] === "textures" && low[2] === "hires" && low[3] === "data_bound" && low[4] === "anthem.zip") {
+      return "media/ui/textures/hires/data_bound/Anthem.zip";
+    }
+    if (parts.length === 4 && low[1] === "textures" && low[2] === "data_bound" && low[3] === "anthem.zip") {
+      return "media/ui/textures/data_bound/Anthem.zip";
+    }
+    return null;
+  }
+
+  return null;
+}
+
 /**
  * Inspect a browser `File` by header bytes (without assuming extensions).
- * Returns `"stfs"`, `"xiso"`, or `null`.
+ * Returns `"stfs"`, `"xiso"`, `"fh4_db"`, `"fh4_reader"`, or `null`.
  */
 export async function probeForzaFile(file) {
-  if (!file || file.size < 0x1000) return null;
+  if (!file) return null;
+  const lowName = String(file.name || "").toLowerCase();
+  if (lowName === FH4_READER_NAME && file.size >= 10000) {
+    return "fh4_reader";
+  }
+  if (file.size < 0x1000) return null;
   const ext = extOf(file.name);
-  if (IGNORED_FORZA_EXTENSIONS.has(ext)) return null;
+  if (ext === ".zip" || IGNORED_FORZA_EXTENSIONS.has(ext)) return null;
 
-  const head4 = await readAsciiSlice(file, 0, 4);
+  const head16 = await readAsciiSlice(file, 0, 16);
+  if (head16 === SQLITE_MAGIC) {
+    return "fh4_db";
+  }
+  const head4 = head16.slice(0, 4);
   if (STFS_MAGICS.has(head4)) {
     return "stfs";
   }
@@ -298,6 +383,101 @@ async function probeFileHandles(fileHandles, originLabel, results, seenKeys, con
   }
 }
 
+async function collectFh4ZipTree(dirHandle, relPrefix, originLabel, results, seenKeys, maxDepth = 4, depth = 0) {
+  if (depth > maxDepth) return;
+  const subdirs = [];
+  const zipHandles = [];
+  for await (const [name, handle] of dirHandle.entries()) {
+    if (handle.kind === "directory") {
+      subdirs.push({ name, handle });
+    } else if (handle.kind === "file" && name.toLowerCase().endsWith(".zip")) {
+      const rel = canonicalFh4MediaRelPath(`${relPrefix}/${name}`);
+      if (rel) zipHandles.push({ name, handle, rel });
+    }
+  }
+  if (zipHandles.length) {
+    const loaded = await mapWithConcurrency(zipHandles, CAR_SCAN_CONCURRENCY, async ({ handle, rel }) => {
+      try {
+        return { file: await handle.getFile(), rel };
+      } catch {
+        return null;
+      }
+    });
+    for (const item of loaded) {
+      if (!item) continue;
+      const { file, rel } = item;
+      const dedupKey = `fh4_media|${rel.toLowerCase()}`;
+      if (seenKeys.has(dedupKey)) continue;
+      seenKeys.add(dedupKey);
+      results.push({
+        id: `${results.length}-${rel}`,
+        file,
+        name: file.name,
+        size: file.size,
+        kind: "fh4_media",
+        relPath: rel,
+        origin: originLabel,
+      });
+    }
+  }
+  for (const { name, handle } of subdirs) {
+    const low = name.toLowerCase();
+    const prefLow = relPrefix.toLowerCase();
+    if (prefLow === "cars" && low !== "_library") continue;
+    if (prefLow === "stripped" && low !== "stringtables") continue;
+    if (prefLow === "ui" && low !== "textures") continue;
+    if (prefLow === "ui/textures" && low !== "data_bound" && low !== "hires") continue;
+    if (prefLow === "ui/textures/hires" && low !== "data_bound") continue;
+    await collectFh4ZipTree(handle, `${relPrefix}/${name}`, originLabel, results, seenKeys, maxDepth, depth + 1);
+  }
+}
+
+async function isFh4MediaDir(subdirs) {
+  const byLow = new Map(subdirs.map((d) => [d.name.toLowerCase(), d.handle]));
+  const cars = byLow.get("cars");
+  if (!cars || !(byLow.has("_library") || byLow.has("stripped") || byLow.has("ui"))) {
+    return false;
+  }
+  for await (const [name, handle] of cars.entries()) {
+    if (handle.kind === "file" && name.toLowerCase().endsWith(".zip")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function collectFh4MediaHandle(mediaHandle, originLabel, results, seenKeys, concurrency = FORZA_PROBE_CONCURRENCY) {
+  const byLow = new Map();
+  const rootFiles = [];
+  for await (const [name, handle] of mediaHandle.entries()) {
+    if (handle.kind === "directory") byLow.set(name.toLowerCase(), handle);
+    else if (handle.kind === "file") rootFiles.push({ name, handle });
+  }
+  if (rootFiles.length) {
+    await probeFileHandles(rootFiles, originLabel, results, seenKeys, concurrency);
+  }
+  // Check media/db or media/stripped for a decrypted SQLite export alongside media/.
+  for (const dbSub of ["db", "stripped"]) {
+    const sub = byLow.get(dbSub);
+    if (!sub) continue;
+    const dbFiles = [];
+    for await (const [name, handle] of sub.entries()) {
+      if (handle.kind === "file" && !name.toLowerCase().endsWith(".zip")) {
+        dbFiles.push({ name, handle });
+      }
+    }
+    if (dbFiles.length) {
+      await probeFileHandles(dbFiles, `${originLabel}/${dbSub}`, results, seenKeys, concurrency);
+    }
+  }
+
+  for (const subName of ["cars", "_library", "stripped", "ui"]) {
+    const sub = byLow.get(subName);
+    if (!sub) continue;
+    await collectFh4ZipTree(sub, subName, originLabel, results, seenKeys, 4, 0);
+  }
+}
+
 async function scanDirectoryHandleForForza(
   dirHandle,
   originLabel,
@@ -325,6 +505,10 @@ async function scanDirectoryHandleForForza(
     } else if (handle.kind === "file") {
       fileHandles.push({ name, handle });
     }
+  }
+  if (await isFh4MediaDir(subdirs)) {
+    await collectFh4MediaHandle(dirHandle, originLabel, results, seenKeys, concurrency);
+    return;
   }
   await probeFileHandles(fileHandles, originLabel, results, seenKeys, concurrency);
   for (const { name, handle } of subdirs) {
@@ -1235,17 +1419,59 @@ export async function clearSavedForzaHandles() {
   return idbDelete("forza");
 }
 
+function fh4RelFromPickedPath(webkitRelativePath) {
+  const parts = splitPath(webkitRelativePath || "");
+  if (parts.length < 2) return null;
+  const low = parts.map((p) => p.toLowerCase());
+  const mediaIdx = low.lastIndexOf("media");
+  if (mediaIdx >= 0 && mediaIdx + 1 < parts.length) {
+    const rel = canonicalFh4MediaRelPath(parts.slice(mediaIdx + 1).join("/"));
+    if (rel) return rel;
+  }
+  // Also allow picking the `media` directory itself (top folder name is `media` or custom root
+  // whose immediate children are `cars/`, `_library/`, `stripped/`, `ui/`).
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (low[i] === "cars" || low[i] === "_library" || low[i] === "stripped" || low[i] === "ui") {
+      const rel = canonicalFh4MediaRelPath(parts.slice(i).join("/"));
+      if (rel) return rel;
+    }
+  }
+  return null;
+}
+
 /**
- * Probe an array/FileList of user-picked files (e.g. from `<input type="file" multiple>`).
+ * Probe an array/FileList of user-picked files (e.g. from `<input type="file" multiple>` or `webkitdirectory`).
  */
 export async function probePickedForzaFiles(fileList, originLabel = "picked files", concurrency = FORZA_PROBE_CONCURRENCY) {
   const input = Array.from(fileList || []);
-  const probed = await mapWithConcurrency(input, concurrency, async (file) => {
+  const results = [];
+  const seen = new Set();
+  const toProbe = [];
+
+  for (const file of input) {
+    const fh4Rel = file.webkitRelativePath ? fh4RelFromPickedPath(file.webkitRelativePath) : null;
+    if (fh4Rel) {
+      const dedupKey = `fh4_media|${fh4Rel.toLowerCase()}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      results.push({
+        id: `${results.length}-${fh4Rel}`,
+        file,
+        name: file.name,
+        size: file.size,
+        kind: "fh4_media",
+        relPath: fh4Rel,
+        origin: originLabel,
+      });
+    } else {
+      toProbe.push(file);
+    }
+  }
+
+  const probed = await mapWithConcurrency(toProbe, concurrency, async (file) => {
     const kind = await probeForzaFile(file);
     return kind ? { file, kind } : null;
   });
-  const results = [];
-  const seen = new Set();
   for (const hit of probed) {
     if (!hit) continue;
     const { file, kind } = hit;
@@ -1507,7 +1733,9 @@ export function buildForzaMountSignature(forzaFiles) {
   return (forzaFiles || [])
     .map((item) => {
       const f = item.file || item;
-      return `${f?.name ?? ""}|${f?.size ?? -1}|${f?.lastModified ?? -1}`;
+      const kind = item.kind ?? "";
+      const rel = item.relPath ?? "";
+      return `${kind}|${rel}|${f?.name ?? ""}|${f?.size ?? -1}|${f?.lastModified ?? -1}`;
     })
     .join("\n");
 }
