@@ -23,22 +23,43 @@ from dsfforza.convert.dsf_materials.regions import (
 
 
 class _LayoutMixin:
+    def _resolve(self, section, sub) -> fm.SubMaterial:
+        """Separate trim pictures from paint before the planner collects families."""
+        m = super()._resolve(section, sub)
+        if (
+            self.atlases is not None
+            and m.kind == "textured"
+            and m.technique.startswith(("dsf_trim_art", "dsf_trim_detail"))
+        ):
+            from dsfforza.convert import trim_art
+
+            source = fm.technique_source(m.technique).lower()
+            if source in trim_art.BASE_RGB_TRIMS and fm.base_family(m.family) == fm.NODAMAGE:
+                _, scale = fm.technique_scale(m.technique)
+                m.family = self._trim_family(scale, premultiply=source in trim_art.PREMUL_ALPHA_TRIMS)
+        return m
+
     def _art_swatch(self, section, sub, m: fm.SubMaterial) -> fm.SubMaterial:
-        """A trim-artwork subsection as one flat colour: the mean of the opaque
-        texels under its triangles (trim_art.triangle_texels)."""
+        """Mean shader colour under the triangles, including pictures flattened for space."""
         import dataclasses
 
         from dsfforza.convert import trim_art
 
-        w, h, rgba = self.atlases.get(m.family)
-        image = np.frombuffer(rgba, dtype=np.uint8).reshape(h, w, 4)  # read only here: no copy
+        source = fm.technique_source(m.technique).lower()
+        chart = source in trim_art.BASE_RGB_TRIMS and fm.base_family(m.family) == fm.NODAMAGE
+        w, h, rgba = self.atlases.get(fm.NODAMAGE if chart else m.family)
+        image = np.frombuffer(rgba, dtype=np.uint8).reshape(h, w, 4)
         pool = section.vertices_for(sub)
         from dsfforza.formats.carbin import sub_tri_array
 
         ys, xs, _ = trim_art.triangles_cells(image.shape, trim_art.texel_points(m, pool, sub_tri_array(sub), w, h))
         texels = image[ys, xs]
-        opaque = texels[texels[:, 3] >= trim_art.ALPHA_OPAQUE]
-        colour = tuple(int(round(c)) for c in (opaque if len(opaque) else texels).mean(0))
+        if chart:
+            _, scale = fm.technique_scale(m.technique)
+            rgb = trim_art.chart_rgb(texels, scale, premultiply=source in trim_art.PREMUL_ALPHA_TRIMS)
+            colour = (*map(round, rgb.mean(0)), 255)
+        else:
+            colour = tuple(map(round, texels.mean(0)))
         return dataclasses.replace(m, kind="swatch", colour=colour)
 
     def _tiling_swatch(self, section, sub, m: fm.SubMaterial) -> fm.SubMaterial:

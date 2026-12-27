@@ -19,6 +19,26 @@ from dsfforza.formats.dds import dds_file
 
 
 class _AtlasMixin:
+    def _trim_family(self, scale: float, *, premultiply: bool) -> str:
+        """Give trim pictures their own opaque sheet before box filtering.
+
+        The same UVs can also feed paint or a cutout. Never change the base sheet.
+        Alpha has already done its job here, so neither the scalar, vectorized nor
+        accelerated converter can substitute plain paint for light trim RGB.
+        """
+        from dsfforza.convert import trim_art
+
+        mode = "frame" if premultiply else "rgb"
+        family = fm.SCALED_SEP.join((fm.NODAMAGE, mode, fm.scale_key(scale)))
+        if family not in self.atlases._cache:
+            w, h, raw = self.atlases.get(fm.NODAMAGE)
+            texels = np.frombuffer(raw, np.uint8).reshape(-1, 4)
+            out = np.empty_like(texels)
+            out[:, :3] = trim_art.chart_rgb(texels, scale, premultiply=premultiply)
+            out[:, 3] = 255
+            self.atlases._cache[family] = (w, h, out.tobytes())
+        return family
+
     def _convert_texels_batch(self, family: str, rgba: np.ndarray) -> np.ndarray:
         """Vectorized exact equivalent of _convert_texel on an (..., 4) uint8/int array -> (..., 4) uint8."""
         if family in (fm.WHEEL_BLUR, fm.LIGHTS_FH4):

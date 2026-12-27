@@ -154,8 +154,11 @@ def test_base_sampler_techniques_keep_or_judge():
     assert trim_art.keeps_trim("grille1") and trim_art.keeps_trim("carbon_fiber")
     assert trim_art.keeps_trim("not_a_forza_technique")  # no verified atlas binding
     # Base-RGB shaders and derived procedural trims are handled by split_trim_art.
-    for name in ("misc", "MISC", "frame", "matte_colors", "plastic2", "weatherstrip", "engine", "cage", "dullplastic"):
+    for name in ("misc", "MISC", "frame", "matte_colors", "plastic2", "rotor"):
         assert not trim_art.keeps_trim(name), name
+    # A chart cannot encode a live paint blend, a cutout or the brake tint.
+    for name in ("weatherstrip", "engine", "cage", "race_kit_red", "dullplastic", "defrost_lines", "caliper", "hub"):
+        assert trim_art.keeps_trim(name), name
     for name in ("rubber_trim", "rubber_trim_2", "bumper_frame"):
         assert name not in trim_art.BASE_RGB_TRIMS
         assert not trim_art.keeps_trim(name), name
@@ -205,7 +208,7 @@ def test_classify_charts_by_scaled_colour():
     for rgb in ((12, 12, 12), (200, 200, 200), (24, 27, 24), (48, 24, 24)):
         assert classify(_rows(8, rgb)) == (trim_art.GREY, trim_art.dxt_cell(rgb))
     assert classify(_rows(8, (60, 60, 60)), 0.2) is None  # scaled to the trim cell
-    assert classify(_rows(8, (200, 200, 200), alpha=0), glossy=True) is None
+    assert classify(_rows(8, (200, 200, 200), alpha=0), glossy=True) == (trim_art.GREY, trim_art.dxt_cell((200,) * 3))
     grille = np.concatenate([_rows(6, (16, 16, 16)), _rows(2, (48, 48, 48))])
     assert classify(grille) == (trim_art.DETAIL, None)
     assert classify(grille, 0) == (trim_art.GREY, (0, 0, 0))
@@ -271,6 +274,67 @@ def _planned_trim(image, names, uvs, settings=None, *, native=()):
     ):
         plan = dm.Texturing(Path()).plan([out], {1})
     return out, plan
+
+
+def test_chart_alpha_precedes_scale_and_cell_rounding():
+    # At scale 2, alpha 64 and white produce linear 128/255, sRGB 188.
+    # Clamping scaled white first would give 137. Multiplying sRGB would give 128.
+    rows = np.array([[255, 255, 255, a] for a in (0, 64, 255)], np.uint8)
+    result = trim_art.classify_charts([[0], [1], [2], [3]], rows, np.array([0, 1, 2, 3, 3]), 2, premultiply=True)
+    assert result == [(trim_art.GREY, trim_art.dxt_cell((v,) * 3)) for v in (0, 188, 255)] + [None]
+    assert trim_art.classify_charts([[0, 1, 2]], rows, np.arange(4), 2, premultiply=True) == [(trim_art.ART, None)] * 3
+
+
+def test_zero_alpha_trim_swatches_bypass_plain_paint():
+    image = np.full((8, 8, 4), (255, 255, 255, 0), np.uint8)
+    assert {
+        "misc",
+        "plastic",
+        "plastic2",
+        "embossed_plastic",
+        "embossed_plastic2",
+        "matte",
+        "matte_colors",
+        "matte_colors2",
+        "rotor",
+    } == trim_art.RGB_ONLY_TRIMS
+    assert {"frame"} == trim_art.PREMUL_ALPHA_TRIMS
+    names = sorted(trim_art.RGB_ONLY_TRIMS) + ["frame"]
+    settings = {t: {"PaintScale": 1.0} for t in names}
+    section, plan = _planned_trim(image, names, [(0.5, 0.5)] * 3, settings)
+    for sub in section.subsections:
+        m = plan.submaterial(section, sub)
+        value = 0 if fm.technique_source(sub.material) == "frame" else 255
+        assert m.colour == (value, value, value, 255)
+        assert plan._convert_texel(m.family, *m.colour)[:3] == (value,) * 3
+
+
+def test_trim_picture_gloss_and_flattening_share_shader_samples():
+    # One atlas and identical UVs, but three different readings of white filler.
+    image = np.full((8, 8, 4), (255, 255, 255, 0), np.uint8)
+    image[:, 4:] = (200, 200, 200, 64)
+    settings = {"misc": {"PaintScale": 1.0}, "frame": {"PristinePaintScale": 2.0}}
+    section, plan = _planned_trim(image, ["misc", "frame"], [(0, 0), (1, 0), (0, 1)], settings)
+    assert not plan.art_flat
+    families = set()
+    for sub in section.subsections:
+        m = plan.submaterial(section, sub)
+        families.add(m.family)
+        assert m.kind == "textured"
+        w, h, raw = plan.atlases.get(m.family)
+        pixels = np.frombuffer(raw, np.uint8).reshape(h, w, 4)
+        is_frame = fm.technique_source(sub.material) == "frame"
+        expected = (0, 147) if is_frame else (255, 200)
+        assert tuple(pixels[0, ::4, 1]) == expected
+        gloss = plan._gloss_texels(section, sub, m, pixels)
+        assert set(gloss[:, 1]) == set(expected)
+        flat = plan._art_swatch(section, sub, m)
+        assert flat.colour == (*map(round, gloss[:, :3].mean(0)), 255)
+        assert tuple(plan._convert_texels_batch(m.family, pixels)[0, ::4, 1]) == expected
+    assert len(families) == 2 and fm.NODAMAGE not in families
+    assert plan.atlases.get(fm.NODAMAGE)[2] == image.tobytes()
+    assert plan._convert_texel(fm.NODAMAGE, 255, 255, 255, 0) == plan.plain
+    assert plan.render() == plan._render_texels()
 
 
 def test_procedural_trims_preserve_gloss_with_derived_colour_when_media_missing():
@@ -420,10 +484,10 @@ def test_a_picture_split_over_triangles_goes_whole():
     assert sorted(len(c) for c in charts) == [1, 4]
     classes = trim_art.classify_charts(charts, every, offsets, 1.0)
     assert classes == [(trim_art.DETAIL, None)] * 4 + [None]
-    # Transparent triangles take no class and don't count.
+    # A triangle on alpha-zero white contributes to the whole RGB-only chart.
     rows[0] = _rows(40, (250, 250, 250), alpha=0)
     classes = trim_art.classify_charts(charts, np.concatenate(rows), offsets, 1.0)
-    assert classes == [None] + [(trim_art.DETAIL, None)] * 3 + [None]
+    assert classes == [(trim_art.ART, None)] * 4 + [None]
 
 
 # --- seen_from_outside view-order equivalence --------------------------------------------

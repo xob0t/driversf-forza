@@ -15,23 +15,14 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from functools import lru_cache
 
 from dsfforza.convert import _geom
 from dsfforza.convert import forza_materials as fm
 from dsfforza.formats import carbin
 
 ART_TECHNIQUE = {fm.NODAMAGE: "dsf_trim_art", fm.LIGHTS: "dsf_trim_art_lights"}
-# TODO(fit, #508): which texels are trim colour. Half the triangle's texel centres (its
-# corners and centroid if it holds none) at alpha 128 or more, and only those texels
-# count. The decoded race shaders differ (research/forza-materials.md, "Forza's trim
-# shaders", alpha): misc, plastic2, matte_colors... don't read the texel's alpha (they
-# draw the paint-through filler's RGB), frame multiplies the RGB by it, the paint
-# shaders (weatherstrip, engine, cage) blend PaintColor x PaintScale behind it. Following
-# them needs dsf_materials to handle the same alpha modes in _art_swatch and
-# _convert_texels_batch (which substitutes plain grey for light paint-through filler).
-ART_MIN_OPAQUE = 0.5
-ALPHA_OPAQUE = 128
-# The trim techniques whose race pixel shader samples baseSampler (tf0) RGB, the atlas
+# Body chart shaders sample baseSampler (tf0) RGB, the atlas
 # texel (confirmed-static: the technique table of media/shaders/cars/shaders_v16.fxobj,
 # FH1 and FM4 alike, `tools/re/fxl.py techniques` and `dis`; research/forza-materials.md,
 # "Forza's trim shaders"). The other trim techniques draw something else at their UVs:
@@ -43,16 +34,14 @@ ALPHA_OPAQUE = 128
 # numberplate NumplateSampler, the mirrors their render target, scaling_text the tyre
 # sidewall. mottled, cloth and cloth2 read only alpha as a stripe mask (0xb5b90,
 # 0xb61c0, 0xb67f0 / FM4 0x34bb4). Unknown techniques lack a verified binding.
-BASE_RGB_TRIMS = fm.TEXEL_PAINT_SCALE.keys() | {
-    "dullplastic",
-    "frame",
-    "defrost_lines",
-    "weatherstrip",
-    "race_kit_red",
-    "engine",
-    "cage",
-    "rotor",
-}
+# Only these bindings can be baked independently of live paint or tint. RGB-only
+# tfetch omits w (FH1 misc 0x86914, FM4 0x1a7ec). Frame multiplies by w on
+# the straight-alpha path (0x8afd8 / 0x1cb68), as in trims.surface. The paint
+# blends and defrost_lines belong to decals.TRIMS / CUTOUT even without trim_media.
+# caliper and hub use alpha for caliperTintColor on separate brake meshes.
+RGB_ONLY_TRIMS = frozenset(fm.TEXEL_PAINT_SCALE.keys() - {"caliper", "hub"} | {"rotor"})
+PREMUL_ALPHA_TRIMS = frozenset({"frame"})
+BASE_RGB_TRIMS = RGB_ONLY_TRIMS | PREMUL_ALPHA_TRIMS
 # Confirmed-static (FH1/FM4 media/shaders/cars/shaders_v16.fxobj + Shared.zip):
 # non-baseSampler trims with procedural/shared-map diffuse inputs and Phong specular:
 # `rubber_trim` (FH1 0x89034, FM4 0x1c1a0) and `rubber_trim_2` (FH1 0x897a8) read
@@ -161,7 +150,7 @@ def is_varying(rgb) -> bool:
 
 
 def classify_texels(rgb, *, flat: bool = False):
-    """Class and cell of a chart's scaled, opaque RGB samples. A picture with
+    """Class and cell of a chart's shader-evaluated RGB samples. A picture with
     the shared trim's mean gets the detail fallback priority in Texturing.plan.
     A swatch already has a single source colour in fm.resolve."""
     cell = dxt_cell(rgb.mean(0))
@@ -205,28 +194,41 @@ def uv_charts(pool, tris) -> list[list[int]]:
     return list(charts.values())
 
 
-def classify_charts(charts, every, offsets, scale: float, *, flat: bool = False, glossy: bool = False):
-    """Pool opaque triangles by UV chart before deciding between a picture
+@lru_cache(maxsize=fm.DECODED_KEEP)
+def _chart_lut(scale: float, *, premultiply: bool):
+    """Scale in linear light, rounding only once, even for scales above unity."""
+    import numpy as np
+
+    codes = np.arange(256)
+    if not premultiply:
+        return fm.scale_texels(codes, scale).astype(np.uint8)
+    linear = fm.srgb_to_linear(codes / 255.0) * (codes[:, None] / 255.0)
+    return np.rint(fm.linear_to_srgb(linear * scale) * 255).astype(np.uint8)
+
+
+def chart_rgb(texels, scale: float, *, premultiply: bool):
+    """RGB written by a body trim shader, using the scale stored on the material."""
+    lut = _chart_lut(float(fm.scale_key(scale)), premultiply=premultiply)
+    rgb = texels[..., :3]
+    return lut[texels[..., 3:4], rgb] if premultiply else lut[rgb]
+
+
+def classify_charts(
+    charts, every, offsets, scale: float, *, premultiply: bool = False, flat: bool = False, glossy: bool = False
+):
+    """Pool sampled triangles by UV chart before deciding between a picture
     and a solid cell. Return (class, cell) per triangle, with None for shared trim."""
     import numpy as np
 
-    # Same lookup as fm.AtlasCache.get for a scaled family. Empty footprints
-    # (non-finite UVs) have no samples and must stay on shared trim.
-    lut = fm.scale_texels(np.arange(256), float(fm.scale_key(scale)))
-    mask = every[:, 3] >= ALPHA_OPAQUE
-    counts = np.empty(len(mask) + 1, np.int64)
-    counts[0] = 0
-    np.cumsum(mask, out=counts[1:])
-    bounds = counts[offsets]
-    passed = np.diff(bounds)
-    opaque = (passed > 0) & (passed >= ART_MIN_OPAQUE * np.diff(offsets))
-    rgb = lut[every[mask, :3]]
-    classes = [None] * len(opaque)
+    # Empty footprints (non-finite UVs) stay on shared trim.
+    rgb = chart_rgb(every, scale, premultiply=premultiply)
+    sampled = np.diff(offsets) > 0
+    classes = [None] * len(sampled)
     for chart in charts:
-        keep = [k for k in chart if opaque[k]]
+        keep = [k for k in chart if sampled[k]]
         if not keep:
             continue
-        samples = np.concatenate([rgb[bounds[k] : bounds[k + 1]] for k in keep])
+        samples = np.concatenate([rgb[offsets[k] : offsets[k + 1]] for k in keep])
         kind, cell = classify_texels(samples, flat=flat)
         if kind is None:
             if not glossy:
@@ -280,7 +282,7 @@ def _procedural_entry(section, sub, settings):
 
 
 def keeps_trim(technique: str) -> bool:
-    """Leave non-RGB techniques on shared trim, except derived procedural trims."""
+    """Leave techniques outside the baked trim paths to their own materials."""
     name = technique.lower()
     return name not in BASE_RGB_TRIMS and name not in PROCEDURAL_TRIMS
 
@@ -970,7 +972,13 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
             swatch = m.kind == "swatch"
             charts = [list(range(len(t_arr)))] if swatch else uv_charts(pool, t_arr)
             classes = classify_charts(
-                charts, every, offsets, scale, flat=swatch, glossy=has_gloss(settings, sub.material)
+                charts,
+                every,
+                offsets,
+                scale,
+                premultiply=low in PREMUL_ALPHA_TRIMS,
+                flat=swatch,
+                glossy=has_gloss(settings, sub.material),
             )
             k_keep = [k for k, kind in enumerate(classes) if kind is not None]
             if k_keep:

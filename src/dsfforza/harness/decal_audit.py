@@ -183,14 +183,13 @@ def _sample_sub_alpha(
     is_dropped = per_op < min_keep
     is_mixed = (~is_dropped) & (per_pa > 0)
     is_opaque_only = (~is_dropped) & (per_pa == 0)
-    is_trim_dropped = per_op < (trim_art.ART_MIN_OPAQUE * ne_counts)
 
     return {
         "tris": n_tris,
         "dropped_tris": int(is_dropped.sum()),
         "mixed_tris": int(is_mixed.sum()),
         "opaque_tris": int(is_opaque_only.sum()),
-        "trim_art_dropped_tris": int(is_trim_dropped.sum()),
+        "trim_art_dropped_tris": 0,  # Retained report field. Trim shaders no longer reject triangles by alpha.
         "px_total": int(len(all_a)),
         "px_opaque": int(op_flags.sum()),
         "px_paint": int(len(all_a) - int(op_flags.sum())),

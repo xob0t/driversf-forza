@@ -706,10 +706,10 @@ class TrimArt(unittest.TestCase):
             report,
             {
                 "body/misc": {
-                    "triangles": 4,
+                    "triangles": 6,
                     "metal": 0,
                     "detail": 0,
-                    "grey": 2,
+                    "grey": 4,
                     "gloss": 0,
                     "area": unittest.mock.ANY,
                 },
@@ -723,22 +723,23 @@ class TrimArt(unittest.TestCase):
                 },
             },
         )
-        self.assertAlmostEqual(report["body/misc"]["area"], 2 * 0.2 * 0.2, places=6)
+        self.assertAlmostEqual(report["body/misc"]["area"], (2 * 0.2 + 0.13) * 0.2, places=6)
         names = [s.material for s in out.subsections]
         # misc scales its texels by PaintScale (Normal.xml's 0.25), frame by PristinePaintScale (1)
         art = fm.with_source(fm.with_scale(trim_art.ART_TECHNIQUE[fm.NODAMAGE], 0.25), "misc")
         cell = fm.with_source(fm.with_scale(trim_art.GREY_TECHNIQUE, 0.25), "misc")
         grey = fm.with_source(trim_art.GREY_TECHNIQUE, "frame")
-        self.assertEqual(names, ["body", "misc", art, cell, "black", "misc", "smooth_metal", grey])
+        self.assertEqual(names, ["body", "misc", art, cell, cell, "black", "misc", "smooth_metal", grey])
         self.assertIs(out.subsections[0], paint)
-        self.assertIs(out.subsections[4], black)  # black* stays trim
-        self.assertIs(out.subsections[5], lod3)  # not a requested LOD
-        self.assertIs(out.subsections[6], metal)  # smooth_metal doesn't draw the nodamage atlas
-        self.assertEqual(out.subsections[1].indices, filler + hidden)
+        self.assertIs(out.subsections[5], black)  # black* stays trim
+        self.assertIs(out.subsections[6], lod3)  # not a requested LOD
+        self.assertIs(out.subsections[7], metal)  # smooth_metal doesn't draw the nodamage atlas
+        self.assertEqual(out.subsections[1].indices, hidden)
         self.assertEqual(out.subsections[2].indices, white)
         self.assertEqual(out.subsections[2].uv_transform, self.transform)
         self.assertEqual(out.subsections[3].indices, dark)
-        self.assertEqual(out.subsections[7].indices, light)
+        self.assertEqual(out.subsections[4].indices, filler)  # misc samples RGB even at zero alpha
+        self.assertEqual(out.subsections[8].indices, light)
 
     def test_nothing_to_move(self):
         dark = self.top(0.0, 0.1, 0.3, (36, 4, 60, 28))
@@ -965,7 +966,8 @@ class TrimTexels(unittest.TestCase):
         cache._cache[fm.NODAMAGE] = cache._cache[fm.LIGHTS] = atlas
         with mock.patch.object(fm, "AtlasCache", lambda *_a, **_k: cache):
             t = dm.Texturing(Path(), size=(64, 64)).plan([out], {1})
-        family = fm.scaled_family(fm.NODAMAGE, 0.8)
+        family = t.submaterial(out, detail).family
+        self.assertEqual(fm.base_family(family), fm.NODAMAGE)
         self.assertIn(family, t.families)
         self.assertTrue(t.material(out, detail).startswith(dm.GLOSS_PREFIX))  # misc's gloss
         _uvs, tag = t.triangle_uvs(out, detail, 0, [verts[i].uv0 for i in detail.indices[:3]])
