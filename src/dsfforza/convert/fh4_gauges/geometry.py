@@ -11,7 +11,7 @@ from xml.etree import ElementTree as ET
 import numpy as np
 
 from dsfforza.convert import decals, digital_dash
-from dsfforza.convert.fh4_gauges.resources import _PLANAR_MAX_DEV_M, _SIZE, _UI
+from dsfforza.convert.fh4_gauges.resources import _NAME, _PLANAR_MAX_DEV_M, _SIZE, _UI
 from dsfforza.convert.forza2dsf.materials import POSITION_SCALE
 
 # Exact DSF int16 position quantization lattice (forza2dsf.POSITION_SCALE = 4096 -> 1/4096 m = 0.2441 mm):
@@ -89,13 +89,17 @@ def _iter_transforms(rt: ET.Element) -> list[ET.Element] | None:
     return None if len(child) > 0 else [child]
 
 
-def _parse_transform_group(rt: ET.Element) -> tuple[float, float, float, float, bool] | None:
-    """Parse strict Scale->Skew->Rotate->Translate TransformGroup (max one each); returns (sx, sy, tx, ty, rotated)."""
+def _parse_transform_group(rt: ET.Element) -> tuple[float, float, float, float, float] | None:
+    """Parse strict Scale->Skew->Rotate->Translate into (sx, sy, tx, ty, angle in degrees)."""
+    # A named transform can be targeted directly. Its angle keys would
+    # be missing from the owning Rectangle/Image's animation ranges.
+    if any(e.get(_NAME) or e.get("Name") for e in rt.iter()):
+        return None
     items = _iter_transforms(rt)
     if items is None:
         return None
     sx, sy, tx, ty = 1.0, 1.0, 0.0, 0.0
-    rotated = False
+    angle = 0.0
     last_rank = -1
     for el in items:
         etag = el.tag.split("}")[-1]
@@ -116,22 +120,21 @@ def _parse_transform_group(rt: ET.Element) -> tuple[float, float, float, float, 
         elif etag == "RotateTransform":
             if float(el.get("CenterX", 0)) != 0.0 or float(el.get("CenterY", 0)) != 0.0:
                 return None
-            ang = float(el.get("Angle", 0))
-            if not math.isfinite(ang):
+            angle = float(el.get("Angle", 0))
+            if not math.isfinite(angle):
                 return None
-            rotated = ang != 0.0
         else:
             dx, dy = float(el.get("X", 0)), float(el.get("Y", 0))
             if not (math.isfinite(dx) and math.isfinite(dy)):
                 return None
             tx, ty = dx, dy
-    return sx, sy, tx, ty, rotated
+    return sx, sy, tx, ty, angle
 
 
-def _element_transform(node: ET.Element, tag: str) -> tuple[float, float, float, float, bool] | None:
-    """Return (sx, sy, tx, ty, rotated) for a Rectangle/Image element, rejecting unknown children."""
+def _element_transform(node: ET.Element, tag: str) -> tuple[float, float, float, float, float] | None:
+    """Return (sx, sy, tx, ty, angle) for a Rectangle/Image element, rejecting unknown children."""
     if not len(node):
-        return (1.0, 1.0, 0.0, 0.0, False)
+        return (1.0, 1.0, 0.0, 0.0, 0.0)
     rt = None
     allowed_paint = {f"{_UI}{tag}.Fill", f"{_UI}{tag}.OpacityMask"}
     for child in node:
@@ -141,19 +144,58 @@ def _element_transform(node: ET.Element, tag: str) -> tuple[float, float, float,
             rt = child
         elif child.tag not in allowed_paint:
             return None
-    return _parse_transform_group(rt) if rt is not None else (1.0, 1.0, 0.0, 0.0, False)
+    return _parse_transform_group(rt) if rt is not None else (1.0, 1.0, 0.0, 0.0, 0.0)
+
+
+def _swept_bounds(corners: list[tuple[float, float]], angles: tuple[float, float]) -> tuple[float, float, float, float]:
+    """Bound the continuous rotation of pivot-relative corners, in XAML degrees (#935)."""
+    lo, hi = sorted(angles)
+    span = hi - lo
+    if span >= 360.0:
+        r = max(math.hypot(x, y) for x, y in corners)
+        return -r, -r, r, r
+
+    # Each coordinate is sinusoidal. Include both endpoints, then the axis
+    # extrema each corner reaches along the directed arc, including wraparound.
+    axes = ((1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0))
+    points = []
+    for angle in (lo, hi):
+        degrees = math.remainder(angle, 360.0)
+        if degrees % 90.0 == 0.0:
+            c, s = axes[int(degrees / 90.0)]  # Exact even at a crop boundary.
+        else:
+            theta = math.radians(degrees)
+            c, s = math.cos(theta), math.sin(theta)
+        points.extend((c * x - s * y, s * x + c * y) for x, y in corners)
+    if span:
+        for x, y in corners:
+            start = math.degrees(math.atan2(y, x)) + math.remainder(lo, 360.0)
+            r = math.hypot(x, y)
+            for axis, (c, s) in enumerate(axes):
+                if (90.0 * axis - start) % 360.0 <= span:
+                    points.append((r * c, r * s))
+    xs, ys = zip(*points, strict=True)
+    return min(xs), min(ys), max(xs), max(ys)
 
 
 def _hull_for_params(
-    rx: float, ry: float, w: float, h: float, rto, sx: float, sy: float, *, rotated: bool, pad: float = 0.0
+    rx: float,
+    ry: float,
+    w: float,
+    h: float,
+    rto,
+    sx: float,
+    sy: float,
+    *,
+    angles: tuple[float, float] = (0.0, 0.0),
+    pad: float = 0.0,
 ):
     px, py = rx + rto[0] * w, ry + rto[1] * h
     lx0, ly0, lx1, ly1 = rx - pad, ry - pad, rx + w + pad, ry + h + pad
-    if rotated:
-        rad = max(
-            math.hypot((cx - px) * sx, (cy - py) * sy) for cx, cy in ((lx0, ly0), (lx1, ly0), (lx0, ly1), (lx1, ly1))
-        )
-        return px - rad, py - rad, px + rad, py + rad
+    if angles != (0.0, 0.0):
+        corners = [((x - px) * sx, (y - py) * sy) for x in (lx0, lx1) for y in (ly0, ly1)]
+        x0, y0, x1, y1 = _swept_bounds(corners, angles)
+        return px + x0, py + y0, px + x1, py + y1
     a, b = px + (lx0 - px) * sx, px + (lx1 - px) * sx
     c, d = py + (ly0 - py) * sy, py + (ly1 - py) * sy
     return min(a, b), min(c, d), max(a, b), max(c, d)
@@ -164,7 +206,7 @@ def _animated_outside(
     ry: float,
     rw: float,
     rh: float,
-    tg: tuple[float, float, float, float, bool],
+    tg: tuple[float, float, float, float, float],
     rto: tuple[float, float],
     anim: dict | None,
     box_n: tuple[int, int, int, int],
@@ -174,8 +216,9 @@ def _animated_outside(
     """True when an element stays strictly outside `box_n` over its base transform and all storyboard keyframes."""
     if anim and "other" in anim:
         return False
-    base_sx, base_sy, base_tx, base_ty, rotated = tg
-    is_rot = rotated or bool(anim and "rot" in anim)
+    base_sx, base_sy, base_tx, base_ty, angle = tg
+    rot = (angle, *(anim["rot"] if anim and "rot" in anim else ()))
+    angles = min(rot), max(rot)
     sx_vals = {base_sx, *(anim["sx"] if anim and "sx" in anim else ())}
     sy_vals = {base_sy, *(anim["sy"] if anim and "sy" in anim else ())}
     tx_vals = {base_tx, *(anim["tx"] if anim and "tx" in anim else ())}
@@ -184,8 +227,11 @@ def _animated_outside(
     h_vals = {rh, *(anim["h"] if anim and "h" in anim else ())}
     if any(v < 0 for v in w_vals) or any(v < 0 for v in h_vals):
         return False
+    # At any fixed angle each corner coordinate is affine in each size,
+    # scale and translation separately, even with a size-dependent pivot.
+    # Their independent endpoint combinations therefore enclose every pose.
     hulls = [
-        _hull_for_params(rx, ry, w, h, rto, sx, sy, rotated=is_rot, pad=stroke_pad)
+        _hull_for_params(rx, ry, w, h, rto, sx, sy, angles=angles, pad=stroke_pad)
         for w in w_vals
         for h in h_vals
         for sx in sx_vals
@@ -231,7 +277,7 @@ def _elem_transformed_bounds(
     rto = _parse_rto(node)
     if rto is None:
         return None
-    x0, y0, x1, y1 = _hull_for_params(rx, ry, rw, rh, rto, sx, sy, rotated=False)
+    x0, y0, x1, y1 = _hull_for_params(rx, ry, rw, rh, rto, sx, sy)
     return x0 + tx, y0 + ty, x1 + tx, y1 + ty
 
 
