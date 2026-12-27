@@ -611,6 +611,18 @@ class TachNeedleEndToEndTests(unittest.TestCase):
             _find_archive(self._make_tach_page(extra_children=inner_hit_odo), sub, uv, ix, imgs, fonts=self.fonts)
         )
 
+    def _find_512(self, page, sub, uv, ix, imgs):
+        return gauges._find_islands_at(
+            page,
+            lambda src: imgs[src.rsplit("/", 1)[-1].removesuffix(".png")],
+            None,
+            self.fonts,
+            self.fonts,
+            [("interior", sub, uv, ix)],
+            atlas_w=512,
+            atlas_h=512,
+        )[0]
+
     def test_full_atlas_tach_needle_preserves_shift_lights_across_all_configurations(self):
         # Exact review repro: 504x504 tach island (48, 108)-(552, 612) claims all 512 rows at scale=1.0
         # alongside a separate 40x40 shift-light LED island at (620, 60)-(660, 100).
@@ -652,10 +664,12 @@ class TachNeedleEndToEndTests(unittest.TestCase):
         panel = _find_archive(page, sub, uv, ix_two, imgs, fonts=self.fonts)
         self.assertIsNotNone(panel)
 
-        # 1. Normal full-size 504x504 tach needle + LED -> needle retries at scale=0.5 so BOTH fit.
-        self.assertIsNotNone(panel.tach_needle)
-        self.assertEqual(panel.tach_needle.scale, 0.5)
+        # 1. Escalates to 2048x2048 FORZA_Dashboard2K so full-size 504x504 tach needle + LED fit at 1.0x.
+        self.assertEqual((panel.atlas_w, panel.atlas_h, panel.tach_needle.scale), (2048, 2048, 1.0))
         self.assertIsNotNone(panel.tach)
+        res_512 = self._find_512(page, sub, uv, ix_two, imgs)
+        self.assertEqual(res_512[4].scale, 0.5)
+        self.assertIsNotNone(res_512[5])
         fit = CockpitFit(None, {}, (0.0, 0.8, 1.5), (), "", {}, {"interior": sec}, {})
         panel.bind_gauges(fit)
         fit_bound = panel.bind(fit, cull_sections([sec], {(0, 0): {0, 1, 2, 3}}), vo3d_data=_fake_vo3d(6))
@@ -729,15 +743,17 @@ class TachNeedleEndToEndTests(unittest.TestCase):
         """
         sec3, sub3, uv3 = _make_planar_mesh(xy_three, ix_three)
         page3 = self._make_tach_page(extra_resources=shift_res + speed_res, extra_children=shift_ch + speed_ch)
+        # Single-tier 512x512 still drops tach_needle when speed_needle + LED fill the atlas.
+        res3_512 = self._find_512(page3, sub3, uv3, ix_three, imgs)
+        self.assertTrue(res3_512[3] is not None and res3_512[4] is None and res3_512[5] is not None)
+        # Full find() escalates to 2048x2048 FORZA_Dashboard2K so speed_needle, tach_needle and LED all fit at 1.0x.
         panel3 = _find_archive(page3, sub3, uv3, ix_three, imgs, fonts=self.fonts)
-        self.assertIsNotNone(panel3)
-        self.assertIsNotNone(panel3.speed_needle)
-        self.assertIsNone(panel3.tach_needle)
-        self.assertIsNotNone(panel3.tach)
+        self.assertEqual((panel3.atlas_w, panel3.atlas_h, panel3.tach_needle.scale), (2048, 2048, 1.0))
+        self.assertTrue(panel3.speed_needle is not None and panel3.tach is not None)
         fit3 = CockpitFit(None, {}, (0.0, 0.8, 1.5), (), "", {}, {"interior": sec3}, {})
         panel3.bind_gauges(fit3)
         fit3 = panel3.bind(fit3, cull_sections([sec3], {(0, 0): {0, 1, 2, 3, 4, 5}}), vo3d_data=_fake_vo3d(6))
-        self.assertEqual(fit3.digital_displays["needles"], ["speed"])
+        self.assertEqual(fit3.digital_displays["needles"], ["speed", "tach"])
         self.assertEqual(fit3.digital_displays["tach_layers"], 1)
 
     def test_partial_shift_light_loss_retries_half_scale_and_preserves_all_leds(self):
@@ -792,11 +808,11 @@ class TachNeedleEndToEndTests(unittest.TestCase):
         panel = _find_archive(page, sub, uv, ix, imgs, fonts=self.fonts)
         self.assertIsNotNone(panel)
 
-        # 1. Normal: needle retries at scale=0.5 so BOTH LEDs (2 islands) + needle pack cleanly.
-        self.assertIsNotNone(panel.tach_needle)
-        self.assertEqual(panel.tach_needle.scale, 0.5)
-        self.assertIsNotNone(panel.tach)
+        # 1. Escalates to 2048x2048 FORZA_Dashboard2K so BOTH LEDs + needle pack at native 1.0x.
+        self.assertEqual((panel.atlas_w, panel.atlas_h, panel.tach_needle.scale), (2048, 2048, 1.0))
         self.assertEqual(len(panel.tach.islands), 2)
+        res_512 = self._find_512(page, sub, uv, ix, imgs)
+        self.assertEqual((res_512[4].scale, len(res_512[5].islands)), (0.5, 2))
         fit = CockpitFit(None, {}, (0.0, 0.8, 1.5), (), "", {}, {"interior": sec}, {})
         panel.bind_gauges(fit)
         fit_ok = panel.bind(fit, cull_sections([sec], {(0, 0): {0, 1, 2, 3, 4, 5}}), vo3d_data=_fake_vo3d(6))
@@ -847,16 +863,15 @@ class TachNeedleEndToEndTests(unittest.TestCase):
         """
         sec4, sub4, uv4 = _make_planar_mesh(xy4, ix4)
         page4 = self._make_tach_page(extra_resources=shift_res + speed_res, extra_children=shift_ch + speed_ch)
+        res4_512 = self._find_512(page4, sub4, uv4, ix4, imgs)
+        self.assertTrue(res4_512[3] is not None and res4_512[4] is None and len(res4_512[5].islands) == 2)
         panel4 = _find_archive(page4, sub4, uv4, ix4, imgs, fonts=self.fonts)
-        self.assertIsNotNone(panel4)
-        self.assertIsNotNone(panel4.speed_needle)
-        self.assertIsNone(panel4.tach_needle)
-        self.assertIsNotNone(panel4.tach)
+        self.assertEqual((panel4.atlas_w, panel4.atlas_h, panel4.tach_needle.scale), (2048, 2048, 1.0))
         self.assertEqual(len(panel4.tach.islands), 2)
         fit4 = CockpitFit(None, {}, (0.0, 0.8, 1.5), (), "", {}, {"interior": sec4}, {})
         panel4.bind_gauges(fit4)
         fit4 = panel4.bind(fit4, cull_sections([sec4], {(0, 0): {0, 1, 2, 3, 4, 5, 6, 7}}), vo3d_data=_fake_vo3d(6))
-        self.assertEqual(fit4.digital_displays["needles"], ["speed"])
+        self.assertEqual(fit4.digital_displays["needles"], ["speed", "tach"])
         self.assertEqual(fit4.digital_displays["tach_islands"]["islands"], 2)
 
 

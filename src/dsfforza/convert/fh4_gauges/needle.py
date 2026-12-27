@@ -296,14 +296,16 @@ def _needle_canvas_mapper(
     return (piv_x, piv_y), map_pt
 
 
-def _pack_static_box(w: int, h: int, right_x: int, occupied: list[tuple[int, int, int, int]]) -> tuple[int, int] | None:
-    """Pack a BC3-aligned (w, h) box inside [0, right_x) x [0, _SIZE), clear of `occupied`."""
-    if w <= 0 or h <= 0 or w > right_x or h > _SIZE:
+def _pack_static_box(
+    w: int, h: int, right_x: int, occupied: list[tuple[int, int, int, int]], *, atlas_h: int = _SIZE
+) -> tuple[int, int] | None:
+    """Pack a BC3-aligned (w, h) box inside [0, right_x) x [0, atlas_h), clear of `occupied`."""
+    if w <= 0 or h <= 0 or w > right_x or h > atlas_h:
         return None
     cand_xs = sorted({0, *(ox1 for _, _, ox1, _ in occupied)})
     cand_ys = sorted({0, *(oy1 for _, _, _, oy1 in occupied)})
     for cy in cand_ys:
-        if cy + h > _SIZE:
+        if cy + h > atlas_h:
             continue
         for cx in cand_xs:
             if cx + w > right_x:
@@ -401,6 +403,8 @@ def _needle_island_inner(
     occupied: list[tuple[int, int, int, int]],
     right_limit: int,
     max_scale: float = 1.0,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> _NeedleIsland | None:
     if not _consistent_uv_winding(xy, triangles):
         return None
@@ -417,7 +421,7 @@ def _needle_island_inner(
         crop_s, render_s, box_n = clamped
         ox, oy, x_end, y_end = crop_s
         tw, th = x_end - ox, y_end - oy
-        dst = _pack_static_box(tw, th, right_limit, occupied)
+        dst = _pack_static_box(tw, th, right_limit, occupied, atlas_h=atlas_h)
         if dst is None:
             continue
         st = _make_eval_state(
@@ -444,7 +448,7 @@ def _needle_island_inner(
         pixels = _pad_clamped_rgb(st.rgb, crop_s, render_s)
         used = np.unique(triangles)
         uv_norm = np.column_stack(
-            ((xy[used, 0] * scale - ox + dst[0]) / _SIZE, (xy[used, 1] * scale - oy + dst[1]) / _SIZE)
+            ((xy[used, 0] * scale - ox + dst[0]) / atlas_w, (xy[used, 1] * scale - oy + dst[1]) / atlas_h)
         )
         return _NeedleIsland(
             family=plan.family,
@@ -484,6 +488,8 @@ def _needle_island(
     occupied,
     right_limit,
     max_scale: float = 1.0,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> _NeedleIsland | None:
     try:
         return _needle_island_inner(
@@ -500,6 +506,8 @@ def _needle_island(
             occupied=occupied,
             right_limit=right_limit,
             max_scale=max_scale,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
         )
     except (KeyError, ValueError, OverflowError, IndexError, struct.error):
         return None
@@ -564,6 +572,8 @@ def _find_needle_island(
     right_limit: int,
     *,
     max_scale: float = 1.0,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> _NeedleIsland | None:
     if plan is None or not unclaimed:
         return None
@@ -583,6 +593,8 @@ def _find_needle_island(
             occupied=occupied,
             right_limit=right_limit,
             max_scale=max_scale,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
         )
         if ndata is not None:
             if hit is not None:
@@ -603,6 +615,8 @@ def _find_speed_needle_island(
     *,
     composites: tuple = (),
     max_scale: float = 1.0,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> _NeedleIsland | None:
     return _find_needle_island(
         _parse_analog_speed(page),
@@ -614,6 +628,8 @@ def _find_speed_needle_island(
         _occupied_boxes(static_hit, speed_hit, composites=composites),
         right_limit,
         max_scale=max_scale,
+        atlas_w=atlas_w,
+        atlas_h=atlas_h,
     )
 
 
@@ -630,6 +646,8 @@ def _find_tach_needle_island(
     *,
     composites: tuple = (),
     max_scale: float = 1.0,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> _NeedleIsland | None:
     return _find_needle_island(
         _parse_tach_needle(page),
@@ -641,6 +659,8 @@ def _find_tach_needle_island(
         _occupied_boxes(static_hit, speed_hit, speed_needle_hit, composites=composites),
         right_limit,
         max_scale=max_scale,
+        atlas_w=atlas_w,
+        atlas_h=atlas_h,
     )
 
 

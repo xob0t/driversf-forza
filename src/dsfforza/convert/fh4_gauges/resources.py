@@ -18,7 +18,14 @@ from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.fh4_gauge_layers import native_crop
 
 _PAGE = (1280, 720)  # FH4 root Canvas
-_SIZE = dash_shader.SIZE  # existing 512-square digital atlas, no resizing
+_SIZE = dash_shader.SIZE  # default 512-square digital atlas
+_HD_SIZE = dash_shader.HD_SIZE  # 2048-square FORZA_Dashboard2K atlas
+# Valid atlas tiers in ascending VRAM/archive-size order:
+# - Volt (GPCH 163, tracks empty): any PoT size, starting with 512x512 (256 KiB) ->
+#   1024x512 (512 KiB) -> 1024x1024 (1.0 MiB) -> 2048x2048 (4.0 MiB).
+# - FORZA_Dashboard (tracks non-empty): square only, 512x512 (v1) -> 2048x2048 (v2).
+_VOLT_TIERS: tuple[tuple[int, int], ...] = ((_SIZE, _SIZE), (1024, _SIZE), (1024, 1024), (_HD_SIZE, _HD_SIZE))
+_TACH_TIERS: tuple[tuple[int, int], ...] = ((_SIZE, _SIZE), (_HD_SIZE, _HD_SIZE))
 _UI = "{http://schemas.microsoft.com/winfx/2006/xaml/presentation}"
 _X = "{http://schemas.microsoft.com/winfx/2006/xaml}"
 _NAME = f"{_X}Name"
@@ -34,6 +41,28 @@ _TACH_MAX_LAYERS = dash_tracks.ROW  # 7-bit layer index in FORZA_Dashboard -(1 +
 _DIGITS = "0123456789"
 _SPEED_CHARS = ("", *_DIGITS)  # blank, 0..9: DSF FUN_00891670 / mod_dash.cpp
 _DIGIT_STEP = np.float32(digital_dash.DIGIT_PITCH)  # float32(23/256) exact
+
+
+def _gear_max_cell_px(atlas_h: int = _SIZE) -> float:
+    """Guaranteed BC3-disjoint gear cell height for DSF's 7-cell 1/7 V pitch at `atlas_h`.
+
+    7 cells on `atlas_h` => `atlas_h // 7` texels/cell => `(atlas_h // 7) // 4` BC3 block rows;
+    reserving 1 block (4 px) for phase + 1 block (4 px) for +/-1 texel padding and integer
+    rounding yields 64.0 px at 512, 136.0 px at 1024, and 284.0 px at 2048.
+    """
+    return float(((atlas_h // 7) // 4 - 2) * 4)
+
+
+def _speed_max_ink_px(atlas_h: int = _SIZE) -> float:
+    """Guaranteed BC3-disjoint speed digit ink height for DSF's 11-cell 23/256 V pitch at `atlas_h`.
+
+    Minimum BC3-block span per cell is `floor(DIGIT_PITCH * atlas_h / 4) * 4` texels (44 px at
+    512, 92 px at 1024, 184 px at 2048); subtracting 1 px for integer row phase and 4 px for
+    +/-1 cutout + +/-1 bilinear texel padding yields 39.0 px at 512, 87.0 px at 1024, 179.0 px at 2048.
+    """
+    return float(int(math.floor(float(_DIGIT_STEP) * atlas_h / 4.0)) * 4 - 5)
+
+
 _SPEED_SLOTS = 3  # units, tens, hundreds (VO3D p605 = 255 mph / 410 km/h)
 # Exact international m/s -> mph conversion for DigitalGaugeConfig.MaxSpeed (1 / 0.44704).
 _MPH_PER_MS = 3.6 / digital_dash.KMH_PER_MPH
@@ -643,12 +672,12 @@ def _reading(node):
     return math.isfinite(angle) and angle != 0
 
 
-def panel(page, resolve, capture, xy, triangles):
+def panel(page, resolve, capture, xy, triangles, *, atlas_w: int = _SIZE, atlas_h: int = _SIZE):
     """One native-size, BC3-aligned static island with a border for bilinear sampling."""
     pts = xy[triangles]
     lo = np.floor((pts.min((0, 1)) - 1) / 4).astype(int) * 4
     hi = np.ceil((pts.max((0, 1)) + 1) / 4).astype(int) * 4
-    if (lo < 0).any() or (hi > _PAGE).any() or (hi - lo > _SIZE).any():
+    if (lo < 0).any() or (hi > _PAGE).any() or hi[0] - lo[0] > atlas_w or hi[1] - lo[1] > atlas_h:
         return None
     prefix = native_crop(page, (*lo, *hi), resolve)
     if len(prefix.images) != 1 or prefix.backing is None or not _reading(prefix.stop):

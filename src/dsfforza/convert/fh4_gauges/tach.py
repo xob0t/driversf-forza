@@ -35,6 +35,7 @@ from dsfforza.convert.fh4_gauges.canvas import (
 )
 from dsfforza.convert.fh4_gauges.geometry import _elem_transformed_bounds, _locate_island
 from dsfforza.convert.fh4_gauges.resources import (
+    _HD_SIZE,
     _NAME,
     _NON_DSF_TEXT_BINDINGS,
     _PAGE,
@@ -804,6 +805,8 @@ def _tach_island_inner(
     triangles: np.ndarray,
     *,
     max_scale: float = 1.0,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ):
     pts = xy[triangles]
     lo_n, hi_n = pts.min((0, 1)), pts.max((0, 1))
@@ -819,7 +822,7 @@ def _tach_island_inner(
         if ox < 0 or oy < 0 or x_end > int(_PAGE[0] * scale) or y_end > int(_PAGE[1] * scale):
             continue
         tw, th = x_end - ox, y_end - oy
-        if tw <= 0 or th <= 0 or tw > _SIZE or th > _SIZE:
+        if tw <= 0 or th <= 0 or tw > atlas_w or th > atlas_h:
             continue
         step = round(1.0 / scale)
         box_n = (ox * step, oy * step, x_end * step, y_end * step)
@@ -846,9 +849,13 @@ def _tach_island(
     triangles: np.ndarray,
     *,
     max_scale: float = 1.0,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ):
     try:
-        return _tach_island_inner(page, resolve, fonts, all_fonts, plan, xy, triangles, max_scale=max_scale)
+        return _tach_island_inner(
+            page, resolve, fonts, all_fonts, plan, xy, triangles, max_scale=max_scale, atlas_w=atlas_w, atlas_h=atlas_h
+        )
     except (KeyError, ValueError, OverflowError, IndexError, struct.error):
         return None
 
@@ -907,6 +914,80 @@ def _shelf_pack_rects(
     return placed
 
 
+def _free_x_intervals(y0: int, y1: int, width: int, blocked: list[tuple[int, int, int, int]]) -> list[tuple[int, int]]:
+    """Return sorted maximal free X intervals in [0, width) avoiding `blocked` boxes intersecting [y0, y1)."""
+    spans = sorted(
+        (max(0, bx0), min(width, bx1))
+        for bx0, by0, bx1, by1 in blocked
+        if by0 < y1 and by1 > y0 and bx0 < width and bx1 > 0
+    )
+    free: list[tuple[int, int]] = []
+    cur = 0
+    for sx0, sx1 in spans:
+        if sx0 > cur:
+            free.append((cur, sx0))
+        cur = max(cur, sx1)
+    if cur < width:
+        free.append((cur, width))
+    return free
+
+
+def _open_shelf_2d(
+    cw: int,
+    ch: int,
+    width: int,
+    height: int,
+    cand_ys: list[int],
+    blocked: list[tuple[int, int, int, int]],
+    shelves: list[list[int]],
+) -> tuple[int, int] | None:
+    for cy in cand_ys:
+        if cy + ch > height:
+            break
+        for fx0, fx1 in _free_x_intervals(cy, cy + ch, width, blocked):
+            if fx1 - fx0 >= cw:
+                shelves.append([cy, ch, fx0 + cw, fx1])
+                blocked.append((fx0, cy, fx1, cy + ch))
+                nxt_y = cy + ch
+                if nxt_y < height and nxt_y not in cand_ys:
+                    cand_ys.append(nxt_y)
+                    cand_ys.sort()
+                return fx0, cy
+    return None
+
+
+def _pack_rects_2d(
+    rects: list[tuple[int, int, int]],
+    width: int,
+    height: int,
+    obstacles: list[tuple[int, int, int, int]],
+) -> dict[int, tuple[int, int]] | None:
+    """2D obstacle-aware BC3 shelf packer inside [0, width) x [0, height) avoiding `obstacles`.
+
+    Used on 2048x2048 FORZA_Dashboard2K so tiles pack both alongside the top-left [0, 512) x
+    [0, ctrl_h) control rows (`x in [512, right_limit)`) and below obstacles with zero overlap.
+    """
+    blocked = list(obstacles)
+    cand_ys = sorted({0, *(by1 for _, _, _, by1 in blocked if 0 <= by1 < height)})
+    shelves: list[list[int]] = []
+    placed: dict[int, tuple[int, int]] = {}
+    for idx, cw, ch in sorted(rects, key=lambda r: (-r[2], -r[1], r[0])):
+        if cw > width or ch > height:
+            return None
+        hit: tuple[int, int] | None = None
+        for shelf in shelves:
+            if ch <= shelf[1] and shelf[3] - shelf[2] >= cw:
+                hit = (shelf[2], shelf[0])
+                shelf[2] += cw
+                break
+        if hit is None:
+            hit = _open_shelf_2d(cw, ch, width, height, cand_ys, blocked, shelves)
+            if hit is None:
+                return None
+        placed[idx] = hit
+    return placed
+
+
 def _pack_tach_group(
     matched: list[tuple[tuple, tuple]],
     max_rpm: int,
@@ -915,8 +996,13 @@ def _pack_tach_group(
     reserved_y: int,
     extra_layers: list[list[tuple[tuple[int, int, int, int], dash_tracks.Track, np.ndarray]]] | None = None,
     extra_bases: list[tuple[float, int, int, np.ndarray]] | None = None,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
+    occupied: list[tuple[int, int, int, int]] | None = None,
 ) -> _TachGroup | None:
-    """Deduplicate identical base crops / live layer sequences and BC3-pack into 512x512."""
+    """Deduplicate identical base crops / live layer sequences and BC3-pack into a square FORZA_Dashboard atlas."""
+    if atlas_w != atlas_h or atlas_w not in (_SIZE, _HD_SIZE):
+        return None
     # Deduplicate layer sequences so symmetric/shared-UV LED islands share identical layer ranges.
     global_layers: list[tuple[tuple[int, int, int, int], dash_tracks.Track, np.ndarray]] = []
     seq_to_range: dict[tuple, tuple[int, int]] = {}
@@ -952,7 +1038,6 @@ def _pack_tach_group(
         island_base_idx.append(bidx)
 
     ctrl_h = dash_tracks.BLOCK * ((len(global_layers) + 1) // 2)
-    y_start = max(ctrl_h, reserved_y)
     # Build packing items: base crops (0..nb-1) with 1-px edge pad + layer tiles (nb..nb+nl-1) with 1-px edge pad.
     nb = len(base_list)
     rects: list[tuple[int, int, int]] = []
@@ -962,7 +1047,14 @@ def _pack_tach_group(
     for j, (_, _, tile) in enumerate(global_layers):
         th, tw = tile.shape[:2]
         rects.append((nb + j, ((tw + 5) // 4) * 4, ((th + 5) // 4) * 4))
-    placed = _shelf_pack_rects(rects, right_limit, y_start, _SIZE)
+    if atlas_w == _SIZE:
+        y_start = max(ctrl_h, reserved_y)
+        placed = _shelf_pack_rects(rects, right_limit, y_start, atlas_h)
+    else:
+        obstacles = list(occupied or ())
+        if ctrl_h > 0:
+            obstacles.append((0, 0, _SIZE, ctrl_h))
+        placed = _pack_rects_2d(rects, right_limit, atlas_h, obstacles)
     if placed is None:
         return None
 
@@ -979,8 +1071,8 @@ def _pack_tach_group(
         b_tile = bases[island_base_idx[k]]
         used = np.unique(sel_tris)
         pts_u = xy[used]
-        u_base = (pts_u[:, 0] * scale - ox + b_tile.dst_x) / _SIZE
-        v_base = (pts_u[:, 1] * scale - oy + b_tile.dst_y) / _SIZE
+        u_base = (pts_u[:, 0] * scale - ox + b_tile.dst_x) / atlas_w
+        v_base = (pts_u[:, 1] * scale - oy + b_tile.dst_y) / atlas_h
         uv4 = np.column_stack((u_base, v_base, pts_u[:, 0] - _PAGE[0] / 2.0, pts_u[:, 1] - _PAGE[1] / 2.0))
         first, last = island_ranges[k]
         islands.append(_TachIsland(section, sub, selected, uv4, first, last, scale))

@@ -47,7 +47,6 @@ from dsfforza.convert.fh4_gauges.resources import (
     _DIGIT_STEP,
     _DIGITS,
     _GEAR_CHARS,
-    _GEAR_MAX_CELL_PX,
     _GEAR_STEP,
     _GEAR_VALUES,
     _LOCAL,
@@ -58,8 +57,11 @@ from dsfforza.convert.fh4_gauges.resources import (
     _UI,
     _blit_padded_rgb,
     _Font,
+    _gear_max_cell_px,
+    _glyph_contour_xy,
     _mask,
     _speed_font_metrics,
+    _speed_max_ink_px,
     _SpeedFontMetrics,
     _vfont_coverage,
     _vfont_glyph_xy,
@@ -74,19 +76,21 @@ from dsfforza.convert.fh4_gauges.tach import (
 from dsfforza.formats import carbin
 
 
-def _gear_cells_layout(ymin_s: float, ymax_s: float, oy: int) -> list[tuple[int, int, int]] | None:
+def _gear_cells_layout(
+    ymin_s: float, ymax_s: float, oy: int, *, atlas_h: int = _SIZE
+) -> list[tuple[int, int, int]] | None:
     """Return 7 (row_i, block_row_start, block_row_end) tuples if all 4x4 BC3 block rows are disjoint."""
     used: set[int] = set()
     cells: list[tuple[int, int, int]] = []
     for i in range(len(_GEAR_CHARS)):
-        dv = float(np.float32(i) * _GEAR_STEP) * _SIZE
+        dv = float(np.float32(i) * _GEAR_STEP) * atlas_h
         row_i = round(dv)
         # +/-1 texel covers bilinear (0.5), f16 UV quantization (<=0.25) and sub-texel shift.
         lo = (ymin_s - oy) + dv - 1.0
         hi = (ymax_s - oy) + dv + 1.0
         b0 = math.floor(lo) // 4
         b1 = (math.ceil(hi) + 3) // 4
-        if b0 < 0 or b1 > _SIZE // 4:
+        if b0 < 0 or b1 > atlas_h // 4:
             return None
         blocks = set(range(b0, b1))
         if used & blocks:
@@ -103,23 +107,32 @@ def _gear_island(
     all_fonts: dict[str, _Font],
     xy: np.ndarray,
     triangles: np.ndarray,
+    *,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ):
     """One isolated verified-font live gear island rendered for R,1-6, fitting 7 BC3-isolated cells."""
     try:
-        return _gear_island_inner(page, resolve, fonts, all_fonts, xy, triangles)
+        return _gear_island_inner(page, resolve, fonts, all_fonts, xy, triangles, atlas_w=atlas_w, atlas_h=atlas_h)
     except (KeyError, ValueError, OverflowError, IndexError, struct.error):
         return None
 
 
-def _gear_candidate_scales(h_nat: float) -> list[float]:
+def _gear_candidate_scales(h_nat: float, *, atlas_h: int = _SIZE) -> list[float]:
+    max_cell = _gear_max_cell_px(atlas_h)
     scales = [1.0, 0.5]
-    if h_nat * 0.5 > _GEAR_MAX_CELL_PX:
-        scales.append(_GEAR_MAX_CELL_PX / h_nat)
+    if h_nat * 0.5 > max_cell:
+        scales.append(max_cell / h_nat)
     return scales
 
 
 def _gear_crop_and_cells(
-    lo_n: np.ndarray, hi_n: np.ndarray, scale: float
+    lo_n: np.ndarray,
+    hi_n: np.ndarray,
+    scale: float,
+    *,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int], int, list[tuple[int, int, int]]] | None:
     xmin_s, ymin_s = float(lo_n[0] * scale), float(lo_n[1] * scale)
     xmax_s, ymax_s = float(hi_n[0] * scale), float(hi_n[1] * scale)
@@ -127,9 +140,15 @@ def _gear_crop_and_cells(
     x_end, y_end = math.ceil(xmax_s + 1.0), math.ceil(ymax_s + 1.0)
     tw = x_end - ox
     col_w = ((tw + 3) // 4) * 4
-    if ox < 0 or oy < 0 or x_end > math.ceil(_PAGE[0] * scale) or y_end > math.ceil(_PAGE[1] * scale) or col_w > _SIZE:
+    if (
+        ox < 0
+        or oy < 0
+        or x_end > math.ceil(_PAGE[0] * scale)
+        or y_end > math.ceil(_PAGE[1] * scale)
+        or col_w > atlas_w
+    ):
         return None
-    cells = _gear_cells_layout(ymin_s, ymax_s, oy)
+    cells = _gear_cells_layout(ymin_s, ymax_s, oy, atlas_h=atlas_h)
     if cells is None:
         return None
     box_n = (
@@ -148,6 +167,9 @@ def _gear_island_inner(
     all_fonts: dict[str, _Font],
     xy: np.ndarray,
     triangles: np.ndarray,
+    *,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ):
     pts = xy[triangles]
     lo_n, hi_n = pts.min((0, 1)), pts.max((0, 1))
@@ -155,8 +177,8 @@ def _gear_island_inner(
         return None
     (root,) = page.findall(_UI + "Canvas")
     page_ctx = _page_context(page)
-    for scale in _gear_candidate_scales(float(hi_n[1] - lo_n[1])):
-        geom = _gear_crop_and_cells(lo_n, hi_n, scale)
+    for scale in _gear_candidate_scales(float(hi_n[1] - lo_n[1]), atlas_h=atlas_h):
+        geom = _gear_crop_and_cells(lo_n, hi_n, scale, atlas_w=atlas_w, atlas_h=atlas_h)
         if geom is None:
             continue
         crop_s, box_n, col_w, cells = geom
@@ -191,11 +213,22 @@ def _analog_gear_island(
     triangles: np.ndarray,
     *,
     max_scale: float = 1.0,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ):
     """One live AnalogGear storyboard island rendered across DSF's 7 GEAR states (-1, 1..6)."""
     try:
         return _analog_gear_island_inner(
-            page, resolve, fonts, all_fonts, analog_gear, xy, triangles, max_scale=max_scale
+            page,
+            resolve,
+            fonts,
+            all_fonts,
+            analog_gear,
+            xy,
+            triangles,
+            max_scale=max_scale,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
         )
     except (KeyError, ValueError, OverflowError, IndexError, struct.error):
         return None
@@ -211,6 +244,8 @@ def _analog_gear_island_inner(
     triangles: np.ndarray,
     *,
     max_scale: float = 1.0,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ):
     pts = xy[triangles]
     lo_n, hi_n = pts.min((0, 1)), pts.max((0, 1))
@@ -218,8 +253,8 @@ def _analog_gear_island_inner(
         return None
     (root,) = page.findall(_UI + "Canvas")
     page_ctx = _page_context(page)
-    for scale in (s for s in _gear_candidate_scales(float(hi_n[1] - lo_n[1])) if s <= max_scale):
-        geom = _gear_crop_and_cells(lo_n, hi_n, scale)
+    for scale in (s for s in _gear_candidate_scales(float(hi_n[1] - lo_n[1]), atlas_h=atlas_h) if s <= max_scale):
+        geom = _gear_crop_and_cells(lo_n, hi_n, scale, atlas_w=atlas_w, atlas_h=atlas_h)
         if geom is None:
             continue
         crop_s, box_n, col_w, cells = geom
@@ -311,20 +346,22 @@ def _page_use_mph(page: ET.Element) -> bool | None:
     return None
 
 
-def _speed_cells_layout(ymin_s: float, ymax_s: float, oy: int) -> tuple[int, list[tuple[int, int, int]]] | None:
-    """Find shift_v in (0, 1, 2) giving 11 pairwise-disjoint 4x4 BC3 block rows at DIGIT_PITCH = 23/256."""
+def _speed_cells_layout(
+    ymin_s: float, ymax_s: float, oy: int, *, atlas_h: int = _SIZE
+) -> tuple[int, list[tuple[int, int, int]]] | None:
+    """Find shift_v in (2, 1, 0) giving 11 pairwise-disjoint 4x4 BC3 block rows at DIGIT_PITCH = 23/256."""
     for shift_v in (2, 1, 0):
         used: set[int] = set()
         cells: list[tuple[int, int, int]] = []
         ok = True
         for i in range(len(_SPEED_CHARS)):
-            dv = float(np.float32(i) * _DIGIT_STEP) * _SIZE
+            dv = float(np.float32(i) * _DIGIT_STEP) * atlas_h
             row_i = round(dv) + shift_v
             lo = (ymin_s - oy) + shift_v + dv - 1.0
             hi = (ymax_s - oy) + shift_v + dv + 1.0
             b0 = math.floor(lo) // 4
             b1 = (math.ceil(hi) + 3) // 4
-            if b0 < 0 or b1 > _SIZE // 4:
+            if b0 < 0 or b1 > atlas_h // 4:
                 ok = False
                 break
             blocks = set(range(b0, b1))
@@ -357,11 +394,18 @@ def _speed_slot_glyphs_fit(
     s_hi: float,
 ) -> bool:
     x0, y0, x1, y1 = crop_s
+    centre = width / 2.0
+    baseline = top + size * font.ascent
     for ch in _DIGITS:
-        cx, cy, _, _, _ = _vfont_glyph_xy(
-            font, ch, left=left, top=top, width=width, size=size, align="Right", scale_x=scale_x, pen=pen
-        )
-        sx_pts, sy_pts = cx * scale, cy * scale
+        # Check the exact d >= 0 glyph interior contour (PS 0x56c9970 fades to alpha == 0 at
+        # 0.5 output pixels outside d = 0, well inside the 2-px crop margin, whereas exterior
+        # d < 0 AA skirt triangle vertices can extend > 2 px on large native-scale fonts).
+        contour = _glyph_contour_xy(font.glyphs[ch].triangles)
+        if contour is None:
+            return False
+        gx, gy = contour
+        sx_pts = (left + centre + scale_x * (pen - centre + size * gx)) * scale
+        sy_pts = (baseline - size * gy) * scale
         if sx_pts.min() < x0 or sx_pts.max() > x1 or sy_pts.min() < y0 or sy_pts.max() > y1:
             return False
         cov = _vfont_coverage(
@@ -518,6 +562,8 @@ def _render_speed_slot_column(
     needle_targets: frozenset[str] = frozenset(),
     skip_gear: bool = False,
     analog_gear: _AnalogGearPlan | None = None,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> _SpeedSlotColumn | None:
     font, left, top, w, sz, sx = block
     x_corners = [s_lo - s_slope * y_top, s_hi - s_slope * y_top, s_lo - s_slope * y_bot, s_hi - s_slope * y_bot]
@@ -529,9 +575,9 @@ def _render_speed_slot_column(
     col_w = ((tw + 3) // 4) * 4
     if ox < 0 or oy < 0 or x_end > math.ceil(_PAGE[0] * digit_scale) or y_end > math.ceil(_PAGE[1] * digit_scale):
         return None
-    if col_w <= 0 or col_w > _SIZE:
+    if col_w <= 0 or col_w > atlas_w:
         return None
-    layout = _speed_cells_layout(ymin_s, ymax_s, oy)
+    layout = _speed_cells_layout(ymin_s, ymax_s, oy, atlas_h=atlas_h)
     if layout is None:
         return None
     shift_v, cells = layout
@@ -594,17 +640,19 @@ def _render_speed_slot_column(
     return _SpeedSlotColumn(ox, oy, col_w, shift_v, cells, tiles)
 
 
-def _pack_speed_comp(comp_w: int, comp_h: int, right_x: int, static: _StaticIsland | None) -> tuple[int, int] | None:
+def _pack_speed_comp(
+    comp_w: int, comp_h: int, right_x: int, static: _StaticIsland | None, *, atlas_h: int = _SIZE
+) -> tuple[int, int] | None:
     if right_x < 0:
         return None
     if static is None:
-        return (0, 0) if comp_w <= right_x and comp_h <= _SIZE else None
+        return (0, 0) if comp_w <= right_x and comp_h <= atlas_h else None
     sh, sw = static.pixels.shape[:2]
     if sw > right_x:
         return None
-    if comp_w <= right_x and sh + comp_h <= _SIZE:
+    if comp_w <= right_x and sh + comp_h <= atlas_h:
         return (0, sh)
-    if sw + comp_w <= right_x and comp_h <= _SIZE:
+    if sw + comp_w <= right_x and comp_h <= atlas_h:
         return (sw, 0)
     return None
 
@@ -622,6 +670,8 @@ def _speed_island(
     selected: np.ndarray,
     static_hit: _StaticIsland | None,
     right_limit: int,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> _SpeedIsland | None:
     """One verified right-aligned monospace `{Binding Speed}` island, packed alongside static/gear."""
     try:
@@ -637,6 +687,8 @@ def _speed_island(
             selected=selected,
             static_hit=static_hit,
             right_limit=right_limit,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
         )
     except (KeyError, ValueError, OverflowError, IndexError, struct.error):
         return None
@@ -657,6 +709,8 @@ def _try_speed_digit_scale(
     comp_h: int,
     right_limit: int,
     static_hit: _StaticIsland | None,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> (
     tuple[float, float, float, tuple[float, float, float, float], tuple[_SpeedSlotColumn, ...], tuple[int, int]] | None
 ):
@@ -693,12 +747,14 @@ def _try_speed_digit_scale(
             s_slope=s_slope,
             s_lo=slo,
             s_hi=shi,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
         )
         if col is None:
             return None
         cols.append(col)
     total_col_w = sum(c.col_w for c in cols)
-    comp_dst = _pack_speed_comp(comp_w, comp_h, right_limit - total_col_w, static_hit)
+    comp_dst = _pack_speed_comp(comp_w, comp_h, right_limit - total_col_w, static_hit, atlas_h=atlas_h)
     if comp_dst is None:
         return None
     cur_x = right_limit
@@ -721,6 +777,8 @@ def _speed_island_inner(
     selected: np.ndarray,
     static_hit: _StaticIsland | None,
     right_limit: int,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> _SpeedIsland | None:
     use_mph = _page_use_mph(page)
     if use_mph is None or not _consistent_uv_winding(xy, triangles):
@@ -732,6 +790,7 @@ def _speed_island_inner(
     (root,) = page.findall(_UI + "Canvas")
     page_ctx = _page_context(page)
 
+    max_ink = _speed_max_ink_px(atlas_h)
     for comp_scale in (1.0, 0.5):
         ox = (math.floor(float(lo_n[0] * comp_scale) - 1.0) // 4) * 4
         oy = (math.floor(float(lo_n[1] * comp_scale) - 1.0) // 4) * 4
@@ -740,7 +799,7 @@ def _speed_island_inner(
         if ox < 0 or oy < 0 or x_end > int(_PAGE[0] * comp_scale) or y_end > int(_PAGE[1] * comp_scale):
             continue
         comp_w, comp_h = x_end - ox, y_end - oy
-        if comp_w <= 0 or comp_h <= 0 or comp_w > right_limit or comp_h > _SIZE:
+        if comp_w <= 0 or comp_h <= 0 or comp_w > right_limit or comp_h > atlas_h:
             continue
         box_n = (int(ox / comp_scale), int(oy / comp_scale), int(x_end / comp_scale), int(y_end / comp_scale))
         crop_s = (ox, oy, x_end, y_end)
@@ -754,11 +813,8 @@ def _speed_island_inner(
             continue
         h_ink_nat = sz * (metrics.y_max - metrics.y_min)
         cand_scales = [1.0, 0.5]
-        # When 0.5x ink height exceeds the 39-texel guaranteed phase-independent interior of
-        # the 42-texel BC3-disjoint cell (42 - 1 integer row phase - 2 +/-1 texel padding),
-        # evaluate the exact analytical vector scale (39.0 / h_ink_nat) if no raster Image overlaps.
-        if h_ink_nat * 0.5 > 39.0:
-            cand_scales.append(39.0 / h_ink_nat)
+        if h_ink_nat * 0.5 > max_ink:
+            cand_scales.append(max_ink / h_ink_nat)
         for digit_scale in cand_scales:
             built = _try_speed_digit_scale(
                 root,
@@ -774,6 +830,8 @@ def _speed_island_inner(
                 comp_h=comp_h,
                 right_limit=right_limit,
                 static_hit=static_hit,
+                atlas_w=atlas_w,
+                atlas_h=atlas_h,
             )
             if built is None:
                 continue
@@ -840,7 +898,12 @@ def _slice_tris_into_grid(
 
 
 def _slice_speed_island(
-    section: carbin.Section, isl: _SpeedIsland, visible_tris: np.ndarray | None = None
+    section: carbin.Section,
+    isl: _SpeedIsland,
+    visible_tris: np.ndarray | None = None,
+    *,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> tuple[list[digital_dash.Quad], int] | None:
     """Slice visible island triangles in exact 5D barycentric coords into zero-T-junction complement + 3 digit quads."""
     orig_indices = np.asarray(isl.subsection.indices).reshape(-1, 3)
@@ -876,6 +939,8 @@ def _slice_speed_island(
         isl.comp_oy,
         isl.comp_dst_x,
         isl.comp_dst_y,
+        atlas_w=atlas_w,
+        atlas_h=atlas_h,
     )
     if comp_q is not None:
         quads.append(comp_q)
@@ -883,7 +948,17 @@ def _slice_speed_island(
     slots = digital_dash.SPEED_DIGITS if isl.use_mph else digital_dash.KMH_DIGITS
     for k in range(_SPEED_SLOTS):
         col = isl.columns[k]
-        dq, dn = _emit_sliced_quad(digit_polys[k], slots[k], isl.digit_scale, col.ox, col.oy, col.col_x, col.shift_v)
+        dq, dn = _emit_sliced_quad(
+            digit_polys[k],
+            slots[k],
+            isl.digit_scale,
+            col.ox,
+            col.oy,
+            col.col_x,
+            col.shift_v,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
+        )
         if dq is None:
             if visible_tris is None:
                 return None
@@ -896,7 +971,14 @@ def _slice_speed_island(
 
 
 def _bind_speed(
-    sections: list, speed: _SpeedIsland, rgba: np.ndarray, quads: list, removed: dict[tuple[int, int], np.ndarray]
+    sections: list,
+    speed: _SpeedIsland,
+    rgba: np.ndarray,
+    quads: list,
+    removed: dict[tuple[int, int], np.ndarray],
+    *,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> int:
     found = _locate_island(sections, speed)
     if found is None:
@@ -910,7 +992,7 @@ def _bind_speed(
     keep = np.isin(visible[:, 0], vertices)
     if not keep.any():
         return 0
-    sliced = _slice_speed_island(section, speed, visible)
+    sliced = _slice_speed_island(section, speed, visible, atlas_w=atlas_w, atlas_h=atlas_h)
     if sliced is None:
         return 0
     s_quads, s_tris = sliced
@@ -997,10 +1079,12 @@ def _render_tight_gear_cutout(
     *,
     needle_targets: frozenset[str] = frozenset(),
     speed_present: bool = False,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> _GearCutout | None:
     font, left, top, w, sz, align, sx = block
     gx0, gy0, gx1, gy1 = _gear_block_box(block)
-    for scale in _gear_candidate_scales(gy1 - gy0):
+    for scale in _gear_candidate_scales(gy1 - gy0, atlas_h=atlas_h):
         pad = 1.0 / scale
         cut_box = (
             max(0.0, gx0 - pad),
@@ -1008,7 +1092,13 @@ def _render_tight_gear_cutout(
             min(float(_PAGE[0]), gx1 + pad),
             min(float(_PAGE[1]), gy1 + pad),
         )
-        geom = _gear_crop_and_cells(np.array([cut_box[0], cut_box[1]]), np.array([cut_box[2], cut_box[3]]), scale)
+        geom = _gear_crop_and_cells(
+            np.array([cut_box[0], cut_box[1]]),
+            np.array([cut_box[2], cut_box[3]]),
+            scale,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
+        )
         if geom is None:
             continue
         crop_s, box_n, col_w, cells = geom
@@ -1053,6 +1143,8 @@ def _render_tight_analog_gear_cutout(
     *,
     needle_targets: frozenset[str] = frozenset(),
     speed_present: bool = False,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> _GearCutout | None:
     pad = 1.0 / comp_scale
     cut_box = (
@@ -1061,8 +1153,14 @@ def _render_tight_analog_gear_cutout(
         min(float(_PAGE[0]), diff_box[2] + pad),
         min(float(_PAGE[1]), diff_box[3] + pad),
     )
-    for scale in _gear_candidate_scales(cut_box[3] - cut_box[1]):
-        geom = _gear_crop_and_cells(np.array([cut_box[0], cut_box[1]]), np.array([cut_box[2], cut_box[3]]), scale)
+    for scale in _gear_candidate_scales(cut_box[3] - cut_box[1], atlas_h=atlas_h):
+        geom = _gear_crop_and_cells(
+            np.array([cut_box[0], cut_box[1]]),
+            np.array([cut_box[2], cut_box[3]]),
+            scale,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
+        )
         if geom is None:
             continue
         crop_s, box_n, col_w, cells = geom
@@ -1130,6 +1228,8 @@ def _render_speed_cutout(
     needle_targets: frozenset[str] = frozenset(),
     skip_gear: bool = False,
     analog_gear: _AnalogGearPlan | None = None,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> _SpeedCutout | None:
     font, left, top, w, sz, sx = block
     metrics = _speed_font_metrics(font)
@@ -1146,9 +1246,10 @@ def _render_speed_cutout(
     s_0_hi = s_orig_0 + sx * sz * (metrics.u_max + metrics.gap_em / 2.0)
     s_edges = (s_0_lo - 2.0 * s_slot_w, s_0_lo - s_slot_w, s_0_lo, s_0_hi)
     h_ink_nat = sz * (metrics.y_max - metrics.y_min)
+    max_ink = _speed_max_ink_px(atlas_h)
     cand_scales = [1.0, 0.5]
-    if h_ink_nat * 0.5 > 39.0:
-        cand_scales.append(39.0 / h_ink_nat)
+    if h_ink_nat * 0.5 > max_ink:
+        cand_scales.append(max_ink / h_ink_nat)
     for digit_scale in cand_scales:
         y_top = (baseline - sz * metrics.y_max) - 1.0 / digit_scale
         y_bot = (baseline - sz * metrics.y_min) + 1.0 / digit_scale
@@ -1175,6 +1276,8 @@ def _render_speed_cutout(
                 needle_targets=needle_targets,
                 skip_gear=skip_gear,
                 analog_gear=analog_gear,
+                atlas_w=atlas_w,
+                atlas_h=atlas_h,
             )
             if col is None:
                 cols = []
@@ -1557,6 +1660,8 @@ def _probe_composite_island(
     allow_gear: bool,
     allow_speed: bool,
     max_scale: float = 1.0,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> _CompositeCandidate | None:
     """Probe one unclaimed island for tight-sliced Gear/AnalogGear and/or multi-feature composition."""
     try:
@@ -1572,6 +1677,8 @@ def _probe_composite_island(
             allow_gear=allow_gear,
             allow_speed=allow_speed,
             max_scale=max_scale,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
         )
     except (KeyError, ValueError, OverflowError, IndexError, struct.error):
         return None
@@ -1592,6 +1699,8 @@ def _build_composite_cutouts(
     analog_gear: _AnalogGearPlan | None,
     use_mph: bool | None,
     needle_targets: frozenset[str],
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> tuple[_GearCutout | None, _SpeedCutout | None] | None:
     gear_cut: _GearCutout | None = None
     if gear_blocks:
@@ -1605,6 +1714,8 @@ def _build_composite_cutouts(
             gear_blocks[0],
             needle_targets=needle_targets,
             speed_present=bool(speed_blocks),
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
         )
         if gear_cut is None:
             return None
@@ -1621,6 +1732,8 @@ def _build_composite_cutouts(
             scale,
             needle_targets=needle_targets,
             speed_present=bool(speed_blocks),
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
         )
         if gear_cut is None:
             return None
@@ -1638,6 +1751,8 @@ def _build_composite_cutouts(
             needle_targets=needle_targets,
             skip_gear=bool(gear_blocks),
             analog_gear=analog_gear if diff_box is not None else None,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
         )
         if speed_cut is None:
             return None
@@ -1662,12 +1777,14 @@ def _probe_composite_at_scale(
     allow_gear: bool,
     allow_speed: bool,
     use_mph: bool | None,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> _CompositeCandidate | None:
     clamped = _clamped_bc3_crop(lo_n, hi_n, scale)
     if clamped is None:
         return None
     crop_s, render_s, box_n = clamped
-    if crop_s[2] - crop_s[0] > _SIZE or crop_s[3] - crop_s[1] > _SIZE:
+    if crop_s[2] - crop_s[0] > atlas_w or crop_s[3] - crop_s[1] > atlas_h:
         return None
     needle_targets = frozenset(needle_plans)
     if tach_plan is not None:
@@ -1734,6 +1851,8 @@ def _probe_composite_at_scale(
         analog_gear=analog_gear,
         use_mph=use_mph,
         needle_targets=needle_targets,
+        atlas_w=atlas_w,
+        atlas_h=atlas_h,
     )
     if cutouts is None:
         return None
@@ -1757,6 +1876,8 @@ def _probe_composite_island_inner(
     allow_gear: bool,
     allow_speed: bool,
     max_scale: float = 1.0,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> _CompositeCandidate | None:
     _, _, _, xy, sel_tris = item
     if not _consistent_uv_winding(xy, sel_tris):
@@ -1786,6 +1907,8 @@ def _probe_composite_island_inner(
             allow_gear=allow_gear,
             allow_speed=allow_speed,
             use_mph=use_mph,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
         )
         if cand is not None:
             return cand
@@ -1796,8 +1919,11 @@ def _pack_composite_nontach(
     cand: _CompositeCandidate,
     occupied: list[tuple[int, int, int, int]],
     right_limit: int,
+    *,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> tuple[_CompositeIsland, int] | None:
-    """Pack a non-tach `_CompositeCandidate`'s strip columns + backing crop into the 512x512 atlas."""
+    """Pack a non-tach `_CompositeCandidate`'s strip columns + backing crop into an `(atlas_w, atlas_h)` atlas."""
     col_need = (cand.gear.col_w if cand.gear is not None else 0) + (
         sum(c.col_w for c in cand.speed.columns) if cand.speed is not None else 0
     )
@@ -1805,7 +1931,7 @@ def _pack_composite_nontach(
     if col_need > 0 and new_right < max((ox1 for _, _, ox1, _ in occupied), default=0):
         return None
     th, tw = cand.comp_pixels.shape[:2]
-    dst = _pack_static_box(tw, th, new_right, occupied)
+    dst = _pack_static_box(tw, th, new_right, occupied, atlas_h=atlas_h)
     if dst is None:
         return None
     cur_x = right_limit
@@ -1822,7 +1948,10 @@ def _pack_composite_nontach(
     used = np.unique(sel_tris)
     ox, oy = cand.crop_s[0], cand.crop_s[1]
     uv_norm = np.column_stack(
-        ((xy[used, 0] * cand.comp_scale - ox + dst[0]) / _SIZE, (xy[used, 1] * cand.comp_scale - oy + dst[1]) / _SIZE)
+        (
+            (xy[used, 0] * cand.comp_scale - ox + dst[0]) / atlas_w,
+            (xy[used, 1] * cand.comp_scale - oy + dst[1]) / atlas_h,
+        )
     )
     needles = tuple(
         _NeedleIsland(
@@ -1876,6 +2005,8 @@ def _emit_composite_quads(
     gear_idx: int,
     *,
     require_all_speed: bool,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> tuple[list[digital_dash.Quad], int, int, int, int] | None:
     quads: list[digital_dash.Quad] = []
     comp_tris = gear_tris = speed_tris = tach_tris = 0
@@ -1883,14 +2014,30 @@ def _emit_composite_quads(
         first, last = isl.tach_range
         code = 1 + first + dash_tracks.ROW * last
         cq, cn = _emit_sliced_quad_uv4(
-            comp_polys, (-code, 0), isl.comp_scale, isl.comp_ox, isl.comp_oy, isl.comp_dst_x, isl.comp_dst_y
+            comp_polys,
+            (-code, 0),
+            isl.comp_scale,
+            isl.comp_ox,
+            isl.comp_oy,
+            isl.comp_dst_x,
+            isl.comp_dst_y,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
         )
         if cq is not None:
             quads.append(cq)
             tach_tris += cn
     else:
         cq, cn = _emit_sliced_quad(
-            comp_polys, digital_dash.STATIC, isl.comp_scale, isl.comp_ox, isl.comp_oy, isl.comp_dst_x, isl.comp_dst_y
+            comp_polys,
+            digital_dash.STATIC,
+            isl.comp_scale,
+            isl.comp_ox,
+            isl.comp_oy,
+            isl.comp_dst_x,
+            isl.comp_dst_y,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
         )
         if cq is not None:
             quads.append(cq)
@@ -1900,7 +2047,15 @@ def _emit_composite_quads(
         for k in range(_SPEED_SLOTS):
             col = isl.speed.columns[k]
             dq, dn = _emit_sliced_quad(
-                cut_polys[speed_indices[k]], slots[k], isl.speed.digit_scale, col.ox, col.oy, col.col_x, col.shift_v
+                cut_polys[speed_indices[k]],
+                slots[k],
+                isl.speed.digit_scale,
+                col.ox,
+                col.oy,
+                col.col_x,
+                col.shift_v,
+                atlas_w=atlas_w,
+                atlas_h=atlas_h,
             )
             if dq is None:
                 if require_all_speed:
@@ -1910,7 +2065,15 @@ def _emit_composite_quads(
             speed_tris += dn
     if gear_idx >= 0 and isl.gear is not None:
         gq, gn = _emit_sliced_quad(
-            cut_polys[gear_idx], digital_dash.GEAR, isl.gear.scale, isl.gear.ox, isl.gear.oy, isl.gear.col_x, 0
+            cut_polys[gear_idx],
+            digital_dash.GEAR,
+            isl.gear.scale,
+            isl.gear.ox,
+            isl.gear.oy,
+            isl.gear.col_x,
+            0,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
         )
         if gq is not None:
             quads.append(gq)
@@ -1924,6 +2087,8 @@ def _slice_composite_island(
     visible_tris: np.ndarray | None = None,
     *,
     include_gear: bool = True,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> tuple[list[digital_dash.Quad], int, int, int, int] | None:
     """Slice visible triangles of a composite island in exact 5D barycentric coords (zero T-junctions)."""
     orig_indices = np.asarray(isl.subsection.indices).reshape(-1, 3)
@@ -1964,7 +2129,14 @@ def _slice_composite_island(
         elif any(a > e * (1.0 + 1e-4) for a, e in zip(got, expected, strict=True)):
             return None
     return _emit_composite_quads(
-        isl, comp_polys, cut_polys, speed_indices, gear_idx, require_all_speed=visible_tris is None
+        isl,
+        comp_polys,
+        cut_polys,
+        speed_indices,
+        gear_idx,
+        require_all_speed=visible_tris is None,
+        atlas_w=atlas_w,
+        atlas_h=atlas_h,
     )
 
 
@@ -1978,6 +2150,8 @@ def _bind_composite(
     include_gear: bool,
     active_needle_families: frozenset[str],
     eye: tuple,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> tuple[int, int, int, int, list[tuple[_NeedleIsland, dict, int]]]:
     """Bind one `_CompositeIsland` (backing + sliced cutouts + any shared-island 2D needles)."""
     if any(n.family not in active_needle_families for n in isl.needles):
@@ -2004,7 +2178,7 @@ def _bind_composite(
     keep = np.isin(visible[:, 0], vertices)
     if not keep.any():
         return 0, 0, 0, 0, []
-    sliced = _slice_composite_island(section, isl, visible, include_gear=include_gear)
+    sliced = _slice_composite_island(section, isl, visible, include_gear=include_gear, atlas_w=atlas_w, atlas_h=atlas_h)
     if sliced is None:
         return 0, 0, 0, 0, []
     c_quads, comp_tris, gear_tris, speed_tris, tach_tris = sliced

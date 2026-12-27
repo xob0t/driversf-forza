@@ -438,26 +438,27 @@ class LiveGearIslandTests(unittest.TestCase):
         self.assertEqual([q.slot for q in plan.quads], [digital_dash.STATIC, digital_dash.GEAR])
 
         # Verify 7 distinct BC3-decoded gear cells and zero cross-cell bleed when mutating unused rows.
-        rgba1 = np.frombuffer(plan.rgba, np.uint8).reshape(512, 512, 4).copy()
-        dds1 = digital_dash.dxt5_dds(512, 512, bytearray(rgba1.tobytes()))
+        aw, ah = plan.width, plan.height
+        rgba1 = np.frombuffer(plan.rgba, np.uint8).reshape(ah, aw, 4).copy()
+        dds1 = digital_dash.dxt5_dds(aw, ah, bytearray(rgba1.tobytes()))
         dec1 = np.asarray(Image.open(BytesIO(dds1)).convert("RGB"))
 
         g = panel.gear
         rgba2 = rgba1.copy()
-        occupied = np.zeros(512, bool)
+        occupied = np.zeros(ah, bool)
         for _, b0, b1 in g.cells:
             occupied[b0:b1] = True
         rgba2[~occupied, g.col_x : g.col_x + g.col_w, :3] = (255, 0, 255)
-        dds2 = digital_dash.dxt5_dds(512, 512, bytearray(rgba2.tobytes()))
+        dds2 = digital_dash.dxt5_dds(aw, ah, bytearray(rgba2.tobytes()))
         dec2 = np.asarray(Image.open(BytesIO(dds2)).convert("RGB"))
 
         uv16 = g.uv.astype(np.float16).astype(float)
-        u0 = int(np.floor(uv16[:, 0].min() * 512)) - 1
-        u1 = int(np.ceil(uv16[:, 0].max() * 512)) + 1
-        vmin, vmax = uv16[:, 1].min() * 512, uv16[:, 1].max() * 512
+        u0 = int(np.floor(uv16[:, 0].min() * aw)) - 1
+        u1 = int(np.ceil(uv16[:, 0].max() * aw)) + 1
+        vmin, vmax = uv16[:, 1].min() * ah, uv16[:, 1].max() * ah
         seen = set()
         for i in range(7):
-            dv = float(np.float32(i) * np.float32(1.0 / 7.0)) * 512
+            dv = float(np.float32(i) * np.float32(1.0 / 7.0)) * ah
             r0, r1 = int(np.floor(vmin + dv)) - 1, int(np.ceil(vmax + dv)) + 1
             np.testing.assert_array_equal(dec1[r0:r1, u0:u1], dec2[r0:r1, u0:u1])
             seen.add(dec1[r0:r1, u0:u1].tobytes())
@@ -1061,9 +1062,9 @@ class LiveGearIslandTests(unittest.TestCase):
 
     def test_stroked_rectangle_off_crop_animated_width_and_on_crop_mismatch(self):
         ns = 'xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"'
-        # Gear crop x starts at 796. Off-crop stroked Rectangle at Left=760 with StrokeThickness=10 (pad=5):
-        # animated Width=24 -> right edge 760+24+5=789 <= 796 (safe), Width=32 -> 760+32+5=797 > 796 (rejected).
-        for anim_w, expected_ok in ((24, True), (32, False)):
+        # Gear crop x starts at 797 at native 1.0x (796 at 0.5x). Off-crop stroked Rectangle at Left=760
+        # with StrokeThickness=10 (pad=5): Width=24 -> 789 <= 796 (safe), Width=33 -> 798 > 797 (rejected).
+        for anim_w, expected_ok in ((24, True), (33, False)):
             page = self._build_xaml(include_static=False)
             page.find("{*}Canvas").append(
                 ElementTree.fromstring(
@@ -1355,17 +1356,18 @@ class LiveSpeedIslandTests(unittest.TestCase):
         # Verify BC3-decoded states and zero cross-cell bleed on all 3 digit columns:
         # units (slot 0) puts '0' in both cell 0 (Driver.exe 0 mph writes 0.0f) and cell 1 (10/20/.. mph),
         # while tens/hundreds (slots 1, 2) keep cell 0 blank (11 distinct states: blank, 0..9).
-        rgba1 = np.frombuffer(plan.rgba, np.uint8).reshape(512, 512, 4).copy()
-        dds1 = digital_dash.dxt5_dds(512, 512, bytearray(rgba1.tobytes()))
+        aw, ah = plan.width, plan.height
+        rgba1 = np.frombuffer(plan.rgba, np.uint8).reshape(ah, aw, 4).copy()
+        dds1 = digital_dash.dxt5_dds(aw, ah, bytearray(rgba1.tobytes()))
         dec1 = np.asarray(Image.open(BytesIO(dds1)).convert("RGB"))
         for slot_idx, col in enumerate(panel.speed.columns):
             self.assertEqual(len(col.cells), 11)
             rgba2 = rgba1.copy()
-            occ = np.zeros(512, bool)
+            occ = np.zeros(ah, bool)
             for _, b0, b1 in col.cells:
                 occ[b0:b1] = True
             rgba2[~occ, col.col_x : col.col_x + col.col_w, :3] = (0, 255, 255)
-            dds2 = digital_dash.dxt5_dds(512, 512, bytearray(rgba2.tobytes()))
+            dds2 = digital_dash.dxt5_dds(aw, ah, bytearray(rgba2.tobytes()))
             dec2 = np.asarray(Image.open(BytesIO(dds2)).convert("RGB"))
             seen_digits = set()
             u0, u1 = col.col_x, col.col_x + col.col_w
@@ -1995,7 +1997,15 @@ class Part4Dx11AndAnalogGearTests(unittest.TestCase):
         panel = self._find_archive(page, sub, uv, ix, {})
         self.assertIsNotNone(panel)
         self.assertIsNotNone(panel.gear)
-        self.assertAlmostEqual(panel.gear.scale, gauges._GEAR_MAX_CELL_PX / 145.0)
+        # Multi-size escalation upgrades 145 px tall island to 1.0x native on 1024x1024 via tight-slicing.
+        self.assertEqual((panel.atlas_w, panel.atlas_h), (1024, 1024))
+        self.assertEqual(panel.gear.scale, 1.0)
+        # Single-tier 512x512 still exercises exact analytical scale fallback (64 / 145).
+        gdata_512 = gauges._gear_island(
+            page, lambda _: None, {self.font.family: self.font}, {self.font.family: self.font}, xy, ix
+        )
+        self.assertIsNotNone(gdata_512)
+        self.assertAlmostEqual(gdata_512[1], gauges._GEAR_MAX_CELL_PX / 145.0)
         self.assertEqual(len(panel.gear.cells), 7)
         self.assertEqual(len({t.tobytes() for t in panel.gear.tiles}), 7)
         # Verify all 7 BC3 block row ranges are strictly disjoint.
@@ -2284,7 +2294,7 @@ class Part5aBoundedCullFracRectAndCoarseDerivTests(unittest.TestCase):
         self.assertEqual(len(panel.gears), 2)
         g0, g1 = panel.gears
         # Strictly disjoint atlas columns packed right-to-left.
-        self.assertEqual(g0.col_x + g0.col_w, 512)
+        self.assertEqual(g0.col_x + g0.col_w, panel.atlas_w)
         self.assertEqual(g1.col_x + g1.col_w, g0.col_x)
         fit = panel.bind(
             CockpitFit(None, {}, (), (), "", {}, {}, {}),
@@ -2570,19 +2580,20 @@ class Part5bLiveTachLedTests(unittest.TestCase):
         self.assertEqual(fit.digital_displays["gear"], 2)
         self.assertEqual(fit.digital_displays["tach_layers"], 2)
         self.assertEqual(len(fit.digital_plan.tracks), 2)
-        rgba1 = np.frombuffer(fit.digital_plan.rgba, np.uint8).reshape(512, 512, 4).copy()
+        aw, ah = fit.digital_plan.width, fit.digital_plan.height
+        rgba1 = np.frombuffer(fit.digital_plan.rgba, np.uint8).reshape(ah, aw, 4).copy()
         dec1 = np.asarray(
-            Image.open(BytesIO(digital_dash.dxt5_dds(512, 512, bytearray(rgba1.tobytes())))).convert("RGBA")
+            Image.open(BytesIO(digital_dash.dxt5_dds(aw, ah, bytearray(rgba1.tobytes())))).convert("RGBA")
         )
         # Gear cells survive intact even with tach control bytes in alpha row 0..4!
         for g_isl in panel.gears:
             rgba2 = rgba1.copy()
-            occ = np.zeros(512, bool)
+            occ = np.zeros(ah, bool)
             for _, b0, b1 in g_isl.cells:
                 occ[b0:b1] = True
             rgba2[~occ, g_isl.col_x : g_isl.col_x + g_isl.col_w, :3] = (0, 255, 255)
             dec2 = np.asarray(
-                Image.open(BytesIO(digital_dash.dxt5_dds(512, 512, bytearray(rgba2.tobytes())))).convert("RGBA")
+                Image.open(BytesIO(digital_dash.dxt5_dds(aw, ah, bytearray(rgba2.tobytes())))).convert("RGBA")
             )
             for _, b0, b1 in g_isl.cells:
                 np.testing.assert_array_equal(
@@ -3387,16 +3398,17 @@ class Fh4AnalogSpeedNeedleTests(unittest.TestCase):
         self.assertEqual([q.slot for q in fit.digital_plan.quads], [digital_dash.GEAR, digital_dash.STATIC])
         self.assertFalse(np.any((panel.speed_needle.pixels[..., 0] > 200) & (panel.speed_needle.pixels[..., 1] < 80)))
 
-        rgba1 = np.frombuffer(fit.digital_plan.rgba, np.uint8).reshape(512, 512, 4).copy()
+        aw, ah = fit.digital_plan.width, fit.digital_plan.height
+        rgba1 = np.frombuffer(fit.digital_plan.rgba, np.uint8).reshape(ah, aw, 4).copy()
         dec1 = np.asarray(
-            Image.open(BytesIO(digital_dash.dxt5_dds(512, 512, bytearray(rgba1.tobytes())))).convert("RGBA")
+            Image.open(BytesIO(digital_dash.dxt5_dds(aw, ah, bytearray(rgba1.tobytes())))).convert("RGBA")
         )
         sn = panel.speed_needle
         nh, nw = sn.pixels.shape[:2]
         rgba2 = rgba1.copy()
         rgba2[sn.dst_y : sn.dst_y + nh, sn.dst_x : sn.dst_x + nw, :3] = (0, 255, 0)
         dec2 = np.asarray(
-            Image.open(BytesIO(digital_dash.dxt5_dds(512, 512, bytearray(rgba2.tobytes())))).convert("RGBA")
+            Image.open(BytesIO(digital_dash.dxt5_dds(aw, ah, bytearray(rgba2.tobytes())))).convert("RGBA")
         )
         g_isl = panel.gears[0]
         for _, b0, b1 in g_isl.cells:

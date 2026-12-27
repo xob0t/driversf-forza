@@ -14,6 +14,7 @@ research/fh4-digital-gauges.md.
 
 from __future__ import annotations
 
+import functools
 import struct
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
@@ -77,18 +78,21 @@ from dsfforza.convert.fh4_gauges.needle import (
 )
 from dsfforza.convert.fh4_gauges.resources import (
     _GEAR_MAX_CELL_PX,
+    _HD_SIZE,
     _MPH_PER_MS,
     _PAGE,
     _RENDER_VFONTS,
     _SIZE,
     _SPEED_SLOTS,
     _UI,
+    _VOLT_TIERS,
     _X,
     _composite_dx11_image,
     _Font,
     _Glyph,
     _glyph_contour_xy,
     _load_dg_fonts,
+    _speed_max_ink_px,
     _swatch,
     _valid_image_stretch,
     _vfont_coverage,
@@ -162,6 +166,9 @@ def _materialize_tach_composites(
     comp_cands: list[_CompositeCandidate],
     tach_group: _TachGroup,
     right_limit: int,
+    *,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> tuple[list[_CompositeIsland], int]:
     cur_x = right_limit
     built: list[_CompositeIsland] = []
@@ -178,8 +185,8 @@ def _materialize_tach_composites(
         ox, oy = cand.crop_s[0], cand.crop_s[1]
         uv_norm = np.column_stack(
             (
-                (xy[used, 0] * cand.comp_scale - ox + b_tile.dst_x) / _SIZE,
-                (xy[used, 1] * cand.comp_scale - oy + b_tile.dst_y) / _SIZE,
+                (xy[used, 0] * cand.comp_scale - ox + b_tile.dst_x) / atlas_w,
+                (xy[used, 1] * cand.comp_scale - oy + b_tile.dst_y) / atlas_h,
             )
         )
         needles = tuple(
@@ -241,6 +248,8 @@ def _collect_tach_composites(
     allow_gear: bool,
     allow_speed: bool,
     max_scale: float,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> list[_CompositeCandidate]:
     comp_cands: list[_CompositeCandidate] = []
     has_speed = not allow_speed
@@ -258,6 +267,8 @@ def _collect_tach_composites(
             allow_gear=allow_gear,
             allow_speed=not has_speed,
             max_scale=max_scale,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
         )
         if cand is None or (
             not cand.tach_layers and cand.gear is None and cand.speed is None and not cand.needle_specs
@@ -299,6 +310,9 @@ def _pack_tach_group_with_composites(
     composites: tuple,
     right_limit: int,
     reserved_y: int,
+    base_occ: list[tuple[int, int, int, int]],
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> tuple[_TachGroup | None, list[_CompositeIsland]] | None:
     tach_comps, col_need = _tach_comps_col_need(tach_comps, occ, cur_right)
     if not matched and not tach_comps:
@@ -313,13 +327,24 @@ def _pack_tach_group_with_composites(
         reserved_y=eff_reserved_y,
         extra_layers=[c.tach_layers for c in tach_comps if c.tach_layers is not None],
         extra_bases=[(c.comp_scale, c.crop_s[0], c.crop_s[1], c.comp_pixels) for c in tach_comps],
+        atlas_w=atlas_w,
+        atlas_h=atlas_h,
+        occupied=occ,
     )
     if group is not None:
-        built_comps, _ = _materialize_tach_composites(tach_comps, group, cur_right)
+        built_comps, _ = _materialize_tach_composites(tach_comps, group, cur_right, atlas_w=atlas_w, atlas_h=atlas_h)
         return group, [*extra_nontach_built, *built_comps]
     if matched and (tach_comps or extra_nontach_built):
         # Never let a composite tach candidate drop standalone shift-light LEDs.
-        std_group = _pack_tach_group(matched, max_rpm, right_limit=right_limit, reserved_y=reserved_y)
+        std_group = _pack_tach_group(
+            matched,
+            max_rpm,
+            right_limit=right_limit,
+            reserved_y=reserved_y,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
+            occupied=base_occ,
+        )
         if std_group is not None:
             return std_group, []
     return None
@@ -342,7 +367,11 @@ def _find_tach_group(
     needle_plans: dict | None = None,
     allow_gear: bool = True,
     allow_speed: bool = True,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> tuple[_TachGroup | None, list[_CompositeIsland]]:
+    if atlas_w != atlas_h or atlas_w not in (_SIZE, _HD_SIZE):
+        return None, []
     tach_plan = _parse_tach_plan(page)
     if tach_plan is None or not unclaimed:
         return None, []
@@ -353,7 +382,18 @@ def _find_tach_group(
         rem = []
         for item in unclaimed:
             _, _, _, xy, sel_tris = item
-            tdata = _tach_island(page, resolve, fonts, all_fonts, tach_plan, xy, sel_tris, max_scale=max_scale)
+            tdata = _tach_island(
+                page,
+                resolve,
+                fonts,
+                all_fonts,
+                tach_plan,
+                xy,
+                sel_tris,
+                max_scale=max_scale,
+                atlas_w=atlas_w,
+                atlas_h=atlas_h,
+            )
             if tdata is not None:
                 matched.append((item, tdata))
             else:
@@ -370,6 +410,8 @@ def _find_tach_group(
             allow_gear=allow_gear,
             allow_speed=allow_speed,
             max_scale=max_scale,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
         )
         if not matched and not comp_cands:
             return None, []
@@ -388,8 +430,9 @@ def _find_tach_group(
                     tach_needle_hit.dst_y + ((nh + 3) // 4) * 4,
                 )
             )
+        base_occ = list(occ)
         for nc in nontach_comps:
-            placed = _pack_composite_nontach(nc, occ, cur_right)
+            placed = _pack_composite_nontach(nc, occ, cur_right, atlas_w=atlas_w, atlas_h=atlas_h)
             if placed is not None:
                 n_isl, cur_right = placed
                 extra_nontach_built.append(n_isl)
@@ -409,6 +452,9 @@ def _find_tach_group(
             composites=composites,
             right_limit=right_limit,
             reserved_y=reserved_y,
+            base_occ=base_occ,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
         )
         if packed is not None:
             return packed
@@ -424,6 +470,8 @@ class Panel:
     tach_needle: _NeedleIsland | None = None
     tach: _TachGroup | None = None
     composites: tuple[_CompositeIsland, ...] = ()
+    atlas_w: int = _SIZE
+    atlas_h: int = _SIZE
 
     @property
     def gear(self) -> _GearIsland | _GearCutout | None:
@@ -445,7 +493,7 @@ class Panel:
             if (
                 section is not None
                 and any(getattr(sub, "_source_sub", sub) is self.speed.subsection for sub in section.subsections)
-                and _slice_speed_island(section, self.speed) is not None
+                and _slice_speed_island(section, self.speed, atlas_w=self.atlas_w, atlas_h=self.atlas_h) is not None
             ):
                 return ("speed",)
         for comp in self.composites:
@@ -455,7 +503,7 @@ class Panel:
             if (
                 section is not None
                 and any(getattr(sub, "_source_sub", sub) is comp.subsection for sub in section.subsections)
-                and _slice_composite_island(section, comp) is not None
+                and _slice_composite_island(section, comp, atlas_w=self.atlas_w, atlas_h=self.atlas_h) is not None
             ):
                 return ("speed",)
         return ()
@@ -507,11 +555,15 @@ class Panel:
             and not self.composites
         ):
             return fit
-        rgba = np.full((_SIZE, _SIZE, 4), 255, np.uint8)
+        rgba = np.full((self.atlas_h, self.atlas_w, 4), 255, np.uint8)
         quads: list = []
         removed: dict[tuple[int, int], np.ndarray] = {}
         static_tris, gear_tris, bound_gears = _bind_simple_islands(sections, islands, rgba, quads, removed)
-        speed_tris = _bind_speed(sections, self.speed, rgba, quads, removed) if self.speed is not None else 0
+        speed_tris = (
+            _bind_speed(sections, self.speed, rgba, quads, removed, atlas_w=self.atlas_w, atlas_h=self.atlas_h)
+            if self.speed is not None
+            else 0
+        )
         plan_needles: list[dict] = []
         bound_needles: dict[str, tuple[_NeedleIsland, int]] = {}
         _bind_standalone_needles(
@@ -537,6 +589,8 @@ class Panel:
                 bound_gears=bound_gears,
                 plan_needles=plan_needles,
                 bound_needles=bound_needles,
+                atlas_w=self.atlas_w,
+                atlas_h=self.atlas_h,
             )
         )
         gear_tris += c_gear_tris
@@ -555,8 +609,8 @@ class Panel:
         _strip_moved_faces(sections, removed)
         _clip_backing_faces(sections, quads, fit, vo3d_data=vo3d_data, place=place)
         plan = digital_dash.DigitalPlan(
-            _SIZE,
-            _SIZE,
+            self.atlas_w,
+            self.atlas_h,
             bytearray(rgba.tobytes()),
             quads,
             needles=plan_needles,
@@ -666,6 +720,8 @@ def _bind_all_composites(
     bound_gears: list[tuple[_GearIsland | _GearCutout, int]],
     plan_needles: list[dict],
     bound_needles: dict[str, tuple[_NeedleIsland, int]],
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> tuple[int, int, int, int, int, _CompositeIsland | None]:
     comp_static = comp_gear = comp_speed = comp_tach = comp_tach_islands = 0
     speed_src: _CompositeIsland | None = None
@@ -679,6 +735,8 @@ def _bind_all_composites(
             include_gear=valid_gearbox,
             active_needle_families=active_needle_families,
             eye=eye,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
         )
         comp_static += ct
         if gt and comp.gear is not None:
@@ -786,7 +844,18 @@ def _build_report(
     return report
 
 
-def _find_speed_island(page, resolve, fonts, all_fonts, unclaimed, static_hit, right_limit) -> _SpeedIsland | None:
+def _find_speed_island(
+    page,
+    resolve,
+    fonts,
+    all_fonts,
+    unclaimed,
+    static_hit,
+    right_limit,
+    *,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
+) -> _SpeedIsland | None:
     if not fonts:
         return None
     speed_hit: _SpeedIsland | None = None
@@ -803,6 +872,8 @@ def _find_speed_island(page, resolve, fonts, all_fonts, unclaimed, static_hit, r
             selected=selected,
             static_hit=static_hit,
             right_limit=right_limit,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
         )
         if sdata is not None:
             if speed_hit is not None:
@@ -811,8 +882,10 @@ def _find_speed_island(page, resolve, fonts, all_fonts, unclaimed, static_hit, r
     return speed_hit
 
 
-def _pack_gear_islands(matched: list, other: list, min_x: int) -> tuple[list[_GearIsland], list]:
-    right_x = _SIZE
+def _pack_gear_islands(
+    matched: list, other: list, min_x: int, *, atlas_w: int = _SIZE, atlas_h: int = _SIZE
+) -> tuple[list[_GearIsland], list]:
+    right_x = atlas_w
     hits: list[_GearIsland] = []
     remaining = list(other)
     for item, gdata in matched:
@@ -823,42 +896,71 @@ def _pack_gear_islands(matched: list, other: list, min_x: int) -> tuple[list[_Ge
             remaining.append(item)
             continue
         used = np.unique(sel_tris)
-        g_uv = np.column_stack(((xy[used, 0] * scale - ox + col_x) / _SIZE, (xy[used, 1] * scale - oy) / _SIZE))
+        g_uv = np.column_stack(((xy[used, 0] * scale - ox + col_x) / atlas_w, (xy[used, 1] * scale - oy) / atlas_h))
         hits.append(_GearIsland(section, sub, selected, g_uv, col_x, col_w, scale, cells, tiles, font_family))
         right_x = col_x
     return hits, remaining
 
 
-def _find_analog_gear_islands(page, resolve, fonts, all_fonts, unclaimed, static_hit) -> tuple[list[_GearIsland], list]:
+def _find_analog_gear_islands(
+    page,
+    resolve,
+    fonts,
+    all_fonts,
+    unclaimed,
+    static_hit,
+    *,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
+    defer_downscaled_gears: bool = False,
+) -> tuple[list[_GearIsland], list[tuple[tuple, tuple]], list]:
     analog_gear = _parse_analog_gear(page)
     if analog_gear is None:
-        return [], unclaimed
+        return [], [], unclaimed
     min_x = static_hit.pixels.shape[1] if static_hit is not None else 0
     matched = []
+    deferred = []
     other = []
     for item in unclaimed:
         _, _, _, xy, sel_tris = item
-        gdata = _analog_gear_island(page, resolve, fonts, all_fonts, analog_gear, xy, sel_tris)
+        gdata = _analog_gear_island(
+            page, resolve, fonts, all_fonts, analog_gear, xy, sel_tris, atlas_w=atlas_w, atlas_h=atlas_h
+        )
         if gdata is None:
+            other.append(item)
+        elif defer_downscaled_gears and gdata[1] < 1.0 - 1e-6:
+            deferred.append((item, gdata))
             other.append(item)
         else:
             matched.append((item, gdata))
     if not matched:
-        return [], unclaimed
+        return [], deferred, unclaimed
     # If multiple AnalogGear islands exceed available atlas width at 1.0, downscale to 0.5 so all fit.
-    if sum(gdata[2][2] for _, gdata in matched) > _SIZE - min_x:
+    if sum(gdata[2][2] for _, gdata in matched) > atlas_w - min_x:
         rescaled = []
         for item, gdata in matched:
             _, _, _, xy, sel_tris = item
-            alt = _analog_gear_island(page, resolve, fonts, all_fonts, analog_gear, xy, sel_tris, max_scale=0.5)
+            alt = _analog_gear_island(
+                page,
+                resolve,
+                fonts,
+                all_fonts,
+                analog_gear,
+                xy,
+                sel_tris,
+                max_scale=0.5,
+                atlas_w=atlas_w,
+                atlas_h=atlas_h,
+            )
             rescaled.append((item, alt if alt is not None else gdata))
         matched = rescaled
-    return _pack_gear_islands(matched, other, min_x)
+    hits, rem = _pack_gear_islands(matched, other, min_x, atlas_w=atlas_w, atlas_h=atlas_h)
+    return hits, deferred, rem
 
 
-def _safe_panel(page, resolve, capture, xy, sel_tris):
+def _safe_panel(page, resolve, capture, xy, sel_tris, *, atlas_w: int = _SIZE, atlas_h: int = _SIZE):
     try:
-        return panel(page, resolve, capture, xy, sel_tris)
+        return panel(page, resolve, capture, xy, sel_tris, atlas_w=atlas_w, atlas_h=atlas_h)
     except ValueError:
         return None
 
@@ -912,6 +1014,8 @@ def _find_composite_nontach_islands(
     right_limit: int,
     *,
     max_scale: float = 1.0,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> tuple[list[_CompositeIsland], list, int]:
     """Find tight-sliced Gear/AnalogGear and composite Gear+Speed islands before needle packing."""
     has_text_gear = any(g.font != "AnalogGear" for g in gear_hits)
@@ -940,10 +1044,12 @@ def _find_composite_nontach_islands(
                 allow_gear=allow_gear,
                 allow_speed=allow_speed,
                 max_scale=sc_lim,
+                atlas_w=atlas_w,
+                atlas_h=atlas_h,
             )
             if cand is None or (cand.gear is None and cand.speed is None):
                 break
-            placed = _pack_composite_nontach(cand, occupied, right_limit)
+            placed = _pack_composite_nontach(cand, occupied, right_limit, atlas_w=atlas_w, atlas_h=atlas_h)
             if placed is not None or cand.comp_scale <= 0.5:
                 break
         if placed is None:
@@ -975,6 +1081,8 @@ def _find_composite_needle_island(
     allow_gear: bool,
     allow_speed: bool,
     max_scale: float = 1.0,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> tuple[_CompositeIsland, int] | None:
     if plan is None or not unclaimed:
         return None
@@ -994,10 +1102,12 @@ def _find_composite_needle_island(
                 allow_gear=allow_gear,
                 allow_speed=allow_speed,
                 max_scale=sc_lim,
+                atlas_w=atlas_w,
+                atlas_h=atlas_h,
             )
             if cand is None or not cand.needle_specs:
                 break
-            placed = _pack_composite_nontach(cand, occupied, right_limit)
+            placed = _pack_composite_nontach(cand, occupied, right_limit, atlas_w=atlas_w, atlas_h=atlas_h)
             if placed is not None or cand.comp_scale <= 0.5:
                 break
         if placed is not None:
@@ -1020,6 +1130,8 @@ def _resolve_tach_features(
     analog_gear,
     allow_gear: bool,
     allow_speed: bool,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> tuple[_NeedleIsland | None, _TachGroup | None, list[_CompositeIsland], int]:
     """Pack `{Binding Tach}` 2D needle and LED shift-light group without letting a needle drop any LED."""
     comp_tuple = tuple(composites)
@@ -1042,6 +1154,8 @@ def _resolve_tach_features(
         needle_plans=base_nplans,
         allow_gear=allow_gear,
         allow_speed=allow_speed,
+        atlas_w=atlas_w,
+        atlas_h=atlas_h,
     )
 
     def try_tach_needle(max_scale: float):
@@ -1057,6 +1171,8 @@ def _resolve_tach_features(
             right_limit,
             composites=comp_tuple,
             max_scale=max_scale,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
         )
         if tn is not None:
             rem = _drop_claimed(unclaimed, tn)
@@ -1076,6 +1192,8 @@ def _resolve_tach_features(
                 needle_plans=base_nplans,
                 allow_gear=allow_gear,
                 allow_speed=allow_speed,
+                atlas_w=atlas_w,
+                atlas_h=atlas_h,
             )
             return tn, grp, c_tach, None, right_limit
         occ = _occupied_boxes(static_hit, speed_hit, speed_needle_hit, composites=comp_tuple)
@@ -1092,6 +1210,8 @@ def _resolve_tach_features(
             allow_gear=allow_gear,
             allow_speed=allow_speed,
             max_scale=max_scale,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
         )
         if c_placed is not None:
             c_isl, new_rl = c_placed
@@ -1113,6 +1233,8 @@ def _resolve_tach_features(
                 needle_plans=base_nplans,
                 allow_gear=allow_gear and c_isl.gear is None,
                 allow_speed=allow_speed and c_isl.speed is None,
+                atlas_w=atlas_w,
+                atlas_h=atlas_h,
             )
             return tn_c, grp, [c_isl, *c_tach], c_isl, new_rl
         return None, None, [], None, right_limit
@@ -1144,6 +1266,8 @@ def _resolve_tach_features(
             needle_plans=all_nplans,
             allow_gear=allow_gear,
             allow_speed=allow_speed,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
         )
         tn_found = [n for c in c_tach for n in c.needles if n.family == "tach"]
         if len(tn_found) == 1 and _tach_group_preserves(grp, base_group, c_tach, base_comp_tach):
@@ -1166,6 +1290,8 @@ def _find_speed_needle_or_composite(
     allow_gear: bool,
     allow_speed: bool,
     comp_max_scale: float | None = 1.0,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
 ) -> tuple[_NeedleIsland | None, list, int, bool, bool]:
     if comp_max_scale is None:
         return None, unclaimed, right_limit, allow_gear, allow_speed
@@ -1180,6 +1306,8 @@ def _find_speed_needle_or_composite(
         right_limit,
         composites=tuple(composites),
         max_scale=comp_max_scale,
+        atlas_w=atlas_w,
+        atlas_h=atlas_h,
     )
     if speed_needle_hit is not None:
         return speed_needle_hit, _drop_claimed(unclaimed, speed_needle_hit), right_limit, allow_gear, allow_speed
@@ -1198,6 +1326,8 @@ def _find_speed_needle_or_composite(
         allow_gear=allow_gear,
         allow_speed=allow_speed,
         max_scale=comp_max_scale,
+        atlas_w=atlas_w,
+        atlas_h=atlas_h,
     )
     if c_sn is None:
         return None, unclaimed, right_limit, allow_gear, allow_speed
@@ -1211,11 +1341,23 @@ def _find_speed_needle_or_composite(
     return c_isl.needles[0], unclaimed, right_limit, allow_gear, allow_speed
 
 
-def _partition_initial_islands(page, resolve, capture, fonts, all_fonts, meshes):
+def _partition_initial_islands(
+    page,
+    resolve,
+    capture,
+    fonts,
+    all_fonts,
+    meshes,
+    *,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
+    defer_downscaled_gears: bool = False,
+):
     static_hit: _StaticIsland | None = None
     ambiguous_static = False
     width, height = _PAGE
     matched_gears: list[tuple[tuple, tuple]] = []
+    deferred_gears: list[tuple[tuple, tuple]] = []
     unclaimed: list[tuple[str, carbin.SubSection, np.ndarray, np.ndarray, np.ndarray]] = []
     for section, sub, uv, indices in meshes:
         xy = uv * (width, -height) + (0, height)
@@ -1226,23 +1368,61 @@ def _partition_initial_islands(page, resolve, capture, fonts, all_fonts, meshes)
             sel_tris = triangles[selected]
             used = np.unique(sel_tris)
             if capture is not None and not ambiguous_static:
-                data = _safe_panel(page, resolve, capture, xy, sel_tris)
+                data = _safe_panel(page, resolve, capture, xy, sel_tris, atlas_w=atlas_w, atlas_h=atlas_h)
                 if data is not None:
                     if static_hit is not None:
                         ambiguous_static = True
                         static_hit = None
                     else:
                         pixels, lo, name = data
-                        static_hit = _StaticIsland(section, sub, selected, (xy[used] - lo) / _SIZE, pixels, name)
+                        s_uv = (xy[used] - lo) / (atlas_w, atlas_h)
+                        static_hit = _StaticIsland(section, sub, selected, s_uv, pixels, name)
                         continue
             item = (section, sub, selected, xy, sel_tris)
             if fonts:
-                gdata = _gear_island(page, resolve, fonts, all_fonts, xy, sel_tris)
+                gdata = _gear_island(page, resolve, fonts, all_fonts, xy, sel_tris, atlas_w=atlas_w, atlas_h=atlas_h)
                 if gdata is not None:
-                    matched_gears.append((item, gdata))
-                    continue
+                    if defer_downscaled_gears and gdata[1] < 1.0 - 1e-6:
+                        deferred_gears.append((item, gdata))
+                    else:
+                        matched_gears.append((item, gdata))
+                        continue
             unclaimed.append(item)
-    return static_hit, matched_gears, unclaimed
+    return static_hit, matched_gears, deferred_gears, unclaimed
+
+
+def _pack_deferred_gears(
+    deferred: list[tuple[tuple, tuple]],
+    rem: list,
+    occupied: list[tuple[int, int, int, int]],
+    right_limit: int,
+    *,
+    atlas_w: int,
+    atlas_h: int,
+) -> tuple[list[_GearIsland], list, int]:
+    """Pack any whole-island gears deferred for tight-slicing that remained unclaimed."""
+    if not deferred:
+        return [], rem, right_limit
+    min_x = max((ox1 for _, _, ox1, _ in occupied), default=0)
+    rem_keys = {(s, id(sub), sel.tobytes()) for s, sub, sel, _, _ in rem}
+    cur_x = right_limit
+    hits: list[_GearIsland] = []
+    new_rem = list(rem)
+    for item, gdata in deferred:
+        section, sub, selected, xy, sel_tris = item
+        if (section, id(sub), selected.tobytes()) not in rem_keys:
+            continue
+        font_family, scale, (ox, oy, col_w), cells, tiles = gdata
+        col_x = cur_x - col_w
+        if col_x < min_x:
+            continue
+        used = np.unique(sel_tris)
+        g_uv = np.column_stack(((xy[used, 0] * scale - ox + col_x) / atlas_w, (xy[used, 1] * scale - oy) / atlas_h))
+        hit = _GearIsland(section, sub, selected, g_uv, col_x, col_w, scale, cells, tiles, font_family)
+        hits.append(hit)
+        new_rem = _drop_claimed(new_rem, hit)
+        cur_x = col_x
+    return hits, new_rem, cur_x
 
 
 def _resolve_optional_composites_and_tach(
@@ -1257,6 +1437,9 @@ def _resolve_optional_composites_and_tach(
     right_limit: int,
     *,
     comp_max_scale: float | None,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
+    deferred_gears: list[tuple[tuple, tuple]] = (),
 ):
     if comp_max_scale is not None:
         composites, rem, rl = _find_composite_nontach_islands(
@@ -1270,13 +1453,22 @@ def _resolve_optional_composites_and_tach(
             speed_hit,
             right_limit,
             max_scale=comp_max_scale,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
         )
     else:
         composites, rem, rl = [], list(unclaimed), right_limit
-    has_text_gear = any(g.font != "AnalogGear" for g in gear_hits) or any(
+    extra_gears: list[_GearIsland] = []
+    if deferred_gears and not gear_hits and not any(c.gear is not None for c in composites):
+        occ_now = _occupied_boxes(static_hit, speed_hit, composites=tuple(composites))
+        extra_gears, rem, rl = _pack_deferred_gears(
+            list(deferred_gears), rem, occ_now, rl, atlas_w=atlas_w, atlas_h=atlas_h
+        )
+    all_gears = [*gear_hits, *extra_gears]
+    has_text_gear = any(g.font != "AnalogGear" for g in all_gears) or any(
         c.gear is not None and c.gear.font != "AnalogGear" for c in composites
     )
-    has_analog_gear = any(g.font == "AnalogGear" for g in gear_hits) or any(
+    has_analog_gear = any(g.font == "AnalogGear" for g in all_gears) or any(
         c.gear is not None and c.gear.font == "AnalogGear" for c in composites
     )
     analog_gear = None if has_text_gear else _parse_analog_gear(page)
@@ -1296,6 +1488,8 @@ def _resolve_optional_composites_and_tach(
         allow_gear=allow_gear,
         allow_speed=allow_speed,
         comp_max_scale=comp_max_scale,
+        atlas_w=atlas_w,
+        atlas_h=atlas_h,
     )
     tach_needle_hit, tach_group, extra_comps, _ = _resolve_tach_features(
         page,
@@ -1311,23 +1505,62 @@ def _resolve_optional_composites_and_tach(
         analog_gear=analog_gear,
         allow_gear=allow_gear,
         allow_speed=allow_speed,
+        atlas_w=atlas_w,
+        atlas_h=atlas_h,
     )
     composites.extend(extra_comps)
     if speed_needle_hit is None:
         sn_from_tach = [n for c in extra_comps for n in c.needles if n.family == "speed"]
         if len(sn_from_tach) == 1:
             speed_needle_hit = sn_from_tach[0]
-    return speed_needle_hit, tach_needle_hit, tach_group, composites
+    if tach_needle_hit is not None:
+        rem = _drop_claimed(rem, tach_needle_hit)
+    for comp in extra_comps:
+        rem = _drop_claimed(rem, comp)
+    if tach_group is not None:
+        for tisl in tach_group.islands:
+            rem = _drop_claimed(rem, tisl)
+    return speed_needle_hit, tach_needle_hit, tach_group, composites, extra_gears, rem
 
 
-def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
-    static_hit, matched_gears, unclaimed = _partition_initial_islands(page, resolve, capture, fonts, all_fonts, meshes)
+def _find_islands_at(
+    page, resolve, capture, fonts, all_fonts, meshes, *, atlas_w: int = _SIZE, atlas_h: int = _SIZE
+) -> tuple[tuple, list]:
+    # On taller atlas tiers (1024/2048), defer downscaled whole-island gears so tight-slicing can
+    # claim >136 px / >284 px composite islands at 1.0x native without escalating unnecessarily to
+    # 2048x2048, while keeping all whole-island 1.0x gears unsliced and 512x512 byte-identical.
+    defer_downscaled = atlas_h >= 2 * _SIZE
+    static_hit, matched_gears, deferred_gears, unclaimed = _partition_initial_islands(
+        page,
+        resolve,
+        capture,
+        fonts,
+        all_fonts,
+        meshes,
+        atlas_w=atlas_w,
+        atlas_h=atlas_h,
+        defer_downscaled_gears=defer_downscaled,
+    )
     min_x = static_hit.pixels.shape[1] if static_hit is not None else 0
-    gear_hits, unclaimed = _pack_gear_islands(matched_gears, unclaimed, min_x)
+    gear_hits, unclaimed = _pack_gear_islands(matched_gears, unclaimed, min_x, atlas_w=atlas_w, atlas_h=atlas_h)
     if not gear_hits:
-        gear_hits, unclaimed = _find_analog_gear_islands(page, resolve, fonts, all_fonts, unclaimed, static_hit)
-    right_limit = min((g.col_x for g in gear_hits), default=_SIZE)
-    speed_hit = _find_speed_island(page, resolve, fonts, all_fonts, unclaimed, static_hit, right_limit)
+        gear_hits, deferred_ag, unclaimed = _find_analog_gear_islands(
+            page,
+            resolve,
+            fonts,
+            all_fonts,
+            unclaimed,
+            static_hit,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
+            defer_downscaled_gears=defer_downscaled,
+        )
+        if not deferred_gears:
+            deferred_gears = deferred_ag
+    right_limit = min((g.col_x for g in gear_hits), default=atlas_w)
+    speed_hit = _find_speed_island(
+        page, resolve, fonts, all_fonts, unclaimed, static_hit, right_limit, atlas_w=atlas_w, atlas_h=atlas_h
+    )
     if speed_hit is not None:
         unclaimed = _drop_claimed(unclaimed, speed_hit)
         right_limit = min(c.col_x for c in speed_hit.columns)
@@ -1344,6 +1577,8 @@ def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
         None,
         None,
         right_limit,
+        atlas_w=atlas_w,
+        atlas_h=atlas_h,
     )
     scales: tuple[float | None, ...] = (1.0, 0.5, None) if base_tach_only is not None else (1.0,)
     chosen = None
@@ -1359,14 +1594,126 @@ def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
             speed_hit,
             right_limit,
             comp_max_scale=sc,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
+            deferred_gears=deferred_gears,
         )
         if base_tach_only is None or _tach_group_preserves(res[2], base_tach_only, res[3], []):
             chosen = res
             break
     if chosen is None:
-        chosen = (None, None, base_tach_only, [])
-    speed_needle_hit, tach_needle_hit, tach_group, composites = chosen
-    return static_hit, tuple(gear_hits), speed_hit, speed_needle_hit, tach_needle_hit, tach_group, tuple(composites)
+        rem = list(unclaimed)
+        if base_tach_only is not None:
+            for tisl in base_tach_only.islands:
+                rem = _drop_claimed(rem, tisl)
+        chosen = (None, None, base_tach_only, [], [], rem)
+    speed_needle_hit, tach_needle_hit, tach_group, composites, extra_gears, final_rem = chosen
+    return (
+        static_hit,
+        (*gear_hits, *extra_gears),
+        speed_hit,
+        speed_needle_hit,
+        tach_needle_hit,
+        tach_group,
+        tuple(composites),
+    ), final_rem
+
+
+def _result_scales(res: tuple) -> tuple[float, ...]:
+    static_hit, gear_hits, speed_hit, speed_needle_hit, tach_needle_hit, tach_group, composites = res
+    scales: list[float] = []
+    if static_hit is not None:
+        scales.append(1.0)
+    scales.extend(g.scale for g in gear_hits)
+    if speed_hit is not None:
+        scales.extend((speed_hit.comp_scale, speed_hit.digit_scale))
+    if speed_needle_hit is not None and not speed_needle_hit.shared_island:
+        scales.append(speed_needle_hit.scale)
+    if tach_needle_hit is not None and not tach_needle_hit.shared_island:
+        scales.append(tach_needle_hit.scale)
+    if tach_group is not None:
+        scales.extend(isl.scale for isl in tach_group.islands)
+    for comp in composites:
+        scales.append(comp.comp_scale)
+        if comp.gear is not None:
+            scales.append(comp.gear.scale)
+        if comp.speed is not None:
+            scales.append(comp.speed.digit_scale)
+    return tuple(scales)
+
+
+def _result_features(res: tuple) -> tuple[int, int, int, int, int, int, int]:
+    static_hit, gear_hits, speed_hit, speed_needle_hit, tach_needle_hit, tach_group, composites = res
+    tach_cov = _tach_coverage(tach_group, [c for c in composites if c.tach_range is not None])
+    return (
+        len(tach_cov),
+        sum(tach_cov.values()),
+        len(gear_hits) + sum(1 for c in composites if c.gear is not None),
+        int(speed_hit is not None or any(c.speed is not None for c in composites)),
+        int(speed_needle_hit is not None),
+        int(tach_needle_hit is not None),
+        int(static_hit is not None),
+    )
+
+
+def _result_strictly_better(cand: tuple, best: tuple) -> bool:
+    """True when larger-tier `cand` strictly improves features or native resolution over `best` without regressions."""
+    if not _tach_group_preserves(cand[5], best[5], cand[6], best[6]):
+        return False
+    cf, bf = _result_features(cand), _result_features(best)
+    if any(c < b for c, b in zip(cf, bf, strict=True)):
+        return False
+    if cf > bf:
+        return True
+    cs, bs = _result_scales(cand), _result_scales(best)
+    if not cs:
+        return False
+    c_key = (round(min(cs), 5), sum(s >= 1.0 - 1e-6 for s in cs), round(sum(cs), 5))
+    b_key = (round(min(bs), 5), sum(s >= 1.0 - 1e-6 for s in bs), round(sum(bs), 5)) if bs else (0.0, 0, 0.0)
+    return c_key > b_key
+
+
+def _needs_escalation(res: tuple, unclaimed: list, atlas_w: int, atlas_h: int, *, has_tach_plan: bool) -> bool:
+    scales = _result_scales(res)
+    if scales and any(s < 1.0 - 1e-6 for s in scales):
+        return True
+    if not unclaimed:
+        return False
+    if scales or (has_tach_plan and res[5] is None):
+        return True
+    max_ink2 = 2.0 * _speed_max_ink_px(atlas_h)
+    for _, _, _, xy, sel_tris in unclaimed:
+        pts = xy[sel_tris]
+        lo, hi = pts.min((0, 1)), pts.max((0, 1))
+        w, h = float(hi[0] - lo[0]), float(hi[1] - lo[1])
+        if w + 8.0 > atlas_w or h + 8.0 > atlas_h or h > max_ink2:
+            return True
+    return False
+
+
+def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
+    res_512, rem_512 = _find_islands_at(page, resolve, capture, fonts, all_fonts, meshes, atlas_w=_SIZE, atlas_h=_SIZE)
+    best_res, best_w, best_h = res_512, _SIZE, _SIZE
+    has_tach_plan = _parse_tach_plan(page) is not None
+    if not _needs_escalation(res_512, rem_512, _SIZE, _SIZE, has_tach_plan=has_tach_plan):
+        return (*best_res, best_w, best_h)
+    if res_512[5] is not None:
+        # Tracks non-empty: FORZA_Dashboard is square-only (512x512 -> 2048x2048 FORZA_Dashboard2K).
+        cand_2k, _ = _find_islands_at(
+            page, resolve, capture, fonts, all_fonts, meshes, atlas_w=_HD_SIZE, atlas_h=_HD_SIZE
+        )
+        if _result_strictly_better(cand_2k, best_res):
+            return (*cand_2k, _HD_SIZE, _HD_SIZE)
+        return (*best_res, best_w, best_h)
+    # Trackless on 512x512: escalate Volt 1024x512 -> 1024x1024 -> 2048x2048
+    # (2048x2048 also probes FORZA_Dashboard2K when `has_tach_plan` is True).
+    for tw, th in _VOLT_TIERS[1:]:
+        cand, rem = _find_islands_at(page, resolve, capture, fonts, all_fonts, meshes, atlas_w=tw, atlas_h=th)
+        if _result_strictly_better(cand, best_res):
+            best_res, best_w, best_h = cand, tw, th
+        if not _needs_escalation(best_res, rem, tw, th, has_tach_plan=has_tach_plan):
+            break
+    return (*best_res, best_w, best_h)
 
 
 def find(ns, z, media, meshes, *, font: _Font | dict[str, _Font] | None = None):
@@ -1389,6 +1736,7 @@ def find(ns, z, media, meshes, *, font: _Font | dict[str, _Font] | None = None):
         fonts = {k: v for k, v in font.items() if v.family in _RENDER_VFONTS}
         all_fonts = dict(font)
 
+    @functools.cache
     def resolve(source):
         path = source.lower().removeprefix(f"game:/media/cars/{media.lower()}/ui/")
         return _swatch(ns, z.read(files["ui/" + str(PurePosixPath(path).with_suffix(".swatchbin"))]), 13)
@@ -1404,9 +1752,17 @@ def find(ns, z, media, meshes, *, font: _Font | dict[str, _Font] | None = None):
             raw_cap = _swatch(ns, z.read(cap_key), 19)[:, :, 0]
             if raw_cap.shape in ((720, 1280), (360, 640)):
                 capture = raw_cap
-        static_hit, gear_hits, speed_hit, speed_needle_hit, tach_needle_hit, tach_group, composites = _find_islands(
-            page, resolve, capture, fonts, all_fonts, meshes
-        )
+        (
+            static_hit,
+            gear_hits,
+            speed_hit,
+            speed_needle_hit,
+            tach_needle_hit,
+            tach_group,
+            composites,
+            atlas_w,
+            atlas_h,
+        ) = _find_islands(page, resolve, capture, fonts, all_fonts, meshes)
     except (ValueError, KeyError, OverflowError, IndexError, ET.ParseError, struct.error):
         return None
     if (
@@ -1427,4 +1783,6 @@ def find(ns, z, media, meshes, *, font: _Font | dict[str, _Font] | None = None):
         tach_needle=tach_needle_hit,
         tach=tach_group,
         composites=composites,
+        atlas_w=atlas_w,
+        atlas_h=atlas_h,
     )
