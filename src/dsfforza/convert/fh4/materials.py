@@ -203,7 +203,11 @@ def lamp_role(kind, part, name, shader, *, fields=None, controller=None):
         if name.endswith("_custom_reverse"):
             return "reverse_light"
     if shader.startswith("lighting_"):
-        if part == "taillightchmsl" and controller not in ("reverse_light", "fogred"):
+        if (
+            part == "taillightchmsl"
+            and controller not in ("reverse_light", "fogred")
+            and not fh4_lamps.passive_lighting(shader, fields)
+        ):
             return "tail_light"
         return next((role for suffix, role in REAR_FUNCTIONS.items() if name.endswith(suffix)), None)
     return None

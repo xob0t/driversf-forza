@@ -204,6 +204,26 @@ class Controller(unittest.TestCase):
                 live = material("LBK_standardCH1_003", shader, offset)
                 self.assertEqual(fh4.role("PrimaryLights", "headlightl", live), expected)
 
+    def test_centre_stop_fallback_excludes_only_proven_passive_housings(self):
+        from dsfforza.convert.fh4.materials import LIGHTING_IS_METAL, backing_technique
+
+        for shader in (
+            "lighting_ch1simple",
+            "lighting_ch1normlite_ch1mask",
+            "lighting_ch2normlite_ch1mask",
+            "lighting_ch1normlite_ch1mask_ch1opacity",
+        ):
+            with self.subTest(shader=shader):
+                mat = material("metal_satin", shader, 70)
+                mat.params.parameters.update({LIGHTING_IS_METAL: Obj(value=True), 1610174055: Obj(value=0.8)})
+                role = fh4.role("SecondaryLights", "taillightchmsl", mat)
+                self.assertEqual(role, "dsf_trim_art")
+                self.assertEqual(backing_technique(role, mat.params), "fh4_reflector")
+                mat.name = "brake"
+                self.assertEqual(fh4.role("SecondaryLights", "taillightchmsl", mat), "tail_light")
+                live = material("unlit", shader, 0)
+                self.assertEqual(fh4.role("SecondaryLights", "taillightchmsl", live), "tail_light")
+
     def test_null_index_alone_cannot_rule_out_radiosity_or_unknown_shaders(self):
         for shader in (
             "lighting_ch1normlite_ch1mask_wrad",
@@ -215,6 +235,7 @@ class Controller(unittest.TestCase):
             mat.params.parameters[lamps.LIGHT_OFFSET] = Obj(type=4, value=70)
             self.assertFalse(lamps.passive_lighting(shader, mat.params.parameters))
             self.assertEqual(fh4.role("PrimaryLights", "headlightl", mat), "oldhead")
+            self.assertEqual(fh4.role("SecondaryLights", "taillightchmsl", mat), "tail_light")
 
     def test_front_turn_precedes_headlight_fallback(self):
         for part, shader, offset, side in [
@@ -227,7 +248,7 @@ class Controller(unittest.TestCase):
             self.assertEqual(fh4.role("PrimaryLights", part + "bulbs", turn), "indicator_" + side)
             turn.name = "lights_smooth_CH1_NULL"
             self.assertEqual(fh4.role("PrimaryLights", part + "bulbs", turn), "dsf_trim_art")
-            self.assertEqual(fh4.role("SecondaryLights", "taillightchmsl", turn), "tail_light")
+            self.assertEqual(fh4.role("SecondaryLights", "taillightchmsl", turn), "dsf_trim_art")
 
     def test_sided_turn_precedes_unsided_material_default(self):
         for name in ("turnsignal", "turn_signal"):
@@ -514,11 +535,10 @@ class Controller(unittest.TestCase):
         shader = "lighting_ch1normlite_ch1mask"
         self.assertEqual(centre(material("light", shader, 13, enabled=False)), "tail_light")
         self.assertEqual(centre(material("light", "lighting_ch1simple", 13)), "tail_light")
-        # Active ReverseLightAmount (1) overrides the generic taillightchmsl fallback (#926 R1b)
-        # while still not matching plate_light; BrakeLightAmount (0) and Offset_Null (70) stay tail_light.
+        # Reverse and brake retain their own functions. Offset_Null lights neither the plate nor the stop.
         self.assertEqual(centre(material("light", shader, 1)), "reverse_light")
         self.assertEqual(centre(material("light", shader, 0)), "tail_light")
-        self.assertEqual(centre(material("light", shader, 70)), "tail_light")
+        self.assertEqual(centre(material("light", shader, 70)), "dsf_trim_art")
         self.assertEqual(centre(material("brake", shader, 13)), "tail_light")
         for key in (lamps.LIGHT_MASK_ENABLED, lamps.LIGHT_OFFSET):
             m = material("light", shader, 13)
