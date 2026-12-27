@@ -125,7 +125,7 @@ only x=35.02–163.39, y=585.91–692.77, all 13,696 capture samples zero.
 On the MX-5, CenterStack `nav_a_LODS0` shares the cluster material name
 and shader but covers only background plus two UV-degenerate triangles.
 
-## Scope of a first offline pass
+## Original player survey
 
 The local `out/digi/survey.jsonl` uses `build.fh4._player_scene` on the
 759 player archives. Of 485 with XAML, 222 contain literal `Binding Gear`.
@@ -137,18 +137,11 @@ open. Explicit clips also require separate handling. CHE_Corvette_20
 and MCL_Speedtail_19 use ClipToBounds, KOE_Agera_11, MCL_P1_13 and
 MCL_P1Owen_13 have Image.Clip.
 
-For a minimal diagnostic, intersect the triangle union with individual
-static image layers. In `out/digi/strict.jsonl`, take only direct root
-Canvas Image children with Stretch=Fill, no children, no attributes
-besides Name, Source, Canvas.Left/Top, Width, Height and Stretch, no
-matching storyboard TargetName and a local UI swatch. This gives 363
-images on 180 cars. Requiring native dimensions gives 314 on 165.
-For each canvas pixel centre subtract Left and Top, floor each component
-and sample alpha within the image. 266 images on 160 cars have at least
-one nontransparent sample on Gauges. Requiring integral placement as
-well leaves 134 on 105, including the MX-5 Graphics. These are candidate
-layers before compositing, animation, culling or occlusion. No count
-here estimates how many cars show a fault.
+The early static-image filter in `out/digi/strict.jsonl` found 134
+integral, native-size layers on 105 cars with at least one opaque
+or translucent sample on Gauges. It counted candidates before
+composition, animation, culling or occlusion. See [static islands](#static-islands-in-the-driver-draw-confirmed-static)
+for the visible markings.
 
 ## What DSF can drive
 
@@ -410,33 +403,10 @@ and the fuel transform open.
 
 ### Reproducing the offline probe
 
-Given an open player car ZIP `z`, its archive stem `car` and
-`ns = fh4.reader()`, the MX-5 check uses
-
-```python
-from xml.etree import ElementTree
-import struct
-import numpy as np
-from dsfforza.convert.fh4_gauge_layers import native_crop
-
-page = ElementTree.fromstring(z.read(next(f for f in z.namelist() if f.lower().endswith(".xaml"))))
-files = {f"game:/media/cars/{car}/{f}".lower(): f for f in z.namelist() if f.lower().startswith("ui/")}
-
-
-def resolve(source):
-    path = files[source.lower().removesuffix(".png") + ".swatchbin"]
-    bundle = ns["Bundle"]()
-    bundle.deserialize(ns["BinaryStream"](z.read(path)))
-    blob = bundle.blobs[ns["Tag"].TXCB][0]
-    header = blob.metadata[ns["Tag"].TXCH].stream.read()
-    w, h = struct.unpack_from("<II", header, 24)
-    assert struct.unpack_from("<I", header, 64)[0] == 13
-    return np.frombuffer(blob.stream.read(), np.uint8, w * h * 4).reshape(h, w, 4)
-
-
-prefix = native_crop(page, (0, 0, 1280, 720), resolve)
-print(prefix.layers, prefix.images, prefix.stopped_at, prefix.reason)
-```
+Use `fh4_gauge_layers.native_crop(page, (0, 0, 1280, 720), resolve)`
+on the MX-5 XAML. Use the UI swatch resolver from `fh4_gauges.find`
+(`_swatch`, TXCH encoding 13). Inspect the returned `layers`, `images`,
+`stopped_at` and `reason`.
 
 The probe reads literal Canvas positions, opaque colours, Rectangles
 and native Fill images in document order. It neither executes XAML
@@ -447,46 +417,16 @@ For RX-7 use (532,332,748,420) to reach Text_Trip_Odo, for the Holden
 The Porsche order and battery controls above isolate individual
 layers separately because earlier elements use unsupported properties.
 
-### Full-page census and first stops
+### Full-page census
 
-Of 367 matched cars, 13 reject explicit Z order before drawing.
-Of the rest, 58 return `rgb is None`, 247 return fills only and 49
-composite 56 images in total. Test `bool(prefix.images)` to count
-pages and sum `len(prefix.images)` for draws. The list records an
-entry for each intersecting Image after composition succeeds. On 48
-pages it contains a name. QDA_VTech_77 returns `[None]` for an unnamed
-image before the Tach_Fill storyboard target. Matching display labels
-against names had incorrectly counted that page as fills only.
-
-Group the first stop by `prefix.reason` (plus the Z-order exception).
-For the unsupported layer split, look up `stopped_at` by x:Name or
-the local element tag when unnamed. Multiple matches on these pages
-agree on the element kind.
-
-| First stop | Pages | Detail |
-| --- | ---: | --- |
-| Unsupported geometry | 106 | 86 Rectangles, 20 Images with unsupported attributes, children or dimensions |
-| Fractional edge inside crop | 96 | 74 Rectangles, 22 Images |
-| Storyboard target | 42 | 24 Rectangles, 10 Images, 8 Canvases |
-| Fractional child Canvas offset | 31 | Integral decimals such as 2.0 are accepted |
-| Unsupported layer | 30 | 26 FastTextBlocks (24 bindings and two literal 8s), three StoryboardControllers, one Grid |
-| Unsupported Canvas attributes | 16 | Outside the probe's literal subset |
-| Missing opaque base at draw | 15 | 12 Rectangles, three Images |
-| Explicit Z order | 13 | Rejected at page level |
-| Integer placement or native RGBA8 check | 8 | Image |
-| Unsupported colour | 4 | Three #00000000 and one #b0d400 |
-| Active visual states | 3 | Beyond empty named states |
-| Unresolved source | 3 | Local UI lookup failed |
-
-These stops describe the probe's limits. For example, geometry or
-placement can stop it before any binding. Independently count
-FastTextBlock and StoryboardController descendants across the entire
-root Canvas. 244 pages have both, 117 just text, five just controllers.
-This includes literal text. Of the 361 pages with FastTextBlock, 105
-have both a literal and a binding in Text attributes, and one has only
-a literal (MAZ_Twerkstallion_92, 12.94). Both surveys precede UV
-intersection and occlusion. Neither establishes which moving content
-is visible or rules out a complete static region on a particular mesh.
+The original probe in `out/digi/census-review.log` stopped at explicit
+Z order on 13 of 367 pages, returned no RGB on 58, drew fills alone
+on 247 and composited 56 images on 49. Count `prefix.images` even
+when the image is unnamed, as on QDA_VTech_77. The most common stops
+were unsupported geometry (106 pages) and fractional edges (96).
+The probe stopped at the first unsupported layer. Across whole pages,
+244 contained both FastTextBlock and StoryboardController, 117 only
+text and five only controllers.
 
 The sole page with neither element, HOL_HSVGTSR_96, contains literal
 OFF and .0 L/100KM in the alpha masks of Text_Graphics_1 and _3.
@@ -494,32 +434,13 @@ The UV union includes
 all 1,506 and 985 nonzero texels respectively. Even this case would
 bake readings. The per-page results are in `out/digi/census-review.log`.
 
-### DSF binding check, offline only
-
-Put the MX-5 prefix or RX-7 crop at its original coordinates in an
-opaque 1280 × 720 RGBA buffer (unused RX-7 area zero RGB). Pass to
-`digital_dash.dxt5_dds` and decode with Pillow. Each DDS is 921,728
-bytes with one mip and caps 0x409008. Over the respective UV unions
-mean absolute RGB byte error is 4.23 and 1.75, maximum 35 and 22.
-Under the [Volt unlit path](cockpit.md#digital-displays), apply
-`paint.srgb_to_linear` to each decoded byte divided by 255 then
-`255 * paint.screen(rgb)` at LA_REF. The Mazda background decodes to
-(24,28,24) and predicts (35.6,41.9,47.8) on screen. Divider pixel
-(320,380) decodes to (239,243,239) and predicts (226.4,219.2,214.1).
-This includes DSF grading without adjusting gain.
-
-Feed the original indexed triangles as a single `digital_dash.Quad`
-with UV = xy / (1280,720), STATIC, single_sided=True for a packing
-check. With identity placement, `vertices(plan, place, 16)` keeps
-50 vertices and 49 triangles on the MX-5, 12 and 10 on the RX-7.
-Unpack four half floats at +8 and compare indexed corners. All slots
-are (5,0). Maximum absolute UV errors in page pixels are (0.297,0.175)
-and (0.154,0.161). This checks encoding only. The converter's tested
-[digital atlases](cockpit.md#digital-displays) are 512 or 2048 square.
-The diagnostic keeps the source's non-power-of-two 1280 × 720 size.
-Runtime BC3 loading and sampler compatibility at this size, especially
-wrap addressing, remain unverified, as do culling, placement and
-illumination in the car.
+The initial 1280 × 720 BC3 packing check measured mean absolute RGB
+errors of 4.23 and 1.75 bytes on the MX-5 and RX-7 respectively.
+With [Volt shading](cockpit.md#digital-displays) and the DSF grade at
+LA_REF, the Mazda background (24,28,24) predicts (35.6,41.9,47.8)
+on screen. Divider pixel (320,380) decodes to (239,243,239) and
+predicts (226.4,219.2,214.1). The check was offline. The converter
+uses a square atlas.
 
 ### First unsupported MX-5 layer
 
@@ -655,9 +576,9 @@ in the 720 by 400, 15 degree detail from the same eye.
 
 See `out/islands/` locally for `final-survey.log`, `verify.log`,
 `render-final.log`, `controls-final.log`, `dials.log`, `face-final.log` and
-`gauges.jpg`. This checks archive geometry and offline visibility.
-Runtime sampling, illumination and motion still need a driving check.
-Gear, temperature, distance and fuel readings remain open in #935.
+`gauges.jpg`. This test covered only static markings. The later
+gear and speed checks below include motion. Fuel, temperature and
+distance remain open in #935.
 
 ## Live DG2_LCD gear islands (confirmed-static)
 
@@ -726,9 +647,9 @@ All rules follow directly from FH4's XAML, `.vfont`/`.vfont0`, DXBC shaders
 
 Across all 759 FH4 player archives (`fh4_gauges.find` with `media/ui/Fonts.zip`),
 the three existing static-markings cars (`MAZ_MX5_16`, `MAZ_RX7_97`,
-`REN_Clio197_07`) remain unchanged and **8** cars gain a live `DG2_LCD` gear
-island (**10** total FH4 digital-panel cars; `MAZ_MX5_16` carries both static
-markings and live gear on the same 512 × 512 atlas, +0 archive bytes):
+`REN_Clio197_07`) kept their markings. This first gear pass added
+eight live `DG2_LCD` islands, bringing coverage then to ten cars.
+The MX-5 shared a 512 × 512 atlas with its static markings (+0 bytes).
 
 | Car | Scale | Atlas column | Island tris | 7-state BC3 bleed | Capture full-crop check |
 | --- | ---: | --- | ---: | ---: | --- |

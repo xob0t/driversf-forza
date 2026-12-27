@@ -4,9 +4,10 @@ Updated: 2026-12-26
 
 How DSF draws the cockpit view, where Forza keeps the same data, and what
 `src/dsfforza/convert/cockpit/` (`--cockpit` in `forza2dsf.py`, on by default in
-`port_car.py`) builds from it. Vanilla examples use the first test host, Saloon 15
-(ASYM Desanne, spool 266, VEHC 3/4/5); ports now take a host picked per car
-(`hosts.md`). Evidence levels follow `dngvehicles.md`.
+`port_car.py`) builds from it. Vanilla examples use Saloon 15 (ASYM Desanne,
+spool 266, VEHC 3/4/5), also the [default template](host-free.md).
+See [hosts.md](hosts.md) for legacy donor builds. Evidence levels follow
+`dngvehicles.md`.
 
 ## Current rules
 
@@ -97,10 +98,6 @@ How DSF draws the cockpit view, where Forza keeps the same data, and what
 - **Exterior chase cabin:** Clean exterior (kind 2) draws Forza's cockpit cabin
   whole by default (`ConvertOptions.chase_cabin`, #429, #572), stepping down
   (ring cull -> rear half -> LOD 1) only if kind-2 size checks fail.
-- **Historical build note (#191):** Builds between #169 (`e9a7f8c`) and #192
-  (`dd1ec4a`) (2026-10-28 to 10-29) failed `handling.load_forza`, leaving host
-  VO3D (`p40`/`p42`) and falling back to a 7000 rpm redline for scene rpm bars.
-
 ## What DSF draws
 
 Confirmed-static unless marked.
@@ -406,53 +403,24 @@ centre, not a pivot. The main carbin's `interior`, `seatL/R`, `steering_wheel`
 
 ## What the converter does
 
-`cockpit.fit()` measures the wheel (`header_wheel` from the cockpit carbin
-header's `SteeringWheelPositionLOD0` / `SteeringWheelAxisLOD0` on real FM4/FH1
-cockpits, falling back to `fit_wheel_points` — picking lowest `rim_scatter`
-across full-point PCA, refitted rim plane, and driver-end 0.22 m slice for
-wheels carrying a column > 0.30 m deep, PR #69 — only when header data is
-absent), needles (from the
-cockpit carbin header's `Gauges` table via `header_gauge`, falling back to
-`fit_gauge` pose rotation only when absent or inconsistent with the meshes),
-side mirror centres, eye, digital displays, and shell LOD.
+The [current rules](#current-rules) cover the source sections, wheel
+and needle fits, materials, camera and UPVH changes. Two details matter
+when diagnosing missing geometry in kind 1.
 
-`forza2dsf.convert(..., interior=)` (`ConvertOptions.cockpit`):
-
-1. **Skins** main-carbin `steering_wheel` (full/exterior) and cockpit wheel to
-   the host's steering record.
-2. **Rebuilds interior entry** with cockpit sections minus `cagerace`, upgrade
-   bonnets (`hoodb`.., `hoodCIrace`, `hoodPSrace` present on 112/572 cockpit
-   carbins) and headlights; static non-speed/tach needles posed at Forza's derived
-   idle/operating angle (`parked_needle`, #504); outer
-   shell from main carbin at LOD 5 (stepping finer while `shell_blocks_view` or
-   `shell_lids_cockpit` fails); speed/tach needles in host needle part on
-   `_Dials`; dash-scene plan in the same part on a copy of the Volt's digital
-   material (`e012cc80f0aa8829`).
-3. **Vertex sky-light & glass:** Sets position `w` (baked sky-light AO, median
-   0.20–0.25 matching vanilla 0.21; 0 drew black interiors) via
-   `forza2dsf.vertex_sky`, and builds three-layer damageable interior glass
-   (`glass.InteriorGlass`: smear frame, state 1–2 crack slivers, state-3 rim
-   shards 1.2–3.5 cm every 3.5 cm on each window's panel record; confirmed-runtime
-   with `-GlassLadder`, superseding the old `INTERIOR_GLASS_RECT` flat-block
-   workaround for windscreen streaks).
-4. **Visibility culling (`visible_triangles`):** 256² cube-map ID buffer from the
-   head camera (`cf.eye`) + `cull_offsets(vo3d)` (`Driver.exe` 1.04 G-force sway
-   `±10 cm` X/Z, `±7 cm` Y, retained rearward samples at `max(p542, p583)`,
-   parked right-look advance `p583`, and steady-state speed-forward advance `p542`
-   when `p542 > max(0.100, p583)`), glass transparent, near-plane triangle clipping, sub-pixel
-   triangles kept within 3% depth slack, everything within 25 cm + 1-ring
-   neighbours kept. Across 40 cars, hole pixels dropped from median 1,497
+1. **Glass.** `glass.InteriorGlass` builds a smear frame, damage-state
+   1–2 crack slivers and state-3 rim shards on each window's panel
+   record. The shards measure 1.2–3.5 cm at 3.5 cm intervals. The
+   `-GlassLadder` check confirmed the three layers in game.
+2. **Visibility culling (`visible_triangles`).** The 256² cube-map ID
+   buffer samples `cf.eye` and `cull_offsets(vo3d)`. These cover the
+   1.04 engine's G-force sway (±10 cm X/Z, ±7 cm Y), rearward samples
+   at `max(p542, p583)`, the parked right-look advance `p583` and the
+   speed-forward advance `p542` when `p542 > max(0.100, p583)`. Glass
+   is transparent. Clip triangles at the near plane and keep sub-pixel
+   triangles within 3% depth slack, everything within 25 cm and one ring
+   of neighbours. Across 40 cars, hole pixels dropped from median 1,497
    (worst 5,748) to <=23 edge noise; kept triangles grow ~50% (e.g. IS F
    30,907 -> 44,778, MDXN `0x18B800`, covered by `0x2C0000`).
-5. **Decimation fallback:** If MDXN or the final read exceeds its limit
-   (see `spool-limits.md`), vertex-clusters cockpit (`DECIMATE_LADDER` 4–30 mm),
-   then coarsens shell unless it closes the view.
-6. **Patches UPVH & VO3D:** Steering hinge and all role-0x2F markers (hub +
-   along-column hand shift), `p538`/`p559` = 0, `p95`/`p87` rim for
-   `dsfcars.asi`, gauge records/entries + cluster hinge, mirrors table, seat
-   markers (`seat_for_marker` on the steering marker + `roof_drop` against outer
-   exterior roof, passenger mirrored), and VO3D `p430..435` (position
-   relative to the steering marker `pivot[0]`, plus level look-at target).
 
 ### Shared-trim garbage, stub cockpits, shell lids and outside badges
 
@@ -472,29 +440,12 @@ side mirror centres, eye, digital displays, and shell LOD.
   `interior` <100 tris, or extent <0.5 m) promotes the main carbin's finest-LOD
   cabin (`promote_lod`, `lod0_atlases=False`, skipping `seatL` which carries a
   baked driver, and renaming `blur_*` wheels to dark trim).
-  - **Same-vehicle host (`host_select.same_vehicle`):** When `is_stub` and the
-    host is the same model (`identity_score`, year ±4, wheelbase ±2.5%, length
-    ±4%) or a corporate badge twin (`MAKE_GROUPS`, wheelbase & length ±1%), the
-    host's vanilla interior stays intact (Express on 198 Savana, F-350 on 252,
-    Taurus SHO on 196; confirmed-runtime; 27/573 roster hosts are same-vehicle,
-    3 are stubs). Report uses `cockpit_host`.
-  - **Shell blocking windscreen / lidding cockpit (#157):** `shell_blocks_view`
-    (3×3 ray fan 0–11° up, blocked if >=2/3 stop within 2.5 m) and
-    `shell_lids_cockpit` (9 rays from eye to hub + 8 rim points, `LID_RAYS` >=3
-    stopped) step the shell LOD finer. Roster (573 cars, PR #33 fixed Fiat 595
-    parse): 555 fit their own cockpit, 18 use main-carbin fallback (3 keep host
-    interior), 20 step shell finer (17 windscreen incl. MC12 GT1 to LOD 1; 3
-    lids: both Audi R10s and Monaro VXR 05 -> LOD 4).
-### Light cockpit trims
-
-Superseded for cabin trims by `Cabin trims sample interior_LOD0` below; the
-nodamage lift and tone were later removed in the Fitted-rule audit. Historically,
-when cabin trims still sampled `nodamage_LOD0`, alpha-0 paint-through fill
-(grey `(163..197)` on Jeep GC SRT8, `(123)` with red livery on 205 T16) passed
-through `_convert_texel` and drew light-grey interiors. `CockpitOptions.filler`
-(`forza_materials.fill_transparent`) filled alpha < 16 with `(10, 10, 12)` and
-applied `trim_lift` / `trim_tone` on `nodamage_LOD0` (now only outside sections
-sample `nodamage_LOD0`, using exterior `Texturing` defaults).
+  - With an explicitly coarser shell (#157), `shell_blocks_view` tests
+    a 3×3 fan from 0–11° up. Six or more hits within 2.5 m trigger a
+    finer LOD. `shell_lids_cockpit` tests rays to the hub and eight rim
+    points, stepping finer on three hits. On the old 573-car build 17
+    windscreens and three lids triggered these checks. The default shell
+    now starts at LOD 1 (#1035).
 
 ### Badges seen through the windscreen
 
@@ -922,22 +873,12 @@ at `p605`, while 26 of 459 clockwise tachs exceed max pose at `p42` (19 fallback
 
 ## Gauges under the cowl
 
-- **Historical note (`camera_eye` raise removed, #503):** When the camera used
-  the wrong `wheel.centre` anchor, raising `camera_eye` to place the rim 7.9°
-  down hid >5% of the needle sweep under the cluster cowl on 70 of 573 cars
-  (`GaugeSight` cowl cap). With Forza's true `CarPartPositions[PartId=9]`
-  anchor, `(0, 0.21, -0.51)` default, and `CockpitWheelPosition/RotationOffset`
-  applied, no artificial camera raise is used and `camera_eye` / `GaugeSight`
-  were removed.
+- The old wheel-centred eye raise hid more than 5% of the needle sweep
+  under the cowl on 70 of 573 cars. Using Forza's `PartId=9` anchor
+  removed the need for `camera_eye` and `GaugeSight` (#503).
 - **Mismatched needle pose welding:** When one pose (min/mid/max) has different
   triangle counts (Cooper S 2003, Evo IX MR, Insignia VXR), the matched pair
   gives pivot/normal and `_turn_onto` fits the unmatched step's rotation.
-- **Historical note (virtual dials removed 2026-11-19):** PRs #49, #92 and #148
-  previously generated stand-in dial geometry on blank/flattened displays and
-  dash pods (`virtual_gauges`). Those were removed by owner decision ("No
-  virtual dials" below); `pod_display` remains solely to relocate live
-  steering-wheel digital displays.
-
 ## Digital clusters
 
 Forza's `digital_gauge` subsections carry a planar 0..1 UV0 with two UV
@@ -1044,21 +985,10 @@ off-wheel LOD-0 `digital_gauge` (`DisplayPatch` barycentric UV0 -> 3D) into one
   the legacy bar cells. The partition clips digit/gear cells to the actual
   display triangles, eliminating off-face shift lights (Devon GTX: 53 cars -> 0)
   and splitting overlapping digit slots (`_shown_spans`: 65 cars -> 0).
-- **Glare (#161) -> superseded by derived sRGB flag (#506):** Digital dials use
-  unlit SSIC program 163 (`paint.screen` at `la = LA_REF = 0.2`). Originally
-  `dxt5_dds()` left `DDS_HEADER.dwCaps` bit 15 (`0x8000`) clear, so `Driver.exe`
-  sampled sRGB bytes as linear floats (washing out texel `157 -> 213.5`,
-  `108 -> 187.4`, matching #161's measured 205/181 on `PAN_51_Esperante_05`).
-  #161 compensated with fitted luminance scaling (`DISPLAY_MEAN_LUMINANCE = 48`,
-  `DISPLAY_PEAK_LUMINANCE = 160`, reducing >48-luma displays from 122 -> 1);
-  #506 replaced that fit with `dwCaps |= 0x8000` below.
-
-| #161 / #171 metric (300 cars) | Before | After |
-| --- | ---: | ---: |
-| Overlapping rpm pieces | 63 cars, 14,571 pairs | 34 cars, 520 pairs (same-step only) |
-| Overlapping digit slots | 65 cars | 0 |
-| Live quads mostly off display | 53 cars, 6,657 quads | 0 |
-| Displays with mean luminance > 48 | 122 | 1 |
+- **Glare (#506).** Without `DDS_HEADER.dwCaps` bit 15 the engine
+  sampled sRGB bytes as linear floats. This predicted 157 → 213.5 and
+  108 → 187.4 against 205 and 181 measured on the Esperante. Setting
+  `0x8000` replaced #161's fitted luminance correction.
 - **Shimmer (#188, confirmed-runtime):** Sub-pixel bar rectangles (0.27 mm vs
   0.24 mm `1/4096 m` lattice) caused moiré and T-junctions. Filtering to >=1 mm
   watertight cells + convex-hull segments (91-car survey, real redlines):
@@ -1115,32 +1045,14 @@ GTX and R8 LMS.
     cannot leak `1` into a blank cell. `media/SfxMisc.fchunk`
     `PixelMotionblur/PPPixelShader.hlsl` (`ps DFC4F775`) is a plain 1-tap
     `texld` + HDR clamp with no temporal frame-accumulation ghosting.
-  - **Confirmed-runtime (current `master`, 1600×900, `-Ui`,
-    `-ProbeIds '225,1,2,250'`):** Tested `PAN_51_Esperante_05` (ID 1, Volt
-    shader), `ACU_66_ARX01b_08` (ID 2, `FORZA_Dashboard*`), and vanilla
-    digital-dash controls `225` (McLaren MP4-12C) and `250` (Chevrolet Volt) in
-    three headless VM runs: `vm2-20261221-082202` (2K `--vehicle-buffer --damage`,
-    `-HoldMph '40,100'`, `-ShotSeconds 2 -BurstShots 3`), `vm1-20261221-083852`
-    (512 stock `--damage`, `-HoldMph '40,100,40'`, `-ShotSeconds 1 -BurstShots 3`),
-    and `vm1-20261221-084133` (2K `--vehicle-buffer --damage`, same flags).
-    Frame-by-frame `FUN_00891670` telemetry logged via a temporary hook in
-    `mod_dash.cpp` during `083852` (`f=1..2072`) and `084133` (`f=1..1838`)
-    recorded **0 anomalies** (`d[6] != 0` with `mph < 100`: `0`), **0 speed
-    spikes above `40.000 mph`** during any `40 mph` hold (both `0 -> 40` and
-    `100 -> 40` snap cleanly in one frame to `40.000 mph` with `d[6] = 0.0000`
-    and integer gear), and `d[6] = 0.1797` (`2 × 23/256`) only at the
-    `100 mph` hold (`107.982 mph` inflated). Across all captured cockpit frames
-    — including exact `cockpit t2` (`0 -> 40`) on Panoz (`084133` `observe-14`
-    burst: `40`/`39`/`39`), ARX-01b (`084133` `observe-23` burst: `39`/`39`/`39`),
-    and Volt `250` (`084133` `observe-32` burst: `39`/`40`/`39`), plus `100 -> 40`
-    (`observe-17`, `observe-26`, `observe-35`) and 512 ARX-01b (`083852`
-    `observe-24`, `observe-27`) — **0 stray `1`s and 0 doubled gears** appeared.
-    The benign 1-mph `39`/`40` difference between dash and HUD occurs identically
-    on vanilla `225` and `250` from integer truncation around `40.000 mph`
-    (`2.23704` vs `2.23694`). The original 2026-10-28 PR #171 (`af1c1ef2`)
-    sightings predate coplanar partitioning (#195), derived sRGB/font/track
-    rendering (#506), 2K filtered dashboards (#850/#851), and `ported.lua` HUD
-    registration (#184) and do not reproduce on `master`.
+  - **Confirmed-runtime.** The Panoz, ARX-01b and vanilla controls 225
+    and 250 showed no stray hundreds digit or doubled gear in
+    `vm2-20261221-082202`, `vm1-20261221-083852` and `vm1-20261221-084133`.
+    In the latter two runs, all 2,072 and 1,838 telemetry frames had
+    `d[6] = 0` below 100 mph. At the 100 mph hold (107.982 displayed)
+    `d[6]` reached 2 × 23/256. The 39/40 mph discrepancy also occurs on
+    vanilla cars because the dash and HUD truncate with different
+    conversion factors (2.23704 and 2.23694).
 
 - **World-space `float32` z-fighting (#195, confirmed-static; confirmed-runtime):**
   Disassembly of `Chevrolet_Volt_2011_Digital_Dials` (`gpus_volt_colour.bin`
@@ -1664,21 +1576,9 @@ Removing either requirement failed validation independently. From those
 packages, 222 control records gave 2,300 checks with the same maximum
 error and exact key times (`out/revcheck.log`).
 
-**Original runtime check, before the blend revision.** VM1 runs `vm1-20261220-022045` and
-`vm1-20261220-022405` tested the old and live archives with the same ASI.
-The four probed vehicle chunks in `out/live` match `out/checked` byte for
-byte. Lotus `observe-03` changes from a dark tach and lamp to both banks
-lit and a white lamp. In the live burst (`03`, `03-b2`, `03-b3`), the mean
-of the RGB channels at x=801..809, y=588..592 was 227.7, 148.4, 225.3.
-Nearby sound-log samples give 8,973.5 RPM with p42=7,250. This confirms
-FLASH varies while above threshold. Three frames cannot measure its period.
-Audi `observe-08-b2` shows the green, amber and red lamps. BMW
-`observe-12` shows the strip alongside gear 6. Mercedes `observe-15-b2`
-and `observe-15-b3` in the live run show the needle at the 100 km/h tick
-on the first speed hold (62 mph = 99.78 km/h, `Driver.log` id 5 ticks
-2..10). The baseline camera cut away, so there is no paired measurement.
-The separate 599XX colour ramps and compact RPM text strips were checked
-offline only in that round.
+The first VM comparison (`vm1-20261220-022045` and `-022405`) showed
+the Lotus flash varying above threshold. Three frames could not establish
+its period. On the Mercedes the needle reached 100 km/h at 62 mph.
 
 **Revised shader (confirmed-runtime).** VM1 `vm1-20261220-042334`
 (d6a587ad) and `vm1-20261220-042558` (5e5e980d) used the same ASI with
@@ -1895,20 +1795,10 @@ shared `km` labels, `DASH_MFD_CARROT`).
 
 ### No virtual dials (2026-11-19, owner's decision)
 
-Removed all generic stand-in dial geometry (`virtual_gauges`, `VIRTUAL_*`,
-seven-segment numerals, `flatten_face`, `dsf_dial_mark`/`_dark`/`_red`,
-`dsf_needle_hub`; `drop_unturned` reports `no_host_gauge`). Only live Forza
-needles, dash-scene needles/displays, and `pod_display` for wheel-only displays
-remain. **Who lost a virtual dial (31 of 718 cars):**
-
-| Former placement | Cars |
-| --- | --- |
-| Virtual pod, both dials | Durango 99, R10 #14/#2, A4 Avant 04, Tour Bus 12, PT Cruiser 04, Explorer 10, Focus ZX4 05, Yukon XL 01, T440 12, Leaf 11, Camry 07, Corolla DX 95, Prius 11, RAV4 Sport 04, XC70 12, Beetle 04, Shelby Omni GLHS 86 (recovered own needles above) |
-| Virtual pod, speed only | M3 GT2 #79, F40 Competizione, Lola #33, 962C #17 |
-| Virtual pod, tach only | Reventon, Reventon Roadster, Evora Type 124, Aygo, Tuscan S, Coronet 67, Roadster S, ForTwo 12 |
-| Blank display, both dials | MP4-12C GT3 #59 |
-
-Confirmed-runtime on ForTwo, Camry and Omni GLHS.
+Removing generic stand-in dials affected 31 of 718 cars. Live Forza
+needles and dash scenes remain, including relocated wheel displays.
+`drop_unturned` reports `no_host_gauge` when the host lacks a suitable
+gauge. Confirmed-runtime on the ForTwo, Camry and Omni GLHS.
 
 ## Displays on the steering wheel
 
@@ -1930,37 +1820,19 @@ wheel. No vanilla steering record has a MODL LOD link (`FUN_008A5C90` draws the
 interior under one `g_ObjectToWorld`), and no vanilla interior mounts gauges on
 the wheel (nearest vertex: 14.5 cm from hinge on E-Type).
 
-### Fix (`cockpit.py`: `wheel_display_pod`, `place_pod`, `pod_display`)
+### Moving a wheel-only display
 
-- When a car's only digital displays sit on the steering wheel and needles lack
-  speed or tach, `wheel_display_pod` moves the wheel's `digital_gauge` patches
-  (keeping UVs so the live dash scene draws on them) onto a housing
-  (`dsf_dash_panel`, `dsf_dial_display`/`dsf_dial_bezel`) on the dash or
-  open-cockpit cowl (`cowl=True`, allowing `hood*`/`a_pillar` support with >=50%
-  backing within 1.375 m), scaled `WHEEL_DISPLAY_SCALES` 1.5..0.6.
-- Placement searches from the Forza head camera (`cf.eye`) and avoids
-  DSF's HUD corners (`POD_PASSES`: dash clear of HUD -> cowl clear of HUD ->
-  `under_hud` fallback): lower corners below `HUD_DOWN_DEG` (13.5°), left of
-  `HUD_LEFT_DEG` (7° progress bar) and right of `HUD_RIGHT_DEG` (23° speed box)
-  at 16:9 (~80° hFOV).
+When steering-wheel displays are the only source of a missing speed or
+tach readout, `wheel_display_pod` preserves their UVs and puts them on
+a dash or cowl housing. The original 573-car survey moved 23 displays.
+The ARX-02a, GT-R GT1 and FLM09 checks covered straight ahead and full
+steering lock. The placement rules below replace the fixed HUD angles
+and scale ladder from #147 and #148.
+
 - **Volt / hosts 250 and 293:** Their dial material (`Chevrolet_Volt_2011_Digital_Dials`,
   `Buggy_Boxy_Digital_Dials`, stride 16) uses the digital shader (`g_fDigiData`),
   not `g_InstrumentTransforms`, so needles cannot turn on them. The Volt has no
   tachometer in Forza; its speed digits work.
-- **Roster (#147/#148, 573 cars):** Working both gauges rose `534 -> 556` before
-  virtual dials were retired; 23 wheel-only cars moved their live LCD onto a
-  pod (ARX-02a ×2, GT-R GT1 ×2, Lola AMR ×2, FLM09 ×3, NSX, SC430 ×3, MC12
-  Corsa, B09 ×2, Furai, GT-R ×2, Skyline 2003, Fairlady Z ×2, Panoz LMP, 908 ×2,
-  R15 TDI). Confirmed-runtime on ARX-02a, GT-R GT1, FLM09 (straight and full
-  steering lock).
-
-| Car (`under_hud` before) | Before (deg from camera) | After (`WHEEL_DISPLAY_SMALL_SCALES` + `POD_HAND_CLEAR`) |
-| --- | --- | --- |
-| R15 TDI | 5.0×7.1 cm (0.6), 23°L / 23°D | 4.1×5.9 cm (0.5) on cowl at 1.05 m, 25°L / 7°D |
-| GT-R 10, GT-R 23 | 10.4×5.4 cm (0.8), 33°L / 19°D | 5.2×2.7 cm (0.4), 34°L / 10°D, outboard of left hand |
-| Skyline 2003 | 12.5×6.4 cm (0.8), 34°L / 15°D | 7.8×4.0 cm (0.5), 33°L / 12°D, outboard of left hand |
-| Panoz LMP | 8.8×4.3 cm (0.6), 28°R / 19°D | Unchanged (no smaller clear slot fits) |
-
 ### Derived pod placement rules (#505; confirmed-static; confirmed-runtime)
 
 Static RE of `Driver.exe` 1.04, `media/GUI_SinglePlayer.fchunk` (`SDFF[0]` `SDF4`),
@@ -2307,22 +2179,6 @@ of shift lights fit. At rest the smaller screen is visible in the same view.
 | Remaining `TODO(fit, #505)` constants in `displays.py` | 15+ | 8 | **4** |
 | Non-wheel-display cars changed | — | **0** | **0** |
 
-Selected before (`#704 master`) vs after (follow-up `#505`) placements (720p rendered display height in parentheses):
-
-| Car | `#704 master` | Follow-up (`#505`) |
-| --- | --- | --- |
-| `fm4/AST_009_AMROne_11` | `a=0.453` (`69 px`), cowl, hit brand badge @ `73°` | `a=0.750` (`+66%`, `115 px`), cowl, clear `70..100°`, `+1.04 mm` |
-| `fm4/PAN_11_LMP_03` | `a=0.188` (`23 px`), right cowl, **`17.7 mm` cowl clip** | `a=0.344` (`+83%`, `51 px`), left cowl, **`+1.07 mm` clear** |
-| `fm4/AUD_14_R10_10` | `a=0.344` (`81 px`), left cowl, **`5.0 mm` cowl clip** | `a=0.500` (`+45%`, `140 px`), left cowl, **`+1.02 mm` clear** |
-| `fm4/NIS_12_Skyline_03` | `a=0.172` (`37 px`), far-left dash, capped `1.1 m`, `4.9 mm` clip | `a=0.281` (`+63%`, `59 px`), upper dash `1.160 m`, **`+1.02 mm` clear** |
-| `fm4/NIS_12_GTR_10` / `23` / `24` / `3` | `a=0.219..0.281`, right dash, hit brand badge @ `72–73°` (`2.0 mm` clip on #24) | `a=0.188..0.219` (`37..44 px`), right dash brow, clear `70..100°`, `+0.95..+1.03 mm` |
-| `fm4/HON_33_Lola_11` | `a=0.531` (`119 px`), dash, hit brand badge @ `73°` | `a=0.484` (`114 px`), dash, clear `70..100°`, `+1.06 mm` |
-| `fm4/MAZ_Furai_08` | `a=0.719`, cowl, hit brand badge @ `72°` | `a=0.844` (`+17%`, `147 px`), cowl, clear `70..100°`, `+1.04 mm` |
-| `fm4/ACU_66_JHARX02a_09` | `a=0.578`, cowl, `2.5 mm` clip | `a=0.859` (`+49%`, `133 px`), cowl, **`+1.01 mm` clear** |
-| `fm4/AUD_2_R15_11` / `R15TDI_09` | `a=0.734` (`0.2 mm` clip) / `a=0.312` | `a=0.859` (`199 px`, `+1.05 mm`) / `a=0.484` (`+55%`, `108 px`, `+1.39 mm`) |
-| `fm4/MAZ_16_B09_09` / `PEU_10_908_11` | `topY +2 mm` / `+6 mm` above horizon | `a=0.953` (`topY -1 mm`) / `a=0.844` (`topY -35 mm`), both `<= 0` |
-| `fm4/CHE_55/89/99_FLM09_10` | `a=1.000` (`125 px`), cowl | `a=1.000` (`125 px`), cowl, `+1.00 mm` clear |
-
 **Confirmed-runtime (VM 1 with `-Ui` live HUD, `-HoldMph '0,35,70'`, and `dsfcars.asi` `[hands]` + `[dash]`:**
 `vm1-20261221-155858` before vs `vm1-20261221-160232` after on `NIS_12_GTR_10`, `AST_009_AMROne_11`, `PAN_11_LMP_03`, `AUD_14_R10_10`; plus earlier `#704` VM 2 runs `vm2-20261216-105057`..`-120212`**):**
 - `AST_009_AMROne_11` (`observe-08..10` vs `observe-08..09`): pod grows `+66%` (`a=0.453 -> 0.750`) and rises cleanly above the Aston Martin brand badge at 0, 34, and 68 mph with zero overlap across the speed-FOV sweep.
@@ -2331,16 +2187,9 @@ Selected before (`#704 master`) vs after (follow-up `#505`) placements (720p ren
 - `NIS_12_GTR_10` (`observe-03..05` vs `observe-03..04`): lifts to the right dash brow, cleanly clear of the Nissan brand badge, right hand, and A-pillar roll-cage bar across 0, 34, and 68 mph.
 - Offline `render_compare diff` (`out/rc/pod-505`, 6 cars): all 5 wheel-display cars (`AST_009_AMROne_11` `2.425 -> 1.800`, `AUD_14_R10_10` `2.665 -> 2.420`, `PAN_11_LMP_03` `4.198 -> 4.148`, `NIS_12_GTR_10` `5.002 -> 5.002`, `NIS_12_Skyline_03` `2.750 -> 2.750`) changed strictly in cockpit/pod regions with 0 new issues (`AST_009` and `AUD_14` each cleared their `"covered by something Forza's hasn't"` finding); non-pod control `MER_CL65AMG_10` is byte-identical (`1 unchanged`).
 
-### The leftovers (historical note)
-
-Prior to #505, `wheel_display_pod` fell back to `WHEEL_DISPLAY_SMALL_SCALES`
-(0.5, 0.4) with `POD_HAND_CLEAR` (13 cm disc) only after `POD_PASSES` landed
-`under_hud`, leaving `NIS_*_GTR`, `AST_*_AMRLola` under the HUD, `AUD_*_R10`
-unplaced, and `PAN_11_LMP_03` off the bottom of the 16:9 screen. Under DSF
-Enhanced `[Ultrawide] FOVScaling=1`, 21:9 widens hFOV (`1.344×`) so 16:9-clear
-pods move inward/upward away from HUD corners; at 4:3 with `FOVScaling=1`
-(`52.5°` hFOV), edge pods can still clip because the wheel and arms span most of
-the narrowed width (vanilla 4:3 keeps `70.0°` hFOV unchanged).
+DSF Enhanced's 4:3 mode with `FOVScaling=1` remains a separate case under
+#505. Its horizontal FOV narrows to 52.5° at rest, compared with vanilla
+4:3 at 70°. The fixed-eye survey above counts the resulting crossings.
 
 ## Cameras
 
@@ -2408,20 +2257,10 @@ at `(0, 0.469, 0.428)` in seat frame). Forza's `CarAttribs.xml`
 `DriverHandsOffset` is uniformly `wheel_centre + (0, -0.41, +0.42)`
 (`DriverHandsScale = 1`, `Use10_2Animations = 0`) and unused.
 
-**Converter evolution:**
-
-1. `p538`/`p559` are always zeroed (`hand_params`) so the wheel draws at Forza's
-   position.
-2. `header_wheel` (#507) reads `SteeringWheelPositionLOD0` and
-   `SteeringWheelAxisLOD0` directly from the cockpit carbin header on all 709
-   real FM4/FH1 cockpits; `fit_wheel_points` (PR #69: full-point PCA, refitted
-   rim plane, and driver-end 0.22 m slice for sections >0.30 m deep) stays only
-   as the header-less fallback (FH4, stubs, host interiors).
-3. Early in-plane `hand_shift` (capped 6 cm) and `hand_wheel_scale` were
-   superseded by hub-centric rotation + `dsfcars.asi [hands]` below.
-4. User reports not reproduced: WRX "upside down" wheel (upright offline and in
-   game; likely >90° hand-over-hand lock); CL65 chase hands (#68 closed; matched
-   vanilla host 279 in fixed side views).
+The [current rules](#current-rules) cover the header pivot, geometry
+fallback and hand parameters. The reported upside-down WRX wheel did
+not reproduce in game. In matched side views the CL65's chase hands
+matched vanilla host 279 (#68).
 
 ## The driver in the chase views
 

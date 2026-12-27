@@ -492,78 +492,28 @@ glass techniques: `ShaderSettings` XML per technique layered over `Normal.xml`, 
 
 ## 6. From a Forza colour to the palette
 
-What the converter should set for each Forza colour (swatch S = `Combo_Colors.RGB`, metallic
-flag M, the colour's layered `body` settings), and the confidence of each rule in the
-original conversion (#380). The knee and second specular below are the baseline for section 7.
+The original #380 conversion inverted the exposure, Reinhard curve and
+grade for a median sunlit panel (`screen(2.13 × A)`, ClearDay). The
+earlier `SHOWN_GAIN` of 0.3 worked for bright saturated reds but left
+mid-tones and greys 25–36 levels too dark. For `#999999` that gave
+117, 110, 110. Inversion gave 153, 153, 153 from a slightly blue
+albedo (0.144, 0.162, 0.165). See `out/re/target2.txt`. The grade
+itself sets the black floor at 34, 38, 46.
 
-| Palette parameter | Rule | Replaces | Confidence |
-| --- | --- | --- | --- |
-| `g_vec3TintColour2` | `paint.albedo_for(S)`: the albedo whose median sunlit panel (`screen(2.13 x A)`, ClearDay) shows S, capped at the knee (0.3 for a saturated colour, 0.5 for a grey: past it the body only flattens) | `SHOWN_GAIN` 0.3, the brightness cap | model confirmed-runtime; the reference panel a choice |
-| `g_vec3TintColour3` | = colour 2 (a flat entry), unless the colour's file sets `TwoToneScale` > 0 (then `TwoToneColor` through `albedo_for`) | the template's colour 3 ratio, `recolour`, `HEADROOM` | confirmed-static (Forza factory paint has no view-angle colour) |
-| `g_fresnelpower` / `g_fresnelbias` | any (unused when colour 3 = colour 2); 10 / 0.01 like the vanilla flat entries | the template's | |
-| `g_hCustomReflectionAmount` | 1.0 x `FresnelScalar` / 0.9 (0 for satin colours) | the template's (0.5 on 917 of 946 vanilla entries) | inferred, test in game |
-| `g_hCustomFresnelPower` | 1.0 | | inferred |
-| `g_hSecondSpecularIntensity` / `Power` | no lobes (solid): 0.1 / 5; with lobes: 0.3 x ((`SpecularAmount2` + `SpecularAmount3`) / 13) x (0.5 / `PaintScale`), power the lobes' powers weighted by amount | the template's | inferred |
-| `g_vec4TintColour1_Alpha` | anything: no shader reads it | | confirmed-static |
+For a single-colour factory finish the two tint entries match.
+Low-power entries with a dark third tint produced the maroon rims
+in #289. A positive `TwoToneScale` supplies a separate `TwoToneColor`.
 
-Why these values:
+The original reflection comparison used DSF's facing and grazing
+coefficients (0.565 × 0.025 × 3 and 0.565 × 0.5 × 3) against Forza's
+Schlick clear coat (`n = 1.55`, F0 0.0465, `FresnelScalar` 0.9).
+At unit reflection amount the endpoints are 0.042 and 0.85 in DSF,
+0.042 and 0.9 in Forza. The curves still differ between them.
 
-- **Colour 2.** `albedo_for` inverts the chain this note confirms (the shader is linear in A,
-  then exposure, Reinhard and the grade). Against today's `SHOWN_GAIN` x swatch
-  (`paint_model.py target` with the game's LUT, `out/re/target2.txt`), on the median sunlit panel:
-
-  | Swatch | A, model | A, 0.3 x swatch | Shows (model) | Shows (today) |
-  | --- | --- | --- | --- | --- |
-  | `#c00000` (F50 GT, F40) | 0.146, 0, 0 | 0.158, 0, 0 | 192, 72, 80 | 200, 75, 83 |
-  | `#e10d12` (370Z red) | 0.246, 0, 0 | 0.226, 0, 0 | 225, 88, 93 | 222, 85, 91 |
-  | `#036be3` (370Z blue) | 0, 0.047, 0.301 (knee) | 0, 0.044, 0.230 | 87, 105, 222 | 80, 98, 211 |
-  | `#ffbf19` (S5S Raptor) | 0.301, 0.192, 0 (knee) | 0.300, 0.156, 0.003 | 220, 165, 86 | 223, 148, 88 |
-  | `#fcfcfc` (white) | 0.373, 0.437, 0.462 (knee) | 0.292 | 221, 221, 221 | 214, 204, 200 |
-  | `#c5c4c3` (silver) | 0.231, 0.256, 0.264 | 0.168 | 197, 196, 195 | 171, 155, 151 |
-  | `#999999` (grey) | 0.144, 0.162, 0.165 | 0.096 | 153, 153, 153 | 117, 110, 110 |
-  | `#808080` | 0.110, 0.120, 0.123 | 0.065 | 128, 128, 128 | 93, 89, 92 |
-  | `#585c61` | 0.058, 0.071, 0.074 | 0.029, 0.032, 0.036 | 88, 92, 97 | 59, 65, 71 |
-  | `#060606` (black) | 0 | 0.001 | 34, 38, 46 | 34, 39, 46 |
-
-  So `SHOWN_GAIN` 0.3 is right for bright saturated reds (where it was fitted: the F50 and the
-  twin cars), and under-shows mid tones and greys by 25 to 36 / 255, with a warm cast: the
-  curve isn't linear (Reinhard's toe and the grade), and the grade warms neutrals, so a grey
-  needs a slightly blue albedo. Yellows and oranges keep more of their green (`#ffbf19`
-  165 against 148). Whites stop at the knee (221 on the median panel, 231 facing the sun);
-  colours the screen can't show are dimmed in their own hue until they fit under it. Blacks
-  bottom out at the grade's floor (34, 38, 46) either way. The brightness cap (S5S Raptor)
-  becomes the knee.
-- **Colour 3.** The dark rims of most vanilla entries (low power, colour 3 at 0.02) are DSF's
-  art, and the reason #289's reds went maroon. Forza's factory paint is one colour at every
-  angle, so a flat entry is the faithful one; the view-angle darkening that remains is DSF's
-  own lighting (ambient against sun, the reflection).
-- **Reflection.** DSF's reflection on a facing panel is `0.565 x 0.025 x reflAmount x 3` of
-  the environment (with `shadowMod` about 1 in the sun): 0.042 x `reflAmount`; at grazing
-  `0.565 x 0.5 x reflAmount x 3` = 0.85 x `reflAmount`. Forza's clear coat (Schlick with
-  n = 1.55, F0 0.0465, times `FresnelScalar` 0.9 and the game constant `reflectionScaler`,
-  `forza-lenses-re.md`; its runtime value is unknown, 1 assumed here) is 0.042 facing and 0.9
-  at grazing. So
-  `reflAmount` 1.0 matches Forza at both ends (DSF's middle, N.E 0.3 to 0.5, stays at the
-  floor where Forza rises to 7%). That doubles the vanilla value: the strongest lever for
-  #345's missing gloss. `g_hCustomFresnelPower` below 1 lifts the middle but overshoots
-  (0.5 gives 0.35 at N.E 0.5), so 1.0. The in-game check is open.
-- **Second specular.** DSF's sheen is `s2i x 22.6 x A x lobe^s2p` against a sun term of about
-  `3 x A x N.L`; Forza's metallic lobes are `(7 lobe^6 + 6 lobe^4) x paint` against a diffuse
-  halved by `PaintScale` 0.5. Matching the ratio literally would need `s2i` near 3.5, far above
-  any vanilla entry (median 0.15, p75 0.3; 10 at most) and Forza's light units are unknown,
-  so the rule keeps vanilla's scale and makes it relative: `s2i` = 0.1 for a Forza colour
-  without lobes, and 0.3 x ((Amount2 + Amount3) / 13) x (0.5 / `PaintScale`) with them (0.3
-  for the Metallic.xml defaults, vanilla's p75; the 370Z's silver, `SpecularAmount2` 1 and
-  `PaintScale` 0.7, gets 0.12), `s2p` the lobes' powers weighted by amount (5.1 for 6 and 4).
-  A starting point to tune in game, not a derivation.
-
-Do these replace today's tuned constants? `SHOWN_GAIN` and the brightness cap: yes
-(`albedo_for` with its knee). The template matching: for colours 2 and 3 yes (no template
-needed: flat entry); for the reflection and specular, the rules above take the Forza
-settings instead of a vanilla neighbour's. `HEADROOM` (#358): no longer needed with a flat
-entry. The stainless preset (DMC-12): Forza paints that car flat `#999999`, which
-`albedo_for` turns into A 0.14 to 0.16, a mid grey (153 on screen); the preset's darker,
-less reflective look is DSF's DeLorean, a choice rather than a mapping.
+For the comparison in section 7, #380 capped saturated colours at
+0.3 and greys at 0.5. It also took the second specular from vanilla's
+scale (0.1 without lobes, 0.3 for the default metallic lobes). The
+later palette and shader measurements below supersede that baseline.
 
 ## 7. The palette reader, grade boundary and broad highlights (#528)
 
@@ -1627,11 +1577,12 @@ numeric, budget, tooling).
   `TONEMAP_OFFSET`, `LUMINANCE_W`, `MIDDLE_GREY`, `WHITE`, `exposure`, `tonemap`; section 2);
   the ClearDay grade LUT (`GRADE_UID`, `grade_lut`, section 4); the sRGB encode;
   `REFLECTION` 1.0 (DSF's reflection 0.042 and 0.85 x the amount, facing and grazing; Forza's
-  Schlick at n 1.55 x `FresnelScalar` 0.9 gives 0.042 and 0.9: both ends match, with
-  `reflectionScaler` assumed 1, section 6).
+  Schlick at n 1.55 × `FresnelScalar` 0.9 gives 0.042 and 0.9, section 6).
+  Section 7 of [the lens notes](forza-lenses-re.md) confirms
+  `reflectionScaler` is 1 in both games.
 - **Measured runtime values:** `LIGHT_REF` 2.13 (the median sunlit panel's light over its
   albedo in 33 dumped frames), `LIGHT_SUN` 3.0, `LIGHT_AWAY` 0.8, `LA_REF` 0.2. Taking the
-  median panel as the reference is a choice (section 6, "the reference panel a choice").
+  median panel as the reference is a choice (section 6).
 - **Forza data:** `Combo_Colors` (swatch, metallic flag, order; repeats per livery dropped),
   the colour's `ColorShaderSettings<n>.xml`, `FORZA_BODY` and `FORZA_METALLIC_BODY` (Shared.zip's
   Normal.xml and Metallic.xml), the sRGB decode of their colours (#379), the single pigment and

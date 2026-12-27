@@ -85,7 +85,7 @@ The bus and Stingray 67 have no detected tip. The Volt's opening is real
 but its FM4 audio uses ElectricDirect on B and ElectricWet on A. Vanilla
 250 has no role 77. Restrict new markers to stock combustion configurations
 1 through 5 in Data_Car.EngineConfigID, preserving unknowns and hybrids
-([engine sound](engine-sound.md#electric-and-hybrid-cars)). This guard
+([engine sound](engine-sound.md#electric-and-hybrid-cars-497)). This guard
 does not classify a hybrid as petrol-free.
 
 ## Headless controls (confirmed-runtime)

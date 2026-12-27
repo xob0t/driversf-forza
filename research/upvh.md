@@ -848,15 +848,6 @@ interior and exterior are linked through the LOD-link table.
 5. Keep UIDs unique across the archive, part UIDs included. The resource
    and part tables are global (`upvh.py lint` checks it).
 
-## Test archives (superseded)
-
-`out/upvh/uidtest.py` built two variants of a 130-submodel full
-replacement: `out/uid-safe.sp` (UIDs `<u32 seed + 16n> <u32 0x2E000000 |
-seed24>`) and `out/uid-signbit.sp` (the same with bit 63 set). Neither run
-is recorded. The vanilla-shaped scheme above was tested instead and loads;
-a byte-7 = 0x2E scheme like uid-safe's is the one `new_uid`'s docstring says
-crashed.
-
 ## Open
 
 1. The spec manager's UPVH consumer (Engine+0x778 vtable +0x48), and the

@@ -1,10 +1,10 @@
-# Hosts: which vanilla car a port is built on
+# Legacy vehicle hosts and donor ranking
 
-[Host selection](../src/dsfforza/build/host_select.py) ranks vanilla vehicles
-for `port_car --host auto`. The converter clones the winner and rebuilds parts
-of it. A matching model helps with the structure and tuning that remain.
-The [hierarchy inventory](host-free.md) separates current dependencies from
-the October 2026 surveys below.
+The normal [host-free build](host-free.md) uses template 266. Use
+`--legacy-host` to rank vanilla vehicles with
+[host_select.py](../src/dsfforza/build/host_select.py), or `--host <id>`
+to specify a donor. Sound bank ranking is independent. The surveys below
+describe the legacy donor path.
 
 ## What comes from the host
 
@@ -247,11 +247,9 @@ GMC C5500 that VEHC names "Van 07") are classes of their own; the 2009
 Charger SRT8 ("Modern Muscle", 4 doors) counts as a saloon; Viper and
 Corvette Z06/ZR1 as supercars, not muscle.
 
-Check against the 48 vanilla/Forza pairs (`handling_dsf.PAIRS`, first kept in
-`out/handling/pairs.py`): with 243 usable (#334), 47 of 48 match their paired
-vanilla car on the full 721-car roster (`port_batch plan --roster`,
-2026-12-21, offline-checked); only the Scirocco R takes civilian 274 instead
-of rally 275.
+The 721-car donor plan matched 47 of 48 vanilla/Forza pairs after
+#334. The Scirocco R took civilian 274 instead of rally 275. To replay
+donor selection use `port_batch plan --roster --legacy-host`.
 
 ### Host 243 (RUF RT12) roster plan survey (#334)
 
@@ -265,40 +263,18 @@ host-132 car):
 | `RUF_Rt12S_11` (635, FM4) | 240 `RUF_CTR3_2010` -> 243 `RUF_RT12_2010` | 78.37 -> 98.57 | same model family (`RUF_RT12`), wheelbase 2.351 vs 2.345 m (240: 2.626 m), rear-engined 911 hull & rear glass link, seat move 1.4 cm vs 16.4 cm |
 | `RUF_Rt12R_11` (634, FH1) | 240 `RUF_CTR3_2010` -> 243 `RUF_RT12_2010` | 74.69 -> 94.12 | same model family (`RUF_RT12`), wheelbase 2.351 vs 2.345 m (240: 2.626 m), 2 doors, H6 BiTurbo 478 kW |
 
-Offline & in-game verification (paired `port_batch build --port="--damage --vehicle-buffer"`
-on `RUF_Rt12S_11`, `RUF_Rt12R_11`, plus unchanged controls `POR_997Turbo_07`
-on 240, `BMW_M3E30_91` on 205, `AST_DB5Vantage_64` on 132):
-
-- `upvh lint`: 5/5 ok.
-- `steering_axle` on `RUF_Rt12S_11` and `RUF_Rt12R_11` (host 243): cockpit
-  hub off `0.0 cm`, shift `0.0 cm`, eye off `0.0 cm`, ASI grip `0.1 cm`;
-  chase hub off `0.2 cm`, shift `0.0 cm`, ASI grip `0.2 cm`.
-- `render_compare diff` (`out/rc/host-243-334`): 2 changed (`RUF_Rt12S_11`
-  `1.814 -> 1.479`, 2 findings fixed, 0 new; `RUF_Rt12R_11` `0.617 -> 0.533`,
-  0 new), 3 controls unchanged.
-- Headless VM (`run-series.ps1 -Vm -Asi out\asi\dsfcars.asi -ProbeIds 1,2 -Views front -DriveKey Left -DriveSeconds 4`,
-  runs `vm2-20261221-090851` before vs `vm2-20261221-091120` after): both cars
-  spawned and drove in chase and cockpit views with zero crashes; steering
-  wheel rotation, cockpit hands, head camera, and chase driver aligned cleanly
-  on host 243.
+Both RUFs passed lint and drove with aligned steering, hands and camera
+on 243 (`vm2-20261221-090851`, `vm2-20261221-091120`). In
+`out/rc/host-243-334`, their scores improved from 1.814 to 1.479 and
+0.617 to 0.533. The three controls on 240, 205 and 132 were unchanged.
 
 ## Original 573-car survey (`out/host-picks.tsv`)
 
-`uv run dsff host_select roster --tsv out/host-picks.tsv` picks a
-host for all 573 cars of `forza-roster.tsv` (FH1 first, as `port_car` does;
-the carbin door rule where the car is in `out/cache`; the historical Oct 29
-snapshot previously tracked as `research/host-picks.tsv` was removed in favor
-of regenerating on demand), with the runner-up,
-the margin and flags: body similarity under 0.5, a door mismatch, score
-under 45, cylinders more than 2 apart, wheelbase more than 0.6 m apart, or
-a runner-up within 1 point whose body fits better. 87 vanilla cars are used.
-The TSV was regenerated on 2026-10-29 with the whole roster extracted in
-`out/cache`, so 48 more cars take their door count from the carbin (18 picks
-changed); it then matched the hosts in the main checkout's `out/build` on all
-573 cars (offline-checked against `batch-report.json`). Regenerated again
-with the door rule of #208 ("Scoring", the Doors paragraph): 11 picks change,
-all on cars whose door count changed, listed below; a build made before it
-has the old hosts on those 11.
+Regenerate the donor list with
+`uv run dsff host_select roster --tsv out/host-picks.tsv`. The October
+survey used 87 vanilla donors with all 573 cars extracted. Door counts
+from #208 changed 11 choices.
+
 
 | Car | Doors | Host before -> after | Why the new one is better |
 | --- | --- | --- | --- |
@@ -323,81 +299,28 @@ their hosts (4-door already, or the door count didn't decide); the C1 (4 ->
 none), the Prius (2 -> none) and 26 other hatches change their count but
 not their host.
 
-| Car class | Cars | Host classes | Most used hosts | Flagged |
-| --- | ---: | --- | --- | ---: |
-| coupe | 172 | coupe 139, convertible 15, supercar 8, muscle 8, sedan 2 | 227 370Z (26), 229 Skyline R33 (18), 125 Alfa 8C (13) | 6 |
-| hatch | 91 | hatch 84, sedan 4, coupe 3 | 274 Scirocco (28), 128 MiTo (22), 127 Giulietta (15) | 7 |
-| race | 86 | supercar 75, coupe 11 | 162 Corvette Z06 (42), 232 Zonda (12), 182 Viper (6) | 0 |
-| supercar | 85 | supercar 75, coupe 9, convertible 1 | 232 Zonda (13), 162 Corvette Z06 (11), 163 Corvette ZR1 (9) | 5 |
-| sedan | 55 | sedan 52, wagon 2, hatch 1 | 136 A4 (13), 176 Charger SRT8 (11), 124 Alfa 159 (7) | 1 |
-| convertible | 30 | convertible 18, coupe 9, supercar 3 | 278 Solstice (7), 248 Cobra (5), 129 Spider Duetto (5) | 5 |
-| muscle | 29 | muscle 29 | Camaros, Challenger R/T, Mustangs, GTO, Trans Am (3 each) | 0 |
-| SUV | 15 | SUV 15 | 138 Q7 (7), 239 Range Rover Sport (4), 203 H3 (3) | 1 |
-| pickup | 6 | pickup 6 | 251 F-150 (2), 164 El Camino, 181 Ram SRT10, 252 F-350, 199 Sierra | 1 |
-| wagon, van, bus, truck | 1 each | sedan, van, bus, truck | 136 A4, 198 Savana, 246 school bus, 197 C5500 | 2 |
+The original review flagged 28 picks. The largest gaps were vehicles
+with no close match, including the tour bus (8.3 m wheelbase on 6.5 m),
+Kenworth (7.0 m on 4.9 m), W16 Veyrons and rotaries. Identity could win
+over roof style, as on the CTS-V coupe. The table above records the
+hatchbacks matched to a saloon for its rear doors.
 
-The batch's three errors are gone: CHE_Express2500Cargo_05 goes to 198 GMC
-Savana (same-era V8 van), SAL_S5SRaptor_10 to 163 Corvette ZR1 as a
-supercar (V8 supercharged, 2-door; 226 SLR and 189 Ford GT next), and
-DOD_ChargerDaytona_69 to 175 Charger R/T 1969 (2 doors). The five cars
-tested in game keep their hosts (227, 147, 229, 193, 251).
+## Host selection checks
 
-The 28 flagged picks, reviewed:
+The five-car check (`out/hosts/ported-hosts.sp`) selected 227 for the
+370Z, 147 for the M5, 229 for the Skyline R32, 193 for the Boss 429 and
+251 for the Raptor. The R33 (229) sits in the drift category but its
+VO3D has ordinary road-car values. The drift variant of the 370Z (299)
+does differ from 227 in tyre, handbrake and drag terms.
 
-- Nothing closer exists in DSF: BUS_TOUR_12 (school bus, 8.3 m wheelbase on
-  6.5), KEN_T440_12 (C5500, 7.0 on 4.9, the only 4-wheeled truck host),
-  GMC_Syclone_92 (a compact pickup on the full-size Sierra), the W16
-  Veyrons, the 12-cylinder 250 Testa Rossa, the rotary RX-8 and Furai (no
-  rotary in DSF), the V12 TDI Q7 (on the DSF Q7, same model).
-- Same or family model, other body class: CTS-V coupe on the CTS-V saloon,
-  Volt, Corvette Grand Sport convertible, SLR Stirling Moss, Reventon
-  Roadster: kept, identity outweighs the roof.
-- Plausible but worth a look when ported: hatch class cars that are really
-  coupes or mid-engined specials (Alfa Brera on the 159, Audi RS2 Avant on
-  the TT RS, Clio V6 and 205 T16 on coupes), the Civic Si coupe on the Neon,
-  and small coupes landing on convertibles by a fraction of a point
-  (Integra R 2000, S2000, Starion; Elise on the Giulia TZ2).
-- Hatches on a saloon for the door count: KIA_Ceed_11, NIS_Versa_09 and
-  SUZ_Liana_02 (5-doors) on 179 Neon, the Giulietta next (#208).
-
-## Test builds
-
-`out/hosts/ported-hosts.sp` (`--mdxn-limit 0x2C0000`, host auto, all
-defaults; lint clean, `chnk.py rebuild --verify` identical):
-
-| ID | Car | Host | Why |
-| ---: | --- | --- | --- |
-| 304 | NIS_370Z_10 (FH1) | 227 Nissan 370Z | same model |
-| 305 | BMW_M5_12 (FH1) | 147 Cadillac CTS-V | V8, 415 kW, RWD four-door saloon, wheelbase 2.89 (next: 206 Jaguar XF-R, 300 Bentley Arnage) |
-| 306 | NIS_SkylineGTR_93 (FM4) | 229 Nissan Skyline R33 | same family, I6 turbo, AWD |
-| 307 | FOR_MustangBOSS429_70 (FH1) | 193 Mustang Shelby GT500 1967 | same family, V8, muscle (next: 192 Mach 1, 191 Fastback) |
-| 308 | FOR_SVTRaptor_12 (FH1) | 251 Ford F-150 SuperCrew | same family, V8 pickup |
-
-229 is the only R33 and sits in the drift category, but its VO3D is a
-normal car's (the 370Z drift variant 299 differs from 227 in tyre,
-handbrake and drag terms; 229 doesn't), so it gets no penalty.
-
-`out/hosts/ported-sound.sp` (`--host 266 --sound-host auto`): 304 NIS_370Z_10
-on the Desanne with the 370Z's VSRT (227), 305 BMW_M5_12 on the Desanne
-with the McLaren MP4-12C's (225, twin-turbo V8). Same hierarchy as the tested
-fix6 build, so only the sound differs from it.
-
-Offline renders in `out/hosts/png/`: `sides.png` (vanilla host left, port
-right, wheel part on the UPVH hubs: all wheels in their arches), `eyes.png`
-(head-camera views, all five cockpits in place), `desanne-regression.png`.
 
 ## Open
 
-1. In game: the swapped sound in `ported-sound.sp` (does it play, does it
-   follow rpm). Ports now get their own Forza engine banks by default
-   (`engine-sound.md`); none has been checked in game yet (#202).
+1. Verify playback and RPM response in game (#202). The original
+   `ported-sound.sp` swapped vanilla banks. Current ports use
+   [Forza engine banks](engine-sound.md) by default.
 2. Whether moving the wheel bodies changes anything (they were left at the
    Desanne's hubs before).
-3. Collision (PDL): with `--damage` (on in `port_batch`) each panel's
-   collision boxes are moved and scaled onto the Forza panel, and since #210
-   the root hull is mapped onto the Forza body too, so contacts register at
-   the Forza car's ends, not the host's (in game, `damage.md` "Collision
-   hull"; `--damage panels` keeps the host's).
 
-The host's SPSR paint sets, open here before, are replaced by the car's
-Forza factory colours (`paint.py`, table above).
+See [Collision hull](damage.md#collision-hull-210) for the root hull change
+in #210 and the table above for the replacement of host paint sets.

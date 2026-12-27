@@ -343,22 +343,10 @@ Key engine/format behaviours proved by early in-game converter runs (Oct 2026):
 - **Part UIDs are global keys:** sharing host `MODL` part UIDs caused a driven ported car to
   turn into its host when the host re-spooled (`VehicleLodSpooler.RequestVehicle`); renewing
   part UIDs in `clone_vehicle.renew_uids` and enforcing uniqueness in `upvh lint` fixed it.
-- **Sky-light, ride height, seats, glass UVs:** position component 4 is baked sky-light AO
-  (0 rendered cockpits/paint black); Forza `y = 0` is body bottom (`StockRideHeight` above
-  ground); driver seat marker (UPVH role 10) must follow the cockpit eye; interior glass UV0
-  must sit in the clean flat block (`u 0.065..0.115, v 0.13..0.245`) and exterior glass in
-  `u 0.14..0.98, v 0.004..0.12` to avoid cracks/streaks on undamaged glass.
-- **Gauges & head camera:** calibrated needle tables + VO3D `p605` track forced speeds
-  (`-HoldMph '30,60,90'`) clockwise within ~1 minor tick; `damage.interior_uv1` previously
-  overwrote needle gauge IDs (fixed). `cockpit.camera_params` places the head camera at
-  Forza's `CarPartPositions[PartId=9] + CamCockpitOffset` with a level `p433..435` look-at
-  target (`cockpit.md`).
-- **HUD names & badges:** HUD reads numeric `Manufacturer`/`Model` glyph codes (not string
-  names); `gui_assets` + `dsfcars.asi [hud]` supply 16-bit badges/plates and `global.fchunk`
-  string IDs (`gui-assets.md`).
-- **Damage panels & wheels:** `--damage` crumples/detaches Forza panels and cracks glass;
-  wheel orientation/rear-axle size/wheelbase sign fixes aligned wheels cleanly; host-172
-  invisible body bug on the Cuda was isolated as host-172-specific.
+- **Gauges.** The needle tables and VO3D `p605` tracked forced speeds
+  (`-HoldMph '30,60,90'`) clockwise within about one minor tick. Check
+  the gauge IDs after applying damage UVs. See [the cockpit notes](cockpit.md)
+  for camera placement and the interior glass damage layers.
 
 ## Dyno and off-road test harness
 

@@ -1191,22 +1191,13 @@ Key takeaways from single-group diagnostic swaps across rounds 1–3:
   vanilla trucks. The 1969 Charger's rotation difference (36–50° vs 51–69° vanilla) sits in
   its body/wheelbase/hub geometry rather than any single VO3D group.
 
-### Round 4: lifted handbrake test and closed-loop calibration (`handling_tune.py`)
+### Round 4: lifted handbrake test
 
 Throttle-on handbrake flicks scattered 6–21° even on vanilla cars. Lifting throttle after
 the flick (`None` steps) at matched entry speeds (`@55` / `@45` mph) reduced vanilla
 handbrake scatter to 0–8° (two flicks at ~46 mph: 370Z 52.4°, GT-R 58.6°, CTS-V 48.8°,
 Mito 87.9°, Giulietta 51.3°, GT500 45.6°, F-150 33.5°, XF-R 66.5°, CTR3 63.2°, Charger
 44.8°; 1 s step steer at 43 mph: 55–61 deg/s on cars, 43 deg/s on F-150).
-
-`src/dsfforza/build/handling_tune.py` (removed in `#516`, since per-car calibration is
-disallowed even in authored domains and `out/cache/handling-tune.json` was developer-only)
-optionally adjusted `p18` (+-25%) and `p345` (+-0.05)
-by secant steps (`d ln 0-60 / d ln p18 = -0.8`, `-7 deg / +0.01 p345`; dead bands 3% / 8°)
-into `out/cache/handling-tune.json` (`DSF_HANDLING_NOTUNE=1` ignores). Over 3 iterations on
-8 ports (370Z, Boss 429, M5, GT-R, Focus RS500, Raptor, CTS-V, Mito), ports converged within
-~5° and ~0.4 s of targets (e.g. Mito 0–60 4.99 -> 4.39 s vs 4.63 target, rotation 74.7 ->
-85.1° vs 87.9°).
 
 ### Drift recovery: Pagani Huayra
 
