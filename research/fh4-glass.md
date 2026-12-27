@@ -1457,3 +1457,78 @@ carbins. The two Xbox controls, FM4 `ACU_NSX_05` and FH1 `NIS_370Z_10`,
 retained byte-identical chunks and combined archive. Evidence under
 `out/937` includes the replay tables, `packed.log`, `hinge.log` and
 `rest.log`. No in-game test.
+
+## Hood tach glass and passive lid covers (#1265, confirmed static)
+
+`BUI_GSX_70` has 36 triangles on `Hood/glassTachCluster_a_LODS0`,
+slot `gls`, shared by the closest exterior and DriverEye. Its
+`int_simpleglass` pass 0x1c has exactly the four CBMP bindings above
+(white, 0.25, float32(0.02), 1). The transmission output explains why
+opaque trim hid the printed scale. Use the existing passive
+`detail_glass_fh4` passes only for this signature on non-damage Hood
+draws with exterior LODs that fall through to `dsf_trim_art`. Keep the
+DriverEye glass in `glass_<part>_fh4` so the tach has its own surface
+group, separate from the Platform side markers in `light_cover`.
+
+The cover and face bind to bone 18, `boneHood`. Their Modelbin also
+puts both `tach` draws on bone 19, `boneTach`, a direct child of 18.
+These are static in the port (`clips.dial_bindings` separates animated
+needles on Dash). The original rigid test missed the 10 needle and 40
+hub triangles. Use the parent transform for this child only when the
+same model has a rigid clear hood cover on that parent at a shared LOD.
+The emitted lid still has to own the same bone and transform uniquely.
+Passive lenses share the lights atlas but have no emitter controller,
+so they can use the same lid ownership test. Keep all other lights
+excluded, including `detail_glass_fh4_*` emitters.
+
+### Roster replay and packed verification
+
+Replayed 656,541 selected mesh records from 759 stock player scenes
+against `0b85c454`, including sheet and exterior badge planning. Outside
+`CABIN`, 105 records on 34 cars have the simple clear signature.
+Of those, 33 exterior trim fallbacks on 13 cars include engine bays,
+trunk panels and light assemblies. Only the Buick cover changes material
+or DriverEye section. Its original exterior binding survives. The other
+64 changes to `_lid_bind` comprise the two needle assembly draws and
+62 passive marker draws (54 Hood, eight Trunk). The 30 passive covers
+on root bones stay unbound. No changes on `AMC_Rebel_70`,
+`PON_GTOJudge_69` or `HOT_TwinMill_69`.
+
+| Stock model | Panel | Newly bound draws | Triangles across source LODs |
+| --- | --- | ---: | ---: |
+| BUI_GSX_70 | hooda | 2 | 50 |
+| ALF_33Stradale_68 | hooda | 1 | 658 |
+| ALF_GiuliaTZ2_65 | hooda | 16 | 740 |
+| EAE_Speedster_12 | hooda | 7 | 944 |
+| FER_F40Competizione_89 | hooda | 10 | 398 |
+| FOR_GT40_64 | trunk | 4 | 72 |
+| FOR_RS200Evolution_87 | hooda | 3 | 336 |
+| FOR_Supervan3_94 | hooda | 1 | 144 |
+| LAM_Urus_19 | trunk | 1 | 63 |
+| LOT_EliseGT1_97 | trunk | 3 | 480 |
+| MAS_MC12_04 and MAS_MC12_HE_04 | hooda | 4 each | 292 each |
+| PAG_ZondaR_10 and PAG_ZondaR_HE_10 | hooda | 4 each | 48 each |
+
+All 32 host-free packages (these 14 plus AMC and Pontiac, before and
+after) passed archive lint. The assignment report gains the listed
+triangle counts on each lid. On both Zondas the mirror marker draws are
+directly on `boneHood` at LODs 2 and 3. All control package members
+are byte-identical. Only the GT40 and standard MC12 grow, by 4 KiB each.
+
+Match the placed Buick source corners against packed indexed triangles.
+All 36 cover triangles match uniquely within 0.123 mm per coordinate.
+Kind 2 draws the multiply and reflect passes on bonnet pair (15,17),
+now shared by the face, hub and needle. Kind 1 draws the vanilla glass
+UID `0012cc8576953429` on (0,0) with the rest of the cockpit bonnet.
+The whole kind 1 bonnet lacks its moving link before and after, unlike
+vanilla 266, 147 and 234 (#1303). The AMC's separately omitted
+`gls_clear` cover gives no such assembly match (#1304).
+
+In `render_compare diff`, use the before DSF scenes as the common
+reference because the standard loader expects Xbox carbins. At 800 × 450
+no region crosses the reporting threshold. The Buick alone changes
+8-bit pixels, six in rear three-quarter and 273 in DriverEye in each
+lighting mode. The close-up at (0.39, 0.316, 0.955) looking along
+(-0.018, -0.097, 0.33), horizontal FOV 37°, shows the scale, red
+needle and Buick lettering. See `out/1265` for the replay, packed
+checks and images. No runtime damage test.

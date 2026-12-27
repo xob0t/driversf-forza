@@ -573,10 +573,39 @@ def cockpit_backfacing_role(kind, part, mesh, mat, *, sheets=None):
     return fallback_role(kind, part, mat)
 
 
+# int_simpleglass CBMP bytes 0, 16, 20 and 24 in the clear instrument pass
+# (0x1c). The shader uses (1 - CB0[0][1].y) * tint in transmission.
+# See #967 and #1006 for the source surveys and vanilla Zonda's chassis-linked cover.
+CLEAR_GAUGE_GLASS = {
+    GLASS_TINT: (1.0, 1.0, 1.0, 1.0),
+    1087173465: 0.25,
+    3255745165: float(np.float32(0.02)),
+    3179414405: 1.0,
+}
+
+
+def clear_simple_gauge_glass(mat, render_pass):
+    if render_pass != 0x1C or mat.params.shader_name != "int_simpleglass":
+        return False
+    return {key: getattr(p, "value", None) for key, p in mat.params.parameters.items()} == CLEAR_GAUGE_GLASS
+
+
+def hood_gauge_cover(kind, part, mat, render_pass):
+    # The hood instrument uses the cabin cover's transmission pass (#1265).
+    return kind == "Hood" and not part.startswith("damage") and clear_simple_gauge_glass(mat, render_pass)
+
+
 def _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets):
     insert = lods and kind == "Windows" and part in inserts and mat.params.shader_name == "int_simpleglass"
     tech = "window" if insert else role(kind, part, mat, sheets=sheets)
-    if tech == "dsf_trim_art" and lods and mesh.render_pass == 0x3C and passive_lamp_lens(kind, part, mat):
+    if (
+        tech == "dsf_trim_art"
+        and lods
+        and (
+            hood_gauge_cover(kind, part, mat, mesh.render_pass)
+            or (mesh.render_pass == 0x3C and passive_lamp_lens(kind, part, mat))
+        )
+    ):
         tech = "detail_glass_fh4"
     if not tech and driver:
         # Keep exterior draws (lods) untouched so damage panels and fh4_backing stay intact.

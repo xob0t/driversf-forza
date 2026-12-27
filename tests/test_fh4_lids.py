@@ -62,12 +62,51 @@ class SourceLids(unittest.TestCase):
             self.assertIsNone(_bind(index=index))
         self.assertIsNone(_bind(skin=1))
 
+    def test_passive_covers_follow_their_rigid_lid(self):
+        for kind, section, role in (("Hood", "hooda", 4), ("Trunk", "trunk", 5)):
+            bone = "bone" + kind
+            sections = {}
+            _draw(sections, section, _bind(kind, section, bone))
+            cover = _draw(sections, "body", _bind(kind, bone=bone, tech="detail_glass_fh4"))
+            body = list(sections.values())
+            self.assertEqual(list(fh4.lid_accessories(body, body, 3)), [(cover, role)])
+            self.assertIsNone(_bind(kind, bone="root", tech="detail_glass_fh4"))
+
+    def test_covered_tach_needle_uses_the_covers_parent_transform(self):
+        hood = SimpleNamespace(name="boneHood", transform=np.eye(4))
+        tach = SimpleNamespace(name="boneTach", parent_index=0)
+        mesh = SimpleNamespace(bone_index=1, skinning_elements_count=0, levels_of_detail=2)
+        cover = SimpleNamespace(
+            name="glassTachCluster_a_LODS0",
+            bone_index=0,
+            skinning_elements_count=0,
+            levels_of_detail=2,
+            material_id=0,
+            render_pass=0x1C,
+        )
+        fields = {k: SimpleNamespace(value=v) for k, v in fh4.CLEAR_GAUGE_GLASS.items()}
+        mat = SimpleNamespace(name="gls", params=SimpleNamespace(shader_name="int_simpleglass", parameters=fields))
+        model = SimpleNamespace(skeleton=SimpleNamespace(bones=[hood, tach]), meshes=[mesh, cover], materials=[mat])
+
+        def bind():
+            return fh4._lid_bind("Hood", "body", "dsf_trim_art", model, mesh, part="tach")
+
+        self.assertEqual(bind(), _bind("Hood", bone="boneHood"))
+        cover.render_pass = 0x11
+        self.assertIsNone(bind())
+        cover.render_pass = 0x1C
+        mat.name = "gls_clear"
+        self.assertIsNone(bind())
+        mat.name = "gls"
+        tach.parent_index = -1
+        self.assertIsNone(bind())
+
     def test_special_draws_keep_their_own_routes(self):
         for kind in ("PrimaryLights", "SecondaryLights", "Plate", "Doors", "BumperF", "Platform"):
             self.assertIsNone(_bind(kind))
         for name in ("wing_fh4_boneTrunk", "glassR", "mirrorL", "mirrorR", "headlightL", "interior"):
             self.assertIsNone(_bind(section=name))
-        for tech in (*lights.TECHNIQUE_FUNCTION, "detail_glass_fh4", "lights_body"):
+        for tech in (lights.TECHNIQUE_FUNCTION.keys() - {"detail_glass_fh4"}) | {"lights_body"}:
             self.assertIsNone(_bind(tech=tech), tech)
         door = _draw({}, "body", _bind(), origin=object())
         self.assertIsInstance(door, fh4_glass.DoorSection)

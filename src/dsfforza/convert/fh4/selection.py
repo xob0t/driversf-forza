@@ -8,6 +8,7 @@ import numpy as np
 
 from dsfforza.convert import fh4_lamps, paint
 
+from . import materials
 from .materials import (
     COCKPIT,
     EDGE_GLASS,
@@ -52,15 +53,8 @@ def insert_panels(parts, panes):
     return panels
 
 
-# int_simpleglass CBMP bytes 0, 16, 20 and 24 in the clear instrument pass
-# (0x1c). The shader uses (1 - CB0[0][1].y) * tint in transmission.
-# See #967 and #1006 for the source surveys and vanilla Zonda's chassis-linked cover.
-CLEAR_GAUGE_GLASS = {
-    GLASS_TINT: (1.0, 1.0, 1.0, 1.0),
-    1087173465: 0.25,
-    3255745165: float(np.float32(0.02)),
-    3179414405: 1.0,
-}
+# Keep the public FH4 signature shared with exterior hood instruments.
+CLEAR_GAUGE_GLASS = materials.CLEAR_GAUGE_GLASS
 
 # gls_ch2glossopacityemissive CBMP bytes 0, 16, 20, 24 and 28 in pass 0x3c.
 # In gls_ch2glossopacityemissiveCarLightScenario.pc.pso (L535-544, L2616-2620),
@@ -79,14 +73,12 @@ CLEAR_GAUGE_GLASS_CH2 = {
 def _clear_gauge_glass(mat, render_pass: int | None) -> bool:
     shader = mat.params.shader_name
     params = mat.params.parameters
-    if render_pass == 0x1C and shader == "int_simpleglass":
-        return {key: getattr(p, "value", None) for key, p in params.items()} == CLEAR_GAUGE_GLASS
     if render_pass == 0x3C and shader == "gls_ch2glossopacityemissive":
         return all(
             key in params and getattr(params[key], "value", None) == value
             for key, value in CLEAR_GAUGE_GLASS_CH2.items()
         )
-    return False
+    return materials.clear_simple_gauge_glass(mat, render_pass)
 
 
 def _fixed_instrument_cover(source):
@@ -114,6 +106,9 @@ def driver_binding(kind, part, mat, name, tech, *, render_pass=None, source=None
             return part + "_fh4", "glass"
         if name == "interior" and source is not None and _fixed_instrument_cover(source):
             return f"glass_{part}_fh4", "glass"
+    if tech == "detail_glass_fh4" and materials.hood_gauge_cover(kind, part, mat, render_pass):
+        # Keep the tach separate from body-mounted marker lenses (#1265).
+        return f"glass_{part}_fh4", "glass"
     if tech == "detail_glass_fh4" or tech.startswith(fh4_lamps.EMITTING_LENS):
         # The native lens passes exist only outside. DSF's cockpit glass
         # recognises lamp covers by technique, glass_link by section name.

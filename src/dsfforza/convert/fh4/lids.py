@@ -13,7 +13,7 @@ from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.damage.uv import _closest
 from dsfforza.formats import carbin
 
-from .materials import PANELS
+from .materials import PANELS, hood_gauge_cover, role
 
 # UPVH roles of the canonical PANELS sections (damage/host.py).
 _LID_ROLES = {"hooda": 4, "trunk": 5}
@@ -97,12 +97,34 @@ def _wing_lid(model, mesh, kind, aero):
     return index if bones[index].name.casefold() == "bone" + kind else None
 
 
+def _covered_tach_parent(model, mesh):
+    # The static hood tach needle and hub are children of the cover's
+    # boneHood. Require the same Modelbin, rigid parent and LOD (#1265).
+    bones = model.skeleton.bones
+    parent = bones[mesh.bone_index].parent_index
+    if not 0 <= parent < len(bones) or bones[parent].name.casefold() != "bonehood":
+        return None
+    for cover in model.meshes:
+        if (
+            cover.bone_index == parent
+            and not cover.skinning_elements_count
+            and cover.levels_of_detail & mesh.levels_of_detail
+            and cover.material_id >= 0
+        ):
+            mat = model.materials[cover.material_id]
+            part = cover.name.split("_")[0].strip().lower()
+            if hood_gauge_cover("Hood", part, mat, cover.render_pass) and role("Hood", part, mat) == "dsf_trim_art":
+                return bones[parent]
+    return None
+
+
 def _lid_bind(kind, name, tech, model, mesh, *, part="", aero=None):
-    """Direct rigid bind (#1161) or a wing wholly below one lid in Skel (#1218)."""
+    """Rigid lids (#1161), covered tach needles (#1265) and single-lid wings (#1218)."""
     kind = kind.casefold()
     if kind not in ("hood", "trunk") or name not in ("body", "hooda", "trunk"):
         return None
-    if fm.classify(tech)[1] == fm.LIGHTS:
+    # Passive covers share the lights atlas but have no emitter binding (#1265).
+    if fm.classify(tech)[1] == fm.LIGHTS and tech != "detail_glass_fh4":
         return None
     bones = model.skeleton.bones
     index = mesh.bone_index
@@ -113,6 +135,10 @@ def _lid_bind(kind, name, tech, model, mesh, *, part="", aero=None):
     if index is None or not 0 <= index < len(bones):
         return None
     bone = bones[index]
+    if kind == "hood" and part == "tach" and bone.name == "boneTach":
+        bone = _covered_tach_parent(model, mesh)
+        if bone is None:
+            return None
     key = bone.name.casefold()
     if key not in ("bonehood", "bonetrunk"):
         return None
