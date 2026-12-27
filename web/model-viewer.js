@@ -165,7 +165,6 @@ export async function openModel(title, load) {
   const { signal } = controller;
   const canvas = document.createElement("canvas");
   canvas.tabIndex = 0;
-  canvas.setAttribute("aria-label", title + " in 3D");
   canvas.setAttribute("aria-describedby", "model-help");
   const stage = dialog.querySelector(".model-stage");
   const status = dialog.querySelector("[role=status]");
@@ -177,7 +176,11 @@ export async function openModel(title, load) {
     toolbar.hidden = Boolean(text);
     canvas.hidden = Boolean(text);
   }
-  dialog.querySelector("h2").textContent = title;
+  function setTitle(text) {
+    dialog.querySelector("h2").textContent = text;
+    canvas.setAttribute("aria-label", text + " in 3D");
+  }
+  setTitle(title);
   stats.textContent = "";
   stage.append(canvas);
   message("Loading 3D model…");
@@ -187,8 +190,9 @@ export async function openModel(title, load) {
   }, { once: true });
   dialog.showModal();
   try {
-    const bytes = await load(signal);
+    const { bytes, title: packageTitle } = await load(signal);
     if (signal.aborted || !dialog.open) return;
+    if (packageTitle) setTitle(packageTitle);
     const renderer = createRenderer(canvas, bytes);
     canvas.addEventListener("webglcontextlost", () => {
       controller.abort();

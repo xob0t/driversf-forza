@@ -8,6 +8,7 @@ import {
   buildCarDsfcarBlob,
   buildMountSignature,
   buildStoredZipBlob,
+  carTitle,
   clearGameHandle,
   clearSavedForzaHandles,
   collectTransferBuffers,
@@ -1201,9 +1202,9 @@ function observeThumbSlots() {
   }
 }
 
-function previewButton(car, deferred = false) {
+function previewButton(title, deferred = false) {
   return `<button type="button" class="link preview-model" data-act="preview" aria-haspopup="dialog"
-      aria-label="View ${escapeHtml(car.display || car.media)} in 3D"
+      aria-label="View ${escapeHtml(title)} in 3D"
       ${deferred ? 'data-deferred-dl="1" hidden disabled' : ""}>
     <svg class="icon" aria-hidden="true"><use href="#cube"/></svg>3D view
   </button>`;
@@ -1230,7 +1231,7 @@ function carActionsHtml(car) {
   if (!car.installed) return "";
   const action = car.enabled ? "disable" : "enable";
   return `<details class="menu row-actions">
-    <summary aria-label="Manage ${escapeHtml(car.display || car.media)}" title="Manage car">
+    <summary aria-label="Manage ${escapeHtml(carTitle(car))}" title="Manage car">
       <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h.1m7.9 0h.1m7.9 0h.1" stroke-width="4"/></svg>
     </summary>
     <div class="popup">
@@ -1311,7 +1312,7 @@ function renderRosterTable() {
         </div>
         <div class="card-overlay-top">
           <label class="card-check" title="${selectable ? "Select car (Shift+click for range)" : "Unavailable"}">
-            <input type="checkbox" class="row-chk" aria-label="Select ${escapeHtml(car.display || car.media)}"
+            <input type="checkbox" class="row-chk" aria-label="Select ${escapeHtml(carTitle(car))}"
               ${checked ? "checked" : ""} ${selectable ? "" : "disabled"} />
           </label>
           <div class="card-overlay-right">
@@ -1327,7 +1328,7 @@ function renderRosterTable() {
           </div>
           <div class="garage-card-foot">
             ${statusBadgeHtml(car)}
-            ${car.installed ? previewButton(car) : ""}
+            ${car.installed ? previewButton(carTitle(car)) : ""}
           </div>
         </div>
       </article>`;
@@ -1345,7 +1346,7 @@ function renderRosterTable() {
         : "";
       return `<tr data-key="${escapeHtml(car.key)}" title="${escapeHtml(details)}"
           class="${selectable ? "selectable" : ""} ${checked ? "row-selected" : ""} ${disabled ? "is-disabled" : ""}">
-        <td><input type="checkbox" class="row-chk" aria-label="Select ${escapeHtml(car.display || car.media)}"
+        <td><input type="checkbox" class="row-chk" aria-label="Select ${escapeHtml(carTitle(car))}"
           title="${selectable ? "Select car (Shift+click for range)" : "Unavailable"}"
           ${checked ? "checked" : ""} ${selectable ? "" : "disabled"} /></td>
         <td>
@@ -1359,7 +1360,7 @@ function renderRosterTable() {
             </div>
           </div>
         </td>
-        <td class="status">${statusBadgeHtml(car)} ${car.installed ? previewButton(car) : ""}</td>
+        <td class="status">${statusBadgeHtml(car)} ${car.installed ? previewButton(carTitle(car)) : ""}</td>
         <td class="col-actions">${carActionsHtml(car)}</td>
       </tr>`;
     }).join("");
@@ -1614,7 +1615,7 @@ async function handleBatchAction(action, keys) {
 async function handleRowAction(action, key) {
   if (action === "preview") {
     const car = state.roster.find(item => item.key === key);
-    if (car?.installed) await previewCar(car.display || car.media, key);
+    if (car?.installed) await previewCar(carTitle(car), key);
     return;
   }
   return handleBatchAction(action, [key]);
@@ -1655,7 +1656,7 @@ function renderWorkerSlots(slotStates) {
   ).join("");
 }
 
-function appendBuildCard(res) {
+function appendBuildCard(res, title) {
   const card = document.createElement("article");
   card.className = `car-card ${res.ok ? "ok" : "fail"}`;
 
@@ -1665,7 +1666,7 @@ function appendBuildCard(res) {
     const blob = new Blob([res.picture_png_bytes], { type: "image/png" });
     const url = URL.createObjectURL(blob);
     state.thumbUrls.push(url);
-    thumbHtml = `<div class="car-thumb"><img src="${url}" alt="${escapeHtml(res.display || res.media)}" loading="lazy" /></div>`;
+    thumbHtml = `<div class="car-thumb"><img src="${url}" alt="${escapeHtml(title)}" loading="lazy" /></div>`;
     if (res.ok && res.key) {
       const prev = state.carThumbs.get(res.key);
       if (prev?.url) URL.revokeObjectURL(prev.url);
@@ -1701,11 +1702,11 @@ function appendBuildCard(res) {
   card.innerHTML = `
     ${thumbHtml}
     <div class="car-card-body">
-      <div class="car-card-title">${escapeHtml(res.display || res.media)}</div>
+      <div class="car-card-title">${escapeHtml(title)}</div>
       <div class="car-card-meta">${escapeHtml(metaLine)}</div>
       <div class="car-card-foot">
         <span class="badge ${res.ok ? "badge-ok" : "badge-err"}">${res.ok ? "Built" : "Failed"}</span>
-        ${canDownload ? previewButton(res, deferDownload) : ""}
+        ${canDownload ? previewButton(title, deferDownload) : ""}
         ${
           canDownload
             ? `<button type="button" class="link" data-dl-pkg="${escapeHtml(res.key)}"${
@@ -1723,7 +1724,7 @@ function appendBuildCard(res) {
     const scope = thumbFolderScope(gs);
     const buildGen = state.buildGeneration;
     const thumbBox = card.querySelector(".car-thumb");
-    const altText = res.display || res.media || "";
+    const altText = title || "";
     const seedKey = res.ok && res.key && res.picture_stamp ? res.key : null;
     if (res.ok && res.key && !res.picture_stamp && gs?.writable) {
       const prev = state.carThumbs.get(res.key);
@@ -1771,7 +1772,6 @@ function appendBuildCard(res) {
   if (canDownload) {
     const dlBtn = card.querySelector("[data-dl-pkg]");
     const preview = card.querySelector(".preview-model");
-    const title = res.display || res.media;
     const key = res.key;
     if (res.dsfcar_blob || res.dsfcar_bytes) {
       const blob = res.dsfcar_blob || createPackageDownloadBlob(res.dsfcar_bytes);
@@ -2318,7 +2318,8 @@ async function startBuild() {
     const runSlot = async (worker, slotIdx) => {
       while (!state.cancelRequested && queue.length > 0 && !worker.crashed && !worker.terminated) {
         const car = queue.shift();
-        slotStates[slotIdx] = { busy: true, car: car.display || car.media, text: "Converting" };
+        const title = carTitle(car);
+        slotStates[slotIdx] = { busy: true, car: title, text: "Converting" };
         renderWorkerSlots(slotStates);
 
         const job = {
@@ -2369,7 +2370,7 @@ async function startBuild() {
               appendLog(`[install] Blocked ${res.key}: ${compat.reason}`);
               failCount++;
               doneCount++;
-              appendBuildCard({ ...res, ok: false, error: `Install failed: ${compat.reason}` });
+              appendBuildCard({ ...res, ok: false, error: `Install failed: ${compat.reason}` }, title);
               updateProgress();
             } else {
               appendLog(`[build] OK ${res.key} in ${res.seconds}s (${formatBytes(res.dsfcar_size || 0)})`);
@@ -2420,7 +2421,7 @@ async function startBuild() {
                   });
                   okCount++;
                   doneCount++;
-                  appendBuildCard(cardRes);
+                  appendBuildCard(cardRes, title);
                   updateProgress();
                 } catch (writeErr) {
                   writeMembers = null;
@@ -2438,7 +2439,7 @@ async function startBuild() {
                     canLazyDownload: false,
                     deferLazyDownload: false,
                     error: `Install failed: ${writeErr.message}`,
-                  });
+                  }, title);
                   updateProgress();
                 }
               });
@@ -2447,7 +2448,7 @@ async function startBuild() {
             appendLog(`[build] FAILED ${car.key}: ${res.error || "unknown error"}`);
             failCount++;
             doneCount++;
-            appendBuildCard(res);
+            appendBuildCard(res, title);
             updateProgress();
           }
         } else {
@@ -2478,7 +2479,7 @@ async function startBuild() {
             failCount++;
           }
           doneCount++;
-          appendBuildCard(res);
+          appendBuildCard(res, title);
           updateProgress();
         }
       }

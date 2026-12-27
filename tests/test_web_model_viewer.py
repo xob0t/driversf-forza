@@ -137,7 +137,7 @@ assert.throws(() => createRenderer({getContext: () => null}, bytes), /WebGL 2/);
         self.run_module("""
 import assert from "node:assert/strict";
 import { File } from "node:buffer";
-import { buildStoredZipBlob } from "./web/fs-bridge.js";
+import { buildStoredZipBlob, carTitle, packageCarTitle } from "./web/fs-bridge.js";
 import { previewModel } from "./web/worker.js";
 globalThis.File = File;
 let mounted = null, destroyed = 0, fail = false;
@@ -167,12 +167,23 @@ const runtime = {
 };
 const car = new File(["car!"], "car.sp");
 const pkg = buildStoredZipBlob([{path:"car.sp", data:"car!"}]);
-assert.deepEqual(await previewModel(runtime, {vanilla, car}), new Uint8Array([42]));
-assert.deepEqual(await previewModel(runtime, {vanilla, car:pkg, packaged:true}), new Uint8Array([42]));
+const packet = {bytes:new Uint8Array([42]), title:null};
+assert.deepEqual(await previewModel(runtime, {vanilla, car}), packet);
+assert.deepEqual(await previewModel(runtime, {vanilla, car:pkg, packaged:true}), packet);
+const names = {make:"FERRARI", model:"#83 RISI COMPETIZIONE F430GT", year:2010, display:"Ferrari 83 F430GT (2010)"};
+const title = "FERRARI #83 RISI COMPETIZIONE F430GT (2010)";
+assert.equal(carTitle(names), title);
+assert.equal(carTitle({...names, year:null}), "FERRARI #83 RISI COMPETIZIONE F430GT");
+assert.equal(carTitle({...names, make:"UNKNOWN"}), names.display);
+assert.equal(carTitle({media:"raw"}), "raw");
+const named = buildStoredZipBlob([{path:"car.sp", data:"car!"}, {path:"car.json", data:JSON.stringify({names})}]);
+assert.deepEqual(await previewModel(runtime, {vanilla, car:named, packaged:true}), {...packet, title});
+const broken = buildStoredZipBlob([{path:"car.json", data:"{"}]);
+assert.equal(packageCarTitle(await broken.arrayBuffer()), null);
 fail = true;
 await assert.rejects(previewModel(runtime, {vanilla, car}), /conversion failed/);
 assert.equal(mounted, null);
-assert.equal(destroyed, 3);
+assert.equal(destroyed, 4);
 await assert.rejects(previewModel(runtime, {vanilla, car:buildStoredZipBlob([]), packaged:true}), /No car.sp/);
 assert.equal(mounted, null);
 """)
