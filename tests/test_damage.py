@@ -480,6 +480,43 @@ class ExposedVisible(unittest.TestCase):
         self.assertIsNone(after["frame"])  # visible through the open grille slats
         self.assertEqual(after["black"], "bay+y")  # hidden by trunk: keeps its bay tag
 
+    def test_shared_trim_keeps_source_chart_across_damage_zones(self):
+        from dsfforza.convert import decals
+
+        floor = [(-0.5, 0.3, -0.5), (-0.5, 0.3, 0.5), (0.5, 0.3, 0.5), (0.5, 0.3, -0.5)]
+        section = _quad_section("body", [("UnderCarriage", floor), ("black", floor), ("carbon_fiber", floor)])
+        body = [self.body[0], section]
+        # A synthetic vertex list lacks the quaternions the carbon shader needs.
+        native = {"undercarriage", "black", "carbon_fiber"}
+        ids = decals.shared_trim_ids(body, {1}, native)
+        self.assertEqual(ids, {id(section.subsections[0])})
+        self.assertFalse(decals.shared_trim_ids(body, {3}, native))
+        self.assertFalse(decals.shared_trim_ids(body, {1}, set()))
+        for engine, zone in (("front", "bay"), ("mid", "boot")):
+            with self.subTest(engine=engine):
+                before, _ = damage.split_exposed(body, self.place, engine=engine, visible=False)
+                self.assertTrue(self.tags(before)["UnderCarriage"].startswith(zone))
+                after, _ = damage.split_exposed(body, self.place, engine=engine, visible=False, shared_trim_ids=ids)
+                self.assertIs(after[1].subsections[0], section.subsections[0])
+                self.assertIsNone(self.tags(after)["UnderCarriage"])
+                for tech in ("black", "carbon_fiber"):
+                    self.assertTrue(self.tags(after)[tech].startswith(zone))
+
+    def test_shared_trim_preserves_panel_reverse_and_rejects_bad_uv(self):
+        from dsfforza.convert import decals
+
+        panel = [(-1, 1, -1), (1, 1, -1), (1, 1, 1), (-1, 1, 1)]
+        hood = _quad_section("hooda", [("body", panel), ("grille1_alpha", [panel[i] for i in (0, 3, 2, 1)])])
+        original = hood.subsections[1]
+        native = {"grille1_alpha"}
+        ids = decals.shared_trim_ids([hood], {1}, native)
+        fallback, _ = damage.split_exposed([hood], self.place)
+        self.assertEqual(fallback[0].subsections[1].material, "dsf_inner")
+        preserved, _ = damage.split_exposed([hood], self.place, shared_trim_ids=ids)
+        self.assertIs(preserved[0].subsections[1], original)
+        original.uv_transform = (float("nan"), 1.0, 0.0, 1.0)
+        self.assertFalse(decals.shared_trim_ids([hood], {1}, native))
+
     def test_bumper_and_exhaust_excluded_from_bay(self):
         body = [
             _quad_section("hooda", [("body", [(-1, 1, -1), (1, 1, -1), (1, 1, 1), (-1, 1, 1)])]),

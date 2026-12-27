@@ -551,7 +551,15 @@ def zone_votes(maps: dict, lod: int, tris, zones=EXPOSED_ZONES, *, _packed: dict
 
 
 def split_exposed(
-    body, place, log=None, engine: str | None = None, visible: bool = True, lods=None, *, native_bay=()
+    body,
+    place,
+    log=None,
+    engine: str | None = None,
+    visible: bool = True,
+    lods=None,
+    *,
+    native_bay=(),
+    shared_trim_ids=frozenset(),
 ) -> tuple[list, dict]:
     """Split the trim subsections of `body` that a missing bonnet, boot lid or
     bumper exposes into their own subsections, one per EXPOSED_MAP tag (inner
@@ -590,6 +598,11 @@ def split_exposed(
         paint_grid = {}
         for ui, sub in enumerate(section.subsections):
             role = fm.classify(sub.material)[0]
+            # A shared race map owns UV0 across the entire chart, even
+            # where it crosses several damage zones. Keep it as an
+            # occluder. Damage still writes UV1 and the crush positions.
+            if id(sub) in shared_trim_ids:
+                continue
             if sub.lod not in lod_set or role != fm.TRIM or "plate" in sub.material.lower() or not (panel or zone_ok):
                 continue
             pool = section.vertices_for(sub)
