@@ -1383,3 +1383,77 @@ Paired `--jobs 1` Idle-priority builds comparing `07382dc4` (PR #1133's
 | `NAP_Railton_33` | 0.043 m² | 0 B | none | none → none (surface only, `nrms 2.30`) | `0 problem(s)` |
 | `MOR_3Wheeler_14` | 0.072 m² | 0 B | none | none → none (surface only, `nrms 1.15`) | `0 problem(s)` |
 | `JAG_IPACE_18` | 1.431 m² | 0 B | none | `car=212` → `car=212` (`rms 83.3 mm`) | `0 problem(s)` |
+
+## Inward door panes without a named exterior section (#937, confirmed static)
+
+On `FER_F50_95` and `POR_996GT1_98`, Windows supplies `glasslfsmall`
+and `glassrfsmall` with `car_window`. Their outward draws go into
+`body`. InteriorWindows supplies `glasslfint` and `glassrfint` with
+`car_window_interior`, which become `glassLF` and `glassRF`. Rear
+door glass also goes into `body` outside. Inside, the 1992 Delta has
+both mid and rear glass on each rear door. The 1988 M5 even calls its
+right rear draw `glassrmsmallint`. A section-name vote in
+`interior_glass_skin` finds no exterior section to vote for those
+windows, so their kind 1 semantic 9 defaults to (0, 0).
+
+Vanilla Desanne 266, kind 1 mask 64, supplies the check. The 173 glass
+triangles on each front door use (10, 11) LF and (8, 9) RF. The 11 per
+rear door use (21, 24) LR and (19, 22) RR. These are the slot and model
+fields (+0x34 and +0x2a) of UPVH records 40, 36, 70 and 66, roles 31,
+32, 54 and 55 respectively. Vanilla 147 has 13 rear glass triangles
+on each of its rear pairs. Read the pair from the converted hierarchy
+after mirror allocation. For example, the converted M5 uses (22, 25)
+and (20, 23) at the rear.
+
+Extend the existing Doors proof to LR and RR. Require one rigid transform
+on the selected door meshes and a rotating track on the same bone in
+`Animations/door<side>_open.gr2`. Only InteriorWindows gets rear origins.
+A missing side-window binding can use a door when every draw in that
+section is inward window glass on the same proved bone and DSF supplies
+one matching swinging panel with a slot, part and hinge. At the front,
+also require a small exterior alias on that bone. Keep existing skins,
+per-face redirects and mixed sections intact. See “Assigning the DSF
+record” above for the held-door counterexample. No change to exterior
+assignment, hinge construction, glazing shaders or UV frames.
+
+### Assignment replay and packed checks
+
+Replayed all 759 stock scenes at `9f0b2b91` and with the change, from
+`fh4 stock --all` in each host mode through mirror planning and body
+assignment at the default full LODs. These counts are cockpit draws
+before culling. Two six-wheel cars use their normal legacy fallback in
+the default run.
+
+| Plan | Small fronts, draws / cars | Rear doors, draws / cars | Total moved from (0, 0), draws / cars |
+| --- | ---: | ---: | ---: |
+| Host-free default | 153 / 75 | 13 / 5 | 166 / 80 |
+| Legacy | 169 / 82 | 122 / 54 | 291 / 130 |
+
+Every added pair matched its final role, slot and model. All pre-existing
+skins and redirects were identical. Six legacy cars change in both groups. Of the 198
+previously unbound small-front draws on 97 cars with rigid proof, DSF
+holds 45 shut by default and 29 in legacy mode. Of the 178 previously
+unbound rear draws on 82 cars, the default hierarchy lacks the matching
+role for 137 and holds 28 shut. Legacy lacks 43 and holds 13 shut.
+For example, the host-free Giulia reports two doors despite its two
+rigid rear bones and clips. No door record is synthesized here.
+
+In 14 paired host-free builds and two legacy pairs, the only changed
+bytes in the vehicle chunks were kind 1 semantic 9 bytes 0 and 1.
+The F50 changed 660 indexed glass triangles including cracks and
+shards, the Porsche 535 and the E28 M5 322. Rotating the packed hinges
+25 degrees as an offline diagnostic, the F50 left pane's maximum
+separation from its door transform went from 525 mm to zero, the
+Delta's from 397 mm to zero. This checks the transform only. The M5
+left rear record drives 6,200 clean triangles but its separate full
+part 24 has no draws in either build. The binding cannot restore missing
+detached geometry.
+
+All archive lints passed. Nine changed pairs rendered identically at
+rest in five exterior views and DriverEye (99 view and light combinations).
+The standalone FH4 runs used the before DSF archive as the common reference
+in `render_compare diff` because its reference loader requires Xbox
+carbins. The two Xbox controls, FM4 `ACU_NSX_05` and FH1 `NIS_370Z_10`,
+retained byte-identical chunks and combined archive. Evidence under
+`out/937` includes the replay tables, `packed.log`, `hinge.log` and
+`rest.log`. No in-game test.
