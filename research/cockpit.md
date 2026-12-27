@@ -122,7 +122,7 @@ mirrors sat, proving the exterior entry is not rendered in cockpit view.
 | Material | UID / scope | Stride | MODL flag | Notes |
 | --- | --- | ---: | ---: | --- |
 | `_Interior` | local MACO | 28 | 5 | Samples kind-1 TEXC (512² DXT5, 10 mips; 8 vanilla interiors use DXT1). `rs_cullmode` 1 (`D3DCULL_NONE`). `g_hSpecularIntensity` 0.03, power 24, no reflection. |
-| `_Dials` | local MACO | 20 | 1 | `g_hAlphaTestRefValue` 0.5; samples kind-1 TEXC. |
+| `_Dials` | local MACO | 20 | 1 | GPCH 151 samples kind-1 TEXC RGB only (see #1203). |
 | `GLOBAL_Chassis_LOD1` | `10122b9653b14e2a` | 32 | — | Shared clean-exterior paint (`lights.md`, "Paint"); specular power 1500, second specular, sky + cubemap reflection. |
 | `GLOBAL_Glass_LOD5` | `0012cc8576953429` | — | 7 | Shared glass, reflects (`vehicle-model.md`, "Interior glass"). |
 | `GLOBAL_Chassis_Simple` | `0012833b12fe1027` | — | — | Shared trim. |
@@ -966,8 +966,8 @@ off-wheel LOD-0 `digital_gauge` (`DisplayPatch` barycentric UV0 -> 3D) into one
    and convex-hull whole segments (`_segment_labels`, `bar_segments`) for shift
    lights/segmented bars, avoiding static detail (`static_detail`). Up to 16
    k-means (12-colour) sequence columns; `v = (0.5 + 0.5 / 512) - min(BAR_MAX, 0.5 × rpm / redline)`.
-5. **Scene needles (`dash_needles`):** Turning needles in scenes (10 on 9 cars +
-   Omni GLHS after XDS fix) become real `_Dials` needles (ids 1/2), rate fitted
+5. **Scene needles (`dash_needles`):** Turning needles in scenes (12 on 10 cars)
+   become real `_Dials` needles (ids 1/2), rate fitted
    over the full `0..top` scale (matching `calibrate_gauge`).
 6. **Layer geometry:** Coplanar, non-overlapping partition of `DisplayPatch`
    into artwork, live tracks, sampled bars and digit/gear strips (`lift = 0`,
@@ -978,6 +978,96 @@ off-wheel LOD-0 `digital_gauge` (`DisplayPatch` barycentric UV0 -> 3D) into one
 [36 km/h], gear 145, rpm pieces 91–93, scene needles 10); 225 have no
 `digital_gauge`; 30 are wheel-only (moved by #147 below). Confirmed-runtime
 (Panoz, S2000, LFA, Viper, Virage, RCZ, C63 AMG).
+
+### Moving needle artwork (#1203)
+
+**Confirmed-static.** The turning Anark subtree includes the hub, tapered
+shaft and antialiased edge. The old conversion turned its principal-axis
+bounds into a solid rectangle. The three FH4 `AnalogSpeed` needles used the
+same one-colour contract with a polygonal outline (see
+[FH4 digital gauges](fh4-digital-gauges.md), part 5C). Both lost all colour
+variation before the kind-1 mesh was written. A larger hub made the whole
+shaft wider on the 458, 458 Spider, FF and Aventador.
+
+- `render_cropped` returns straight RGBA and half-open bounds relative to
+  `view`. Keep every nonzero-alpha texel. Only recognition uses the PCA of
+  alpha > 0.3. For each TL, TR, BR, BL edge point, divide by `SCALE`, add the
+  view origin, rotate about the scene pivot by the fitted rest angle in
+  y-up coordinates. Keep UV edges in that order. For FH4 unpremultiply
+  the WPF sprite and map all four image edges through the authored
+  stretch, scale, rotation origin, rest rotation and translation.
+- **Rigid frame.** DSF turns a fixed mesh about one axis. A nonplanar
+  display cannot follow the original per-fragment warp through that turn.
+  The fixed point of the sweep is its pivot. All 12 Xbox pivots have a
+  containing triangle. Use the same frontmost hit as `DisplayPatch.point`
+  and require containment. Solve the two RT edge vectors of that triangle
+  against its two 3D edge vectors. For each displacement from the pivot,
+  keep the component of the mapped vector perpendicular to the existing
+  DSF rotation axis, i.e. subtract `dot(v,n) n`. Anchor the plane at the
+  original 3D pivot with the existing 2.5 mm lift. This preserves the
+  pivot's local map in the sweep plane and a constant axial depth before
+  1/4096 m vertex rounding.
+  Interpolating four independently projected corners let the Omni speed
+  sprite's empty lower-right corner pull the shaft up to 1.29 mm off
+  its face. Projecting every boundary vertex independently also fails.
+  The Aventador's tach has 23 boundary vertices outside the display at
+  rest. The extrapolation at RT (639, 595) picks triangle 5 and puts the
+  tip 24.60 mm from the continuation of pivot triangle 75. Extending the
+  pivot frame avoids both discontinuities.
+- `DashboardInstrument` semantic 8 carries `(u, v, gauge_id, 0)`.
+  Changing the first two components and the rest mesh leaves
+  `FUN_00891670` / `FUN_008A2610` above in charge of the sweep.
+- **Why the mesh supplies coverage.** All 145 vanilla `_Dials` materials
+  (including the Desanne donor) use GPCH 151/157/151/157. Their
+  `g_hAlphaTestRefValue = 0.5` is misleading. In `tools/re/gpch.py dis 151`,
+  pixel shader E57F1EA5 at 0x1c74, the preshader computes
+  `c0.x = 1 - g_hAlphaTestRefValue`. PixelShader.hlsl:274 executes
+  `mov_pp r0,c0.x`, `texkill r0` **before** `texld_pp r1,v0,s0`.
+  The diffuse sample enters `mul_pp r2.xyz,r0,r1` as RGB only.
+  `oC0.w` holds depth. GPCH 157 (37133069 at 0x1038) samples no
+  texture in the depth pass. Thus transparent padding on a full quad
+  occludes the face, as observed in VM1 20261227-045554. The 14
+  `_Digital_Dials` use a different program (Volt disassembly below).
+- **Lossy silhouette.** A unit texel of fractional coverage a loses a
+  in mismatched area if omitted and 1 − a if drawn. The smaller error
+  selects filled for a ≥ 1/2 (128..255 in RGBA8). This is a binary
+  approximation for opaque geometry. Keep the complete RGBA for filtering.
+  Merge identical consecutive mask rows, splitting each horizontal span
+  at every adjacent endpoint before triangulation (`run_outline`, `zipper`).
+  This preserves holes and shares quantised edges across forks. Each
+  vertex gets its original texel-edge UV and the corresponding point on
+  the mapped quad. No depth or preview shader changes are needed.
+- Retarget only the host needle material's diffuse map to a separate
+  kind-1 texture, preserving the host DDS flags. This keeps the source
+  resolution and isolates the short mip chain from cabin trim. For the
+  four-level decal mip chain a final-level bilinear neighbour spans eight
+  base texels. Leave that margin transparent, sum RGB times alpha and
+  alpha separately in 32-bit integers and divide once per box. Extend
+  weighted RGB into zero-alpha bilinear neighbours and use each touched
+  block's weighted mean for any remaining empty texels. Store only the
+  opaque BC1 RGB blocks after filtering. These are the same colour blocks
+  as BC3 at half the payload size. The endpoints
+  (`dds._colour_blocks_chunk`) include all 16 texels regardless
+  of alpha. With black padding even a pure red one-pixel shaft decodes
+  to red 239 from the endpoint inset. With colour extension it stays
+  255 across all four mips. Align rows and
+  solid companion cells to a full BC1 block at the last level (32 base
+  texels) so different colours never share endpoints.
+
+**Scope.** The 721 Xbox reports contain 12 moving sprites on 10 cars.
+Of 172 turning elements in 416 cached scenes (164 tach, 8 speed), 13
+pass the existing aspect test. The Zonda R's tach element 28 is outside
+its display (pivot x = 199, visible x = 349..934). The other 12 reach
+`dash_needles`. Across 783 FH4 car archives, 485 have a single XAML page,
+50 bind `AnalogSpeed`, 22 have eligible single linear tracks and three have supported
+needle islands, unchanged by using the image corners. Native 3D needles
+have different semantics. Of 2,074 speed/tach subsections in 718 cached
+cockpits, 2,064 have readable texture bounds. In 1,261 the entire bound
+is below half alpha, 706 are opaque throughout at that threshold and 97
+straddle it. None of the 97 is a simple quad (at most four triangles).
+Applying sprite alpha to those meshes would erase real needles. Keep
+their existing opaque colour and geometry, including when they share
+`_Dials` with a sprite.
 
 ### Flicker, glare (#161, #171) and shimmer (#188)
 

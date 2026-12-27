@@ -1043,16 +1043,40 @@ def drop_unturned(cf: CockpitFit, gauge_slots: dict[int, int]) -> list[str]:
     return dropped
 
 
+def _needle_section(n, version):
+    """Clip the moving quad to the source mask. GPCH 151 ignores texture alpha.
+    Share run boundaries even at holes and forks so position quantisation
+    cannot open T-junction cracks (research/cockpit.md, Moving needle artwork)."""
+    import numpy as np
+
+    from dsfforza.convert import digital_dash as dd
+
+    image = n["rgba"]
+    uv, indices = dd.needle_geometry(image)
+    u, v = uv.T[..., None]
+    # Both the pivot triangle (Anark) and the planar WPF fit (FH4)
+    # give a single affine mapping over the entire rotating image.
+    tl, tr, _, bl = np.asarray(n["corners"])
+    positions = tl + (tr - tl) * u + (bl - tl) * v
+    normal = n["patch"].towards_eye
+    pool = [
+        carbin.Vertex(tuple(p), tuple(t), (0, 0), normal, bytes(8))
+        for p, t in zip(positions.tolist(), uv.tolist(), strict=True)
+    ]
+    sub = carbin.SubSection("dsf_needle", 0, 4, (0.0, 1.0, 0.0, 1.0) * 2, indices)
+    sub.needle_image = image
+    zero = (0.0, 0.0, 0.0)
+    return carbin.Section(f"{n['family']}_min", zero, zero, zero, pool, pool, [sub], version)
+
+
 def dash_needles(plan, version: int) -> list:
     """The dash scene's needles (digital_dash._needles) as DSF needles: (Gauge,
-    GaugeCalibration) with a flat needle quad in the scene's colour, at its fitted rest
+    GaugeCalibration) with the moving subtree on a clipped textured quad at its fitted rest
     (0 rpm / 0 mph), turned by the engine like a Forza needle."""
     out = []
     for n in plan.needles:
         normal = _scale(n["patch"].towards_eye, -1)  # into the dash
-        section = _dial_section(f"{n['family']}_min", version, {"dsf_needle": [(n["corners"], n["patch"].towards_eye)]})
-        for sub in section.subsections:
-            sub.needle_rgba = tuple(n["colour"])
+        section = _needle_section(n, version)
         unit = GAUGE_UNITS[n["family"]]
         sweep = max(1, round(n["per_unit"] * unit))
         span = (-1 if n["reverse"] else 1) * n["per_unit"] * n["top"]

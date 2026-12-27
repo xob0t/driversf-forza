@@ -84,7 +84,7 @@ def test_kmh_scene_needles_count_mph():
         "pivot": (500.0, 400.0),
         "pivot3d": p.point(500, 400),
         "corners": [p.point(x, y, dd.NEEDLE_LIFT) for x, y in ((500, 398), (700, 398), (700, 402), (500, 402))],
-        "colour": (255, 40, 0, 255),
+        "rgba": np.full((8, 400, 4), (255, 40, 0, 255), np.uint8),
         "per_unit": per_mph,
         "rest_deg": 0.0,
         "reverse": False,
@@ -98,6 +98,275 @@ def test_kmh_scene_needles_count_mph():
     # The engine's needle at 100 km/h (62.1 mph) is where the scene's needle is at 100 km/h.
     engine_deg = cal.sweep * (100 / 1.609344) / GAUGE_UNITS["speed"]
     assert abs(engine_deg - per_kmh * 100) < 0.2  # within the gauge table's whole degrees
+
+
+def test_scene_needle_keeps_crop_edges_hub_and_orientation():
+    import struct
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+
+    from dsfforza.convert.cockpit import displays, interior
+
+    # Asymmetric hub at the left, a narrow red shaft, and a faint edge
+    # outside the alpha > 0.3 pixels used to identify a turning needle.
+    image = np.zeros((8, 48, 4), np.uint8)
+    image[:7, :7] = (0, 255, 0, 255)
+    image[3:5, 7:] = (255, 0, 0, 255)
+    image[7, 3] = (0, 255, 0, 40)
+    p = _patch()
+    dash = Mock()
+    dash.number.return_value = 90
+    # Rest turns the right-pointing image up. 90 mph turns it back clockwise.
+    turn = ((500, 400), -math.pi / 180, math.pi / 2, -math.pi / 2)
+    with (
+        patch.object(dd, "_turning", return_value={7: "speed"}),
+        patch.object(dd, "_subtree", return_value={7, 8}),
+        patch.object(dd, "_pose"),
+        patch.object(dd, "_fit_needle_turn", return_value=turn),
+        patch.object(ds, "render_cropped", return_value=((796, 844, 396, 404), image)) as render,
+    ):
+        # Earlier patches contain the pivot in their rectangles only or
+        # have no usable frame. Keep the first actual hit in scene order.
+        gap = _patch()
+        gap.uv0 = [[(0, 0), (1, 0), (0, 0.75)]]
+        gap.points = gap.points[:1]
+        collapsed = _patch()
+        collapsed.uv0 = [[(0, 0), (1, 1), (0.5, 0.5)]]
+        collapsed.points = collapsed.points[:1]
+        edge_on = _patch()
+        edge_on.towards_eye = (1, 0, 0)
+        patches = [gap, collapsed, edge_on, p, _patch()]
+        assert all(q.contains(500, 400) for q in patches)
+        needles, removed = dd._needles(dash, p.window(), patches, 8000, 8000)
+    assert needles[0]["patch"] is p
+    assert removed == {7, 8} and render.call_args.kwargs["threshold"] == 0
+    assert needles[0]["rgba"] is image
+    assert np.allclose(needles[0]["rt"], [(498, 402), (498, 378), (502, 378), (502, 402)])
+    plan = dd.DigitalPlan(4, 4, bytearray(64), needles=needles)
+    [(gauge, cal)] = displays.dash_needles(plan, 3)
+    assert gauge.pivot == p.point(500, 400) and cal.rest_deg == 0
+    assert gauge.rest.subsections[0].needle_image is image
+    expected = set()
+    for vertex in gauge.rest.lod0_vertices:
+        u, v = vertex.uv0
+        np.testing.assert_allclose(vertex.position, p.point(498 + 4 * v, 402 - 24 * u, dd.NEEDLE_LIFT))
+        expected.add(struct.pack("<4e", 0.125 + 0.5 * u, 0.25 + 0.125 * v, 2, 0))
+    assert max(v.uv0[1] for v in gauge.rest.lod0_vertices) == 7 / 8
+    place = SimpleNamespace(point=tuple, normal=tuple)
+    uv = {id(gauge.rest.subsections[0]): (0.125, 0.25, 0.5, 0.125)}
+    for stride in (16, 20):
+        vertices, triangles = interior._needle_mesh("speed", gauge, cal, place, stride, None, None, uv)
+        assert len(vertices) == len(expected)
+        assert {v[8:16] for v in vertices} == expected
+        assert len(triangles) == len(list(gauge.rest.subsections[0].triangles()))
+    for mph, tip in [(0, (48, 8)), (90, (88, 48))]:
+        frame = dd.preview(plan, mph, 0, 1, 8000, (476, 524, 376, 424), scale=2, label=False)
+        assert frame.getpixel(tip) == (255, 0, 0)
+        assert frame.getpixel((48, 48)) == (0, 255, 0)
+        assert frame.getpixel((50, 10)) == (0, 0, 0)
+
+
+def test_needle_uses_the_pivot_face_across_recesses_and_beyond_the_display():
+    from dsfforza.convert.cockpit import displays
+
+    # The empty bottom-right corner sits on a recessed triangle. The
+    # diagonal shaft lies entirely on the front face (Shelby Omni pattern).
+    p = _patch()
+    p.points[0][1] = (0.2, 0, -0.71)
+    image = np.zeros((8, 8, 4), np.uint8)
+    for y in range(6):
+        image[y, 5 - y] = (255, 0, 0, 255)
+    rt = [(100, 200), (900, 200), (900, 600), (100, 600)]
+    assert p.point(*rt[2])[2] == -0.71
+    _, corners = dd._needle_frame(p, (300, 300), rt)
+    np.testing.assert_allclose(corners[2], (0.2, 0, -0.7 + dd.NEEDLE_LIFT), atol=1e-15)
+    assert dd._needle_frame(p, (901, 300), rt) is None
+    section = displays._needle_section({"family": "speed", "patch": p, "rgba": image, "corners": corners}, 3)
+    for vertex in section.lod0_vertices:
+        u, v = vertex.uv0
+        np.testing.assert_allclose(vertex.position, (0.2 * u, 0.1 * (1 - v), -0.7 + dd.NEEDLE_LIFT), atol=1e-15)
+
+    # A tip outside the patch follows the same tangent frame. Even a
+    # tilted pivot triangle cannot tilt the sprite out of its sweep plane.
+    pivot = (700, 550)
+    _, beyond = dd._needle_frame(p, pivot, [(1000, 700)])
+    np.testing.assert_allclose(beyond[0], (0.225, -0.025, p.point(*pivot)[2] + dd.NEEDLE_LIFT))
+
+
+def test_needle_pivot_on_edge_survives_rounded_barycentrics():
+    p = dd.DisplayPatch(
+        "interior",
+        0,
+        (0, 1, 0, 1),
+        [[(0, 0, 0), (1, 0, 0), (0, 1, 0)]],
+        [[(0, 0), (10 / dd.RT_W, 0), (0, 10 / dd.RT_H)]],
+        (0, 0, 1),
+    )
+    assert p._locate(2, 0)[-1] < 0
+    rt = [(0, 0), (10, 0), (10, 10), (0, 10)]
+    assert dd._needle_frame(p, (2, 0), rt) is not None
+    assert dd._needle_frame(p, (2, math.nextafter(8.0, 9.0)), rt) is None
+    p.points[0][2] = (2, 0, 0)
+    assert dd._needle_frame(p, (2, 0), rt) is None
+
+
+def test_needle_pivot_uses_actual_face_when_both_sides_round_outside():
+    p = _patch()
+    p.transform = (0, 1, 0, 1)
+    # Distinct depths and scales expose either a wrong anchor or a wrong basis.
+    p.points[1] = [(0, 0, -0.6), (0.1, 0.1, -0.6), (0, 0.1, -0.6)]
+    pivot = (89.60000000000001, 669.6)
+    hit = p._locate(*pivot)
+    assert hit[0] == 1 and min(hit[1:]) < 0
+    anchor, corners = dd._needle_frame(p, pivot, [(0, 720), (1280, 0)])
+    np.testing.assert_allclose(anchor, (0.014, 0.007, -0.7))
+    np.testing.assert_allclose(corners, [(0, 0, -0.7 + dd.NEEDLE_LIFT), (0.2, 0.1, -0.7 + dd.NEEDLE_LIFT)], atol=1e-15)
+
+
+def test_needle_geometry_covers_exact_texels_and_splits_shared_edges():
+    # A ring with a hole, taper, disconnected pixels, a one-pixel diagonal
+    # and both sides of the minimum-error coverage boundary.
+    image = np.zeros((10, 12, 4), np.uint8)
+    alpha = image[..., 3]
+    alpha[:5, :5] = 255
+    alpha[1:4, 1:4] = 0
+    alpha[1:4, 5:8] = 128
+    alpha[2, 8:] = 255
+    alpha[5] = 127
+    np.fill_diagonal(alpha[6:, 6:], 255)
+    alpha[-1, 1] = 128
+    uv, indices = dd.needle_geometry(image)
+    points = uv * (12, 10)
+    yy, xx = np.indices(alpha.shape) + 0.5
+    centres = np.stack((xx, yy), axis=-1)
+    filled = np.zeros(alpha.shape, dtype=bool)
+    area = 0
+    for a, b, c, ar, cr, br in np.reshape(indices, (-1, 6)):
+        assert (a, b, c) == (ar, br, cr)
+        p, q, r = points[[a, b, c]]
+        basis = np.array([q - p, r - p])
+        area += np.linalg.det(basis) / 2
+        u, v = np.moveaxis((centres - p) @ np.linalg.inv(basis), -1, 0)
+        filled |= (u >= 0) & (v >= 0) & (u + v <= 1)
+        for start, end in ((p, q), (q, r), (r, p)):
+            delta = end - start
+            on_line = (points - start) @ (delta[1], -delta[0]) == 0
+            between = ((points - start) * (points - end)).sum(axis=1) < 0
+            assert not (on_line & between).any()
+    np.testing.assert_array_equal(filled, alpha >= 128)
+    assert math.isclose(area, filled.sum())
+
+
+def test_needle_texture_writes_only_rgb_and_separates_mips():
+    from dsfforza.convert.cockpit.interior import _needle_atlas
+    from dsfforza.formats import dds, xds
+
+    red = np.zeros((17, 63, 4), np.uint8)
+    red[:8, :] = (255, 0, 0, 255)
+    green = np.full((16, 32, 4), (0, 255, 0, 255), np.uint8)
+    blue = (0, 0, 255, 255)
+    template = dds.dds_header(512, 512, 10, fourcc=b"DXT5")
+    blob, uv = _needle_atlas({1: red, 2: green}, {3: blue}, template)
+    assert blob[84:88] == b"DXT1"
+    assert int.from_bytes(blob[28:32], "little") == dds.DEFAULT_MIPS
+    assert int.from_bytes(blob[20:24], "little") == 128 * 128 // 2
+    width, height, _ = dds.decode_dds(blob)
+    offset = dds.DDS_HEADER_SIZE
+    for _ in range(dds.DEFAULT_MIPS):
+        end = offset + width * height // 2
+        raw = xds.decode_rgba(blob[offset:end], width, height, b"DXT1")
+        a = np.frombuffer(raw, np.uint8).reshape(height, width, 4)
+        for key, colour in [(1, (255, 0, 0, 255)), (2, (0, 255, 0, 255)), (3, blue)]:
+            u, v, du, _ = uv[key]
+            x, y = int(u * width), int(v * height)
+            assert tuple(a[y, x]) == colour
+            if du:
+                assert tuple(a[y - 1, x]) == tuple(a[y, x - 1]) == colour
+        offset, width, height = end, width // 2, height // 2
+    assert offset == len(blob)
+
+
+def test_thin_needle_keeps_rgb_in_faint_edges_and_partial_bc1_blocks():
+    from dsfforza.convert.cockpit.interior import _needle_atlas, _needle_mip
+    from dsfforza.formats import dds, xds
+
+    # A single covered column touches both a partial BC1 block and a
+    # fully transparent neighbouring block. Neither may pull in black.
+    image = np.full((32, 1, 4), (255, 0, 0, 255), np.uint8)
+    blob, uv = _needle_atlas({1: image}, {}, b"")
+    width, height, _ = dds.decode_dds(blob)
+    offset = dds.DDS_HEADER_SIZE
+    for _ in range(dds.DEFAULT_MIPS):
+        end = offset + width * height // 2
+        raw = xds.decode_rgba(blob[offset:end], width, height, b"DXT1")
+        a = np.frombuffer(raw, np.uint8).reshape(height, width, 4)
+        u, v, _, _ = uv[1]
+        x, y = int(u * width), int(v * height)
+        assert np.all(a[y, x - 1 : x + 2, :3] == (255, 0, 0))
+        assert np.all(a[..., 3] == 255)
+        offset, width, height = end, width // 2, height // 2
+    for alpha in range(1, 9):
+        sums = np.zeros((4, 4, 4), np.uint32)
+        sums[0, 0] = np.array([23, 191, 77, 1]) * alpha
+        mip = _needle_mip(sums, 1)
+        assert np.all(mip[..., :3] == (23, 191, 77))
+        assert np.array_equal(mip[..., 3], sums[..., 3])
+
+
+def test_needle_material_retargets_only_for_sprites_and_keeps_rotated_companion():
+    import struct
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from dsfforza.convert import dsf_materials as dm
+    from dsfforza.convert import forza2dsf
+    from dsfforza.convert.cockpit import displays, interior
+    from dsfforza.formats.chnk import Entry, child
+
+    def entry(tag, data=b"", children=None):
+        return Entry(tag, 0, len(data), 0, 0, None, children=children, payload=data)
+
+    mats = SimpleNamespace(needles=b"my_dials", texture=b"my_atlas")
+    param = struct.pack("<32s16sI", b"g_texDiffuseMap", mats.texture, 9)
+    maco = entry(
+        "MACO",
+        children=[
+            entry("MAHE", mats.needles),
+            entry("MATX", b"Host_Dials.matxml"),
+            entry("MARC", children=[entry("MARP", param)]),
+        ],
+    )
+    texc = entry("TEXC", children=[entry("DXTC", b"old"), entry("UIDC", mats.texture)])
+    children = [texc, maco]
+    builder = forza2dsf.Builder(b"test")
+    normal = (0, 0, 1)
+    quad = ([(1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 0)], normal)
+    rest = displays._dial_section("tach_min", 3, {"plastic": [quad]})
+    rest.lod0_vertices[0].uv0 = (math.nan, math.inf)  # unused for a flat swatch
+    native = SimpleNamespace(rest=rest, normal=normal, pivot=(0, 0, 0))
+    gauges = {"tach": native}
+    colour = (0, 0, 255, 255)
+    args = (None, children, texc, b"", mats, builder, gauges, None)
+    with patch.object(interior, "_needle_colour", return_value=colour):
+        assert interior._prepare_needles(*args) == ({("needle", *colour): colour}, {})
+        assert builder.counter == 0 and children == [texc, maco]
+        sprite = displays._dial_section("speed_min", 3, {"dsf_needle": [quad]})
+        sprite.subsections[0].needle_image = np.full((8, 8, 4), 255, np.uint8)
+        gauges["speed"] = SimpleNamespace(rest=sprite)
+        solids, uvs = interior._prepare_needles(*args)
+    assert not solids and builder.counter == 1 and len(children) == 3
+    uid = child(children[2], "UIDC").payload
+    assert dm.material_info(None, children[1])["textures"] == {uid}
+    assert dm.material_info(None, maco)["textures"] == {mats.texture}
+    assert child(texc, "DXTC").payload == b"old"
+    assert forza2dsf.Builder(builder.uid_prefix, counter=builder.counter).new_uid() != uid
+    place = SimpleNamespace(point=tuple, normal=tuple)
+    cal = SimpleNamespace(rest_deg=90)
+    verts, _ = interior._needle_mesh("tach", native, cal, place, 20, None, None, uvs)
+    assert struct.unpack_from("<3h", verts[0]) == (0, forza2dsf.POSITION_SCALE, 0)
+    u, v, du, dv = uvs[id(rest.subsections[0])]
+    assert du == dv == 0
+    assert {struct.unpack_from("<4e", vert, 8) for vert in verts} == {(u, v, 1, 0)}
 
 
 def test_preview_draws_the_cells_the_engine_picks():
