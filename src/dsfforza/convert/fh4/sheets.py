@@ -245,8 +245,9 @@ def _lamp_image(window, rgb, maps, colour, draws):
             linear = np.stack([_sample_channel(src, x * sx, y * sy, c) for c in "RGB"], axis=-1) * tint[:3]
         else:  # T9.r transmission
             linear = np.maximum(_sample_channel(src, x * sx, y * sy), minimum)[:, :, None] * tint[:3]
+        linear = np.clip(linear, 0.0, 1.0)
         encoded = np.where(linear <= 0.0031308, 12.92 * linear, 1.055 * linear ** (1 / 2.4) - 0.055)
-        image = Image.fromarray(np.rint(np.clip(encoded, 0, 1) * 255).astype(np.uint8)).convert("RGBA")
+        image = Image.fromarray(np.rint(encoded * 255).astype(np.uint8)).convert("RGBA")
     alpha = np.ones((h, w), dtype=float)
     for src, (sx, sy), channel in maps:
         if channel:
@@ -616,7 +617,8 @@ class Sheets:
                 data = bytearray(data)
                 struct.pack_into("<I", data, 128, fmt - 1)
                 image = Image.open(io.BytesIO(data))
-                image.info["srgb"] = True
+                if hasattr(image, "info"):
+                    image.info["srgb"] = True
                 return image
         return Image.open(io.BytesIO(data))
 

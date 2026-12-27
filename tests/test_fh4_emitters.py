@@ -3,6 +3,7 @@
 import struct
 import unittest
 from types import SimpleNamespace as Obj
+from unittest.mock import patch
 
 from dsfforza.build import fh4 as build
 from dsfforza.convert import fh4
@@ -38,6 +39,40 @@ def emitting_glass(offset):
 
 
 class Controller(unittest.TestCase):
+    def test_backfacing_geometry_cannot_become_an_emitting_cover(self):
+        mat = emitting_glass(1)
+        mat.name = "backfacingGeo|reverse"
+        mat.params.parameters[fh4.GLASS_TINT] = Obj(value=(1, 1, 1, 1))
+        self.assertIsNone(fh4.role("SecondaryLights", "glassctl", mat))
+        self.assertIsNone(fh4.role("SecondaryLights", "reverselightglass", mat))
+
+    def test_driver_view_keeps_emitting_lenses_transparent(self):
+        mat = emitting_glass(69)
+        mat.params.parameters[fh4.GLASS_TINT] = Obj(value=(1, 0, 0, 1))
+        tech = fh4.role("SecondaryLights", "glassltl", mat)
+        self.assertEqual(tech, lamps.EMITTING_LENS + "taillight2S")
+        for section, expected in (("body", "light_cover"), ("taillightL", "taillightL")):
+            binding = fh4.driver_binding("SecondaryLights", "glassltl", mat, section, tech)
+            self.assertEqual(binding, (expected, "glass"))
+
+    def test_shared_cover_and_diffuser_use_distinct_sheet_cells_in_either_order(self):
+        mat = emitting_glass(1)
+        mat.params.parameters[fh4.GLASS_TINT] = Obj(value=(1, 1, 1, 1))
+        mat.params.parameters[1391041955] = Obj(value=0.8)
+        for names in (("glassctl", "taillightc"), ("taillightc", "glassctl")):
+            meshes = [Obj(name=name, material_id=0, levels_of_detail=2, render_pass=0x3C) for name in names]
+            model = Obj(materials=[mat], meshes=meshes)
+            sheets = fh4.Sheets(None)
+            with patch("dsfforza.convert.fh4.sheets.swatch", return_value=(255, 255, 255)):
+                sheets.plan([("SecondaryLights", model, 2)], set())
+            draws = fh4.selected_meshes("SecondaryLights", model, 2, set())
+            uv = {part: sheets.uv(binding, model, 0, 1)[0] for _, part, binding, _, _ in draws}
+            self.assertNotEqual(uv["glassctl"], uv["taillightc"])
+            ((x, y, right, bottom, pbr),) = sheets.backings
+            self.assertEqual(pbr, (False, 0.8))
+            for name, (u, v) in uv.items():
+                self.assertEqual(x <= u < right and y <= v < bottom, name == "taillightc")
+
     def test_active_covers_require_both_controller_and_emission(self):
         from dsfforza.convert import lenses
         from dsfforza.convert.fh4.materials import GLASS_TINT

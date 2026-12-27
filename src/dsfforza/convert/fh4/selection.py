@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from copy import copy
+
 import numpy as np
 
-from dsfforza.convert import paint
+from dsfforza.convert import fh4_lamps, paint
 
 from .materials import (
     COCKPIT,
@@ -112,7 +114,7 @@ def driver_binding(kind, part, mat, name, tech, *, render_pass=None, source=None
             return part + "_fh4", "glass"
         if name == "interior" and source is not None and _fixed_instrument_cover(source):
             return f"glass_{part}_fh4", "glass"
-    if tech == "detail_glass_fh4":
+    if tech == "detail_glass_fh4" or tech.startswith(fh4_lamps.EMITTING_LENS):
         # The native lens passes exist only outside. DSF's cockpit glass
         # recognises lamp covers by technique, glass_link by section name.
         return ("light_cover" if name == "body" else name), "glass"
@@ -277,6 +279,21 @@ def driver_draw(kind, part, mesh, mat, panes):
     return heater_binding(part, mat) is not None
 
 
+def _draw_material(kind, part, model, mat):
+    # Sheets.uv receives the material but not the mesh. Give the cover a
+    # stable identity across planning and geometry if the same MATI is also
+    # used as an inner diffuser. Both bindings share the source parameters.
+    params = getattr(mat, "params", None)
+    if getattr(params, "shader_name", None) in fh4_lamps.ILLUMINATING_GLASS and fh4_lamps.cover_function(
+        kind, part, params
+    ):
+        lenses = vars(model).setdefault("_dsff_lens_materials", {})
+        if id(mat) not in lenses:
+            lenses[id(mat)] = copy(mat)
+        return lenses[id(mat)]
+    return mat
+
+
 def selected_meshes(kind, model, mask, panes):
     """Use the same view, pass and LOD selection for sheet planning and geometry."""
     for mesh in model.meshes:
@@ -297,7 +314,7 @@ def selected_meshes(kind, model, mask, panes):
             lods = []
         driver = driver and driver_draw(kind, part, mesh, mat, panes)
         if lods or driver:
-            yield mesh, part, mat, lods, driver
+            yield mesh, part, _draw_material(kind, part, model, mat), lods, driver
 
 
 def view_lods(kind, groups, mask):

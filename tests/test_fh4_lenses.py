@@ -236,6 +236,16 @@ class Reflectors(unittest.TestCase):
 
 
 class LampLenses(unittest.TestCase):
+    def test_light_cell_clips_linear_colour_before_srgb_power(self):
+        from dsfforza.convert.fh4.sheets import _lamp_image
+        from dsfforza.convert.fh4_dials import GaugeWindow
+
+        window = GaugeWindow((1, 1), (0, 0), (1, 1))
+        colour = (Image.new("RGB", (1, 1), "white"), (1, 1), (-0.1, 0.5, 1.1), None)
+        with np.errstate(invalid="raise"):
+            cell = _lamp_image(window, (0, 0, 0), [], colour, [])
+        self.assertEqual(cell.getpixel((0, 0)), (0, 188, 255, 255))
+
     def test_light_cell_keeps_transmission_independent_of_emission(self):
         from dsfforza.convert.fh4.sheets import _emission_maps, _lamp_image
         from dsfforza.convert.fh4_dials import GaugeWindow

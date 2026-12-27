@@ -460,12 +460,12 @@ def _pre_lens_role(kind, part, name, mat, sheets=None):
         return "gauge_emissive"
     if (name in ART and name != "gayge_001" and ART[name][0] in mat.params.parameters) or symbol_art(mat, sheets):
         return "cockpit_badge"
+    if name == "backfacinggeo":
+        return None
     if GLASS_TINT in mat.params.parameters and (function := fh4_lamps.cover_function(kind, part, mat.params)):
         return fh4_lamps.EMITTING_LENS + function
     if lamp := emitter_role(kind, part, name, mat.params):
         return lamp
-    if name == "backfacinggeo":
-        return None
     if (
         shader in LENS_SHADERS
         and (lamp_cover(kind, part) or (sidemarker_cover(kind, part) and not masked_lens(mat)))
@@ -572,7 +572,10 @@ LBK_SCALES = {
 
 def backing_pbr(params):
     """CarLightScenario material constants, independent of the lamp function."""
-    shader, fields = params.shader_name, params.parameters
+    shader = getattr(params, "shader_name", None)
+    fields = getattr(params, "parameters", None)
+    if not shader or not fields:
+        return None
     if any(
         getattr(fields.get(key), "value", None) == 72 for key in (fh4_lamps.LIGHT_OFFSET, fh4_lamps.EMISSIVE_OFFSET)
     ):
