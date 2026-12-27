@@ -70,6 +70,7 @@ import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
@@ -402,6 +403,7 @@ class DepthMap:
     sec: np.ndarray
     names: list
     feat: np.ndarray  # FEAT_* of the nearest surface (0: none)
+    art: _RearArt | None = None
 
     def col(self, s: float) -> float:
         return (s - self.s0) / PX - 0.5
@@ -424,12 +426,23 @@ def view_coords(end: str, p) -> tuple[float, float, float]:
 DEPTH_CHUNK = 1 << 18  # fragments (triangle x box cell) rasterised at once
 
 
+class _BodyTriangles(NamedTuple):
+    corners: np.ndarray
+    cls: np.ndarray
+    names: list[str]
+    feat: np.ndarray
+    # First triangle in the unsliced body -> (vertex pool, full subsection indices).
+    art: dict[int, tuple]
+    original: np.ndarray | None = None
+
+
 def _body_triangles_arrays(sections, lod: int, place):
-    """Vectorized body_triangles returning (corners (N,3,3), cls (N,) int8, names list[str], feat (N,) int8)."""
+    """Vectorized body_triangles, retaining trim artwork for rear fallback scoring."""
     from dsfforza.convert import forza_materials as fm
     from dsfforza.formats.carbin import pool_arrays, sub_tri_array
 
     c_parts, cls_parts, feat_parts, name_list = [], [], [], []
+    art = {}
     dy, dz = place.dy, place.dz
     for s in sections:
         for sub in s.subsections:
@@ -451,7 +464,10 @@ def _body_triangles_arrays(sections, lod: int, place):
             t_arr = sub_tri_array(sub)
             if not len(t_arr):
                 continue
-            pos_arr = pool_arrays(s.vertices_for(sub))[0]
+            pool = s.vertices_for(sub)
+            if kind == "dsf_trim_art":
+                art[len(name_list)] = pool, t_arr
+            pos_arr = pool_arrays(pool)[0]
             pts = pos_arr[t_arr]
             dsf = np.empty_like(pts)
             dsf[:, :, 0] = -pts[:, :, 0]
@@ -463,31 +479,43 @@ def _body_triangles_arrays(sections, lod: int, place):
             feat_parts.append(np.full(nt, f, dtype=np.int8))
             name_list.extend([s.name] * nt)
     if not c_parts:
-        return (
+        return _BodyTriangles(
             np.empty((0, 3, 3), dtype=np.float64),
             np.empty(0, dtype=np.int8),
             [],
             np.empty(0, dtype=np.int8),
+            art,
         )
-    return (
+    return _BodyTriangles(
         c_parts[0] if len(c_parts) == 1 else np.concatenate(c_parts, axis=0),
         cls_parts[0] if len(cls_parts) == 1 else np.concatenate(cls_parts, axis=0),
         name_list,
         feat_parts[0] if len(feat_parts) == 1 else np.concatenate(feat_parts, axis=0),
+        art,
     )
 
 
 def _body_tris_slice(pack, mask_or_idx):
-    corners, tri_cls, tri_names, tri_feat = pack
+    corners, tri_cls, tri_names, tri_feat = pack[:4]
     if isinstance(mask_or_idx, np.ndarray) and mask_or_idx.dtype == np.bool_:
         idx = np.flatnonzero(mask_or_idx)
     else:
         idx = mask_or_idx
-    return (
+    sliced = (
         corners[idx],
         tri_cls[idx],
         [tri_names[i] for i in idx.tolist()] if isinstance(idx, np.ndarray) else [tri_names[i] for i in idx],
         tri_feat[idx],
+    )
+    if isinstance(pack, _BodyTriangles) and pack.art:
+        original = np.asarray(idx) if pack.original is None else pack.original[idx]
+        return _BodyTriangles(*sliced, pack.art, original)
+    return sliced
+
+
+def _is_pack(tris):
+    return isinstance(tris, _BodyTriangles) or (
+        isinstance(tris, tuple) and len(tris) == 4 and isinstance(tris[0], np.ndarray)
     )
 
 
@@ -507,11 +535,13 @@ def depth_map(tris, end: str, s_range, y_range) -> DepthMap:
     feat = np.zeros(height * width, np.int8)
     names: list = []
     index: dict = {}
-    is_pack = isinstance(tris, tuple) and len(tris) == 4 and isinstance(tris[0], np.ndarray)
+    shape = (height, width)
+    art = None
+    is_pack = _is_pack(tris)
     n_tris = len(tris[0]) if is_pack else len(tris)
     if n_tris:
         if is_pack:
-            corners, tri_cls, tri_names, tri_feat = tris
+            corners, tri_cls, tri_names, tri_feat = tris[:4]
             v = np.empty_like(corners)
             if end == "rear":
                 v[:, :, 0] = -corners[:, :, 0]
@@ -535,16 +565,19 @@ def depth_map(tris, end: str, s_range, y_range) -> DepthMap:
                 if name not in index:
                     index[name] = len(names)
                     names.append(name)
-            won = sec >= 0
-            tri_name = np.full(n_tris, -1, np.int32)
-            for i in np.unique(sec[won]).tolist():
-                tri_name[i] = index[tri_names[i]]
-            sec[won] = tri_name[sec[won]]
         else:
             _depth_map_py(tri_names, v, tri_cls, tri_feat, s0, y1, width, height, depth, cls, feat, sec, names, index)
-    shape = (height, width)
+        # Both rasterizers leave the winning triangle in sec, before collapsing
+        # it to a section name. Only rear artwork needs the finer identity.
+        if end == "rear" and isinstance(tris, _BodyTriangles) and tris.art:
+            art = _RearArt(tris, sec.copy().reshape(shape))
+        won = sec >= 0
+        tri_name = np.full(n_tris, -1, np.int32)
+        for i in np.unique(sec[won]).tolist():
+            tri_name[i] = index[tri_names[i]]
+        sec[won] = tri_name[sec[won]]
     return DepthMap(
-        end, s0, y1, depth.reshape(shape), cls.reshape(shape), sec.reshape(shape), names, feat.reshape(shape)
+        end, s0, y1, depth.reshape(shape), cls.reshape(shape), sec.reshape(shape), names, feat.reshape(shape), art
     )
 
 
@@ -617,17 +650,12 @@ def _depth_map_py(tri_names, v, tri_cls, tri_feat, s0, y1, width, height, depth,
         depth[cell[first]] = d[first]
         cls[cell[first]] = tri_cls[t[first]]
         feat[cell[first]] = tri_feat[t[first]]
-        sec[cell[first]] = -2 - t[first]  # the triangle for now, its name's index below
+        sec[cell[first]] = t[first]
     for i in np.unique(np.concatenate(writes)).tolist() if writes else ():
         name = tri_names[i]
         if name not in index:
             index[name] = len(names)
             names.append(name)
-    won = sec <= -2
-    tri_name = np.full(len(tri_names), -1, np.int32)
-    for i in np.unique(-2 - sec[won]).tolist():
-        tri_name[i] = index[tri_names[i]]
-    sec[won] = tri_name[-2 - sec[won]]
 
 
 def fit_plane(dm: DepthMap, rows: slice, cols: slice, mask=None):
@@ -1257,6 +1285,66 @@ def _in_bounds_window(
     return slice(r0, r1), slice(c0, c1)
 
 
+@dataclass
+class _RearArt:
+    """Resolve visible trim charts lazily, only for otherwise uniform rear fallbacks."""
+
+    tris: _BodyTriangles
+    winner: np.ndarray
+    charts: dict[int, np.ndarray] = field(default_factory=dict)
+    depths: dict[tuple[int, int], np.ndarray] = field(default_factory=dict)
+
+    def _chart_ids(self, start, pool, indices):
+        from dsfforza.convert import trim_art
+
+        if start not in self.charts:
+            # A chart can connect across the front/rear split. Weld on the full
+            # source subsection, then project its labels onto the rear triangles.
+            ids = np.empty(len(indices), dtype=np.int32)
+            for label, chart in enumerate(trim_art.uv_charts(pool, indices)):
+                ids[chart] = label
+            self.charts[start] = ids
+        return self.charts[start]
+
+    def _chart_depth(self, dm, start, ids, label):
+        key = start, label
+        if key not in self.depths:
+            members = np.flatnonzero(ids == label) + start
+            if self.tris.original is not None:
+                members = np.flatnonzero(np.isin(self.tris.original, members))
+            # Same grid origin and triangle order as the body z-buffer.
+            h, w = dm.depth.shape
+            part = _body_tris_slice(self.tris[:4], members)
+            self.depths[key] = depth_map(part, dm.end, (dm.s0, dm.s0 + w * PX), (dm.y1 - h * PX, dm.y1)).depth
+        return self.depths[key]
+
+    def mixed(self, dm, rows, cols):
+        """Fraction outside the largest chart if one visible chart backs all others."""
+        original = self.tris.original
+        visible = self.winner[rows, cols]
+        if original is not None:
+            visible = original[visible]
+        lo, hi = visible.min(), visible.max()
+        for start, (pool, indices) in self.tris.art.items():
+            if start <= lo and hi < start + len(indices):
+                ids = self._chart_ids(start, pool, indices)
+                break
+        else:
+            return 0.0
+        labels = ids[visible - start]
+        if np.all(labels == labels[0, 0]):
+            return 0.0
+        charts, counts = np.unique(labels, return_counts=True)
+        for label in charts:
+            other = labels != label
+            behind = self._chart_depth(dm, start, ids, label)[rows, cols][other]
+            # A UV seam alone is no physical boundary (#1284). A single chart
+            # must be present and strictly farther away at every other cell.
+            if np.all(np.isfinite(behind) & (behind > dm.depth[rows, cols][other])):
+                return 1.0 - int(counts.max()) / labels.size
+        return 0.0
+
+
 def fallback_height(
     dm: DepthMap, prior_y: float, base: tuple[float, float], ground: float | None = None
 ) -> tuple[float, tuple, str]:
@@ -1315,6 +1403,8 @@ def fallback_height(
                 # edge of a grille): the plate on one surface.
                 sc_ok = sec_cls[r, c_][ok]
                 mixed = 1.0 - int(np.bincount(sc_ok).max()) / float(ok.sum())
+                if dm.art is not None and mixed == 0.0 and cover == 1.0:
+                    mixed = dm.art.mixed(dm, r, c_)
             hide = float(hidden[r, c_].mean())
             cost = GAP_COST * gap + 0.1 * abs(float(dy)) + MIX_COST * mixed + SHRINK_COST * (1.0 - k)
             if float(emblem[r, c_].mean()) > HIDE_NONE:
@@ -1545,7 +1635,7 @@ def _locator_depth_and_surface(
     cs, cy = centre
     w, h = size
     window = (cs - w / 2, cs + w / 2), (cy - h / 2, cy + h / 2)
-    is_pack = isinstance(tris, tuple) and len(tris) == 4 and isinstance(tris[0], np.ndarray)
+    is_pack = _is_pack(tris)
     if is_pack and len(tris[0]):
         w_tris = _body_tris_slice(tris, window_triangles(tris[0], end, *window))
     elif not is_pack and tris:
