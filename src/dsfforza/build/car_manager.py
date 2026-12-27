@@ -753,6 +753,20 @@ def _write_text(path: Path, text: str) -> None:
     _fs.write_atomic(path, text)
 
 
+def _replace_folder(source: Path, target: Path) -> None:
+    """Allow a short-lived Windows handle on a freshly staged or moved folder to close."""
+    for delay in (0.05, 0.1, 0.2, 0.4, 0.8):
+        try:
+            source.replace(target)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32):  # access denied, sharing violation
+                raise
+            time.sleep(delay)
+        else:
+            return
+    source.replace(target)  # propagate a persistent lock to the transaction's rollback
+
+
 def _lua_string(text) -> str:
     """A Lua string literal: backslash, quote and every control character escaped (a raw
     CR or LF inside a quoted string is a Lua syntax error; \\ddd is Lua's decimal escape,
@@ -921,7 +935,8 @@ class Manager:
             return
         prev = self.__dict__.get("_car_uids", {}).get(key)
         if prev is None:
-            self._uid_owners = None
+            # The index only contains keys with cached IDs. New cars have nothing
+            # to drop, and resetting here would reindex the roster on every insert.
             return
         for u in prev[1]:
             bucket = owners.get(u)
@@ -1023,7 +1038,7 @@ class Manager:
             return
         prev = self.__dict__.get("_car_sound_ids", {}).get(key)
         if prev is None:
-            self._sound_owners = None
+            # As for UIDs, a new key has no previous owners to remove.
             return
         for i in prev[1]:
             bucket = owners.get(i)
@@ -1156,7 +1171,7 @@ class Manager:
                 _, key, folder, backup, moved, old, id_snap, new_key = item
                 shutil.rmtree(folder, ignore_errors=True)
                 if moved and backup.exists():
-                    backup.replace(folder)
+                    _replace_folder(backup, folder)
                 self._manifests.pop(key, None)
                 if old is not None:
                     self.state["cars"][key] = old
@@ -1173,7 +1188,7 @@ class Manager:
                 _, key, folder, gone, old, id_snap = item
                 if gone is not None and gone.exists():
                     shutil.rmtree(folder, ignore_errors=True)
-                    gone.replace(folder)
+                    _replace_folder(gone, folder)
                 self._manifests.pop(key, None)
                 self.state["cars"][key] = old
                 self._restore_id_caches(key, id_snap)
@@ -1480,7 +1495,7 @@ class Manager:
         if not staged.exists():
             shutil.rmtree(folder, ignore_errors=True)
         if moved:
-            backup.replace(folder)
+            _replace_folder(backup, folder)
         shutil.rmtree(staged, ignore_errors=True)
         self._manifests.pop(key, None)  # read again from the folder that is back
         if old_copy is not None:
@@ -1515,7 +1530,7 @@ class Manager:
         staged = pre_staged if pre_staged is not None else folder.with_name(key + ".new")
         legacy_backup = folder.with_name(key + ".old")
         if legacy_backup.exists() and not folder.exists():
-            legacy_backup.replace(folder)  # an earlier swap stopped half-way: the backup is the installed car
+            _replace_folder(legacy_backup, folder)  # an earlier swap stopped half-way
         if self.defer_gui:
             seq = self._batch_seq
             self._batch_seq += 1
@@ -1541,9 +1556,9 @@ class Manager:
         moved = False
         try:
             if folder.exists():
-                folder.replace(backup)
+                _replace_folder(folder, backup)
                 moved = True
-            staged.replace(folder)
+            _replace_folder(staged, folder)
             self.state["cars"][key] = entry
             self.state.setdefault("uids", {})[key] = new_uids
             self.state.setdefault("sound_ids", {})[key] = new_sounds
@@ -1645,7 +1660,7 @@ class Manager:
             return None
         gone = folder.with_name(key + suffix)
         shutil.rmtree(gone, ignore_errors=True)  # an earlier delete's leftover
-        folder.replace(gone)
+        _replace_folder(folder, gone)
         return gone
 
     def _drop_state_uids(self, key: str) -> None:
@@ -1681,7 +1696,7 @@ class Manager:
         except BaseException:
             if gone is not None and gone.exists():
                 shutil.rmtree(folder, ignore_errors=True)
-                gone.replace(folder)
+                _replace_folder(gone, folder)
             self.state["cars"][key] = car
             self._manifests.pop(key, None)
             self._restore_id_caches(key, id_snap)
