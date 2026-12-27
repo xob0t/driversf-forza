@@ -390,12 +390,47 @@ from `trim_art.py` in favour of derived `PROCEDURAL_TRIMS` swatches, and
   after visibility culling removes unseen `bumper_frame` triangles from their shells).
 
 `trim_art.split_trim_art` visits textured and swatch subsections before atlas planning.
-Visibility sampling remains `TODO(fit, #508)`.
+The discrete upper-hemisphere view direction grid (`VIEW_AZIMUTH_STEP = 45`,
+`VIEW_ELEVATION = 35`) remains `TODO(fit, #508)`.
 
-- Orthographic depth buffers with 2 cm pixels, 8 level views, 8 at 35 degrees and one overhead.
-  Glass does not occlude. The centroid or a corner pulled 25% towards it must be within
-  2 cm of the surface, filling holes from a 3x3 neighbourhood. This pass, shared with
-  `damage.exposed`, leaves hidden trim for projection when panels detach.
+**Exact BVH ray-triangle visibility (#508 Part 3, confirmed-static).** Replaced
+`trim_art.seen_from_outside`'s 2 cm orthographic depth-buffer rasteriser (`VIEW_PIXEL = 0.02`,
+`VIEW_SLACK = 0.02`, `0.25` corner pull-in, `3x3` hole fill) with exact front-facing
+ray-triangle occlusion over the cardinal-first 17-view grid using the four exact 1-to-4
+midpoint-subdivision centroids `(cent, 0.5 * (corners + cent))`, `t_min = RAY_EPS = 1e-3`
+(matching `damage.exposed.RAY_EPS`), `two_sided=True`, and `nrm @ d > 1e-3`. Static
+occluders share a cached `BodySkyBvh` handle across `split_trim_art` and
+`damage.exposed._seen_zone_triangles` (`_BvhCache` closes native handles on `.clear()`
+and eviction); optional `extra_occluders` query a temporary BVH only on rays that miss the
+static BVH. Pure-Python fallback (`DSFFORZA_NO_ACCEL=1`) reuses `forza2dsf.vertices._build_sky_bvh`
+with an exact IEEE-754 Möller-Trumbore leaf tracer (`15` real Xbox cars, `31,866` triangles,
+`0` mismatches against native ABI 17). Also fixed equal-dot straddling faces in
+`damage.exposed._retag_or_drop_by_rays` (`miss_d < best_panel[...]`) and excluded
+glass ceramic frit (`black_glass*`, FH1 `0x956e8` / `0x95e20`; `vertices.py` `#1026`)
+from under-panel zone tagging in `split_exposed` (keeping `hood*`/`trunk*` underside
+handling untouched).
+
+- **721-car Xbox survey against `757e5d32` (LODs 1/3/4/5):** `classified_body` changed on
+  `721/721` cars (`3,508,925 -> 3,126,165` moved trim triangles, `-382,760` hidden/back-facing
+  faces no longer passed by 2 cm slack). `damage.exposed.split_exposed` changed on `716/721`
+  cars (`384,975 -> 434,494` exposed triangles, `+49,519`; `seen`-dropped `508,883 -> 454,186`;
+  `black_glass` zone-tagged triangles `10 -> 0` with `native_floor`, `9 -> 0` without).
+  On an isolated 20-car single-process benchmark on `ocean`, `seen_from_outside` sped up
+  `3.73x` (`3.352 s -> 0.898 s`), `split_trim_art` `3.11x` (`9.478 s -> 3.044 s`), and
+  `split_exposed` `2.31x` (`11.197 s -> 4.847 s`).
+- **FH4 check against `757e5d32`:** Across a 61-car FH4 sample, `split_exposed` zone-tagged
+  `black_glass` frit dropped from `59 -> 0` triangles (fixing `JAG_FTypeCoupe_15` and
+  preventing a `-y` frit regression on `LAM_LP7004_12`). `FH4:FER_458Speciale_15` built
+  host-free with `0` lint problems and a byte-identical `.chnk` (`0` exposed tris before/after).
+- **Paired host-free builds (`757e5d32` before vs after, 11 Xbox cars + `FH4:FER_458Speciale_15`):**
+  All 12 cars pass archive lint (`0` problems). `render_compare diff` on the 11 Xbox cars
+  reports `6 alike` (`FER_512TR_91`, `MER_63_SauberC9_89`, `BMW_M5_12`, `DEL_DMC12_82`,
+  `FOR_SVTRaptor_12`, `PEU_308GTI_11`) and `5 drawn differently`, all verified visually:
+  `AMC_JavelinAMX_71` removes leaked grey under-bumper chassis projection on the intact front
+  valance; `CHE_CamaroZ28_70` (`0.251 -> 0.113`) moves its front plate off the grille onto the
+  solid lower chin valance; `NIS_Micra_11` moves its front plate from inside the lower grille
+  onto the painted bumper bar; `FOR_GT40_66` straightens its tilted rear plate (`-0.4 -> -0.001`);
+  and `FER_F50GT_96` flattens its rear plate tilt (`0.121 -> 0.022`).
 
 **Chart alpha (#508 Part 2B, confirmed-static).** Rechecked both Xbox
 `media/shaders/cars/shaders_v16.fxobj` technique tables and first colour passes

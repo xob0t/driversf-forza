@@ -1148,33 +1148,40 @@ def test_dash_scene_banded_render_and_sparse_mesh_match_unbanded():
             assert band_bytes[0] >= 0
 
 
-def test_trim_art_streaming_chunks_and_fallback_match_single_chunk():
-    """Chunked _fill_occ_views (> _OCC_TRI_CHUNK triangles) and extra_occluders fallback
-    match single-chunk rendering."""
+def test_trim_art_bvh_cache_reuse_and_python_parity():
+    """Cached static BVH reuse, extra_occluders outside static bbox, and native vs Python BVH parity."""
+    from unittest.mock import patch
+
     import numpy as np
 
+    from dsfforza import _accel
     from dsfforza.convert import trim_art
 
     rng = np.random.default_rng(42)
     occ = rng.uniform(-0.8, 0.8, (150, 3, 3))
-    extra = rng.uniform(-1.2, 1.2, (12, 3, 3))  # extends beyond occ bbox -> triggers fallback
+    extra = rng.uniform(-1.2, 1.2, (12, 3, 3))
     cands = rng.uniform(-0.9, 0.9, (30, 3, 3))
+    combined = np.concatenate((occ, extra), axis=0)
 
-    saved_chunk = trim_art._OCC_TRI_CHUNK
+    trim_art._OCCLUDER_CACHE.clear()
     try:
-        trim_art._OCCLUDER_CACHE.clear()
-        trim_art._OCC_TRI_CHUNK = 1000  # single chunk
         want_plain = trim_art.seen_from_outside(occ, cands)
-        want_extra = trim_art.seen_from_outside(occ, cands, extra_occluders=extra)
-
-        trim_art._OCCLUDER_CACHE.clear()
-        trim_art._OCC_TRI_CHUNK = 37  # multi-chunk streaming across 5 chunks
-        got_plain = trim_art.seen_from_outside(occ, cands)
-        got_extra = trim_art.seen_from_outside(occ, cands, extra_occluders=extra)
+        want_extra = trim_art.seen_from_outside(combined, cands)
+        # Reordered static occluders hit the same cached BVH entry.
+        perm = rng.permutation(len(occ))
+        cache_size = len(trim_art._OCCLUDER_CACHE)
+        got_plain = trim_art.seen_from_outside(occ[perm], cands)
+        got_extra = trim_art.seen_from_outside(occ[perm], cands, extra_occluders=extra)
+        assert len(trim_art._OCCLUDER_CACHE) == cache_size
         assert np.array_equal(got_plain, want_plain)
         assert np.array_equal(got_extra, want_extra)
+
+        with patch.object(_accel, "load", return_value=None):
+            py_plain = trim_art.seen_from_outside(occ, cands)
+            py_extra = trim_art.seen_from_outside(occ, cands, extra_occluders=extra)
+        assert np.array_equal(py_plain, want_plain)
+        assert np.array_equal(py_extra, want_extra)
     finally:
-        trim_art._OCC_TRI_CHUNK = saved_chunk
         trim_art._OCCLUDER_CACHE.clear()
 
 
@@ -1184,9 +1191,15 @@ def test_clear_car_caches_clears_glass_loaded_chnk_trim_and_paint():
     from dsfforza.convert import glass, paint, trim_art
     from dsfforza.formats import chnk
 
+    closed = []
+
+    class _DummyHandle:
+        def close(self):
+            closed.append(True)
+
     glass._LIBRARY["__test__"] = (["set_a"], {}, {}, {"donor_1": object()})
     chnk._ROOTS[("__test__", 0, 0)] = object()
-    trim_art._OCCLUDER_CACHE["__test__"] = {"occ": None, "views": {}}
+    trim_art._OCCLUDER_CACHE["__test__"] = _DummyHandle()
     paint.swatch_albedo((128, 64, 32))
     assert paint.swatch_albedo.cache_info().currsize >= 1
     try:
@@ -1195,6 +1208,7 @@ def test_clear_car_caches_clears_glass_loaded_chnk_trim_and_paint():
         assert glass._LIBRARY["__test__"][3] == {}
         assert len(chnk._ROOTS) == 0
         assert len(trim_art._OCCLUDER_CACHE) == 0
+        assert closed == [True]
         assert paint.swatch_albedo.cache_info().currsize == 0
     finally:
         glass._LIBRARY.pop("__test__", None)
@@ -1438,52 +1452,6 @@ def test_group_seam_cells_matches_brute_force():
                 if ra != rb:
                     brute[rb] = ra
     assert _components(got_parent, keys) == _components(brute, keys)
-
-
-def test_trim_art_extreme_minmax_and_need_filter_match_full():
-    """Extreme-triangle _ensure_ax_minmax and _tris_overlapping_need match full sampling."""
-    import numpy as np
-
-    from dsfforza.convert import trim_art
-
-    rng = np.random.default_rng(123)
-    occ = rng.uniform(-1.0, 1.0, (250, 3, 3))
-    extra = np.array([[[-1.25, -0.1, -0.1], [-1.25, 0.1, -0.1], [-1.25, 0.0, 0.1]]])
-    cands = rng.uniform(-0.8, 0.8, (40, 3, 3))
-
-    views = trim_art._ordered_views()
-    axis_vecs, _ = trim_art._unique_signed_axes(views)
-    entry = {"occ": np.ascontiguousarray(occ, dtype=np.float64), "views": {}}
-    got_mm = trim_art._ensure_ax_minmax(entry, axis_vecs)
-    full_pts = trim_art._surface_points(occ, trim_art.VIEW_PIXEL * 0.7)
-    pcols = (full_pts[:, 0], full_pts[:, 1], full_pts[:, 2])
-    for idx, vec in enumerate(axis_vecs):
-        p = trim_art._project_axis(full_pts, pcols, vec)
-        assert got_mm[idx] == (float(p.min()), float(p.max()))
-
-    # Verify fallback with _tris_overlapping_need actually runs, filters triangles,
-    # and matches un-filtered fallback.
-    trim_art._OCCLUDER_CACHE.clear()
-    orig_filter = trim_art._tris_overlapping_need
-    counts: list[tuple[int, int]] = []
-
-    def _spy_filter(occ_c, *a, **kw):
-        res = orig_filter(occ_c, *a, **kw)
-        counts.append((len(occ_c), len(res)))
-        return res
-
-    try:
-        trim_art._tris_overlapping_need = _spy_filter
-        got_seen = trim_art.seen_from_outside(occ, cands, extra_occluders=extra)
-        assert counts, "expected fallback path to invoke _tris_overlapping_need"
-        assert any(kept < total for total, kept in counts), "expected filter to drop non-overlapping triangles"
-        trim_art._OCCLUDER_CACHE.clear()
-        trim_art._tris_overlapping_need = lambda occ_c, *_a, **_kw: occ_c
-        want_seen = trim_art.seen_from_outside(occ, cands, extra_occluders=extra)
-    finally:
-        trim_art._tris_overlapping_need = orig_filter
-        trim_art._OCCLUDER_CACHE.clear()
-    assert np.array_equal(got_seen, want_seen)
 
 
 def test_car_render_streaming_z_matches_batch_nearest():

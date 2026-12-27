@@ -161,16 +161,14 @@ class AccelParityPerf3aTest(unittest.TestCase):
             sky_py = f2d_vert.body_sky(pts, nrm, tris)
         self.assertTrue(np.array_equal(sky_avx2, sky_py))
 
-        axes = np.eye(3, dtype=np.float64)
-        inv_px = 1.0 / trim_art.VIEW_PIXEL
-        v_axes = [((2, 1.0), (0, 1.0), (1, 1.0)), ((0, -1.0), (2, 1.0), (1, 1.0))]
-        entry_a = {"occ": tris, "views": {}}
-        entry_p = {"occ": tris, "views": {}}
-        trim_art._fill_occ_views(entry_a, [0, 1], v_axes, axes, inv_px)
+        cands = tris[:48]
+        extra = rng.uniform(-1.0, 1.0, (16, 3, 3))
+        trim_art._OCCLUDER_CACHE.clear()
+        seen_avx2 = trim_art.seen_from_outside(tris, cands, extra_occluders=extra)
         with _no_accel():
-            trim_art._fill_occ_views(entry_p, [0, 1], v_axes, axes, inv_px)
-        for vi in (0, 1):
-            self.assertTrue(np.array_equal(entry_a["views"][vi][0], entry_p["views"][vi][0]))
+            seen_py = trim_art.seen_from_outside(tris, cands, extra_occluders=extra)
+        self.assertTrue(np.array_equal(seen_avx2, seen_py))
+        trim_art._OCCLUDER_CACHE.clear()
 
         # Subprocess with DSFF_ACCEL_NO_AVX2=1 exercises the SSE2 fallback directly and checks bit-exact parity.
         code = (
@@ -183,19 +181,15 @@ class AccelParityPerf3aTest(unittest.TestCase):
             "nrm = rng.normal(size=(50, 3))\n"
             "nrm /= np.linalg.norm(nrm, axis=1, keepdims=True)\n"
             "sky = f2d_vert.body_sky(pts, nrm, tris)\n"
-            "axes = np.eye(3, dtype=np.float64)\n"
-            "v_axes = [((2, 1.0), (0, 1.0), (1, 1.0)), ((0, -1.0), (2, 1.0), (1, 1.0))]\n"
-            "entry = {'occ': tris, 'views': {}}\n"
-            "trim_art._fill_occ_views(entry, [0, 1], v_axes, axes, 1.0 / trim_art.VIEW_PIXEL)\n"
-            "h = hashlib.sha256(np.asarray(sky, dtype=np.float64).tobytes() + entry['views'][0][0].tobytes() + entry['views'][1][0].tobytes())\n"
+            "extra = rng.uniform(-1.0, 1.0, (16, 3, 3))\n"
+            "seen = trim_art.seen_from_outside(tris, tris[:48], extra_occluders=extra)\n"
+            "h = hashlib.sha256(np.asarray(sky, dtype=np.float64).tobytes() + np.asarray(seen, dtype=bool).tobytes())\n"
             "print(h.hexdigest())\n"
         )
         import hashlib
 
         want = hashlib.sha256(
-            np.asarray(sky_avx2, dtype=np.float64).tobytes()
-            + entry_a["views"][0][0].tobytes()
-            + entry_a["views"][1][0].tobytes()
+            np.asarray(sky_avx2, dtype=np.float64).tobytes() + np.asarray(seen_avx2, dtype=bool).tobytes()
         ).hexdigest()
         env = dict(os.environ)
         env["DSFF_ACCEL_NO_AVX2"] = "1"
