@@ -2986,18 +2986,19 @@ def cached_logo_image(isos: list[Path] | None, make: str) -> tuple[bool, Image |
     return False, None
 
 
+def trim_logo(img: Image) -> Image | None:
+    """Discard transparent padding and compression noise, as for Xbox maker logos."""
+    box = img.bbox(12)
+    return img.crop(*box) if box else None
+
+
 def logo_image(ui: ForzaUI, make: str) -> Image | None:
     ukey = getattr(ui, "_cache_key", None) if isinstance(ui, ForzaUI) else None
     ckey = (ukey, make.lower()) if ukey is not None else None
     if ckey is not None and ckey in _LOGO_IMAGE_CACHE:
         return _LOGO_IMAGE_CACHE[ckey]
     found = ui.logo(make)
-    if found is None:
-        res = None
-    else:
-        img = Image(*found)
-        box = img.bbox(12)
-        res = img.crop(*box) if box else None
+    res = trim_logo(Image(*found)) if found is not None else None
     if ckey is not None:
         if len(_LOGO_IMAGE_CACHE) >= _LOGO_IMAGE_CACHE_MAX:
             _LOGO_IMAGE_CACHE.clear()
