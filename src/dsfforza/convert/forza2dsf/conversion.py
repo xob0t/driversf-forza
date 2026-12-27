@@ -141,6 +141,9 @@ class ConvertOptions:
     # structural schema (src/dsfforza/convert/damage/hierarchy_gen.py, #903).
     host_free_hierarchy: bool = False
     pod_camera_db: Path | None = None  # host-free handling replaces the template VO3D after cockpit fitting
+    # Synthesized VO3D for host-free builds so FH4 backing recession reads the car's final
+    # p542/p583 camera envelope rather than template 266's VO3D (#1140).
+    backing_camera_vo3d: bytes | None = None
 
 
 def parse_lods(text: str) -> dict[int, int]:
@@ -1614,6 +1617,7 @@ def convert(
                     lights_template=lights_template(stream, full) if opts.textures else None,
                     chase=chase,
                     vo3d_data=vo3d_data,
+                    backing_vo3d_data=opts.backing_camera_vo3d,
                     native_trim_lods=exp_lods if opts.textures else frozenset(),
                 )
                 if dmg is not None:  # the shell's paint samples the decal atlas at UV1 too
