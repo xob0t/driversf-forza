@@ -210,8 +210,11 @@ No actual backing, glass, lamp or paint shader qualifies.
 ### From source vertices to VEHC
 
 Keep the section, positions, indices and attachment metadata from
-read_parts. Carry the planner UVs in UV1 on the exterior vertex pool,
-leaving swatch UV0 and driver vertices alone. Crop unused right and
+read_parts. Carry the planner UVs in UV1 on the exterior vertex pool.
+A shared draw still gets its driver swatch. Exterior-only decals use
+the same unused UV0 placeholder as chrome, so newly visible draws
+cannot allocate driver swatches. Both native badge materials bypass
+the chassis atlas in Texturing.plan. Crop unused right and
 bottom space to enclosing powers of two, as in decals._pack_slices.
 The DDS keeps the original texel density, padded cells and four BC3
 levels. Multiply UVs by the ratio of planned to stored dimensions.
@@ -227,10 +230,26 @@ programs apply the same alpha test to clean and damaged depth and
 colour. dsfcar.shader_requirements and physical car_render already
 read these materials. Only FH4 scene sheets carry the extra DDS.
 
+The ink is sRGB and coverage is linear. As on wheel emblems, set
+`DDS_HEADER.dwCaps & 0x8000` at file offset 108. Driver.exe reads this
+at 0xbc017e and sets D3DSAMP_SRGBTEXTURE at 0xbc3b2c
+([wheel evidence](wheels.md)). Without that bit, a red byte of 199
+enters lighting as 199/255 instead of the decoded linear value of
+about 0.571. Physical car_render already decodes the RGB, so an offline
+comparison alone misses this error. The packed check reads the DDS
+identified by the ext_badges TEXC UID from car.sp inside each package.
+
+The body sky pass casts rays against solid triangles. Exclude
+badge.fh4 like the floating cutouts in #1026, since an opaque triangle
+cannot represent the holes. Keep badge_opaque.fh4 in the occluder set.
+This can change sky visibility on other surfaces, including the cabin.
+
 ### Stock conversions on ocean
 
 Run fh4.run for each of the 759 host-free stock specifications at
 b94b26dc and with the exporter, without previews or a merged archive.
+Repeat against 4b73cd18 after correcting the sampler and atlas paths.
+The byte counts below are from that second comparison.
 Lint the chunks and compare hashes, final MDXN sizes and shader
 requirements on the packaged bytes. Compare the multiset of (cutout,
 LOD, triangle count) per car between the independent plan and read_car.
@@ -248,20 +267,38 @@ export selects LOD1 for kind 2 and source levels 3/4/5 for kind 0 masks
 
 | MDXN bytes | Before | After | Delta |
 | --- | ---: | ---: | ---: |
-| Full | 6,997,624,832 | 7,679,422,464 | +681,797,632 |
+| Full | 6,990,510,080 | 7,672,309,760 | +681,799,680 |
 | Driver | 4,092,080,128 | 4,092,080,128 | 0 |
-| Exterior | 4,620,308,480 | 4,626,589,696 | +6,281,216 |
+| Exterior | 4,624,951,296 | 4,631,203,840 | +6,252,544 |
 
 No overflow or mip skips. The DDS total was 675,560,688 bytes. The
 largest sheet was 5,570,688 bytes on MAS_LevanteS_17 (+5,586,944 full).
-The largest full MDXN was 20,709,376 bytes on HON_CRXMugen_84.
+The largest full MDXN was 20,682,752 bytes on HON_CRXMugen_84.
 SUB_WRXSTi_04 saved 112,640 exterior bytes by replacing the existing
 CPU cutout with a shader cutout. Only por_550aspyder_56 newly requires
 archive.decal_shaders_v1 (751 to 752 cars). No changes in driver section
 names, materials or index counts, lamp records, dial sweeps or wheel
-decal triangle counts, texture sizes and UIDs. NIS_SilviaSpecR_00 now
-logs an unresolved gls_clear swatch on a formerly suppressed draw.
-Its exterior decal samples the badge DDS.
+decal triangle counts, texture sizes and UIDs.
+
+All 646 badge DDS headers had dwCaps 0x409008. Chassis solid counts
+matched on all 759 cars. Skipping unused swatches removed unresolved
+names on 95 cars and added none. Of 759 kind 1 VEHC payloads, 699 were
+byte-identical. Rebuild all 60 changed pairs and verify the chunk hashes
+against the survey. In physical car_render the positions, normals,
+material assignments and RGB/alpha samples at each interior triangle
+corner and centroid matched. Repacking changed UVs on 17 cars and sky
+visibility changed on 34. At 1280×720 with render_compare's driver
+camera and day lighting, 54 pairs rendered identically. Six got lighter,
+all with changed sky visibility. No channel darkened.
+
+| Car | Changed pixels | Largest channel increase (out of 255) |
+| --- | ---: | ---: |
+| BMW_Z4_19 | 5 | 1 |
+| BMW_i8Roadster_19 | 948 | 2 |
+| BMW_i8_15 | 1,901 | 2 |
+| FER_Enzo_02 | 488 | 2 |
+| MER_A45AMG_13 | 45 | 1 |
+| pag_huayra_16 | 641 | 2 |
 
 ### Paired render and ownership checks
 
@@ -291,6 +328,30 @@ DB5 winged boot badge, the Alfa nose crest, the Ascari bonnet graphic
 and the RAM door and supercharger lettering. On the RAM full entry
 the two door draws retain separate (6,7) and (8,9) owner pairs.
 
+For the review fixes, build the same twelve plus NIS_SilviaSpecR_00,
+SUB_WRXSTi_04 and por_550aspyder_56 on 4b73cd18, with the original PR
+and with the fixes. The revised packages all passed run_lint against
+the merged shard, as did the controls. Across the 13 cars with artwork,
+dwCaps went from 0x401008 to 0x409008. All 6,745 packed badge triangles
+matched the reviewed positions and owner bytes. render_compare reported
+badge changes on the Subaru and no changes above threshold on the
+Silvia and 550 Spyder. Both badge-less packages kept identical car.sp.
+
+Compare the entire kind 1 VEHC payload in each package. The original
+RAM difference included 4,389 changed vertex bytes. The corrected RAM
+payload is byte-identical to master. The Silvia no longer reports an
+unresolved gls_clear swatch. Chassis solid counts on the Alfa P3, RAM,
+Subaru and 1997 Civic returned from 25/29/30/27 to 24/28/28/26,
+respectively. Removing old unused swatches can also repack the driver
+sheet. The Subaru and 356 A had changed driver bytes but identical
+sampled colours and pixel-identical 1280×720 driver views.
+
+Repeat the 15-car package comparison on 263cec72 after the rebase.
+The same 13 cars gained artwork, with the same corrected DDS flags
+and chassis solid counts. Both controls and the RAM driver payload
+still matched their new baseline. The Civic car.sp was byte-identical
+to the version used for the live sampler check below.
+
 For every packed badge triangle in the six changed cars, match the LOD
 mask, three positions and both semantic 9 owner bytes at each vertex
 against the original. All 3,741 matched across exterior mask 2 and
@@ -305,10 +366,21 @@ on both builds. The same test removes the bonnet badge on vanilla 135.
 See #1272 for the panel issue. Out-of-range lettering and missing
 textures remain under #1239.
 
-The PR includes matched close-ups from the packed exterior and full
-entries. In Wine/DXVK run ocean-20261227-124835, nose frames 77, 79,
-81 and 82 show the 2018 Civic H with a stable silver edge and red field.
-No obvious fringe or flicker appeared in those samples. The probe
-reached only the Civic within its time budget. The other comparisons
-are offline. Local evidence in out/1239 includes roster.csv, diff.json,
-checks.log, label.log and the survey and render scripts in logs.tar.gz.
+### Civic sampler check (confirmed-runtime)
+
+Compare the original Wine/DXVK run ocean-20261227-124835 with
+ocean-20261227-140730 on HON_CivicTypeR_18, ID 304, 1920×1080, nose
+camera at (−817.99, 79.05, 1840.26) looking towards (−819.19, 78.51,
+1837.75). The sRGB read predicts darker midtones. Measure RGB on the
+original PNGs, before JPEG encoding or enlargement. At x=814..821,
+y=571..578 inside the red field, the mean went from (164.0, 66.7, 73.4)
+in frame 79 to (125.8, 55.7, 63.2) in frame 38. The adjacent grille at
+x=870..877, y=559..566 moved from (34.3, 39.0, 47.0) to (33.2, 37.8,
+45.6). Frames 38–40 show the darker red field and silver H without an
+obvious fringe or flicker. These display pixels include the environment
+and lighting. The conversion uses the sampler bit, with no colour gain.
+
+The PR includes the matched nose frames and offline close-ups of the
+packed exterior and full entries. Only the Civic was checked in game.
+Local evidence under out/1239/final includes the package, panel, lint
+and render comparison logs.
