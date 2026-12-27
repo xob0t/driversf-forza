@@ -63,7 +63,7 @@
           </div>
         </details>
         <button id="runtime-status" class="dot" aria-haspopup="dialog" aria-controls="section-checklist">Checking…</button>
-        <button id="btn-add-forza" data-add-forza title="Add a folder containing Forza ISOs or DLCs" aria-label="Add Forza folder">
+        <button id="btn-add-forza" data-add-forza title="Add a folder containing Forza ISOs, DLCs, or Horizon 4 files" aria-label="Add Forza folder">
           <svg class="icon" aria-hidden="true"><use href="#plus"/></svg><span>Add Forza</span>
         </button>
       </div>
@@ -161,7 +161,7 @@
           <path stroke="#291e18" stroke-width="2" fill="none" d="m668 79 6 3 5-5m7 17 5 2 4-4m-51-6 4 1 4-3"/>
         </svg>
         <h1>Forza Car Builder</h1>
-        <p class="intro">Bring Forza Horizon and Motorsport&nbsp;4 cars to Driver: San Francisco.</p>
+        <p class="intro">Bring Forza Horizon, Horizon&nbsp;4 and Motorsport&nbsp;4 cars to Driver: San Francisco.</p>
         <div id="saved-resume" class="saved-resume" hidden>
           <button id="btn-reopen-saved" class="primary" type="button">
             <svg class="icon" aria-hidden="true"><use href="#folder"/></svg>
@@ -217,7 +217,7 @@
           <div id="alert-forza" class="callout warn" hidden>
             <div class="callout-body">
               <strong class="dot warn">No Forza game data found</strong>
-              <p>Add a folder with Forza Horizon or Motorsport 4 <code>.iso</code> / DLC files (or place them in <code>dsfcars/sources/</code>) to browse and build cars.</p>
+              <p>Add a folder with Forza Horizon / Motorsport 4 <code>.iso</code> / DLC files, or a Forza Horizon 4 folder and decrypted SQLite DB (or place them in <code>dsfcars/sources/</code>) to browse and build cars.</p>
             </div>
             <div class="callout-actions">
               <button id="btn-reconnect-forza" type="button" class="primary" hidden>Reconnect saved folder</button>
@@ -299,11 +299,7 @@
               </summary>
               <div class="popup">
                 <select id="filter-make" aria-label="Filter by make"><option value="">All makes</option></select>
-                <div id="filter-source" role="group" aria-label="Filter by source">
-                  <button data-value="FH1" aria-pressed="false">FH1</button>
-                  <button data-value="FM4" aria-pressed="false">FM4</button>
-                  <button data-value="DLC" aria-pressed="false">DLC</button>
-                </div>
+                <div id="filter-source" role="group" aria-label="Filter by source" hidden></div>
               </div>
             </details>
             <div id="view-mode" class="view-toggle" role="group" aria-label="View layout">

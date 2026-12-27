@@ -298,6 +298,8 @@ def _with_dlc_packages(packages: list[Any]):
 
 
 CAR_TEXTS_CACHE_FILE = "car-texts.json"
+FH4_ROSTER_CACHE_FILE = "fh4-roster.json"
+_SQLITE_MAGIC = b"SQLite format 3\x00"
 
 
 def _path_stamp(path: Path) -> tuple[str, int, int] | None:
@@ -391,6 +393,10 @@ class _RenderAssetsCache:
         self.fonts: tuple[Any, dict[Any, Any]] | None = None
         self.texts_key: Any = None
         self.texts: dict[tuple[str, str], dict[str, Any]] = {}
+        self.fh4_emblem_key: Any = None
+        self.fh4_emblem: bytes | None = None
+        self.fh4_face_key: Any = None
+        self.fh4_face: Any = None
 
     def clear(self) -> None:
         if self.ui is not None:
@@ -410,6 +416,10 @@ class _RenderAssetsCache:
         self.fonts = None
         self.texts_key = None
         self.texts.clear()
+        self.fh4_emblem_key = None
+        self.fh4_emblem = None
+        self.fh4_face_key = None
+        self.fh4_face = None
 
     def get_template(self, gui_sp: Path) -> bytes | None:
         from dsfforza.formats import chnk
@@ -548,6 +558,36 @@ class _RenderAssetsCache:
             self.texts[tkey] = gui_assets.car_texts([entry], isos)[entry["media"]]
         return self.texts[tkey]
 
+    def get_fh4_emblem(self, cars: Path, template: bytes | None, gui_key: Any) -> bytes:
+        from PIL import Image
+
+        from dsfforza.build import fh4 as fh4_build
+        from dsfforza.game import gui_assets
+
+        key = (os.path.normcase(str(cars)), gui_key)
+        if self.fh4_emblem is None or self.fh4_emblem_key != key:
+            with fh4_build._emblem_source(cars) as (archive, name):
+                ns = fh4_build.reader()
+                ns["open"] = lambda k, *_args: io.BytesIO(archive.read(k))
+                texture = ns["Texture"](name)
+                texture.deserialize()
+            image = Image.open(io.BytesIO(texture.buffer)).convert("RGBA")
+            logo = gui_assets.Image(*image.size, image.tobytes())
+            self.fh4_emblem = gui_assets.picture_dds(gui_assets.forza_emblem_image(logo), template)
+            self.fh4_emblem_key = key
+        return self.fh4_emblem
+
+    def get_fh4_plate_face(self, fonts_zip: Path) -> Any:
+        from dsfforza.game import plate_fonts
+
+        if not fonts_zip.is_file():
+            return None
+        key = _path_stamp(fonts_zip)
+        if self.fh4_face_key != key:
+            self.fh4_face = plate_fonts.fh4_face(fonts_zip)
+            self.fh4_face_key = key
+        return self.fh4_face
+
 
 _RENDER_CACHE = _RenderAssetsCache()
 _CLASSIFY_CACHE: dict[Any, tuple[list[Path], list[Any], list[dict[str, Any]], list[dict[str, Any]], list[str]]] = {}
@@ -572,6 +612,103 @@ def clear_caches() -> None:
 
 
 # --- Forza source classification & game data ------------------------------------------------
+
+
+def _is_sqlite_file(path: Path) -> bool:
+    try:
+        with path.open("rb") as stream:
+            return stream.read(len(_SQLITE_MAGIC)) == _SQLITE_MAGIC
+    except OSError:
+        return False
+
+
+def _fh4_db_kind(path: Path) -> str | None:
+    """Return `'full'`, `'metadata'`, or None if `path` is not a readable FH4 SQLite database."""
+    from dsfforza.formats import fh4_db
+
+    if not _is_sqlite_file(path):
+        return None
+    try:
+        with fh4_db.connect(path) as db:
+            if fh4_db.has_powertrain(db):
+                return "full"
+            cols = fh4_db._columns(db, "Data_Car")
+            if {"isopenwheel", "visibleonlyifowned"} <= cols:
+                return "metadata"
+            return None
+    except (OSError, ValueError, Exception):  # noqa: BLE001 - sqlite3.Error / bad schema
+        return None
+
+
+def _is_fh4_reader_file(path: Path) -> bool:
+    import hashlib
+
+    from dsfforza.convert.fh4 import scene as fh4_scene
+
+    if path.name.lower() != "carbin_importer.py" or not path.is_file():
+        return False
+    try:
+        digest = hashlib.sha256(path.read_text(encoding="utf-8").encode("utf-8")).hexdigest()
+    except (OSError, UnicodeDecodeError):
+        return False
+    return digest == fh4_scene.READER
+
+
+def _is_fh4_cars_dir(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    return any(p.suffix.lower() == ".zip" and p.stem.casefold() != "shared" for p in path.iterdir())
+
+
+def classify_fh4_sources(
+    forza_files: list[str | Path],
+) -> tuple[Path | None, Path | None, Path | None, dict[str, Any] | None, list[str]]:
+    """Locate FH4 `media/cars` directory, decrypted SQLite export, and optional pinned reader."""
+    fh4_cars: Path | None = None
+    fh4_db_path: Path | None = None
+    fh4_db_kind: str | None = None
+    fh4_reader: Path | None = None
+    notes: list[str] = []
+
+    for raw in forza_files:
+        path = Path(raw)
+        if path.is_dir():
+            if _is_fh4_cars_dir(path):
+                fh4_cars = fh4_cars or path
+            elif _is_fh4_cars_dir(path / "media" / "cars"):
+                fh4_cars = fh4_cars or (path / "media" / "cars")
+            elif _is_fh4_cars_dir(path / "cars"):
+                fh4_cars = fh4_cars or (path / "cars")
+            continue
+        if not path.is_file():
+            continue
+        if _is_fh4_reader_file(path):
+            fh4_reader = path
+            continue
+        db_kind = _fh4_db_kind(path)
+        if db_kind is not None and (fh4_db_path is None or (db_kind == "full" and fh4_db_kind != "full")):
+            fh4_db_path = path
+            fh4_db_kind = db_kind
+
+    if fh4_reader is not None:
+        os.environ["DSFF_FH4_READER"] = str(fh4_reader)
+    elif os.environ.get("DSFF_FH4_READER") and not Path(os.environ["DSFF_FH4_READER"]).is_file():
+        os.environ.pop("DSFF_FH4_READER", None)
+
+    if fh4_cars is None and fh4_db_path is None:
+        return None, None, fh4_reader, None, notes
+
+    archive_count = (
+        sum(1 for p in fh4_cars.glob("*.zip") if p.stem.casefold() != "shared") if fh4_cars is not None else 0
+    )
+    info = {
+        "cars": str(fh4_cars) if fh4_cars is not None else None,
+        "db": str(fh4_db_path) if fh4_db_path is not None else None,
+        "db_kind": fh4_db_kind,
+        "archives": archive_count,
+        "reader": str(fh4_reader) if fh4_reader is not None else None,
+    }
+    return fh4_cars, fh4_db_path, fh4_reader, info, notes
 
 
 def classify_forza_files(
@@ -600,8 +737,12 @@ def classify_forza_files(
         if key in seen_paths:
             continue
         seen_paths.add(key)
+        if path.is_dir():
+            continue
         if not path.is_file():
             notes.append(f"{path.name}: file not found; skipped")
+            continue
+        if path.name.lower() == "carbin_importer.py" or _is_sqlite_file(path):
             continue
 
         # Check STFS header first (4 bytes) so DLC packs are never mis-probed as XISO.
@@ -800,12 +941,178 @@ def _source_label(source: Any) -> str:
     return str(getattr(source, "game", "") or "").upper() or "?"
 
 
+def _fh4_roster_cache_stamp(fh4_cars: Path, fh4_db_path: Path) -> dict[str, Any]:
+    en_zip = fh4_cars.parent / "stripped" / "stringtables" / "EN.zip"
+    archives = []
+    for p in sorted(fh4_cars.glob("*.zip"), key=lambda x: x.name.casefold()):
+        if p.stem.casefold() == "shared":
+            continue
+        st = _path_stamp(p)
+        archives.append([p.name, st[1] if st else -1, st[2] if st else -1])
+    return {
+        "db": list(_path_stamp(fh4_db_path) or ()),
+        "strings": list(_path_stamp(en_zip) or ()),
+        "archives": archives,
+    }
+
+
+def _discover_fh4_cars(
+    fh4_cars: Path,
+    fh4_db_path: Path,
+    cache_dir: Path | None,
+    notes: list[str],
+) -> list[dict[str, Any]]:
+    """Scan FH4 player car archives + SQLite DB + EN.zip, caching metadata under `fh4-roster.json`."""
+    from dsfforza.build import _fs
+    from dsfforza.build import fh4 as fh4_build
+    from dsfforza.formats import fh4_db
+
+    fh4_build.check_shared_inputs(fh4_cars)
+    stamp = _fh4_roster_cache_stamp(fh4_cars, fh4_db_path)
+    cache_path = (Path(cache_dir) / FH4_ROSTER_CACHE_FILE) if cache_dir is not None else None
+    if cache_path is not None:
+        try:
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("version") == 1 and raw.get("stamp") == stamp:
+                cached_cars = raw.get("cars")
+                if isinstance(cached_cars, list):
+                    return cached_cars
+        except (OSError, ValueError):
+            pass
+
+    ns = fh4_build.reader()
+    strings = fh4_build._strings(fh4_cars)
+    discovered: list[dict[str, Any]] = []
+    skipped_non_player = 0
+    errors = 0
+
+    with fh4_db.connect(fh4_db_path) as db:
+        for path in sorted(fh4_cars.glob("*.zip"), key=lambda x: x.name.casefold()):
+            if path.stem.casefold() == "shared":
+                continue
+            try:
+                with zipfile.ZipFile(path) as z, contextlib.redirect_stdout(io.StringIO()):
+                    scene = fh4_build.scene_file(ns, z, path.stem)
+                if not fh4_build._player_scene(scene):
+                    skipped_non_player += 1
+                    continue
+                car = fh4_db.car_row(db, path.stem, scene.ordinal)
+                make, model, _ = strings.names(car)
+                year, _, _, _ = fh4_db.dimensions(db, car)
+                discovered.append(
+                    {
+                        "media": path.stem,
+                        "ordinal": int(scene.ordinal),
+                        "make": make.upper(),
+                        "model": model.upper(),
+                        "year": int(year),
+                        "display": f"{year} {make} {model}",
+                    }
+                )
+            except (OSError, ValueError, KeyError, zipfile.BadZipFile, Exception):  # noqa: BLE001
+                errors += 1
+
+    if skipped_non_player:
+        notes.append(f"FH4: {len(discovered)} player cars ({skipped_non_player} non-player archives skipped)")
+    if errors:
+        notes.append(f"FH4: skipped {errors} archive(s) with missing or unreadable metadata")
+
+    if cache_path is not None and discovered:
+        with contextlib.suppress(OSError):
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {"version": 1, "stamp": stamp, "cars": discovered}
+            _fs.write_atomic(cache_path, json.dumps(payload, ensure_ascii=False).encode("utf-8"), keep_if_locked=True)
+    return discovered
+
+
+def _build_fh4_roster_rows(
+    fh4_cars_list: list[dict[str, Any]],
+    fh4_cars_dir: Path,
+    fh4_db_path: Path,
+    installed_by_key: dict[str, dict[str, Any]],
+    current_builder: str | None,
+) -> list[dict[str, Any]]:
+    from dsfforza.build import dsfcar
+
+    rows: list[dict[str, Any]] = []
+    for item in fh4_cars_list:
+        media = item["media"]
+        key = dsfcar.key_of("FH4", media)
+        inst = installed_by_key.get(key)
+        status, update_avail = _car_status(inst, current_builder)
+        rows.append(
+            {
+                "key": key,
+                "media": media,
+                "game": "FH4",
+                "games": "FH4",
+                "is_dlc": False,
+                "source_label": "FH4",
+                "where": "FH4",
+                "source": {
+                    "game": "FH4",
+                    "media": media,
+                    "ordinal": item["ordinal"],
+                    "cars": str(fh4_cars_dir),
+                    "db": str(fh4_db_path),
+                },
+                "make": item["make"],
+                "model": item["model"],
+                "family": None,
+                "display": (inst or {}).get("display") or item["display"],
+                "year": item["year"],
+                "status": status,
+                "installed": inst is not None,
+                "enabled": bool(inst["enabled"]) if inst else False,
+                "model_id": inst["id"] if inst else None,
+                "installed_version": inst["version"] if inst else None,
+                "installed_builder": inst["builder"] if inst else None,
+                "update_available": update_avail,
+                "on_disc": True,
+            }
+        )
+    return rows
+
+
+def _load_roster_texts(
+    chosen_list: list[tuple[Any, Any]],
+    isos: list[Path],
+    cache_dir: Path | None,
+) -> dict[str, dict[str, Any]]:
+    from dsfforza.game import gui_assets
+
+    text_inputs = [{"media": c.name, "game": s.game} for c, s in chosen_list]
+    if not text_inputs:
+        return {}
+    ui_key = _ui_cache_key(isos)
+    can_use_text_cache = getattr(gui_assets.car_texts, "__module__", "") == "dsfforza.game.gui_assets"
+    if can_use_text_cache:
+        if _RENDER_CACHE.texts_key != ui_key and cache_dir is not None:
+            loaded = _load_car_texts_cache(cache_dir, ui_key)
+            if loaded is not None:
+                _RENDER_CACHE.texts_key = ui_key
+                _RENDER_CACHE.texts = loaded
+        if (
+            _RENDER_CACHE.texts_key == ui_key
+            and _RENDER_CACHE.texts
+            and all((str(item["game"]).upper(), item["media"]) in _RENDER_CACHE.texts for item in text_inputs)
+        ):
+            return {
+                item["media"]: _RENDER_CACHE.texts[(str(item["game"]).upper(), item["media"])] for item in text_inputs
+            }
+    texts = gui_assets.car_texts(text_inputs, isos)
+    if texts:
+        _RENDER_CACHE.seed_car_texts(text_inputs, texts, ui_key, cache_dir=cache_dir)
+    return texts
+
+
 def _build_roster_rows(
     roster_cars: dict[str, Any],
     isos: list[Path],
     installed_by_key: dict[str, dict[str, Any]],
     current_builder: str | None,
     cache_dir: Path | None = None,
+    extra_rows: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Merge discovered Forza cars with installed manager status into UI-ready rows."""
     from dsfforza.build import dsfcar, fm4_dlc, port_car
@@ -821,30 +1128,7 @@ def _build_roster_rows(
             continue
         chosen_list.append((rcar, source))
 
-    text_inputs = [{"media": c.name, "game": s.game} for c, s in chosen_list]
-    texts: dict[str, dict[str, Any]] = {}
-    if text_inputs:
-        ui_key = _ui_cache_key(isos)
-        can_use_text_cache = getattr(gui_assets.car_texts, "__module__", "") == "dsfforza.game.gui_assets"
-        if can_use_text_cache:
-            if _RENDER_CACHE.texts_key != ui_key and cache_dir is not None:
-                loaded = _load_car_texts_cache(cache_dir, ui_key)
-                if loaded is not None:
-                    _RENDER_CACHE.texts_key = ui_key
-                    _RENDER_CACHE.texts = loaded
-            if (
-                _RENDER_CACHE.texts_key == ui_key
-                and _RENDER_CACHE.texts
-                and all((str(item["game"]).upper(), item["media"]) in _RENDER_CACHE.texts for item in text_inputs)
-            ):
-                texts = {
-                    item["media"]: _RENDER_CACHE.texts[(str(item["game"]).upper(), item["media"])]
-                    for item in text_inputs
-                }
-        if not texts:
-            texts = gui_assets.car_texts(text_inputs, isos)
-            if texts:
-                _RENDER_CACHE.seed_car_texts(text_inputs, texts, ui_key, cache_dir=cache_dir)
+    texts = _load_roster_texts(chosen_list, isos, cache_dir)
 
     rows: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
@@ -889,6 +1173,12 @@ def _build_roster_rows(
                 "on_disc": True,
             }
         )
+
+    if extra_rows:
+        for extra in extra_rows:
+            if extra["key"] not in seen_keys:
+                seen_keys.add(extra["key"])
+                rows.append(extra)
 
     # Also include installed cars whose Forza source isn't currently mounted so users can manage them.
     for key, inst in sorted(installed_by_key.items()):
@@ -1006,6 +1296,8 @@ def discover(
     _DISCOVER_CACHE_STATE["input_key"] = input_key
     runtime = configure_runtime(game, cache_dir)
     isos, packages, discs_info, packs_info, notes = classify_forza_files(forza_files)
+    fh4_cars, fh4_db_path, _, fh4_info, fh4_notes = classify_fh4_sources(forza_files)
+    notes.extend(fh4_notes)
 
     with _with_out_paths(cache_dir) as (out_root, cache), _with_dlc_packages(packages):
         prepared = _prepare_game_data(game, isos, out_root, cache, notes)
@@ -1024,7 +1316,43 @@ def discover(
         notes.extend(mgr_warnings)
         installed_by_key = {c["key"]: c for c in installed_summary["cars"]}
         current_builder = _read_builder_version_cached()
-        rows = _build_roster_rows(roster_cars, isos, installed_by_key, current_builder, cache_dir=cache)
+
+        fh4_rows: list[dict[str, Any]] = []
+        if fh4_cars is not None and fh4_db_path is not None:
+            try:
+                fh4_list = _discover_fh4_cars(fh4_cars, fh4_db_path, cache, notes)
+                fh4_rows = _build_fh4_roster_rows(fh4_list, fh4_cars, fh4_db_path, installed_by_key, current_builder)
+                if fh4_info is not None:
+                    fh4_info["cars_found"] = len(fh4_rows)
+            except FileNotFoundError as exc:
+                if "carbin_importer.py" in str(exc):
+                    notes.append(
+                        "FH4 discovery skipped: missing pinned ForzaTech carbin_importer.py (d126767b); "
+                        "add carbin_importer.py alongside your Forza files."
+                    )
+                else:
+                    notes.append(f"FH4 discovery skipped: {exc}")
+            except (ValueError, OSError) as exc:
+                notes.append(f"FH4 discovery skipped: {exc}")
+        elif fh4_cars is not None:
+            notes.append(
+                "FH4 media folder found, but no decrypted FH4 SQLite database (.slt/.sqlite) was added; "
+                "add a decrypted fh4_gamedb export to discover and build FH4 cars."
+            )
+        elif fh4_db_path is not None:
+            notes.append(
+                f"FH4 SQLite database {fh4_db_path.name} found, but no FH4 media/cars folder was added; "
+                "add your Forza Horizon 4 folder to discover and build FH4 cars."
+            )
+
+        rows = _build_roster_rows(
+            roster_cars,
+            isos,
+            installed_by_key,
+            current_builder,
+            cache_dir=cache,
+            extra_rows=fh4_rows,
+        )
 
     return {
         "ok": True,
@@ -1033,6 +1361,7 @@ def discover(
         "prepared": prepared,
         "discs": discs_info,
         "dlc_packs": packs_info,
+        "fh4": fh4_info,
         "legacy_layout": legacy_layout,
         "notes": notes,
         "cars": rows,
@@ -1845,12 +2174,17 @@ def _remember_verified_summary(summary: Any) -> None:
 
 
 def _build_and_compress_car_sp(
-    chunk_path: Path, host: int, dsf: Path, compression: str
+    chunk_path: Path,
+    host: int,
+    dsf: Path,
+    compression: str,
+    *,
+    vsct_override: Any = None,
 ) -> tuple[int, bytes, _ParsedCarSp]:
     """Build `car.sp`, inspect plain bytes (including UIDs/sound IDs) before compressing, and return `(model_id, car_sp, parsed)`."""
     from dsfforza.build import car_compression, car_package, dsfcar
 
-    car_model_id, car_sp = car_package.make_bytes(chunk_path, None, host, dsf)
+    car_model_id, car_sp = car_package.make_bytes(chunk_path, None, host, dsf, vsct_override=vsct_override)
     plain_summary = dsfcar.inspect_car_sp(car_sp, collect_uids=True, collect_sound_ids=True)
     if compression != "off":
         car_sp = car_compression.compress_car_sp(car_sp, compression)
@@ -1861,6 +2195,332 @@ def _build_and_compress_car_sp(
         summary = plain_summary
     _remember_verified_summary(summary)
     return car_model_id, car_sp, _ParsedCarSp(summary, digest)
+
+
+def _render_fh4_car_images(
+    spec: Any,
+    dsf: Path,
+    chunk_path: Path,
+    game_dir: Path,
+    fh4_cars: Path,
+    fh4_db_path: Path | None,
+    *,
+    render_picture: bool,
+    render_preview_png: bool = True,
+) -> tuple[str, dict[str, bytes], bytes | None]:
+    """Render FH4 badge, nameplate, emblem, and garage picture DDS (+ optional preview PNG)."""
+    from dsfforza.build import dsfcar
+    from dsfforza.build import fh4 as fh4_build
+    from dsfforza.formats import fh4_db, xds
+    from dsfforza.game import fh4_badges, game_paths, gui_assets
+
+    gui_sp = game_paths.vanilla(game_dir / "Install" / "gui.sp", quiet=True)
+    fonts_path = game_paths.vanilla(game_dir / "media" / "Fonts.fchunk", quiet=True)
+    template = _RENDER_CACHE.get_template(gui_sp)
+    group = gui_assets.dsf_make(spec.make, spec.model)
+
+    icons: tuple[str, ...] = ()
+    if fh4_db_path is not None:
+        with fh4_db.connect(fh4_db_path) as db:
+            icons = fh4_db.maker_icons(db, spec.media, spec.ordinal)
+    logo = fh4_badges.maker_logo(fh4_cars, icons)
+    badge_img = gui_assets.badge_glyph(logo or gui_assets.maker_badge(group))
+    plate_face = _RENDER_CACHE.get_fh4_plate_face(fh4_cars.parent / "ui" / "Fonts.zip")
+    plate_img = gui_assets.nameplate(spec.model, face=plate_face)
+    plate_img.kind = "plate"
+    emblem_bytes = _RENDER_CACHE.get_fh4_emblem(fh4_cars, template, _RENDER_CACHE.template_key)
+
+    images: dict[str, bytes] = {
+        dsfcar.BADGE: dsfcar._png_bytes(badge_img),
+        dsfcar.PLATE: dsfcar._png_bytes(plate_img),
+        dsfcar.EMBLEM: emblem_bytes,
+    }
+
+    preview_png: bytes | None = None
+    if render_picture and gui_sp.is_file() and fonts_path.is_file():
+        backdrop = _RENDER_CACHE.get_backdrop(gui_sp, dsf, fonts_path)
+        rendered = gui_assets.render_car((dsf, chunk_path), fh4_build.SPOOL)
+        picture = gui_assets.compose_picture(rendered, badge_img, plate_img, backdrop)
+        images[dsfcar.PICTURE] = gui_assets.picture_dds(picture, template)
+        if render_preview_png:
+            if getattr(xds.png_bytes, "__module__", "") != "dsfforza.formats.xds":
+                preview_png = xds.png_bytes(picture.w, picture.h, gui_assets.preview_rgba(picture))
+            else:
+                from PIL import Image as PilImage
+
+                buf = io.BytesIO()
+                PilImage.frombytes("RGBA", (picture.w, picture.h), bytes(gui_assets.preview_rgba(picture))).save(
+                    buf, format="PNG", compress_level=1
+                )
+                preview_png = buf.getvalue()
+
+    return group, images, preview_png
+
+
+def _fh4_error_result(
+    key: str,
+    media: str,
+    started: float,
+    error: str,
+    *,
+    tb: str | None = None,
+    log: str = "",
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "ok": False,
+        "key": key,
+        "media": media,
+        "game": "FH4",
+        "dsfcar_bytes": None,
+        "dsfcar_size": 0,
+        "members": None,
+        "picture_png_bytes": None,
+        "manifest": None,
+        "report": None,
+        "seconds": round(time.time() - started, 1),
+        "error": error,
+        "log": log,
+    }
+    if tb is not None:
+        out["traceback"] = tb
+    return out
+
+
+def _resolve_fh4_spec(fh4_cars: Path, fh4_db_path: Path, media: str) -> Any:
+    from dsfforza.build import fh4 as fh4_build
+    from dsfforza.formats import fh4_db
+
+    ns = fh4_build.reader()
+    strings = fh4_build._strings(fh4_cars)
+    with fh4_db.connect(fh4_db_path) as db:
+        spec_dict, _ = fh4_build._stock_car(
+            fh4_cars,
+            ns,
+            db,
+            strings,
+            fh4_db_path,
+            {"media": media},
+            skip_split_tyres=False,
+            players_only=True,
+        )
+    if spec_dict is None:
+        raise ValueError(f"{media}: not a playable FH4 car")
+    return fh4_build.Spec(**spec_dict)
+
+
+def _pack_fh4_dsfcar(
+    spec: Any,
+    *,
+    key: str,
+    version: int,
+    resolved_builder: str | None,
+    car_model_id: int,
+    car_sp: bytes,
+    parsed_sp: _ParsedCarSp,
+    group: str,
+    images: dict[str, bytes],
+    bars: dict[str, Any],
+    report: dict[str, Any],
+    unpack_only: bool,
+) -> tuple[dict[str, Any], bytes | None, int, dict[str, bytes] | None]:
+    from dsfforza.build import dsfcar
+
+    requires = [
+        *dsfcar.PIPELINE_REQUIRES,
+        "hud.multi_emblem",
+        *_shader_requirements_from_parsed(car_sp, parsed_sp),
+    ]
+    source_info: dict[str, Any] = {
+        "pipeline": "dsfforza",
+        "game": "FH4",
+        "media": spec.media,
+        "plate_source": "text",
+    }
+    if resolved_builder:
+        source_info["builder"] = resolved_builder
+
+    manifest: dict[str, Any] = {
+        "format": dsfcar.FORMAT,
+        "format_version": dsfcar.FORMAT_VERSION,
+        "key": key,
+        "version": version,
+        "car": {
+            "file": dsfcar.CAR,
+            "sha256": parsed_sp.sha256,
+            "model_id": car_model_id,
+            "host": spec.host,
+        },
+        "names": {
+            "display": spec.display,
+            "make": spec.make,
+            "model": spec.model,
+            "year": spec.year,
+            "maker_group": group,
+        },
+        "images": {k: v for k, v in dsfcar.IMAGE_MEMBERS.items() if v in images},
+        "requires": requires,
+        "source": source_info,
+    }
+    garage = dsfcar._garage_manifest_fields({"handling": {"bars": bars}, "vehicle_stats": report.get("vehicle_stats")})
+    if garage:
+        manifest["garage"] = garage
+
+    manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    members: dict[str, bytes] = {dsfcar.MANIFEST: manifest_bytes, dsfcar.CAR: car_sp}
+    for name in sorted(images):
+        members[name] = images[name]
+
+    problems = _validate_car_members(manifest, car_sp, members, parsed=parsed_sp)
+    if problems:
+        raise ValueError(f"packed .dsfcar failed validation: {'; '.join(problems)}")
+
+    if unpack_only:
+        return manifest, None, sum(len(v) for v in members.values()), members
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
+        for name, data in members.items():
+            comp = zipfile.ZIP_DEFLATED if name == dsfcar.EMBLEM else zipfile.ZIP_STORED
+            z.writestr(name, data, compress_type=comp)
+    dsfcar_bytes = buf.getvalue()
+    return manifest, dsfcar_bytes, len(dsfcar_bytes), None
+
+
+def _build_fh4_car(
+    job_dict: dict[str, Any],
+    *,
+    media: str,
+    key: str,
+    game_dir: Path,
+    cache_dir: Path,
+    resolved_builder: str | None,
+    version: int,
+    render_picture: bool,
+    render_preview_png: bool,
+    unpack_only: bool,
+    compression: str,
+    started: float,
+) -> dict[str, Any]:
+    """Convert one FH4 car inside Pyodide/CPython and return the standard `build_car` result dict."""
+    from dsfforza.build import car_manager, port_car
+    from dsfforza.build import fh4 as fh4_build
+
+    source = job_dict.get("source") if isinstance(job_dict.get("source"), dict) else {}
+    raw_cars = job_dict.get("fh4_cars") or source.get("cars")
+    raw_db = job_dict.get("fh4_db") or source.get("db")
+    if job_dict.get("fh4_reader"):
+        os.environ["DSFF_FH4_READER"] = str(job_dict["fh4_reader"])
+    elif os.environ.get("DSFF_FH4_READER") and not Path(os.environ["DSFF_FH4_READER"]).is_file():
+        os.environ.pop("DSFF_FH4_READER", None)
+    if not raw_cars or not raw_db:
+        return _fh4_error_result(
+            key,
+            media,
+            started,
+            "Missing FH4 media/cars directory or decrypted FH4 SQLite database",
+        )
+
+    fh4_cars = Path(raw_cars)
+    fh4_db_path = Path(raw_db)
+    succeeded = False
+    tmp_ctx = (
+        contextlib.nullcontext(Path(job_dict["work_dir"]))
+        if job_dict.get("work_dir")
+        else tempfile.TemporaryDirectory(prefix=f"dsff-web-fh4-{media}-")
+    )
+    log_buf = io.StringIO()
+
+    with tmp_ctx as tmp_dir, _with_out_paths(cache_dir):
+        run_dir = Path(tmp_dir) / "fh4_run"
+        try:
+            spec = _resolve_fh4_spec(fh4_cars, fh4_db_path, media)
+            old_out, old_err = sys.stdout, sys.stderr
+            sys.stdout = sys.stderr = log_buf
+            try:
+                chunk_path, used_dsf, bars = fh4_build.run(
+                    fh4_cars,
+                    run_dir,
+                    spec,
+                    fh4_db_path,
+                    previews=False,
+                    merged_archive=False,
+                )
+            finally:
+                sys.stdout, sys.stderr = old_out, old_err
+
+            report = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+            car_model_id, car_sp, parsed_sp = _build_and_compress_car_sp(
+                chunk_path,
+                spec.host,
+                used_dsf,
+                compression,
+                vsct_override=port_car.vsct_spec_from_dict(report.get("vsct")),
+            )
+            group, images, preview_png = _render_fh4_car_images(
+                spec,
+                used_dsf,
+                chunk_path,
+                game_dir,
+                fh4_cars,
+                fh4_db_path,
+                render_picture=render_picture,
+                render_preview_png=render_preview_png,
+            )
+            manifest, dsfcar_bytes, dsfcar_size, out_members = _pack_fh4_dsfcar(
+                spec,
+                key=key,
+                version=version,
+                resolved_builder=resolved_builder,
+                car_model_id=car_model_id,
+                car_sp=car_sp,
+                parsed_sp=parsed_sp,
+                group=group,
+                images=images,
+                bars=bars,
+                report=report,
+                unpack_only=unpack_only,
+            )
+
+            if job_dict.get("check_plugin"):
+                plugin = game_dir / car_manager.PLUGIN
+                if plugin.is_file():
+                    car_manager.check_plugin(plugin, manifest["requires"], manifest["key"])
+
+            uids_b64, sound_ids_b64 = _encode_car_id_caches(parsed_sp)
+            succeeded = True
+            return {
+                "ok": True,
+                "key": manifest["key"],
+                "media": media,
+                "game": "FH4",
+                "display": manifest["names"]["display"],
+                "builder": resolved_builder,
+                "dsfcar_bytes": dsfcar_bytes,
+                "dsfcar_size": dsfcar_size,
+                "members": out_members,
+                "picture_png_bytes": preview_png,
+                "manifest": manifest,
+                "car_uids_b64": uids_b64,
+                "car_sound_ids_b64": sound_ids_b64,
+                "report": report,
+                "seconds": round(time.time() - started, 1),
+                "error": None,
+                "log": log_buf.getvalue()[-4000:],
+            }
+        except BaseException as error:  # noqa: BLE001 - returned cleanly to JS worker caller
+            return _fh4_error_result(
+                key,
+                media,
+                started,
+                f"{type(error).__name__}: {error}",
+                tb=traceback.format_exc()[-4000:],
+                log=log_buf.getvalue()[-4000:],
+            )
+        finally:
+            fh4_build._release_car()
+            _BUILD_CAR_GC_STATE[0] += 1
+            if not succeeded or (_BUILD_CAR_GC_STATE[0] % _BUILD_CAR_GC_INTERVAL == 0):
+                gc.collect()
 
 
 def _encode_car_id_caches(parsed_sp: _ParsedCarSp) -> tuple[str | None, str | None]:
@@ -1884,28 +2544,43 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
     from dsfforza.build import builder_version, car_compression, dsfcar, port_batch
 
     started = time.time()
-    succeeded = False
-    media = str(job_dict["media"])
-    game = str(job_dict["game"])
+    media, game = str(job_dict["media"]), str(job_dict["game"])
     key = dsfcar.key_of(game, media)
-    game_dir = Path(job_dict["game_dir"])
+    game_dir, cache_dir = Path(job_dict["game_dir"]), Path(job_dict["cache"])
     dsf = Path(job_dict.get("dsf") or (game_dir / "Install" / "dngvehicles.sp"))
-    cache_dir = Path(job_dict["cache"])
     isos = [Path(p) for p in job_dict.get("isos", [])]
     dlc_paths = [Path(p) for p in job_dict.get("dlc_files", [])]
     port_options = list(job_dict.get("port_options") or shlex.split(port_batch.DEFAULT_PORT_OPTIONS, posix=True))
-    spool_id = int(job_dict.get("spool_id", 1))
-    version = int(job_dict.get("version", 1))
+    spool_id, version = int(job_dict.get("spool_id", 1)), int(job_dict.get("version", 1))
     render_picture = bool(job_dict.get("render_picture", True))
     render_preview_png = bool(job_dict.get("render_preview_png", True))
     unpack_only = bool(job_dict.get("unpack_only", False))
     compression = car_compression.normalize_mode(job_dict.get("car_compression"))
 
     configure_runtime(game_dir, cache_dir)
+    resolved_builder = job_dict.get("builder") or builder_version.read()
+
+    if game.upper() == "FH4":
+        return _build_fh4_car(
+            job_dict,
+            media=media,
+            key=key,
+            game_dir=game_dir,
+            cache_dir=cache_dir,
+            resolved_builder=resolved_builder,
+            version=version,
+            render_picture=render_picture,
+            render_preview_png=render_preview_png,
+            unpack_only=unpack_only,
+            compression=compression,
+            started=started,
+        )
+
+    succeeded = False
+
     classified_isos, packages, _, _, _ = classify_forza_files([*isos, *dlc_paths])
     if classified_isos:
         isos = classified_isos
-    resolved_builder = job_dict.get("builder") or builder_version.read()
 
     tmp_ctx = (
         contextlib.nullcontext(Path(job_dict["work_dir"]))

@@ -1827,5 +1827,205 @@ class PerformanceAndParityTest(unittest.TestCase):
         worker_py.clear_caches()
 
 
+class Fh4WebWorkerTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.enterContext(mock.patch.dict("os.environ"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="dsff-web-fh4-"))
+        self.game = self.tmp / "game"
+        self.cache = self.tmp / "out" / "cache"
+        archive(self.game / "Install" / "dngvehicles.sp", [1, 2, 62, 266])
+        plugin(self.game)
+        worker_py.clear_caches()
+
+    def tearDown(self) -> None:
+        worker_py.clear_caches()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _make_fh4_db(self, path: Path, *, full: bool = True) -> Path:
+        import contextlib
+        import sqlite3
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(sqlite3.connect(path)) as db, db:
+            extra = ", IsOpenWheel INT, VisibleOnlyIfOwned INT" if full else ""
+            db.execute(
+                "CREATE TABLE Data_Car ("
+                "Id INT, MediaName TEXT, Year INT, MakeID INT, DisplayName TEXT, ModelShort TEXT, "
+                "FrontTireWidthMM INT, FrontTireAspect INT, FrontWheelDiameterIN INT, "
+                f"RearTireWidthMM INT, RearTireAspect INT, RearWheelDiameterIN INT{extra})"
+            )
+            if full:
+                db.execute(
+                    "CREATE TABLE List_UpgradeTireCompound ("
+                    "Ordinal INT, IsStock INT, TireModelName TEXT, WetTireModelName TEXT, SnowTireModelName TEXT)"
+                )
+                db.execute("CREATE TABLE List_UpgradeMotor (MotorID INT, Ordinal INT, IsStock INT)")
+                db.execute(
+                    "CREATE TABLE Data_Motor (MotorID INT, NumRPMEntriesArray INT, TorqueCurveFullThrottleID INT)"
+                )
+                db.execute("CREATE TABLE List_UpgradeEngine (EngineID INT, Ordinal INT, IsStock INT)")
+                db.execute("CREATE TABLE Data_Drivetrain (DrivetrainID INT)")
+                db.execute("CREATE TABLE List_TorqueCurve (TorqueCurveID INT, NumTorqueValues INT)")
+                db.execute("CREATE TABLE List_CarMake (ID INT, IconPathLarge TEXT, IconPath TEXT)")
+            vals = (
+                424,
+                "MAZ_RX7_97",
+                1997,
+                1,
+                "RX-7",
+                "RX-7",
+                225,
+                50,
+                16,
+                225,
+                50,
+                16,
+                *([] if not full else [0, 0]),
+            )
+            placeholders = ",".join("?" * len(vals))
+            db.execute(f"INSERT INTO Data_Car VALUES ({placeholders})", vals)
+            if full:
+                db.execute("INSERT INTO List_UpgradeTireCompound VALUES (424, 1, 'c', 'c', 'c')")
+                db.execute("INSERT INTO List_CarMake VALUES (1, '', '')")
+        return path
+
+    def test_classify_fh4_sources_and_discover_notes_when_db_missing(self) -> None:
+        fh4_cars = self.tmp / "fh4" / "media" / "cars"
+        fh4_cars.mkdir(parents=True)
+        with zipfile.ZipFile(fh4_cars / "MAZ_RX7_97.zip", "w") as z:
+            z.writestr("dummy.txt", b"ok")
+
+        # Media alone without decrypted DB reports a clear note and skips cleanly.
+        res = worker_py.discover(self.game, [str(fh4_cars)], self.cache)
+        self.assertTrue(res["ok"])
+        self.assertIsNotNone(res["fh4"])
+        self.assertEqual(res["fh4"]["archives"], 1)
+        self.assertIsNone(res["fh4"]["db"])
+        self.assertTrue(any("SQLite" in n for n in res["notes"]))
+
+        # Adding a full FH4 SQLite DB classifies it without producing disc warnings.
+        db_path = self._make_fh4_db(self.tmp / "fh4_gamedb.slt", full=True)
+        isos, pkgs, _, _, disc_notes = worker_py.classify_forza_files([str(fh4_cars), str(db_path)])
+        self.assertEqual(isos, [])
+        self.assertEqual(pkgs, [])
+        self.assertEqual(disc_notes, [])
+
+        cars, found_db, _, info, _ = worker_py.classify_fh4_sources([str(fh4_cars), str(db_path)])
+        self.assertEqual(cars, fh4_cars)
+        self.assertEqual(found_db, db_path)
+        self.assertEqual(info["db_kind"], "full")
+
+    def test_discover_fh4_merges_and_caches_roster_rows(self) -> None:
+        from dsfforza.build import fh4 as fh4_build
+
+        fh4_cars = self.tmp / "fh4" / "media" / "cars"
+        fh4_cars.mkdir(parents=True)
+        with zipfile.ZipFile(fh4_cars / "MAZ_RX7_97.zip", "w") as z:
+            z.writestr("dummy.txt", b"ok")
+        en_zip = fh4_cars.parent / "stripped" / "stringtables" / "EN.zip"
+        en_zip.parent.mkdir(parents=True)
+        en_zip.write_bytes(b"PK")
+        db_path = self._make_fh4_db(self.tmp / "fh4_gamedb.slt", full=True)
+
+        fake_scene = mock.Mock(ordinal=424)
+        fake_strings = mock.Mock()
+        fake_strings.names.return_value = ("Mazda", "RX-7", "RX-7")
+
+        with (
+            mock.patch.object(fh4_build, "check_shared_inputs"),
+            mock.patch.object(fh4_build, "reader", return_value={}),
+            mock.patch.object(fh4_build, "scene_file", return_value=fake_scene) as scene_mock,
+            mock.patch.object(fh4_build, "_player_scene", return_value=True),
+            mock.patch.object(fh4_build, "_strings", return_value=fake_strings),
+        ):
+            res1 = worker_py.discover(self.game, [str(fh4_cars), str(db_path)], self.cache)
+            self.assertTrue(res1["ok"])
+            self.assertEqual(len(res1["cars"]), 1)
+            row = res1["cars"][0]
+            self.assertEqual(row["key"], "forza.fh4.MAZ_RX7_97")
+            self.assertEqual(row["game"], "FH4")
+            self.assertEqual(row["source_label"], "FH4")
+            self.assertEqual(row["make"], "MAZDA")
+            self.assertEqual(row["model"], "RX-7")
+            self.assertEqual(row["year"], 1997)
+            self.assertEqual(row["source"]["ordinal"], 424)
+            self.assertEqual(scene_mock.call_count, 1)
+
+            # Second discover hits cache/fh4-roster.json and does not reopen car ZIPs.
+            res2 = worker_py.discover(self.game, [str(fh4_cars), str(db_path)], self.cache)
+            self.assertEqual(len(res2["cars"]), 1)
+            self.assertEqual(scene_mock.call_count, 1)
+
+    def test_build_car_fh4_packages_and_validates_with_builder_and_multi_emblem(self) -> None:
+        from dsfforza.build import car_package
+        from dsfforza.build import fh4 as fh4_build
+
+        fh4_cars = self.tmp / "fh4" / "media" / "cars"
+        fh4_cars.mkdir(parents=True)
+        db_path = self._make_fh4_db(self.tmp / "fh4_gamedb.slt", full=True)
+        fake_sp = car_sp(self.tmp / "built.sp", car=1, host=266)
+        fake_spec = {
+            "media": "MAZ_RX7_97",
+            "ordinal": 424,
+            "make": "Mazda",
+            "model": "RX-7",
+            "year": 1997,
+            "host": 266,
+            "tyre": [225, 50, 16],
+            "tyre_model": "c",
+            "provenance": "fh4_gamedb.slt + EN.zip",
+            "speed_kmh": None,
+            "tach_rpm": None,
+            "rear_tyre": [225, 50, 16],
+            "host_free": True,
+        }
+
+        def fake_run(_cars, run_dir, _spec, _db, **_kwargs):
+            run_dir.mkdir(parents=True, exist_ok=True)
+            chunk = run_dir / "MAZ_RX7_97.chnk"
+            chunk.write_bytes(b"chunk")
+            (run_dir / "report.json").write_text(json.dumps({"handling": {"bars": {"speed": 0.6}}}), encoding="utf-8")
+            return chunk, self.game / "Install" / "dngvehicles.sp", {"speed": 0.6}
+
+        fake_images = {
+            dsfcar.PICTURE: dds(),
+            dsfcar.BADGE: png(58, 58),
+            dsfcar.PLATE: png(98, 34),
+            dsfcar.EMBLEM: dds(),
+        }
+
+        with (
+            mock.patch.object(fh4_build, "reader", return_value={}),
+            mock.patch.object(fh4_build, "_strings", return_value=mock.Mock()),
+            mock.patch.object(fh4_build, "_stock_car", return_value=(fake_spec, {})),
+            mock.patch.object(fh4_build, "run", side_effect=fake_run),
+            mock.patch.object(fh4_build, "_release_car"),
+            mock.patch.object(car_package, "make_bytes", return_value=(1, fake_sp)),
+            mock.patch.object(worker_py, "_render_fh4_car_images", return_value=("MAZDA", fake_images, None)),
+        ):
+            res = worker_py.build_car(
+                {
+                    "media": "MAZ_RX7_97",
+                    "game": "FH4",
+                    "game_dir": str(self.game),
+                    "cache": str(self.cache),
+                    "fh4_cars": str(fh4_cars),
+                    "fh4_db": str(db_path),
+                    "builder": "release v0.9.0",
+                    "unpack_only": True,
+                    "car_compression": "off",
+                }
+            )
+
+        self.assertTrue(res["ok"], res.get("error"))
+        self.assertEqual(res["key"], "forza.fh4.MAZ_RX7_97")
+        self.assertEqual(res["manifest"]["source"]["game"], "FH4")
+        self.assertEqual(res["manifest"]["source"]["builder"], "release v0.9.0")
+        self.assertIn("hud.multi_emblem", res["manifest"]["requires"])
+        self.assertIsNotNone(res["members"])
+        self.assertIn(dsfcar.CAR, res["members"])
+        self.assertIn(dsfcar.EMBLEM, res["members"])
+
+
 if __name__ == "__main__":
     unittest.main()

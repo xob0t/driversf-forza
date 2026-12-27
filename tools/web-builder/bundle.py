@@ -47,7 +47,9 @@ REQUIRED_CAPABILITIES = (
     "lua.bootstrap",
     "locale.strings",
     "hud.fonts",
+    "hud.multi_emblem",
     "archive.lamp_shaders_v4",
+    "archive.lamp_shaders_v5",
     "archive.decal_shaders_v1",
     "archive.trim_shaders_v1",
     "archive.dash_shaders_v1",
@@ -164,6 +166,27 @@ def resolve_version(repo: Path = REPO, version: str | None = None) -> tuple[str,
     return label, f"release {label}", commit_sha
 
 
+FH4_READER_REL = "_ref/ForzaTech-extraction-tools/scripts/carbin_importer.py"
+
+
+def _fh4_reader_bytes(fh4_reader: Path | None = None) -> bytes | None:
+    """Return normalized LF bytes for an explicitly supplied, SHA-256-verified FH4 reader."""
+    if fh4_reader is None:
+        return None
+    import hashlib
+
+    from dsfforza.convert.fh4 import scene as fh4_scene
+
+    candidate = Path(fh4_reader)
+    if not candidate.is_file():
+        raise SystemExit(f"missing --fh4-reader file: {candidate}")
+    source = candidate.read_text(encoding="utf-8")
+    digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
+    if digest != fh4_scene.READER:
+        raise SystemExit(f"unexpected --fh4-reader SHA-256 {digest}; expected {fh4_scene.READER}")
+    return source.encode("utf-8")
+
+
 def build_dsfforza_zip(
     target: Path,
     version_label: str,
@@ -171,16 +194,20 @@ def build_dsfforza_zip(
     *,
     repo: Path = REPO,
     files: list[str] | None = None,
+    fh4_reader: Path | None = None,
 ) -> int:
     """Write `<target>` (`assets/dsfforza.zip`) with root-relative repo paths plus `VERSION`."""
     repo = Path(repo)
     selected = select_zip_files(repo_files(repo) if files is None else files)
+    reader_bytes = _fh4_reader_bytes(fh4_reader)
     target.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(target, "w", zipfile.ZIP_STORED) as zf:
         for rel in selected:
             zf.write(repo / rel, rel)
+        if reader_bytes is not None and FH4_READER_REL not in selected:
+            zf.writestr(FH4_READER_REL, reader_bytes)
         zf.writestr(builder_version.VERSION_FILE, f"{version_label} {commit_sha}\n")
-    return len(selected) + 1
+    return len(selected) + 1 + (1 if reader_bytes is not None and FH4_READER_REL not in selected else 0)
 
 
 def write_bundled_decode_mjs(src: Path, dst: Path) -> None:
@@ -331,6 +358,7 @@ def build_bundle(
     accel_so: Path | None = None,
     xma_dir: Path | None = None,
     web_dir: Path | None = None,
+    fh4_reader: Path | None = None,
     require_all: bool = False,
     files: list[str] | None = None,
 ) -> dict:
@@ -355,7 +383,14 @@ def build_bundle(
     _copy_web_dir(web_path, out_dir)
     assets_dir.mkdir(parents=True, exist_ok=True)
 
-    build_dsfforza_zip(assets_dir / "dsfforza.zip", version_label, commit_sha, repo=repo, files=files)
+    build_dsfforza_zip(
+        assets_dir / "dsfforza.zip",
+        version_label,
+        commit_sha,
+        repo=repo,
+        files=files,
+        fh4_reader=fh4_reader,
+    )
     write_bundled_decode_mjs(repo / DECODE_MJS_SRC, assets_dir / "decode.mjs")
     for rel_src, dst_name in STATIC_ASSETS.values():
         src = repo / rel_src
@@ -417,6 +452,12 @@ def main(argv: list[str] | None = None) -> int:
         help="directory holding xma_wasm.{mjs,wasm} (default: out/xma-wasm)",
     )
     parser.add_argument("--web-dir", type=Path, default=None, help="static web app directory (default: web/)")
+    parser.add_argument(
+        "--fh4-reader",
+        type=Path,
+        default=None,
+        help="pinned ForzaTech carbin_importer.py for FH4 support (default: auto-include from _ref if present)",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--require-all",
@@ -445,6 +486,7 @@ def main(argv: list[str] | None = None) -> int:
         accel_so=args.accel_so,
         xma_dir=args.xma_dir,
         web_dir=args.web_dir,
+        fh4_reader=args.fh4_reader,
         require_all=args.require_all,
     )
     zip_path = args.out / "assets" / "dsfforza.zip"

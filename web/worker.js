@@ -28,6 +28,7 @@ let lastGameBaseMountKey = null;
 let lastGameCarsMountKey = null;
 let lastForzaMountKey = null;
 let lastMountedForzaPaths = [];
+let lastMountedForzaByKind = { xiso: [], stfs: [], fh4_db: [], fh4_reader: [], fh4_cars: [] };
 let lastOpfsMtimesText = null;
 let lastOpfsEntryCount = 0;
 let hasSyncedOpfs = false;
@@ -52,6 +53,7 @@ const SHARED_CACHE_FILES = [
   "cache/host-survey.json",
   "cache/dsf-fleet.json",
   "cache/forza-roster.json",
+  "cache/fh4-roster.json",
   "cache/carbin-doors.json",
   "cache/car-texts.json",
   "cache/sound/vanilla-banks.json",
@@ -243,6 +245,7 @@ export function resetWorkerMountState() {
   lastGameCarsMountKey = null;
   lastForzaMountKey = null;
   lastMountedForzaPaths = [];
+  lastMountedForzaByKind = { xiso: [], stfs: [], fh4_db: [], fh4_reader: [], fh4_cars: [] };
 }
 
 export function resetWorkerOpfsState() {
@@ -368,26 +371,59 @@ function mountForzaFiles(FS, forzaFiles) {
   FS.mkdirTree("/repo/assets");
 
   const WORKERFS = FS.filesystems.WORKERFS;
-  // Mount Forza ISOs and DLC STFS packs under `/repo/assets/main/` (and `extra_<N>/` on name collision).
+  // Mount Forza ISOs, DLC STFS packs, FH4 SQLite DBs and optional reader under `/repo/assets/main/`
+  // (and `extra_<N>/` on name collision). Mount FH4 `media/` archives lazily in flat WORKERFS
+  // buckets under `/repo/assets/.fh4_raw/b<N>/` with MEMFS symlinks at `/repo/assets/fh4/<relPath>`
+  // so nested directories like `media/cars/` + `media/cars/_library/` stay zero-copy.
   const mountedForzaPaths = [];
+  const byKind = { xiso: [], stfs: [], fh4_db: [], fh4_reader: [], fh4_cars: [] };
   const usedNames = new Set();
   const rootBatch = [];
   let collisionIdx = 0;
 
+  const fh4Buckets = [];
+  const fh4Links = [];
+  const fh4SeenRel = new Set();
+
   for (const item of forzaFiles || []) {
     const file = item.file || item;
+    if (item.kind === "fh4_media" && item.relPath) {
+      const cleanRel = String(item.relPath).replaceAll("\\", "/").replace(/^\/+/, "");
+      if (!cleanRel || cleanRel.split("/").includes("..") || fh4SeenRel.has(cleanRel)) continue;
+      fh4SeenRel.add(cleanRel);
+      const baseName = cleanRel.slice(cleanRel.lastIndexOf("/") + 1);
+      const lowBase = baseName.toLowerCase();
+      let bucketIdx = fh4Buckets.findIndex((b) => !b.names.has(lowBase));
+      if (bucketIdx < 0) {
+        bucketIdx = fh4Buckets.length;
+        fh4Buckets.push({ names: new Set(), files: [] });
+      }
+      fh4Buckets[bucketIdx].names.add(lowBase);
+      fh4Buckets[bucketIdx].files.push(normalizeFileForMount(file, baseName));
+      fh4Links.push({
+        target: `/repo/assets/.fh4_raw/b${bucketIdx}/${baseName}`,
+        link: `/repo/assets/fh4/${cleanRel}`,
+      });
+      continue;
+    }
+
     const name = file.name;
     const low = name.toLowerCase();
+    let mountedPath;
     if (!usedNames.has(low)) {
       usedNames.add(low);
       rootBatch.push(file);
-      mountedForzaPaths.push(`/repo/assets/main/${name}`);
+      mountedPath = `/repo/assets/main/${name}`;
     } else {
       const subDir = `/repo/assets/extra_${collisionIdx++}`;
       FS.mkdirTree(subDir);
       FS.mount(WORKERFS, { files: [file] }, subDir);
       activeForzaMounts.push(subDir);
-      mountedForzaPaths.push(`${subDir}/${name}`);
+      mountedPath = `${subDir}/${name}`;
+    }
+    mountedForzaPaths.push(mountedPath);
+    if (item.kind && Object.hasOwn(byKind, item.kind)) {
+      byKind[item.kind].push(mountedPath);
     }
   }
 
@@ -397,8 +433,32 @@ function mountForzaFiles(FS, forzaFiles) {
     activeForzaMounts.push("/repo/assets/main");
   }
 
+  if (fh4Links.length) {
+    for (let i = 0; i < fh4Buckets.length; i++) {
+      const rawDir = `/repo/assets/.fh4_raw/b${i}`;
+      FS.mkdirTree(rawDir);
+      FS.mount(WORKERFS, { files: fh4Buckets[i].files }, rawDir);
+      activeForzaMounts.push(rawDir);
+    }
+    const madeDirs = new Set();
+    for (const { target, link } of fh4Links) {
+      const dir = link.slice(0, link.lastIndexOf("/"));
+      if (!madeDirs.has(dir)) {
+        FS.mkdirTree(dir);
+        madeDirs.add(dir);
+      }
+      FS.symlink(target, link);
+    }
+    const carsDir = "/repo/assets/fh4/media/cars";
+    if (madeDirs.has(carsDir)) {
+      mountedForzaPaths.push(carsDir);
+      byKind.fh4_cars.push(carsDir);
+    }
+  }
+
   lastForzaMountKey = forzaSig;
   lastMountedForzaPaths = mountedForzaPaths.slice();
+  lastMountedForzaByKind = byKind;
   return mountedForzaPaths;
 }
 
@@ -1356,14 +1416,14 @@ json.dumps(res)
   if (opfsAvailable) {
     await syncToOpfs(py.FS);
   }
-  return { ...JSON.parse(jsonResult), opfsAvailable, mountedForza };
+  return { ...JSON.parse(jsonResult), opfsAvailable, mountedForza, mountedByKind: lastMountedForzaByKind };
 }
 
 async function handlePrepareBuild(id, payload) {
   sendProgress(id, "mount", "Mounting game folder and Forza sources for build slot...");
   await syncFromOpfs(py.FS);
   const mountedForza = await mountUserFiles(py.FS, payload.gameFiles, payload.forzaFiles);
-  return { ok: true, mountedForza };
+  return { ok: true, mountedForza, mountedByKind: lastMountedForzaByKind };
 }
 
 function pushTransferableBuffer(transfer, seen, arr) {
@@ -1404,7 +1464,7 @@ json.dumps(res)
   if (opfsAvailable) {
     await syncToOpfs(py.FS);
   }
-  return { ...JSON.parse(jsonResult), opfsAvailable, mountedForza };
+  return { ...JSON.parse(jsonResult), opfsAvailable, mountedForza, mountedByKind: lastMountedForzaByKind };
 }
 
 async function handlePrewarmTask(id, payload) {
