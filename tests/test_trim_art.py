@@ -200,6 +200,48 @@ def test_seen_from_outside_grazing_boundary_ray_parity():
         trim_art._OCCLUDER_CACHE.clear()
 
 
+def test_seen_from_outside_axis_parallel_boundary_parity():
+    """Cardinal axis-parallel rays on zero and nonzero BVH node boundaries match exact reference
+    across native (AVX2/SSE2) and pure-Python BVH paths."""
+    from unittest.mock import patch
+
+    from dsfforza import _accel
+
+    def plane(a, b, z):
+        return [
+            [[a, -1.0, z], [b, -1.0, z], [b, 1.0, z]],
+            [[a, -1.0, z], [b, 1.0, z], [a, 1.0, z]],
+        ]
+
+    # Exact centreline (x = 0) boundary repro: n=3 splits SSE2 QNodes (leaf_limit=4),
+    # n=5 splits both SSE2 QNodes and AVX2 ONodes (leaf_limit=8).
+    c_zero = np.array([[[-0.125, -0.25, -0.003], [0.25, 0.0, -0.003], [-0.125, 0.25, -0.003]]], dtype=np.float64)
+    e_zero = np.array(plane(-1.0, -0.001, -0.001) + plane(0.001, 1.0, -0.001), dtype=np.float64)
+    cases = []
+    for n in (3, 5):
+        o = np.array([tri for i in range(n) for tri in plane(-1.0, 0.0, i * 0.1)], dtype=np.float64)
+        cases.append((f"zero_x_n{n}", o, c_zero, e_zero))
+        # Shifted onto a nonzero boundary (x = 2.5, y = -1.25, z = 0.75) and rotated to ±X / ±Y.
+        shift = np.array([2.5, -1.25, 0.75], dtype=np.float64)
+        cases.append((f"nonzero_x_n{n}", o + shift, c_zero + shift, e_zero + shift))
+        cases.append((f"zero_z_cardinal_x_n{n}", o[..., [2, 1, 0]], c_zero[..., [2, 1, 0]], e_zero[..., [2, 1, 0]]))
+        cases.append((f"zero_y_cardinal_y_n{n}", o[..., [0, 2, 1]], c_zero[..., [0, 2, 1]], e_zero[..., [0, 2, 1]]))
+
+    trim_art._OCCLUDER_CACHE.clear()
+    try:
+        for label, o, c, e in cases:
+            want = _seen_exact_reference(o, c, e)
+            got_native = trim_art.seen_from_outside(o, c, e)
+            with patch.object(_accel, "load", return_value=None):
+                got_py = trim_art.seen_from_outside(o, c, e)
+            assert np.array_equal(got_native, want), (label, got_native, want)
+            assert np.array_equal(got_py, want), (label, got_py, want)
+            if label.startswith("zero_x_"):
+                assert want.tolist() == [False], label
+    finally:
+        trim_art._OCCLUDER_CACHE.clear()
+
+
 def test_occluder_cache_closes_native_handles_on_clear_and_eviction():
     from dsfforza import _accel
 

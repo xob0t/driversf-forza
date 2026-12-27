@@ -99,6 +99,7 @@ using dsff_sky::dot3;
 using dsff_sky::hit_tri_ray_exact;
 using dsff_sky::hit_tri_ray_exact_hub;
 using dsff_sky::hit_tri_signed;
+using dsff_sky::safe_inv_dir;
 using dsff_sky::sub3;
 #if DSFF_HAS_SSE2
 using dsff_sky::hit_leaf_quad_sse2;
@@ -498,10 +499,21 @@ struct SkyBvh {
             const double hi0 = std::max(ax, std::max(bx, cx));
             const double hi1 = std::max(ay, std::max(by, cy));
             const double hi2 = std::max(az, std::max(bz, cz));
+            const double tri_scale = std::max(
+                1.0,
+                std::max(
+                    std::max(std::fabs(lo0), std::fabs(hi0)),
+                    std::max(
+                        std::max(std::fabs(lo1), std::fabs(hi1)),
+                        std::max(std::fabs(lo2), std::fabs(hi2))
+                    )
+                )
+            );
+            const double aabb_pad = 1e-7 * tri_scale;
             BuildPrim bp;
             bp.fbox = {
-                {f32_lo(lo0), f32_lo(lo1), f32_lo(lo2)},
-                {f32_hi(hi0), f32_hi(hi1), f32_hi(hi2)},
+                {f32_lo(lo0 - aabb_pad), f32_lo(lo1 - aabb_pad), f32_lo(lo2 - aabb_pad)},
+                {f32_hi(hi0 + aabb_pad), f32_hi(hi1 + aabb_pad), f32_hi(hi2 + aabb_pad)},
             };
             bp.cent[0] = static_cast<float>((ax + bx + cx) * (1.0 / 3.0));
             bp.cent[1] = static_cast<float>((ay + by + cy) * (1.0 / 3.0));
@@ -1463,12 +1475,9 @@ struct SkyBvh {
         const CompactTri* tdata = tris.data;
         const QNode* qdata = qnodes.data;
         const LeafSpan* ldata = leaves.data;
-        const double invd0 = std::fabs(dir.x) > 1e-18 ? 1.0 / dir.x : (dir.x < 0.0 ? -1e18 : 1e18);
-        const double invd1 = std::fabs(dir.y) > 1e-18 ? 1.0 / dir.y : (dir.y < 0.0 ? -1e18 : 1e18);
-        const double invd2 = std::fabs(dir.z) > 1e-18 ? 1.0 / dir.z : (dir.z < 0.0 ? -1e18 : 1e18);
-        const float ix = static_cast<float>(invd0);
-        const float iy = static_cast<float>(invd1);
-        const float iz = static_cast<float>(invd2);
+        const float ix = safe_inv_dir(dir.x);
+        const float iy = safe_inv_dir(dir.y);
+        const float iz = safe_inv_dir(dir.z);
 
         int32_t stack[192];
         int sp = 0;
@@ -1620,12 +1629,9 @@ struct SkyBvh {
         const float ox = static_cast<float>(orig_bvh.x);
         const float oy = static_cast<float>(orig_bvh.y);
         const float oz = static_cast<float>(orig_bvh.z);
-        const double invd0 = std::fabs(dir_bvh.x) > 1e-18 ? 1.0 / dir_bvh.x : (dir_bvh.x < 0.0 ? -1e18 : 1e18);
-        const double invd1 = std::fabs(dir_bvh.y) > 1e-18 ? 1.0 / dir_bvh.y : (dir_bvh.y < 0.0 ? -1e18 : 1e18);
-        const double invd2 = std::fabs(dir_bvh.z) > 1e-18 ? 1.0 / dir_bvh.z : (dir_bvh.z < 0.0 ? -1e18 : 1e18);
-        const float ix = static_cast<float>(invd0);
-        const float iy = static_cast<float>(invd1);
-        const float iz = static_cast<float>(invd2);
+        const float ix = safe_inv_dir(dir_bvh.x);
+        const float iy = safe_inv_dir(dir_bvh.y);
+        const float iz = safe_inv_dir(dir_bvh.z);
         const bool has_tmax = std::isfinite(t_max) && t_max < 1e29 && t_max > -1e29;
         const float f_tmin = f32_lo(t_min);
         const float f_tmin_cert = f32_hi(t_min);
@@ -1991,9 +1997,9 @@ static int32_t body_sky_query_range_impl(
                         r_dx[k] = static_cast<float>(d.x);
                         r_dy[k] = static_cast<float>(d.y);
                         r_dz[k] = static_cast<float>(d.z);
-                        r_ix[k] = static_cast<float>(std::fabs(d.x) > 1e-18 ? 1.0 / d.x : (d.x < 0.0 ? -1e18 : 1e18));
-                        r_iy[k] = static_cast<float>(std::fabs(d.y) > 1e-18 ? 1.0 / d.y : 1e18);
-                        r_iz[k] = static_cast<float>(std::fabs(d.z) > 1e-18 ? 1.0 / d.z : (d.z < 0.0 ? -1e18 : 1e18));
+                        r_ix[k] = safe_inv_dir(d.x);
+                        r_iy[k] = safe_inv_dir(d.y);
+                        r_iz[k] = safe_inv_dir(d.z);
                         r_min_tf[k] = inf_d;
                         r_max_tb[k] = -1.0;
                     }

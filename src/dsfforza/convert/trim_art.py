@@ -517,22 +517,20 @@ def _lease_occluder_bvh(occluders, *, use_native: bool):
 def _hit_aabb_dir(lo, hi, rox, roy, roz, d_info, idx, t_min: float):
     """Conservative slab-test of rays `idx` with shared direction `d_info` against AABB `(lo, hi)`.
 
-    Pads each AABB bound outward by `1e-7 * max(1, |lo|, |hi|)` (matching C++ `f32_lo`/`f32_hi`'s
-    conservative float32 rounding margin) so grazing boundary rays with near-zero direction
-    components (e.g. `sin(pi) = 1.22e-16`) are never falsely rejected before exact leaf testing.
+    Pads each AABB bound outward by `1e-7 * max(1, |lo|, |hi|)` across all three axes (matching
+    C++ `body_sky.cpp`'s `aabb_pad`) so grazing and axis-parallel boundary rays (including
+    `orig == lo == hi == 0.0` and `sin(pi) = 1.22e-16`) are never falsely rejected before leaf testing.
     """
     import numpy as np
 
     tmin = np.full(len(idx), t_min, dtype=np.float64)
     tmax = np.full(len(idx), np.inf, dtype=np.float64)
     ok = np.ones(len(idx), dtype=bool)
+    pad = 1e-7 * max(1.0, float(np.max(np.abs(lo))), float(np.max(np.abs(hi))))
     for ro, lo_a, hi_a, inv_a in zip((rox, roy, roz), lo, hi, d_info, strict=True):
         r = ro[idx]
-        lo_f = float(lo_a)
-        hi_f = float(hi_a)
-        pad = 1e-7 * max(1.0, abs(lo_f), abs(hi_f))
-        lo_p = lo_f - pad
-        hi_p = hi_f + pad
+        lo_p = float(lo_a) - pad
+        hi_p = float(hi_a) + pad
         if inv_a is None:
             ok &= (r >= lo_p) & (r <= hi_p)
         else:

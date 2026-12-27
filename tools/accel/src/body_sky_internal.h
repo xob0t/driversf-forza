@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(__wasm_simd128__)
 #include <emmintrin.h>
@@ -36,6 +37,17 @@ inline Vec3 cross3(Vec3 a, Vec3 b) {
 }
 
 inline double dot3(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+
+// Exact IEEE-754 float32 reciprocal for BVH slab tests: maps ±0.0 to +inf (matching
+// non-negative quadrant classification `d < 0.0`) and preserves ±inf when |1/d| overflows
+// float32, avoiding artificial 1e18 truncation on axis-parallel and near-parallel rays.
+inline float safe_inv_dir(double d) {
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    if (d == 0.0) return inf;
+    const double inv = 1.0 / d;
+    if (!std::isfinite(inv)) return (d < 0.0) ? -inf : inf;
+    return static_cast<float>(inv);
+}
 
 // Smooth right-handed orthonormal tangent basis (Duff et al. 2017 / Frisvad 2012)
 // with its single singularity at n = (0, -1, 0), where no cosine-hemisphere ray

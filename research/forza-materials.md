@@ -408,7 +408,11 @@ cache misses, evictions, and `.clear()` never close an in-use native handle); op
 fallback (`DSFFORZA_NO_ACCEL=1`) reuses `forza2dsf.vertices._build_sky_bvh` with
 conservatively padded AABB slabs (`1e-7 * max(1, |lo|, |hi|)`) and an exact IEEE-754
 Möller-Trumbore leaf tracer (`15` real Xbox cars, `31,866` triangles, `0` mismatches against
-native ABI 17). Also fixed equal-dot straddling faces in `damage.exposed._retag_or_drop_by_rays`
+native ABI 17). Also fixed axis-parallel boundary slab rejection in
+`tools/accel/src/body_sky*.cpp` (ABI 17 unchanged): triangle AABBs now include the same
+`1e-7 * max(1, |lo|, |hi|)` margin before `f32_lo`/`f32_hi` rounding, and `safe_inv_dir`
+preserves IEEE-754 `±inf` reciprocals instead of truncating `d == 0` to `±1e18` (fixing false
+node pruning on symmetric `x = 0` car centrelines). Also fixed equal-dot straddling faces in `damage.exposed._retag_or_drop_by_rays`
 (`miss_d < best_panel[...]`) and excluded glass ceramic frit (`black_glass*`, FH1 `0x956e8` /
 `0x95e20`; `vertices.py` `#1026`) from under-panel zone tagging in `split_exposed` (keeping
 `hood*`/`trunk*` underside handling untouched).
