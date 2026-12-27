@@ -460,3 +460,108 @@ and **zero** unread donor markers (`69–76`, `92`).
       delta, working side impacts, `fullVisualDamage`, `forceOpenPanels`,
       `removeAllPanels`, lit lamps / raised pop-ups, active-aero supercar, and
       cockpit driving (`60` speed samples, up to `78.3 mph`).
+
+### Host-free `HostField` alignment and shut-line panel selection (`Part of #966`, confirmed-static)
+
+Three coordinate-frame and panel-selection bugs in host-free damage assignment
+were fixed with zero new fitted thresholds (`damage/plan.py`,
+`damage/plan_fields.py`, `damage/hierarchy_gen.py`):
+
+1. **`HostField` normalisation frame and synthetic-box suppression (`plan.py`, `plan_fields.py`):**
+   `DamagePlan` previously initialised `_build_host_free_field()` before
+   computing `self.forza_box`, so `HostField.tris` normalised against the
+   mirror-free `layout.body_box` while `_votes_arrays` queried in `forza_box`
+   (which includes exterior mirrors, widening X by up to `16.8%` on
+   `FER_F142_10` and `14.0%` on `ACU_IntegraR_01`). Computing `forza_box`
+   first and passing `norm_box=self.forza_box` yields `0.0` self-distance on
+   every car's own body triangles. `_panel_norm_tris()` now propagates true
+   per-triangle `layout.panel_tris_paint` flags into `HostField.tris` and
+   skips synthetic 12-triangle AABB faces for all `SWINGS` roles (`31`/`32`,
+   `33`/`34`, `52`/`53`, `54`/`55`) when `38` (`chassis`) already holds real
+   `panel_tris`, preventing unfound synthetic door boxes from capturing
+   `< 0.05 m^2` brakes/suspension (`MEY_Manx_71`) or stealing votes from
+   adjacent front fenders (`LOT_2Eleven_09`).
+2. **Front-wing exterior-geometry validation and area ranking (`hierarchy_gen.py`):**
+   `_body_shutline_components` tracks per-triangle `is_paint`, `paint_area`,
+   proved FH4 `fh4_glass.DoorSection` roles (`31`/`32`), and Xbox internal
+   structural shader techniques (`black`, `frame`, `bottom`, `bottom_2`,
+   `undercarriage`, `engine`, `cage`, `bumper_frame` from `forza_materials.py`).
+   Front wings (`33`/`34`) use the physical wheel-arch rear bound
+   `min(front_z - 0.22 * wb, front_z - front_rad)` and filter invalid geometry
+   in `_valid_wing_component()` before ranking surviving exterior fenders by
+   `(area, paint_area)` (so a tiny painted speck never beats a large bare-carbon
+   fender like `fh1/BUG_VeyronSS_11`):
+   - area-weighted mean normal in the exterior outward/upward half-space
+     `(side_sign, +1, 0) > 0` (rejects inward walls, downward undertrays, and
+     painted suspension springs/wishbones such as `CAN_Maverick_18`);
+   - for unpainted candidates (`paint_area <= 0`), rejects exclusively internal
+     Xbox structural techniques, under-hood liners/clamshell arches tucked
+     under `panels[4]` (`hood`) within `MOUNT_TOUCH` (`0.02 m`, rejecting
+     `BMW_M3E92_08` `hoodliner_a`, `DOD_ViperGTSACR_99`, `JAG_Etype_61`,
+     `TRI_Spitfire_62`), and concave wheel-well liners facing the front wheel
+     hub (`n · (centroid - hub) <= 0`).
+3. **Proved FH4 doors, single-door preservation, non-overlapping zones, and axle bounds (`hierarchy_gen.py`, `plan.py`):**
+   `_detect_doors_and_wings` claims proved FH4 `DoorSection` bones directly
+   for `31`/`32` (preserving cab-over vans/trucks, `bmw_isetta_62`, and
+   `DON_D8GTO_13`), and `DamagePlan.assignment()` keeps proved single-side FH4
+   doors (`car.scene.door_bones`) in `self.swinging` when `self._host_free_mesh`
+   so asymmetric 1-door cars (`bmw_isetta_62` front door `35,568` tris,
+   `LOT_Eleven_56` single driver door `10,720` tris) are not suppressed by the
+   missing opposite-side partner. For unproved doors, `_detect_doors_and_wings`
+   partitions the front-door z-window before selecting doors
+   (`z_hi = min(fd_z_hi + 0.15, fw_z_lo)`), enforces symmetric physical
+   wheelbase bounds (`box.lo[2] >= rear_z` and `box.hi[2] <= front_z` for
+   `31`/`32`; `box.lo[2] >= rear_z - rear_rad` and `box.hi[2] <= front_z` for
+   `54`/`55`), and requires `paint_area > 0` whenever the car's `body` mesh
+   carries painted skin.
+
+- **1,480-car before/after survey (`33bfe4a5` vs patched, production FH4 path
+  with `gamedb=None` matching `port_car.py:1715` and exact source-triangle
+  material matching on baseline; `757` 4-wheel FH4 stock player cars + `2`
+  6-wheel FH4 cars skipped + `721` Xbox FH1/FM4 cars = `1,478` valid, `0`
+  errors, `0` invariant failures):**
+  - `HostField.box` X mismatch (`> 0.1 mm`): **`1,217 -> 0` cars** (`609 -> 0`
+    FH4, `608 -> 0` Xbox).
+  - Unpainted concave wheel-well-liner front wings (`33`/`34`, `rdot <= 0`):
+    **`995 -> 0` cars** (`377 -> 0` FH4, `618 -> 0` Xbox; `1,971 -> 0` sides).
+  - Painted front wings (`33`/`34`): **`420 -> 1,252` cars** (`333 -> 639`
+    FH4, `87 -> 613` Xbox; `823 -> 2,498` sides), plus `79` cars (`58` FH4,
+    `21` Xbox; `154` sides) keeping genuine unpainted exterior fenders
+    (`fh1/BUG_VeyronSS_11`, `ARI_Atom_13`, `CAT_R500_13`, `FOR_Coupe_32`,
+    `FOR_13_MustangFD_15`, `BUG_VeyronSS_11`, `FOR_RangerT6_14`,
+    `KTM_XBowGT4_18`, `LAM_Bellissima_17`, `PAG_ZondaR_10`/`HE`, etc.).
+  - Doors extending behind rear axle: **`239 -> 1` cars** (`138 -> 1` FH4,
+    `101 -> 0` Xbox; the sole remaining car is `fh4/DON_D8GTO_13`, whose
+    proved `DoorSection` doors physically sit beside the rear axle).
+  - Front doors extending past front axle: **`29 -> 8` cars** (`20 -> 8` FH4,
+    `9 -> 0` Xbox; all `8` remaining are proved cab-over trucks/vans and
+    `bmw_isetta_62`).
+  - Swinging doors: `1,253 -> 1,455` cars (`548 -> 742` FH4, `705 -> 713`
+    Xbox); swinging wings: `1,336 -> 1,196` cars (`644 -> 638` FH4,
+    `692 -> 558` Xbox — dropping concave liners and clamshell under-hood arches
+    while recovering painted and genuine unpainted exterior fenders).
+  - Review spot checks (all-section finest-LOD swinging triangles):
+    `fh1/BUG_VeyronSS_11` keeps swinging carbon wings (`478/478 -> 482/482`),
+    `CAN_Maverick_18` drops painted coil-spring wings (`33`/`34 = 0/0`) while
+    gaining swinging proved doors (`2,805/2,797`), `bmw_isetta_62` keeps its
+    single proved front door (`35,568/0`), `LOT_Eleven_56` keeps its single
+    proved driver door (`0/10,720`), `MEY_Manx_71` drops all brake/suspension
+    doors (`31`/`32 = 0/0`), `LOT_2Eleven_09` keeps swinging painted wings
+    (`1,091/1,091`, `31`/`32 = 0/0`), `ARI_Atom_13` keeps swinging unpainted
+    wings (`2,701/2,701`, `31`/`32 = 0/0`), `CAT_R500_13` keeps all
+    `5,610/5,612` swinging wings (`31`/`32 = 0/0`), `TG_TrackTor_18` keeps
+    painted fenders on `33`/`34` (`1,190/1,221`), and `DOD_ViperGTSACR_99` /
+    `JAG_Etype_61` / `TRI_Spitfire_62` drop under-hood clamshell arches
+    (`33`/`34 = 0/0`).
+  - `fh4/ACU_IntegraR_01`: front fenders unify into swinging `33`/`34`
+    (`598/659 -> 1,894/1,895` finest-LOD tris), recovering all **`82` LOD 1**
+    (`838/838 = 100%` owned), **`17` LOD 2**, and **`28` LOD 3/4** (`+127`
+    total) `fh4_backing` wheel-arch triangles (`+122` opaque gap pixels /
+    `3,188` changed arch pixels in exterior front-3/4 render). The remaining
+    `26` unowned tris each at LOD 3/4 belong to multi-component seam-split
+    fenders (deferred to PR 2).
+- **Paired host-free builds (`10/10` `0 problem(s)` archive lint) & legacy-host
+  control:** `LOT_2Eleven_09`, `ARI_Atom_13`, `CAT_R500_13`, `ACU_IntegraR_01`
+  (FH4) and `DOD_ChargerSRT8_06@fm4` (FM4 control; `render_compare diff`
+  `0.682 -> 0.682`, `0 drawn differently, 1 alike`), plus byte-identical
+  `--legacy-host` verification on `DOD_ChargerSRT8_06@fm4` against `33bfe4a5`.

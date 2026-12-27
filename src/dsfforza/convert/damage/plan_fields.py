@@ -7,6 +7,7 @@ import numpy as np
 from dsfforza.convert.damage.core import BODY, Box, Grid
 from dsfforza.convert.damage.exposed import BAY_DEPTH, BOOT_DEPTH, exposed_zones
 from dsfforza.convert.damage.host import HostField, Panel
+from dsfforza.convert.damage.parts import SWINGS
 from dsfforza.convert.damage.tree import trimmed_box
 from dsfforza.formats import upvh as upvh_mod
 
@@ -218,30 +219,42 @@ def _attach_tri_caches(
 
 def _panel_norm_tris(
     panel: Panel, box: Box, layout, centre: np.ndarray, half_size: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, bool] | None:
-    """Normalised triangle corners, unit face normals and paint flag for one BODY panel."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Normalised triangle corners, unit face normals and per-triangle paint flags for one BODY panel."""
     if panel.role not in BODY:
         return None
-    is_paint = panel.role != 37
     raw_tris = None if panel.role == 37 else layout.panel_tris.get(panel.role)
-    tri_arr = raw_tris if (raw_tris is not None and len(raw_tris)) else _box_surface_tris(box)
+    has_real = raw_tris is not None and len(raw_tris) > 0
+    if not has_real and panel.role in SWINGS:
+        chassis_tris = layout.panel_tris.get(38)
+        if chassis_tris is not None and len(chassis_tris):
+            return None
+    tri_arr = raw_tris if has_real else _box_surface_tris(box)
     cr = np.cross(tri_arr[:, 1] - tri_arr[:, 0], tri_arr[:, 2] - tri_arr[:, 0])
     clen = np.sqrt((cr * cr).sum(axis=1))
     valid = clen > 1e-12
     if not valid.any():
         return None
-    return (tri_arr[valid] - centre) / half_size, cr[valid] / clen[valid, None], is_paint
+    paint_map = getattr(layout, "panel_tris_paint", None)
+    raw_paint = paint_map.get(panel.role) if (has_real and paint_map is not None) else None
+    if raw_paint is not None and len(raw_paint) == len(tri_arr):
+        paint_ok = np.asarray(raw_paint, dtype=bool)[valid]
+    else:
+        paint_ok = np.full(int(valid.sum()), panel.role != 37, dtype=bool)
+    return (tri_arr[valid] - centre) / half_size, cr[valid] / clen[valid, None], paint_ok
 
 
-def _build_host_free_field(panels: dict[tuple, Panel], layout, upvh_data: bytes) -> HostField:
+def _build_host_free_field(
+    panels: dict[tuple, Panel], layout, upvh_data: bytes, *, norm_box: Box | None = None
+) -> HostField:
     """Build a donor-free HostField purely from Forza panel boxes and shut-line triangles
     (zero reads of any donor MODL vertex/index buffer, s12, or UV1)."""
     from dsfforza.convert.damage.hierarchy_gen import _glass_side
 
     h = upvh_mod.parse(upvh_data)
-    body_box = layout.body_box
-    centre = np.asarray(body_box.centre, dtype=np.float64)
-    half_size = np.maximum(np.asarray(body_box.size, dtype=np.float64) * 0.5, 1e-3)
+    ref_box = norm_box if norm_box is not None else layout.body_box
+    centre = np.asarray(ref_box.centre, dtype=np.float64)
+    half_size = np.maximum(np.asarray(ref_box.size, dtype=np.float64) * 0.5, 1e-3)
 
     points: list[tuple[float, float, float]] = []
     disp: list[tuple[float, float, float]] = []
@@ -275,11 +288,11 @@ def _build_host_free_field(panels: dict[tuple, Panel], layout, upvh_data: bytes)
 
         panel_tris = _panel_norm_tris(panel, box, layout, centre, half_size)
         if panel_tris is not None:
-            nt, n_ok, is_paint = panel_tris
+            nt, n_ok, paint_ok = panel_tris
             nt_chunks.append(nt)
             nm_chunks.append(n_ok)
             tri_pairs.extend([pair] * len(nt))
-            paint_chunks.append(np.full(len(nt), is_paint, dtype=bool))
+            paint_chunks.append(paint_ok)
 
     if nt_chunks:
         corners_arr = nt_chunks[0] if len(nt_chunks) == 1 else np.concatenate(nt_chunks, axis=0)
@@ -295,7 +308,7 @@ def _build_host_free_field(panels: dict[tuple, Panel], layout, upvh_data: bytes)
         points=points,
         disp=disp,
         pairs=pairs_out,
-        box=body_box,
+        box=ref_box,
         by_pair=by_pair,
         all_grid=Grid(all_norm, list(range(len(all_norm)))) if all_norm else None,
         uv1=None,

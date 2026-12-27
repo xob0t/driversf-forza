@@ -115,10 +115,10 @@ class DamagePlan(
         nonr = child(full, "NONR")
         self._entries = stream, full, exterior, interior
         self.upvh = payload(stream, child(nonr, "UPVH"))
-        self._init_host_fields(stream, full, exterior, interior, nonr, host_cache, host_free_layout)
-        self.chassis = (0, 0) if (0, 0) in self.panels else min(self.panels)
         # The Forza car's box (placed), over its finest body LOD, plus projection boxes for
-        # exposed inner geometry (split_exposed, _expose).
+        # exposed inner geometry (split_exposed, _expose). Computed before _init_host_fields
+        # so host-free HostField triangles normalize in the exact same forza_box frame that
+        # _forza_norm / _votes_arrays use during assignment.
         self._host_cache, self._exclude_box_sections = host_cache, frozenset(exclude_box_sections)
         box_body = [s for s in car.body if s.name not in exclude_box_sections] if exclude_box_sections else car.body
         # Intentionally pass the explicit `engine` argument (not `self.engine`) to
@@ -141,6 +141,8 @@ class DamagePlan(
             self.forza_box, self.forza_hull_box, self.exposed_boxes = _body_boxes(box_body, place, engine)
             self._grids: dict[tuple, Grid] = {}
             self._motion: dict = {}  # _field_token(HostField) -> {frozenset of roles: median host border crush}
+        self._init_host_fields(stream, full, exterior, interior, nonr, host_cache, host_free_layout)
+        self.chassis = (0, 0) if (0, 0) in self.panels else min(self.panels)
         self._assign: dict[tuple, dict] = {}
         self._members: dict[tuple, dict] = {}
         self.boxes: dict[tuple, list] = defaultdict(list)  # pair -> placed points (finest LOD built)
@@ -159,7 +161,9 @@ class DamagePlan(
         """Initialise panel map and crush/UV1 fields from either Forza layout (host-free) or the donor."""
         if self._host_free_mesh:
             self.panels = host_panels(self.upvh, payload(stream, child(nonr, "MODL")))
-            self.full_field = self.ext_field = _build_host_free_field(self.panels, host_free_layout, self.upvh)
+            self.full_field = self.ext_field = _build_host_free_field(
+                self.panels, host_free_layout, self.upvh, norm_box=self.forza_box
+            )
             self.int_uv1 = None
             return
         cache_key = None
@@ -600,7 +604,15 @@ class DamagePlan(
                     stats[0].update(clean)
                     stats[1].update(total)
                 found = {p for p in swings if stats[0][p] >= PART_MIN_AREA and stats[0][p] >= PART_SHARE * stats[1][p]}
-                self.swinging = {p for p in found if self._partner(p) is None or self._partner(p) in found}
+                proved_doors: set = set()
+                if self._host_free_mesh and door_bones:
+                    from dsfforza.convert import fh4_doors
+
+                    proved_roles = {role for bone, role in fh4_doors.DOOR_ROLES if bone in door_bones}
+                    proved_doors = {p for p in found if self.panels[p].role in proved_roles}
+                self.swinging = {
+                    p for p in found if p in proved_doors or self._partner(p) is None or self._partner(p) in found
+                }
                 self.report["shut_line_parts"] = {
                     self.label(p): {
                         "part m2": round(stats[0][p], 3),
