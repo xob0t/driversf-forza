@@ -788,6 +788,59 @@ Paired `port_batch` verification against `e64770a0`:
   and `PON_TransAm_73` at `128x32` (5 KiB), `ACU_NSX_97` at `256x512` (170 KiB),
   and `BUG_Veyron_09` with its 16 out-of-tile triangles clamped cleanly.
 
+### Uprights in static renders
+
+**Confirmed-static, Driver 1.04 and the Web Builder scene loader.** The wheel
+and upright paths at `0x8a4376` and `0x8a3d34` call `0x8a28d0` with and without
+spin. The runtime matrix captures above establish that their pivots travel
+together. At rest the upright vertices are already in body space.
+`calipers.settle` shifts their encoded Y to follow the raw UPVH wheel table
+after handling. Moving only the rotating wheel to its visual rest position
+therefore leaves the upright behind by exactly the opposite travel, up to
+vertex quantisation.
+
+`car_render` pairs type-1 roles 155/156/157/158 with type-2 roles 27/28/29/30
+respectively (`forza2dsf.hubs.CORNERS`). Read the active wheel index at
+`+0x42` and add `rest_hubs[i].y - UPVH.wheels[i].y` to vertices with the
+upright's semantic 9 slot and model (bytes 0 and 1, record `+0x34` and
+`+0x2a`). This works for vanilla 187, whose uprights aren't wheel parents.
+Apply once per vertex buffer before gathering body draws, including the
+positions-only silhouette. Both kind 0 and kind 2 can list an upright draw
+in part 0 and again under its own part. Keep wheel-local positions separate
+and leave kind 1 alone.
+
+Prediction and check on FH1 `BMW_M1_81` (ID 120, host 205). Its front and
+rear hubs move −16.043 and −22.393 mm at rest. Compare the Y coordinates of
+all 3,856 caliper triangles relative to the displayed hubs with the four
+Forza LOD0 caliper files, sorted per corner. The Web Builder exterior
+(`model_preview._load`) and full mask 4 give the same mean errors.
+
+| Axle | Triangles | Before | After |
+| --- | ---: | ---: | ---: |
+| Front | 1,932 | +16.114 mm | +0.071 mm |
+| Rear | 1,924 | +22.461 mm | +0.068 mm |
+
+The largest absolute error was 0.193 mm or less. The two rounding steps,
+`encode_vertices_batch` and `calipers.settle`, each allow half a position
+short, together 1/4096 m (0.244 mm).
+
+Survey of indexed draws in the existing 721-car build and 150 vanilla
+vehicles (`out/posed.jsonl`). Compare raw and posed vertex buffers, count
+each repeated draw once, and check the bound pairs and wheel indices
+against each port's `brake_calipers` report. All 2,580 drawn corners
+matched. No wheel or cabin draw used those pairs.
+
+| Source | Cars with travel, full / exterior | Upright triangles, full / exterior |
+| --- | ---: | ---: |
+| FH1 (170) | 152 / 152 | 800,821 / 800,821 |
+| FM4 (551) | 528 / 528 | 2,704,696 / 2,704,696 |
+| Vanilla (150) | 125 / 127 | 2,961 / 13,187 |
+
+The other 41 ports have no drawn calipers. Vanilla 152 and 197 bind
+upright vertices only in the exterior at these LODs. The translation
+also applies to vanilla front upright geometry with ordinary body
+materials. It requires no new suspension mesh or archive changes.
+
 ### FH4 stock non-spinning calipers
 
 Confirmed-static across all 761 non-traffic FH4 cars (759 player scenes) and
