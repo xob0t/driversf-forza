@@ -968,6 +968,108 @@ band and keeps both 318-triangle bands. The Isetta replaces 109 shock
 triangles with 166 chassis exhaust triangles. Both host-free archives
 confirm the predicted role-77 positions. No particle playback was tested.
 
+**Bezel, wall and terminal evidence (#1257 Stage 2, 2026-12-27, confirmed-static).**
+
+The connected band can be a surround, a bracket or the bend upstream
+of a smaller mouth. Keep the welded piece that supplied each candidate
+through both the initial cut and the rear recut. Use these five checks
+without changing the existing size, angle, depth or reach limits.
+
+* **Enclosing bezel.** The LP700-4 surround has a real 91.8 mm recess
+  but its fitting loop has planarity 0.1816. Before outermost selection,
+  remove a pipe-sized box with only nonplanar cavity evidence if its
+  polygon contains the projected centres of separate, recessed fitting
+  openings within relative reach. Require distinct pieces, pairwise
+  nonoverlap, at least two resolved cavities and clear centre rays
+  through the surround. On the FH4 base car three of the four resolve
+  to rims. The rightmost survives as a box under the sibling guard.
+  Ordinary occlusion, stagger and fitting rejection still apply.
+* **Annular wall.** Convex folds split the upper two F9 walls in the
+  concavity flood. On an otherwise unmatched band of a piece with a
+  planar physical cavity, start at a planar open ring. A single row of
+  triangles between two n-vertex rings has 2n faces. Require opposite
+  half-edges in the interior, both directed boundary cycles and every
+  face normal pointing radially inward. Measure the opposite cycle with
+  cavity winding and the strip's own depth. Check its normal against the
+  open ring, visibility through the mesh, planarity and the usual mouth,
+  band and sibling tests. Each recovered F9 wall has 48 triangles. Each
+  lip binds 96 incident triangles at x = ±32, y = 601, z = −2744 mm.
+* **Inlet.** On multiple empty boxes facing the same way, retain a unique
+  run with a clear planar pipe-sized upstream boundary. The closest
+  cardinal direction must oppose the flow. Check depth and the weld-cell
+  support bound above. Every competitor must have open boundaries, all
+  undersized. The 2JetZ inlet measures 115 × 114 mm while its four
+  turbine fittings have openings only 1–5 mm thick. The Ranger T6's
+  competing 34 mm openings prevent this inference.
+* **Terminal side cavity.** If only empty boxes face one side, search
+  all named pieces for a unique planar physical cavity facing that side
+  most closely. Its whole piece must stay on that side. Require monotone
+  lip reach and a clear centre ray through the entire exhaust. The
+  Willys' 24-vertex cavity has side inset 103.31 mm and rear inset
+  1.194 m. Both ordinary cuts miss it. The lip at (−680, 238, −553) mm
+  is 9.99 mm from the stock locator.
+* **Small conical fan.** On a named piece contributing one opening, an
+  otherwise physical planar cavity below 30 mm can replace that cut
+  when each directed rim edge bounds a triangle to one recessed apex.
+  The apex must be behind every lip vertex and belong to exactly those
+  faces, all pointing out. Retain thickness, depth, visibility and
+  forward checks. Along the closest rear or outward side axis, require
+  monotone lip reach and no existing fitting rim reaching that end.
+  Reject replacements that overlap or share a bore. Use the lip's
+  incident triangles and measured normal, and recompute body inset
+  along the new axis. The Isetta has two distinct 18 mm fans 23.39 mm
+  apart with side inset 185.91 mm and one locator beyond both. Two
+  physical tips add one count mismatch here.
+
+**Stock replay against `0b85c454`.** Same procedure as above, with
+case-insensitive FH4 `carLocator_Exhaust*` rows at upgrade levels 0
+and 4294967295, X flipped and stock rake applied. Of 1,679 stock
+locators, the 90th percentile distance to the nearest tip on nonempty
+cars falls from 65.31 to 61.45 mm. Matching counts rise from 682 to
+689 of 759. No locator enters selection.
+
+| Source | Cars | Tips before → after | First four per car before → after |
+| --- | ---: | ---: | ---: |
+| FH4 | 759 | 1,626 → 1,631 | 1,602 → 1,608 |
+| FH1 | 170 | 381 → 384 | 381 → 384 |
+| FM4 | 551 | 1,111 → 1,111 | 1,107 → 1,107 |
+| All | 1,480 | 3,118 → 3,126 | 3,090 → 3,099 |
+
+All 18 changed cars were reviewed in projection. Distances below are
+the worst nearest match in mm, locator to tip for the bezel and wall,
+tip to locator for the other rules. Xbox has no XML comparison.
+
+| Stock car (FH4 unless marked) | Tips | Before → after, mm |
+| --- | ---: | ---: |
+| `LAM_LP7004_12`, also FH1 | 1 → 4 | 163.40 → 25.92 |
+| `LAM_LP7004WP_12`, `LAM_LP7004_HE_12` | 1 → 4 | 163.29 → 25.95 |
+| `FUN_F9_18` | 2 → 4 | 75.56 → 25.30 |
+| `HOT_2JetZ_18` | 5 → 1 | 79.06 → 17.65 |
+| `LR_SeriesIII_72`, `LR_SeriesIII_HE_72` | 2 → 1 | 94.12 → 37.45 |
+| `JEE_WillysMB_45` | 2 → 1 | 703.70 → 9.99 |
+| `VW_DoubleCab_61` | 1 → 1 | 111.22 → 6.15 |
+| `bmw_isetta_62` | 1 → 2 | 83.37 → 33.41 |
+| `MIN_Traveller_65` | 1 → 1 | 8.61 → 9.16 |
+| `REL_SupervanIII_72` | 1 → 1 | 28.44 → 30.06 |
+| `SUN_Imp_66` | 1 → 1 | 10.30 → 5.31 |
+| `VW_KarmannGhia_67`, also FM4 | 2 → 2 | 10.11 → 9.12 |
+| FM4 `TOY_Aygo_11` | 1 → 1 | — |
+| FM4 `VW_Beetle_66` | 2 → 2 | — |
+
+The other 1,462 cars retain identical full-precision tips, packed bytes
+and ordered source bands. Every band has source triangles and agrees
+with `_entry(find_tips(...))` in order. No selected rim pair passes
+`_same_bore`. All 12 locator-free FH4 and 12 empty Xbox controls stay
+empty. The LFA, Zonda Cinque, 600LT, Scout, Manx, F142 and Ranger T6
+are unchanged.
+
+Eight paired host-free builds verified the packed role-77 positions.
+The four-slot limit combines five tips into four markers on the old
+2JetZ and both Ranger builds. The LFA and Ranger chunks are identical.
+Direct paired renders of all eight exteriors in the five standard views
+agree pixel for pixel. No particle playback was tested. The 300S, Divo,
+8CTF, residual locator discrepancies and four-slot limit remain open.
+
 **Still fitted.** Neither game's data supplies the fallback distances.
 `_openings` cuts the connected band by triangle maximum (40 mm) and its
 box by corner projection (120 mm). `_loop_fits_opening` limits the rim's
