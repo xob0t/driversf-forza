@@ -82,7 +82,11 @@ def apply(lib, attachment, *, wheel=False):
                 material.wheel_emblem = fh4_emblems.diffuse(lib.ns, material) or fh4_emblems.paint_cutout(
                     lib.ns, material
                 )
-            elif name in fh4_emblems.DIFFUSE_FOLDERS and shader in ("badge_simplemetal", "badge_ch1difnormglossao"):
+            elif name in fh4_emblems.DIFFUSE_FOLDERS and shader in (
+                "badge_simplemetal",
+                "badge_ch1difnormglossao",
+                fh4_emblems.CLC,
+            ):
                 material.wheel_emblem = fh4_emblems.wheel_badge(lib.ns, material)
             elif name == "wheel_badge" and not layered:
                 material.wheel_emblem = fh4_emblems.badge(lib.ns, material)
