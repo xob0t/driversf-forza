@@ -557,6 +557,45 @@ The installer reads a replacement map only with an explicit option and
   and after renders are in out/defrost.jpg. The source mask is binary.
   Filtering at a distance still differs from sampling the original texture.
 
+## Skinned lid accessories (#1218, confirmed-static)
+
+The [rigid accessory rule](fh4-views.md#rigid-bonnet-and-boot-accessories-1161-confirmed-static)
+uses the mesh bone. On POR_911GT3RS_16 Trunk attachment 75,
+`wing_a.modelbin`, that field changes from 50 (`boneTrunk`) at
+LOD3/4/5 to 0 (`<root>`) at LODS0 and LOD2. Those two levels have
+two skinning elements per vertex. The pinned importer (d126767b,
+`carbin_importer.py` lines 535 and 568) reads the count and buffer ID
+but does not retain the corresponding bundle entry.
+
+Match `skinning_data_buffer_id` to signed metadata `Id` on `Skin`
+(0x536B696E) v1.0. The Porsche stores buffer 1 before buffer 0.
+The header follows the reader's ModelBuffer layout. Little-endian
+u32s at +0 and +4 give vertex count and payload bytes, u16 at +8
+gives byte stride and u32 at +12 is DXGI 34 (R16G16_FLOAT).
+At +16 each row holds binary16 (weight, Skel index) pairs. Address
+rows with the draw's IndB indices plus signed `base_vertex_location`.
+For the Porsche, buffer 0 has 1,213 rows and base -5,175, buffer 1
+has 4,617 rows and base 0. Both have stride 8.
+
+Read only referenced rows of non-light, generic exterior wing draws
+on Hood or Trunk attachments. Every row needs finite nonnegative
+weights with at least one positive value. Binary16 rounds 0.1 and
+0.9 to 0.0999755859375 and 0.89990234375, so exact unit sum would
+reject valid rows. Ignore the index of zero-weight padding.
+Every positive index must be integral and in range. Follow Skel
+`parent_index` to the first canonical lid. Require the same bone
+index for the entire draw, matching the attachment kind, with no
+active-aero motion on the path. A missing parent, cycle, root-only
+path or second lid rejects the draw.
+
+The Porsche influences 54, 55 and 56 (`boneWingLF_001`,
+`boneWingRF_001`, `boneWing_002`) all descend directly from 50.
+Use that ancestor's accumulated transform (reader lines 1086–1111)
+for the same exact emitted skin or liner match and host role check
+as #1161. This predicts 6,890 mask-2 triangles moving from chassis
+(0,0) to boot (19,22) on template 266. The 594 LOD2 triangles also
+resolve to the boot in the source, before DSF selects its masks.
+
 ## Panel draws (confirmed-runtime)
 
 With all clean exterior paint merged, the Miata's single 65,921-triangle
