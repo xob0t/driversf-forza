@@ -920,6 +920,100 @@ def _body_section(name: str, z_forza: float, *, x0=-0.6, x1=0.6, y0=0.1, y1=0.9,
     return carbin.Section(name, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), verts, verts, [sub], 3)
 
 
+def _trim_map(*bands, separate=False, end="rear"):
+    """Horizontal bands (bottom, top, Forza z), each with its own UV chart."""
+    from types import SimpleNamespace
+
+    from dsfforza.formats import carbin
+
+    body = _body_section("bumperRa", 2.0, material="dsf_trim_art@0.25~misc")
+    pool = body.lod_vertices
+    pool.clear()
+    sub = body.subsections[0]
+    sub.indices = []
+    for i, (bottom, top, z) in enumerate(bands):
+        start = len(pool)
+        for x, y in [(-0.5, bottom), (0.5, bottom), (0.5, top), (-0.5, top)]:
+            pool.append(carbin.Vertex((x, y, z), (float(i), y), (0.0, 0.0), (0.0, 0.0, 1.0)))
+        if separate and i:
+            sub = carbin.SubSection(sub.material, 1, 4, sub.uv_transform, [])
+            body.subsections.append(sub)
+        sub.indices.extend(start + k for k in (0, 1, 2, 0, 2, 3))
+    # Slice off an unrelated section as plan() does when splitting the ends.
+    pack = P._body_triangles_arrays([_body_section("bumperFa", -2.0), body], 1, SimpleNamespace(dy=0.0, dz=0.0))
+    return P.depth_map(P._body_tris_slice(pack, np.arange(len(pack[0])) >= 2), end, (-0.6, 0.6), (0.0, 0.8))
+
+
+def test_rear_fallback_avoids_backed_trim_overlay():
+    from dataclasses import replace
+
+    dm = _trim_map((0.0, 0.8, 2.0), (0.34, 0.39, 2.001))
+    r, c = P._in_bounds_window(dm, (0.0, 0.4), SIZE, 0.0)
+    assert not dm.feat.any()
+    assert np.unique(dm.sec[r, c]).size == np.unique(dm.cls[r, c]).size == 1
+    assert np.isclose(dm.art.mixed(dm, r, c), 5 / dm.depth[r, c].shape[0])
+    # Without the chart distinction the prior wins. The same plate fits above the strip.
+    assert np.isclose(P.fallback_height(replace(dm, art=None), 0.4, SIZE)[0], 0.4)
+    y, size, _ = P.fallback_height(dm, 0.4, SIZE)
+    assert size == SIZE and y - size[1] / 2 >= 0.39
+
+
+def test_rear_fallback_ignores_coplanar_uv_seam_and_incomplete_backing():
+    for bands in (
+        ((0.0, 0.4, 2.0), (0.4, 0.8, 2.0)),  # UV seam at shared positions
+        ((0.34, 0.39, 0.0), (0.0, 0.8, 0.0)),  # earlier chart wins exact depth ties
+        ((0.0, 0.41, 2.0), (0.4, 0.8, 2.001)),  # one row of overlap
+    ):
+        dm = _trim_map(*bands)
+        r, c = P._in_bounds_window(dm, (0.0, 0.4), SIZE, 0.0)
+        assert dm.art.mixed(dm, r, c) == 0.0
+        assert len(dm.art.depths) == 2
+        assert np.isclose(P.fallback_height(dm, 0.4, SIZE)[0], 0.4)
+
+
+def test_trim_overlay_needs_one_subsection_and_one_backing_for_all_charts():
+    base = (0.0, 0.8, 2.0)
+    strips = ((0.35, 0.37, 2.001), (0.42, 0.44, 2.001))
+    dm = _trim_map(base, *strips)
+    r, c = P._in_bounds_window(dm, (0.0, 0.4), SIZE, 0.0)
+    assert np.isclose(dm.art.mixed(dm, r, c), 4 / dm.depth[r, c].shape[0])
+    for other in (
+        _trim_map(base, *strips, separate=True),
+        _trim_map((0.0, 0.4, 2.0), (0.4, 0.8, 2.0), *strips),
+    ):
+        assert other.art.mixed(other, r, c) == 0.0
+    assert _trim_map(base, *strips, end="front").art is None
+
+
+def test_trim_overlay_depth_rasterizer_parity():
+    from unittest.mock import patch
+
+    bands = ((0.34, 0.39, 2.001), (0.0, 0.8, 2.0))
+    dm = _trim_map(*bands)
+    selected = P.fallback_height(dm, 0.4, SIZE)
+    with patch("dsfforza._accel.plates_depth_map", return_value=None):
+        software = _trim_map(*bands)
+        assert P.fallback_height(software, 0.4, SIZE) == selected
+    _same_depth_map(dm, software)
+    np.testing.assert_array_equal(dm.art.winner, software.art.winner)
+    assert dm.art.depths.keys() == software.art.depths.keys()
+    for key, depth in dm.art.depths.items():
+        np.testing.assert_array_equal(depth, software.art.depths[key])
+
+
+def test_trim_overlay_skips_incomplete_or_already_mixed_windows():
+    for missing in (True, False):
+        dm = _trim_map((0.0, 0.8, 2.0), (0.34, 0.39, 2.001))
+        # Every candidate straddles the centre column.
+        col = round(dm.col(0.0))
+        if missing:
+            dm.depth[:, col] = np.inf
+        else:
+            dm.cls[:, col] = P.CLASS["paint"]
+        P.fallback_height(dm, 0.4, SIZE)
+        assert not dm.art.charts
+
+
 def test_fh4_locator_us_slab_keeps_size_and_snaps_to_body():
     # US 305 x 152 mm slab (aspect 2.00:1) standing 15 mm proud of a flat rear bumper
     # (10 mm slab thickness + 5 mm mounting offset): keeps US dimensions and snaps flush

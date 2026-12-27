@@ -885,6 +885,41 @@ fallback thresholds, costs, bracket tilt and LOD push limit still lack
 independent bounds. The donor height prior remains a proxy for an unknown
 mount height. These rules stay marked under #527.
 
+### Backed rear trim artwork (#1284, confirmed-static)
+
+On FH1 `MAS_MC12Corsa_08`, LOD 1 of `bumperRa` puts the red strip (4 triangles)
+and the grille behind it (44 triangles) in one `dsf_trim_art@0.25~misc`
+subsection. After #1286 both charts correctly count as textured. The
+section/class score therefore lost the boundary between them. Both candidate
+positions have complete support and zero badge, lamp and opening overlap.
+
+The z-buffer in `depth_map` records the nearest triangle, breaking ties in
+source order. For a fully supported rear fallback window of one section and
+class, check whether all winners belong to one artwork subsection. Group its
+triangles by connected position and UV0 with `trim_art.uv_charts` before
+restricting them to the rear. Rasterize each prospective backing chart on
+the same grid. One **visible** chart must have finite, strictly greater depth
+at every cell won by any other chart. Adjacent UV islands, equal depths and
+partial backing fail this test. Only then use the largest chart's cell count
+in the existing mixed fraction. The feature masks, fitted weights (#527),
+size choices and search order stay unchanged.
+
+The old winning window at 554.564 mm has 140 strip cells out of 364 in
+`_in_bounds_window`. The grille is 4.131–4.392 mm behind those cells. The
+mixed fraction rises from zero to 140/364, adding 0.03846 to the cost.
+The window 50 mm higher stays on the grille alone. This predicts a move to
+604.564 mm with the same 260.3 × 122.1 mm plate. Counting only cell centres
+inside the actual rectangle (`_plate_cells`) gives 130/338 strip cells
+before and 0/338 after. The median face gap falls from 4.72 to 3.32 mm.
+
+Host-free comparison against `757e5d32` on 721 Xbox and 759 FH4 stock cars
+changed this rear plate alone. FM4 `FER_330P4_67` retains its UV seam and
+`CHE_3_CorvetteC5R_04` retains its fallback. All three match with native
+depth rasterization and with `DSFFORZA_NO_ACCEL=1`. Paired builds also kept
+FH1 `AST_DBR1_58` and FH4 `MAZ_RX7_97` byte-identical at the vehicle chunk
+level. The MC12 rear day render changed zero pixels outside the two plate
+silhouettes at 1792 × 1008. See `out/1284/` for the survey and render diff.
+
 ### Left fitted or unknown, with their issues
 
 | Rule | Value | Class | Why it stays | Issue |
