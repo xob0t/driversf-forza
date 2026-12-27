@@ -11,11 +11,13 @@ import numpy as np
 from tests.test_fh4_emblems import badge_diffuse_mat, badge_metal_mat, bc7, clc_badge, constant_badge, rgba8_dds
 
 from dsfforza.convert import decals, fh4, paint
+from dsfforza.convert import dsf_materials as dm
 from dsfforza.convert import fh4_badge_bake as b
 from dsfforza.convert import fh4_emblems as em
 from dsfforza.convert import fh4_ext_badges as ext
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.fh4.lids import LidSection
+from dsfforza.convert.forza2dsf import vertices
 from dsfforza.formats import carbin, dds
 
 
@@ -317,7 +319,9 @@ class DrivingBadges(unittest.TestCase):
         self.assertEqual(set(body), {"body", "bumperFa"})
         self.assertEqual(set(cabin), {"body"})
         self.assertEqual([(s.material, s.lod) for s in cabin["body"].subsections], [("body_fh4", 0)])
-        np.testing.assert_array_equal(*carbin.pool_arrays(cabin["body"].lod0_vertices)[2:4])
+        uv0, uv1 = carbin.pool_arrays(cabin["body"].lod0_vertices)[2:4]
+        np.testing.assert_array_equal(uv0, uv1)
+        self.assertFalse(np.all(uv0 == 0.5))
         self.assertIsInstance(sheets, ext.BadgeSheets)
         self.assertIs(sheets.rgba, sheets.lights)
         self.assertEqual(
@@ -338,6 +342,7 @@ class DrivingBadges(unittest.TestCase):
         with fm.scene_atlas(folder, fh4.SIZE, fh4.SIZE, sheets):
             ext.bind(plan, body.values(), {1}, fm.scene_sheets(folder))
         self.assertEqual(set(plan.textures), {ext.FAMILY})
+        self.assertTrue(struct.unpack_from("<I", plan.textures[ext.FAMILY], 108)[0] & 0x8000)
         h, w = struct.unpack_from("<II", sheets.badges, 12)
         self.assertLess(w * h, fh4.SIZE**2)
         self.assertEqual(len(sheets.badges), dds.dds_size(w, h, dds.DEFAULT_MIPS))
@@ -351,6 +356,22 @@ class DrivingBadges(unittest.TestCase):
         unused = decals.Plan()
         ext.bind(unused, body.values(), {3}, sheets)
         self.assertEqual(unused, decals.Plan())
+
+    def test_exterior_only_badges_skip_both_swatch_allocators(self):
+        with patch.object(fh4.Sheets, "uv", side_effect=AssertionError("unused exterior swatch")):
+            body, cabin, sheets = _read(_part("BumperF", "backfacingGeo"), _part("Hood", "gls_clear", opaque=True))
+        self.assertFalse(cabin)
+        folder = Path("synthetic")
+        with fm.scene_atlas(folder, fh4.SIZE, fh4.SIZE, sheets):
+            native = dm.Texturing(folder, native_decals=True).plan(body.values(), {1})
+            fallback = dm.Texturing(folder).plan(body.values(), {1})
+        self.assertEqual(set(native.solids), {("paint",)})
+        self.assertTrue(any(key[0] == "swatch" for key in fallback.solids))
+
+    def test_only_opaque_badges_occlude_sky(self):
+        body, _, _ = _read(_part("BumperF", "chrome"), _part("Hood", "chrome", opaque=True))
+        self.assertEqual(len(vertices.body_occluder_triangles([body["bumperFa"]])), 0)
+        self.assertEqual(len(vertices.body_occluder_triangles([body["body"]])), 1)
 
     def test_misses_do_not_allocate_texture_or_restore_hidden_draws(self):
         body, _, raw = _read(_part("BumperF", "chrome", outside=True), _part("BumperR", "backfacingGeo", outside=True))

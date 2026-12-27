@@ -434,8 +434,18 @@ def read_parts(
                 and lods == [1]
             )
             decoded = decode(model, mesh, shift) if digital or private else None
+            # Exterior decals read UV1. Reuse chrome's unused UV0 placeholder
+            # unless this draw also needs a real swatch in the driver view.
             xyz, vertices, indices, badge = mesh_data(
-                model, mesh, mat, part, shift, sheets, lamp_lens=tech == "detail_glass_fh4", decoded=decoded
+                model,
+                mesh,
+                mat,
+                part,
+                shift,
+                sheets,
+                lamp_lens=tech == "detail_glass_fh4",
+                chrome=route is not None and not driver,
+                decoded=decoded,
             )
             if not len(indices) or (kind == "Dash" and detached_dash(xyz, indices, hubs)):
                 continue

@@ -7,7 +7,7 @@ from typing import Any, NamedTuple
 
 import numpy as np
 
-from dsfforza.convert import decals
+from dsfforza.convert import decals, fh4_emblems
 from dsfforza.convert import dsf_materials as dm
 from dsfforza.convert import fh4_badge_bake as bake
 from dsfforza.convert import forza_materials as fm
@@ -69,7 +69,9 @@ class BadgePlan:
             return None
         width = 1 << (max(c.x + c.width for c in self.cells) - 1).bit_length()
         height = 1 << (max(c.y + c.height for c in self.cells) - 1).bit_length()
-        return dds.dds_file(self.rgba[:height, :width].tobytes(), width, height)
+        # bake_badge encodes sRGB ink. As on wheel emblems, dwCaps bit 15
+        # enables D3DSAMP_SRGBTEXTURE (Driver.exe 0xbc017e -> 0xbc3b2c).
+        return bytes(fh4_emblems._srgb(np.ascontiguousarray(self.rgba[:height, :width])))
 
 
 @dataclass(frozen=True)
