@@ -2797,7 +2797,7 @@ class DamagePlan:
         return f"{pair[0]},{pair[1]} {role_name(p.role) if p else '?'}"
 
     @staticmethod
-    def _group_sub_tris(sections, lod: int, assign) -> tuple[dict, dict]:
+    def _group_sub_tris(sections, lod: int, assign, partial_tris=None) -> tuple[dict, dict]:
         pair_sub_tris: dict[tuple, dict[int, tuple[np.ndarray, np.ndarray]]] = defaultdict(dict)
         sub_pair_ks: dict[int, dict[tuple, np.ndarray]] = {}
         use_map = isinstance(assign, _AssignMap)
@@ -2820,6 +2820,13 @@ class DamagePlan:
                         if pr is not None:
                             by_p[pr].append(k)
                     sub_ks = {pr: np.asarray(ks, dtype=np.int64) for pr, ks in by_p.items()}
+                # Preserve source indices for native material routes. The draws
+                # and seam users must see the same subset, without changing
+                # the full entry's cached assignment (#1205).
+                if partial_tris and sid in partial_tris:
+                    allowed = list(partial_tris[sid])
+                    sub_ks = {pr: ks[np.isin(ks, allowed)] for pr, ks in sub_ks.items()}
+                    sub_ks = {pr: ks for pr, ks in sub_ks.items() if len(ks)}
                 if sub_ks:
                     for pr, k_arr in sub_ks.items():
                         full_span = len(k_arr) == n_t and int(k_arr[0]) == 0 and int(k_arr[-1]) == n_t - 1
@@ -2842,7 +2849,7 @@ class DamagePlan:
         if record_box and self._boxes_lod != lod:
             self.boxes.clear()
             self._boxes_lod = lod
-        pair_sub_tris, sub_pair_ks = self._group_sub_tris(sections, lod, assign)
+        pair_sub_tris, sub_pair_ks = self._group_sub_tris(sections, lod, assign, kwargs.pop("partial_tris", None))
         self._seam = self._seam_map(sections, lod, assign, sub_pair_ks=sub_pair_ks)
         self._pin_near = self._pin_map(f)
         self._pin_cache: dict[tuple, float] = {}

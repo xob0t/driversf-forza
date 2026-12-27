@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import copy
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.cockpit import chase_lamps
@@ -107,6 +107,7 @@ class ChaseCabin:
     # then to its rear half (computed lazily when the whole cabin overflows).
     ring_sections: list = field(default_factory=list)
     rear_sections: list = field(default_factory=list)
+    exterior: list | None = field(default=None, repr=False)  # selected main-carbin draws, before cabin culling
     _whole: list | None = field(default=None, repr=False)
     _lazy_resolution: int = field(default=512, repr=False)
     _lazy_cell: float = field(default=0.0, repr=False)
@@ -208,23 +209,409 @@ def cabin_sections(static: dict, replaced_displays: dict | None = None) -> list:
     return out
 
 
-def exterior_sections(body, lod: int) -> list:
+def _edges(tri):
+    a, b, c = tri
+    return (a, b), (b, c), (c, a)
+
+
+def _position_error(pool):
+    # Length of one decoded int16 step, as in active_aero._position_quant_bound.
+    # Unquantised positions must match exactly.
+    return math.hypot(*(getattr(pool, "position_step", None) or ()))
+
+
+def _open_edges(glass, lod, pos, normal):
+    """Directed open edges. Weld UV splits, but never cancel against the
+    opposite face of a two-sided pane."""
+    edges = {}
+    for sub in glass.subsections:
+        if sub.lod != lod or fm.classify(sub.material)[0] != fm.GLASS:
+            continue
+        for tri in sub.triangles():
+            for i, j in _edges(tri):
+                edges.setdefault((tuple(pos[i]), tuple(pos[j])), []).append((i, j))
+    return [
+        (i, j)
+        for (a, b), pairs in edges.items()
+        for i, j in pairs
+        if a != b and not any(normal[i] @ normal[q] > 0 and normal[j] @ normal[p] > 0 for p, q in edges.get((b, a), ()))
+    ]
+
+
+def _window_rim(glass, lod):
+    import numpy as np
+
+    from dsfforza.formats.carbin import pool_arrays
+
+    pool = glass.lod0_vertices if lod == 0 else glass.lod_vertices
+    pos, normal = pool_arrays(pool)[:2]
+    rim = _open_edges(glass, lod, pos, normal)
+    if not rim:
+        return None
+    # A curved edge can be subdivided differently. Only bridge two points
+    # on this rim when Forza itself joins them in the same glass pool
+    # (F430GT and Viper LOD 4 have the edge drawn in LOD 5).
+    if lod:
+        points = {tuple(pos[i]) for e in rim for i in e}
+        for other in {u.lod for u in glass.subsections if u.lod > lod}:
+            rim.extend(
+                (a, b)
+                for a, b in _open_edges(glass, other, pos, normal)
+                if tuple(pos[a]) in points and tuple(pos[b]) in points
+            )
+    ids = np.asarray(rim)
+    return pos[ids], normal[ids].sum(axis=1), _position_error(pool)
+
+
+def _on_segment(short, long, error):
+    """Both endpoints lie on the other segment within the two grids' precision.
+    Either draw may subdivide the edge. Never bridge a corner of the pane."""
+    import numpy as np
+
+    d = long[:, 1] - long[:, 0]
+    rel = short - long[:, :1]
+    t = (rel * d[:, None]).sum(axis=2) / (d * d).sum(axis=1)[:, None]
+    delta = rel - np.clip(t, 0, 1)[:, :, None] * d[:, None]
+    return (np.linalg.norm(delta, axis=2) <= error).all(axis=1)
+
+
+def _joins_window(tris, pos, normal, error, screen):
+    import numpy as np
+
+    rim, normals, step = screen
+    eps = error + step
+    # Narrow both sets to the intersection of their bounds before
+    # pairing edges. Most cabin draws never come near the window.
+    vertices = pos[tris]
+    lo = np.maximum(vertices.min((0, 1)), rim.min((0, 1))) - eps
+    hi = np.minimum(vertices.max((0, 1)), rim.max((0, 1))) + eps
+    if (hi < lo).any():
+        return ()
+    candidates = np.flatnonzero(((vertices.max(1) >= lo) & (vertices.min(1) <= hi)).all(1))
+    rows = np.flatnonzero(((rim.max(1) >= lo) & (rim.min(1) <= hi)).all(1))
+    if not len(candidates) or not len(rows):
+        return ()
+    edges = tris[candidates][:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
+    p = pos[edges]
+    q = rim[rows]
+    a, b = np.nonzero(((p.max(1)[:, None] + eps >= q.min(1)) & (p.min(1)[:, None] - eps <= q.max(1))).all(2))
+    direction = ((p[a, 1] - p[a, 0]) * (q[b, 1] - q[b, 0])).sum(1)
+    facing = (normal[edges[a]].sum(1) * normals[rows[b]]).sum(1)
+    valid = (direction < 0) & (facing > 0)
+    a, b = a[valid], b[valid]
+    match = _on_segment(p[a], q[b], eps) | _on_segment(q[b], p[a], eps)
+    return candidates[a[match] // 3]
+
+
+def _in_cabin(panel, error, cabin):
+    """A shared face identifies the same component in the replacement, even
+    if the cockpit mesh subdivides the rest (Commodore side-window ducts)."""
+    import numpy as np
+
+    from dsfforza.formats.carbin import pool_arrays
+
+    for section in cabin:
+        pool = section.lod0_vertices
+        points = pool_arrays(pool)[0]
+        eps = error + _position_error(pool)
+        lo, hi = panel.min(axis=(0, 1)) - eps, panel.max(axis=(0, 1)) + eps
+        inside = ((points >= lo) & (points <= hi)).all(axis=1)
+        if not inside.any():
+            continue
+        for sub in section.subsections:
+            tris = sub.tri_array()
+            other = points[tris[inside[tris].all(axis=1)]]
+            if not len(other):
+                continue
+            # Minimum X is invariant to corner order even on unquantised
+            # meshes, where a one-ULP rounding difference would miss a face.
+            x = other[:, :, 0].min(axis=1)
+            order = x.argsort()
+            cx = panel[:, :, 0].min(axis=1)
+            lo_idx = np.searchsorted(x[order], cx - eps)
+            hi_idx = np.searchsorted(x[order], cx + eps, side="right")
+            for k in np.flatnonzero(lo_idx < hi_idx):
+                candidates = other[order[lo_idx[k] : hi_idx[k]]]
+                close = np.linalg.norm(candidates[:, :, None] - panel[k], axis=3) <= eps
+                if (close.any(axis=1).all(axis=1) & close.any(axis=2).all(axis=1)).any():
+                    return True
+    return False
+
+
+def _fine_triangles(section, subs):
+    """Forza can move a whole insert at a coarser LOD. Identify the same
+    draw by its topology and both UV sets before checking cockpit overlap."""
+    import numpy as np
+
+    from dsfforza.formats.carbin import pool_arrays
+
+    uv = pool_arrays(section.lod_vertices)[2:4]
+    fine = []
+    for sub in subs:
+        tri = sub.tri_array()
+        matches = []
+        for other in section.subsections:
+            if other.lod != 1 or other.material != sub.material or other.uv_transform != sub.uv_transform:
+                continue
+            ref = other.tri_array()
+            if ref.shape != tri.shape or not all(np.array_equal(a[tri], a[ref]) for a in uv):
+                continue
+            if np.array_equal(np.unique(tri, return_inverse=True)[1], np.unique(ref, return_inverse=True)[1]):
+                matches.append(ref)
+        # Repeated inserts can have identical topology and UVs. Don't
+        # transfer the cockpit overlap of an arbitrary copy to this one.
+        fine.append(matches[0] if len(matches) == 1 else tri)
+    return np.concatenate(fine)
+
+
+def _panel_triangles(pool, tris, screens, shell, cabin, fine):
+    """Continue an exposed window edge into the replaced assembly (#1205).
+    Adjacent exterior faces traverse the rim in opposite directions and
+    their normals agree (research/cockpit.md, "Window panels in the cabin")."""
+    import numpy as np
+
+    from dsfforza.convert.damage.parts import part_components
+    from dsfforza.convert.vehicle_cameras import first_hit
+    from dsfforza.formats.carbin import pool_arrays
+
+    if not len(tris):
+        return set()
+    pos, normal = pool_arrays(pool)[:2]
+    error = _position_error(pool)
+    seeds = {k for screen in screens for k in _joins_window(tris, pos, normal, error, screen)}
+    if not seeds:
+        return set()
+    # Weld shared edges across draws (the McLaren has a separate black back face) and
+    # UV seams, without taking disconnected pieces such as the DBR9 floor.
+    _, welded = np.unique(pos, axis=0, return_inverse=True)
+    groups = part_components([[tuple(sorted(e)) for e in _edges(t)] for t in welded.ravel()[tris].tolist()])
+    # An inner frame can meet the same rim (Delta hatch lining, NSX
+    # engine partition). Its outside is already closed by the retained shell.
+    panels = set()
+    for k in seeds:
+        direction = normal[tris[k]].mean(axis=0)
+        if (
+            groups[k] not in panels
+            and direction.any()
+            and first_hit(shell(), pos[tris[k]].mean(axis=0), direction) is None
+        ):
+            panels.add(groups[k])
+    keep = set()
+    reference = fine() if panels and fine else None
+    for group in panels:
+        ids = np.flatnonzero(np.asarray(groups) == group)
+        if _in_cabin(pos[tris[ids]], error, cabin):
+            continue
+        if (
+            reference is not None
+            and not np.array_equal(tris[ids], reference[ids])
+            and _in_cabin(pos[reference[ids]], error, cabin)
+        ):
+            continue
+        keep.update(ids.tolist())
+    return keep
+
+
+def _badge_triangles(pool, sub, support):
+    """Keep artwork supported by the exterior. A second copy on the
+    replaced interior would double the cockpit's stickers (FLM09)."""
+
+    from dsfforza.convert.damage.uv import closest_on_triangles
+    from dsfforza.formats.carbin import pool_arrays
+
+    outside, inside = support
+    if not len(outside[0]):
+        return set()
+
+    def nearest(point, surface):
+        triangles, steps = surface
+        if not len(triangles):
+            return math.inf, 0.0
+        d2 = closest_on_triangles(point, triangles)[0]
+        i = d2.argmin()
+        return math.sqrt(d2[i]), steps[i]
+
+    # The Astra has both windings. Compare unsigned distances to the
+    # source surfaces, including coincident exterior and lining within
+    # their two position grids (HKS side markings).
+    keep = set()
+    for k, centre in enumerate(pool_arrays(pool)[0][sub.tri_array()].mean(axis=1)):
+        outer, de = nearest(centre, outside)
+        inner, di = nearest(centre, inside)
+        if outer <= inner + de + di:
+            keep.add(k)
+    return keep
+
+
+def _selected_sub(sub, selected, partial):
+    if len(selected) == len(sub.tri_array()):
+        return sub
+    if partial is None:
+        return _filtered_sub(sub, selected)
+    partial[id(sub)] = selected
+    return sub
+
+
+def _outside_subs(section, lod, screens, partial, decals, shell, cabin, support):
+    import numpy as np
+
+    lamps = {id(u) for u in chase_lamps.lamp_subsections(section, lod)}
+    pool = section.lod0_vertices if lod == 0 else section.lod_vertices
+    retained = {}
+    candidates = []
+    for u in section.subsections:
+        if u.lod != lod:
+            continue
+        if id(u) in lamps:
+            retained[id(u)] = u
+            continue
+        if u.material.lower() == "liverybadge":
+            if id(u) in decals and (selected := _badge_triangles(pool, u, support())):
+                retained[id(u)] = _selected_sub(u, selected, partial)
+            continue
+        # The interior technique is the far cabin itself. It shares the
+        # window seam too, e.g. the roof lining of the Supra 2.0 GT.
+        if screens and u.material.lower() != "interior" and fm.classify(u.material)[0] not in (fm.GLASS, fm.SKIP):
+            candidates.append(u)
+    if not candidates:
+        return list(retained.values())
+    arrays = [u.tri_array() for u in candidates]
+    tris = np.concatenate(arrays)
+
+    def fine():
+        return _fine_triangles(section, candidates)
+
+    keep = _panel_triangles(pool, tris, screens, shell, cabin, fine if lod > 1 and cabin else None)
+    if not keep:
+        return list(retained.values())
+    start = 0
+    for u, arr in zip(candidates, arrays, strict=True):
+        end = start + len(arr)
+        selected = {k - start for k in keep if start <= k < end}
+        start = end
+        if selected:
+            retained[id(u)] = _selected_sub(u, selected, partial)
+    return [retained[id(u)] for u in section.subsections if id(u) in retained]
+
+
+def exterior_sections(body, lod: int, *, partial=None, decals=(), cabin=(), hidden=()) -> list:
     """Replace only cabin geometry. LampPlan, native optics and texturing key on
-    id(sub), so the filtered section must share its original subsections and pool."""
+    id(sub) and triangle index. Record partial draws by original triangle index,
+    retaining the original subsections and vertex pools."""
+    from functools import cache
+
+    import numpy as np
+
+    from dsfforza.convert.dsf_materials import WINDOW_SECTIONS
+    from dsfforza.convert.forza2dsf.vertices import _non_occluder_techniques
+    from dsfforza.convert.vehicle_cameras import _prep_tris
+    from dsfforza.formats.carbin import pool_arrays
+
+    def surfaces(level, *, inside):
+        # Decals sit on top of the panel. In particular the Viper's
+        # liveryBadge is 4.65 mm above its windscreen strip.
+        # A pane or its opaque frit closes an opening even where it
+        # transmits sky light (the Taurus side window).
+        overlays = _non_occluder_techniques() - {"black_glass", "black_glass_breakable"}
+        # The separate wing assembly (forza2dsf.materials) can shadow the
+        # pane but cannot close it. On the Viper the hit is 287 mm above
+        # the lower rear frit.
+        for s in body:
+            if (s.name.lower() in LOD1_CABIN) != inside or s.name in hidden or s.name.lower().startswith("wing"):
+                continue
+            for u in s.subsections:
+                if u.lod != level or fm.classify(u.material)[0] == fm.SKIP:
+                    continue
+                if fm.technique_source(u.material).lower() not in overlays:
+                    pool = s.vertices_for(u)
+                    yield pool_arrays(pool)[0][u.tri_array()], _position_error(pool)
+
+    @cache
+    def shell():
+        parts = [tris for tris, _ in surfaces(lod, inside=False)]
+        return _prep_tris(np.concatenate(parts) if parts else [])
+
+    @cache
+    def support():
+        # Use Forza's finest exterior reference. The C5-R keeps its badge
+        # positions while simplifying the glass underneath them at LOD 2.
+        def surface(*, inside):
+            parts = list(surfaces(1, inside=inside))
+            if not parts:
+                return (), ()
+            return np.concatenate([t for t, _ in parts]), np.concatenate([np.full(len(t), e) for t, e in parts])
+
+        return surface(inside=False), surface(inside=True)
+
+    screens = [
+        rim
+        for s in body
+        if s.name not in hidden and fm.glass_name(s.name) in WINDOW_SECTIONS and (rim := _window_rim(s, lod))
+    ]
     out = []
     for section in body:
         if section.name.lower() not in LOD1_CABIN:
             out.append(section)
-        elif subs := chase_lamps.lamp_subsections(section, lod):
-            lamps = copy.copy(section)
-            lamps.subsections = subs
-            out.append(lamps)
+        elif subs := _outside_subs(section, lod, screens, partial, decals, shell, cabin, support):
+            retained = copy.copy(section)
+            retained.subsections = subs
+            out.append(retained)
     return out
+
+
+def occlusion_sections(outside, partial):
+    """Use the selected body for lazy culling, with no bindings or floating decals."""
+    out = []
+    for section in outside:
+        if section.name.lower() not in LOD1_CABIN:
+            out.append(section)
+            continue
+        subs = []
+        for u in section.subsections:
+            if u.material.lower() == "liverybadge":
+                continue
+            if id(u) in partial:
+                u = _filtered_sub(u, partial[id(u)])
+            subs.append(u)
+        if subs:
+            out.append(replace(section, subsections=subs))
+    return out
+
+
+def _filtered_sub(sub, keep):
+    indices = [v for k, t in enumerate(sub.triangles()) if k in keep for v in t]
+    return replace(sub, index_type=4, indices=indices)
+
+
+def body_triangles(sections, lod, partial):
+    """The non-damage builder wants all draws when given an index map."""
+    if not partial:
+        return None
+    import numpy as np
+
+    draws = {}
+    for s in sections:
+        for sub in s.subsections:
+            if sub.lod != lod:
+                continue
+            tris = sub.tri_array()
+            ks = partial.get(id(sub))
+            if ks is None:
+                draws[id(sub)] = np.arange(len(tris)), tris
+            else:
+                keys = np.array(sorted(ks), dtype=np.int64)
+                draws[id(sub)] = keys, tris[keys]
+    return draws
 
 
 def _chase_occluders(chase: ChaseCabin) -> list:
     occluders = []
-    for s in exterior_sections(chase.body, chase.lod):
+    outside = (
+        chase.exterior
+        if chase.exterior is not None
+        else exterior_sections(chase.body, chase.lod, cabin=chase._whole or ())
+    )
+    for s in outside:
         if s.name.lower().startswith(("wheel", "blur")):
             continue
         p = promote_lod(s, chase.lod) if any(u.lod == chase.lod for u in s.subsections) else None
