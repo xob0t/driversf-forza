@@ -841,6 +841,21 @@ albedo clips to black and the normal alpha supplies the silhouette.
 The new routes follow existing emblem IDs, including on wheels that carry
 both a cap and a separate emblem. Blur keeps sampling the wheel swatch.
 
+Two passes over 759 stock player scenes (stock axle, rim and tyre selection,
+one binding per selected model material, counting a common rim once) give
+the following new routes. Previously all these bindings fell back to swatches.
+
+| Program | Candidates | Routed | Cars routed | Cutout | Opaque |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CLC | 280 | 274 | 141 | 214 | 60 |
+| CH1 constant | 82 | 80 | 50 | 79 | 1 |
+
+The 191 cars are disjoint and no existing badge binding changed type.
+CLC on `BMW_Z4_19` rim3 and `ITA_Zerouno_18` badge lies outside the six
+supported slots. `MCL_650SSpider_14` detail lacks the zero paint mask.
+Constant CH1 on `PON_Firebird_68` and `PON_GTOJudge_69` has `[9].y` set,
+which replaces `[2]` with a separate `t26` specular texture.
+
 ## Wheel paint on shared solid cells (#1240, confirmed-static)
 
 `fh4/sheets.py:Sheets.solid` interns RGB and repeats the same UV at every
@@ -856,6 +871,16 @@ to sharp and blur. Rim uses 0.65 and hub and rim2 use 1.0 under the existing
 wheel technique mapping (see “Rim brightness” in `wheels.md`). This fixes
 which draw gets each scale. The FH1/FM4 wheel texture rasterizer, chrome
 constants and the choice of technique factors stay as before.
+
+Replaying the old descending triangle-count priority over all selected
+sharp wheel LODs, with the shared rear rotor contributing only new cells,
+gives 6,350 changed RGB bindings on 754 of 759 players. These include
+4,378 wheel bindings (748 cars) and 1,972 brake bindings (351 cars).
+Of the 753 changed `rim` technique bindings (406 cars), 326 on 182 cars
+previously took 1.0, 346 took 0.4 and 81 took 0.0. The count includes
+`wheel_emblem` slots mapped to `rim` for blur. This is a material survey.
+An individual build can select fewer LODs, and a sharp badge can cover
+the swatch. The union of badge and scale changes covers 755 players.
 
 ## Specular mapping and `#796` blockers (confirmed-static)
 
