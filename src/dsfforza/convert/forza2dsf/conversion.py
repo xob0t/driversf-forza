@@ -936,10 +936,15 @@ def convert(
     chase_body = None
     partial_panels = {}
     if opts.chase_cabin and cf is not None and cf.lod0_atlases:
-        from dsfforza.convert.cockpit.chase import exterior_sections
+        from dsfforza.convert.cockpit.chase import cabin_sections, exterior_sections
 
         outside = exterior_sections(
-            stock_body, opts.exterior_lod, partial=partial_panels, decals=tex_ext.decals if tex_ext else ()
+            stock_body,
+            opts.exterior_lod,
+            partial=partial_panels,
+            decals=tex_ext.decals if tex_ext else (),
+            cabin=cabin_sections(cf.static),
+            hidden=swap_up_set,
         )
         chase_body = (outside, opts.exterior_lod)
 
@@ -1235,13 +1240,11 @@ def convert(
         """The clean exterior entry. chase: a filled cockpit.ChaseCabin; with
         `cabin_sections` (one of its cullings) the cockpit's cabin, on the interior entry's
         materials, replaces the main carbin's LOD-1 cabin."""
+        from dsfforza.convert.cockpit.chase import body_triangles
+
         body_sections = chase_body[0] if cabin_sections else car.body
 
-        def keep_panel(_section, sub, k, _tri):
-            indices = partial_panels.get(id(sub))
-            return indices is None or k in indices
-
-        keep = keep_panel if cabin_sections and partial_panels else None
+        partial = partial_panels if cabin_sections else None
         # Clean exterior entry: body in part 0, the wheel in the part(s) the wheel records'
         # LOD links name (the last part on the Desanne).
         ext_modl_entry = child(child(exterior, "NONR"), "MODL")
@@ -1266,7 +1269,7 @@ def convert(
                     ext_builder,
                     opts.exterior_lod,
                     sections=body_sections,
-                    keep=keep,
+                    partial_tris=partial,
                     textures=tex_ext,
                     merge=opts.merge_submodels,
                     skin=skin,
@@ -1282,7 +1285,7 @@ def convert(
                     opts.exterior_lod,
                     place,
                     wheel=False,
-                    keep=keep,
+                    sub_tris=body_triangles(body_sections, opts.exterior_lod, partial),
                     textures=tex_ext,
                     merge=opts.merge_submodels,
                     skin=skin,
@@ -1571,11 +1574,16 @@ def convert(
         # so hidden raised pop-up pods (vmask == 0) never bake statically onto the hood.
         stowed_car = replace(car, body=[s for s in car.body if s.name not in swap_up_set]) if swap_up_set else car
         if not exterior_first:
-            from dsfforza.convert.cockpit.chase import ChaseCabin, chase_camera
+            from dsfforza.convert.cockpit.chase import ChaseCabin, chase_camera, occlusion_sections
 
             chase_dist, chase_h = chase_camera(vo3d_data)
             chase = ChaseCabin(
-                place, stowed_car.body, opts.exterior_lod, chase_distance=chase_dist, chase_height=chase_h
+                place,
+                stowed_car.body,
+                opts.exterior_lod,
+                chase_distance=chase_dist,
+                chase_height=chase_h,
+                exterior=occlusion_sections([s for s in chase_body[0] if s.name not in swap_up_set], partial_panels),
             )
         if opts.full_only:  # the interior entry stays the host's (a size check of the full entry)
             interior_report = {"skipped": "full_only"}

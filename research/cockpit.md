@@ -2610,6 +2610,86 @@ material and decal changes. See `spool-limits.md`, "Exterior cabin packing",
 for the retry on rejected cabin levels, including variant costs and the
 allocation failure path that rules out relying on larger heap reads.
 
+### Window panels in the cabin
+
+**Confirmed-static (#1205).** The main carbin's `interior` assembly can
+include the outside surface between the roof and the window. In all four
+FM4 F430GTs, LOD 1 `lexanF/window` ends at (0, 0.922, -0.596) m in the
+middle. The two faces of `interior/body` (24 triangles each) continue to
+the roof near (0, 1.017, -0.377). The cockpit cabin excludes the outside
+of the A-pillars. Swapping cabins discarded the entire strip. The road
+F430 has a 92-triangle `glassF/window` and no such strip.
+
+Surveyed the five assemblies in `LOD1_CABIN` against the glass and Lexan
+boundaries, including side and roof panes. Keeping paint would also take
+seat, floor and steering-wheel parts and miss `misc` and `plastic2` panels.
+The `interior` technique is the far cabin itself, including connected
+headlining. A window edge alone is ambiguous, too. The Porsche #045 GT3
+RSR and Dodge #126 Viper GTS-R have inside backing with the outside
+already in the body assembly.
+
+Follow the outside of each pane in `dsf_materials.WINDOW_SECTIONS`,
+including the corresponding Lexan names. Cancel reverse edges at the
+same coordinates across UV splits when the normals agree. A second
+face looking inward has opposite normals. A continuous panel traverses
+the open edge in reverse with normals agreeing with the pane. Either
+mesh may subdivide the seam. Both ends of the shorter segment must lie
+on the longer within the sum of the pools' 16-bit position step lengths
+(`carbin._decode_pool`, as for active aero).
+
+Two matching vertices alone can span a corner. On a curved rim, accept
+a chord only when a coarser LOD of that pane explicitly draws the edge
+between those same rim positions. The F430GT LOD 4 panel spans X from
+−0.158 to +0.158 m. The pane adds a vertex at X = −0.113 m, about 0.6 mm
+off the chord (the position bound is 0.12 mm). Its LOD 5 draws that
+edge directly. The #91 Viper has the same split at X = ±0.217 m.
+
+Check the centre of a candidate face along its outward normal against
+the retained shell. This rejects the Delta hatch lining under the trunk
+and the Taurus trim behind opaque side-window frit. Glass already fills
+an opening. Floating overlays and the separate wing assembly cannot do
+so. The #91 Viper's `liveryBadge` sits 4.65 mm above the underlying band
+and the two lower frit normals intersect its wing at 287.3 and 287.4 mm.
+Forza selects the wing separately from the body (the stock and upgrade
+section families in `forza2dsf/materials.py`). Exclude this assembly from
+the shell test independently of its distance.
+
+Follow exact shared position edges among eligible draws, excluding the
+distant cabin technique. The DBR9s retain 18 front and 12 rear triangles
+and leave the two disconnected floor triangles behind. The #77 Impreza
+retains 28 of 256. Joining across materials also keeps the McLarens'
+32 black reverse faces and the Viper CC intake behind the rim (104
+`body`, 96 more `misc`, 62 `matte_colors` per car). Preserve the source
+subsection and triangle numbers for texture, decal and lamp bindings.
+Intersect the damage panel assignments before collecting seam users.
+
+Reject a component already present in the replacement cockpit. All five
+Commodore VE race cars (#1, #8, #11, #33 and #88) have two 68-face side
+ducts at LOD 1. Of those
+faces, 19 and 28 respectively match the cockpit's `metal` triangles.
+The attached 12 `misc` faces all match `solid`. On #1, LOD 2 shifts the
+`matte_colors` vertices by 4.985–5.776 mm while retaining identical
+renumbered triangle indices and both UV pairs at every corner. Use the
+finer draw for overlap only when exactly one LOD 1 draw of that material
+matches those data. Repeated untextured inserts can be ambiguous.
+A shared corner or edge alone does not identify a duplicate.
+
+The 721-car survey (722 cached sources) found 17 affected LOD 1 cars.
+The centre-spanning strips alone account for 733 faces on 13 cars.
+The full perimeter adds rear frit on the #91 Viper (28), two Viper CC
+intakes (299 each), and both side-window inserts on two Fairlady Zs
+(64 each). Including both McLaren backs gives 1,551 faces. The seven
+LOD 1 cabin badge draws (194 triangles) require native routes to be
+active. Their bindings are independent of the supporting panels.
+
+**Confirmed-runtime (#1205).** On each of the four F430GTs the clean
+exterior went from 0 to 48 matching strip triangles, 24 per winding.
+Along (0, 0.219, −0.095) in Forza coordinates the closest surface at the
+strip face centres was at least 634 mm away before and at most 0.101 mm
+away after. The 60 glass hits stayed within 0.105 mm (road car 92 within
+0.130 mm). The in-game front camera shows the upper panel, including
+the #89's Hankook lettering. The road F430's drawn data are identical.
+
 ### Cabin-mounted lamps
 
 **Confirmed-static (#816).** Section names describe the assembly. The race
