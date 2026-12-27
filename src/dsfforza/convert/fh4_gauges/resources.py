@@ -43,40 +43,81 @@ _NEEDLE_SOURCE = "FH4 AnalogSpeed 2D needle"
 # Max point-to-plane deviation for planar UV->3D slicing (m): FH4 16-bit cabin
 # vertex quantization is ~0.02-0.03 mm; curved screens and 3D bezels exceed 0.2 mm.
 _PLANAR_MAX_DEV_M = 1e-4
-# Capture-verified FH4 digital-gauge .vfont families (media/ui/Fonts.zip).
-# DG1_ArialBold is loaded solely for off-crop literal text advance bounds; it is
-# never rendered on-crop because of its unsolved vertical offset (research/fh4-digital-gauges.md).
+# Capture-verified FH4 digital-gauge .vfont families (media/ui/Fonts.zip), all evaluated at dy=0.000.
+# Horizon_A.vfont is FH4's `default="true"` font in Fonts.zip/fontsettings.xml (`<Include lang="*">`);
+# because `DG1_Arial` is absent from fontsettings.xml, FH4 resolves `FontFamily="DG1_Arial"` to
+# Horizon_A.vfont at dy=0.000. DG1_ArialBold.vfont (internal family "DG1_Arial") stays excluded from
+# rendering because its FM6/FM7 capture baseline offset is not present in FH4 data.
 _RENDER_VFONTS = {
     "DG2_LCD": "DG2_LCD-BOLD.vfont",
     "Moire": "DG3_Moire-Bold.vfont",
     "DG4_PF_Ronda_Seven": "DG4_PF_Ronda_Seven.vfont",
     "DG5_QuartzMS": "DG5_QuartzMS.vfont",
+    "Horizon_A": "Horizon_A.vfont",
 }
 _ALL_DG_VFONTS = {**_RENDER_VFONTS, "DG1_Arial": "DG1_ArialBold.vfont"}
 _DG_ALL_FAMILIES = frozenset(_ALL_DG_VFONTS)
-# Max vertical glyph extent below Canvas.Top across all 5 FH4 DG .vfont files
-# (DG4_PF_Ronda_Seven.vfont: ascent 1.375 - min_y -0.253 = 1.628 em; min top is +0.011 em).
+# Vertical glyph extents relative to Canvas.Top across FH4's DG + Horizon_A .vfont files:
+# max bottom is DG4_PF_Ronda_Seven (ascent 1.375 - min_y -0.253 = 1.628 em);
+# min top is Horizon_A accented glyphs (ascent 0.8784 - max_y 0.9180 = -0.0396 em; DG1..DG5 >= +0.011 em).
+_DG_MIN_TOP_EM = -0.04
 _DG_MAX_BOT_EM = 1.63
-_DG_MAX_OVERHANG_EM = 0.5  # max |x| - 0.5 - advance across DG1..DG5 glyphs (measured <= 0.060 em)
-# Provable worst-case character counts for bounded FH4 DigitalGaugeViewModel bindings,
-# derived from DigitalGaugeConfig ranges across all 485 FH4 XAMLs, ForzaHorizon4.exe
-# 0x505fc28 ("{0}:{1}"), and the 23-glyph DG1..DG5 .vfont charset (no AM/PM letters):
+_DG_MAX_OVERHANG_EM = 0.5  # max |x| - 0.5 - advance across DG1..DG5 and Horizon_A glyphs (measured <= 0.097 em)
+# Per-binding provable worst-case character counts and character sets for bounded FH4
+# DigitalGaugeViewModel readouts, derived from DigitalGaugeConfig ranges across all 485 FH4
+# XAMLs, ForzaHorizon4.exe 0x505fc28 ("{0}:{1}"), and the 23-glyph DG1..DG5 .vfont charset:
 #   Gear: MaxGear <= 10 across all XAMLs -> 2 chars (R/N/P/D/1..10)
+#   CurPlace / MaxPlaces: FH4 race grid <= 12 -> 2 chars
+#   LapMin / LapMax: lap counts <= 999 -> 3 chars
 #   Speed: integer mph or km/h -> 4 chars (<= 9999)
 #   Time: "{0}:{1}" HH:MM -> 5 chars
 #   BoostText: MinBoost/MaxBoost in [-11, 60] -> 6 chars (e.g. "-99.99")
 #   ExternalTemp: "-99.9°" -> 6 chars
-#   TripMeter: "000.0" (MAZ_RX7_97) -> 9 chars (<= 999,999.9)
-#   Odometer: "000,663.7" (MAZ_RX7_97) -> 11 chars (<= 9,999,999.9)
-_BINDING_MAX_CHARS = {
-    "{Binding Gear}": 2,
-    "{Binding Speed}": 4,
-    "{Binding Time}": 5,
-    "{Binding BoostText}": 6,
-    "{Binding ExternalTemp}": 6,
-    "{Binding TripMeter}": 9,
-    "{Binding Odometer}": 11,
+#   FuelText: MaxFuel in [0, 105] across all 485 XAMLs -> 6 chars (e.g. "105.0%")
+#   TripMeter / Tripmeter: "000.0" (MAZ_RX7_97) -> 9 chars (<= 999,999.9)
+#   Odometer / Odomenter: "000,663.7" (MAZ_RX7_97) -> 11 chars (<= 9,999,999.9)
+_DIGIT_CHARS = frozenset(_DIGITS)
+_BINDING_SPECS: dict[str, tuple[int, frozenset[str]]] = {
+    "{Binding Gear}": (2, frozenset("0123456789RNPD ")),
+    "{Binding CurPlace}": (2, frozenset("0123456789 ")),
+    "{Binding MaxPlaces}": (2, frozenset("0123456789 ")),
+    "{Binding LapMin}": (3, frozenset("0123456789 ")),
+    "{Binding LapMax}": (3, frozenset("0123456789 ")),
+    "{Binding Speed}": (4, frozenset("0123456789 ")),
+    "{Binding Time}": (5, frozenset("0123456789: ")),
+    "{Binding BoostText}": (6, frozenset("0123456789.-+ ")),
+    "{Binding ExternalTemp}": (6, frozenset("0123456789.-+°CF ")),
+    "{Binding FuelText}": (6, frozenset("0123456789.% ")),
+    "{Binding TripMeter}": (9, frozenset("0123456789., ")),
+    "{Binding Tripmeter}": (9, frozenset("0123456789., ")),
+    "{Binding Odometer}": (11, frozenset("0123456789., ")),
+    "{Binding Odomenter}": (11, frozenset("0123456789., ")),
 }
+_BINDING_MAX_CHARS = {k: v[0] for k, v in _BINDING_SPECS.items()}
+# FH4 DigitalGaugeViewModel text bindings with no runtime channel in DSF
+# (Driver.exe 0x00891670 / mod_dash.cpp only drive Gear, Speed, and RPM).
+_NON_DSF_TEXT_BINDINGS = frozenset(
+    {
+        "{Binding Odometer}",
+        "{Binding Odomenter}",
+        "{Binding TripMeter}",
+        "{Binding Tripmeter}",
+        "{Binding Time}",
+        "{Binding ExternalTemp}",
+        "{Binding FuelText}",
+        "{Binding Fuel}",
+        "{Binding BoostText}",
+        "{Binding Boost}",
+        "{Binding CurLapTime}",
+        "{Binding LastLapTime}",
+        "{Binding BestLapTime}",
+        "{Binding LapMin}",
+        "{Binding LapMax}",
+        "{Binding CurPlace}",
+        "{Binding MaxPlaces}",
+        "{Binding GAccelText}",
+    }
+)
 _STYLE_REF = re.compile(r"StaticResource\s+([^}]+)")
 _TARGET_REF = re.compile(r"StaticResource\s+([^}]+)")
 
@@ -293,25 +334,88 @@ def read_vfont(header: bytes, page: bytes) -> _Font:
     return _Font(family, ascent, glyphs, kern, max_pos_kern)
 
 
+def _parse_fontsettings(
+    xml_bytes: bytes,
+) -> tuple[dict[str, tuple[str, float]], tuple[str, str, float] | None] | None:
+    """Parse FH4 `Fonts.zip/fontsettings.xml` `<Include lang="default">` and `<Include lang="*">` entries.
+
+    Returns `(declared, default_entry)` where `declared` maps font `name -> (fileName, baselineadjust)`
+    and `default_entry` is the unique `default="true"` `(name, fileName, baselineadjust)` from `lang="*"`.
+    """
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return None
+    declared: dict[str, tuple[str, float]] = {}
+    defaults: list[tuple[str, str, float]] = []
+    for inc in root.findall(".//Include"):
+        lang = inc.get("lang")
+        if lang not in {"default", "*"}:
+            continue
+        for fn in inc.findall("FontName"):
+            name = fn.get("name", "")
+            filename = fn.get("fileName", "")
+            if not name or not filename:
+                continue
+            try:
+                adjust = float(fn.get("baselineadjust", "0"))
+            except ValueError:
+                return None
+            if not math.isfinite(adjust):
+                return None
+            declared[name] = (filename, adjust)
+            if lang == "*" and fn.get("default", "").lower() == "true":
+                defaults.append((name, filename, adjust))
+    default_entry = defaults[0] if len(defaults) == 1 else None
+    return declared, default_entry
+
+
+def _read_zip_vfont(fz: zipfile.ZipFile, family: str, filename: str) -> _Font | None:
+    try:
+        font = read_vfont(fz.read(filename), fz.read(filename + "0"))
+    except (KeyError, ValueError, struct.error):
+        return None
+    return font if font.family == family else None
+
+
 @functools.lru_cache(maxsize=4)
 def _load_dg_fonts(fonts_zip: Path) -> tuple[dict[str, _Font], dict[str, _Font]]:
-    """Return (renderable_fonts, all_dg_fonts) from FH4 media/ui/Fonts.zip."""
+    """Return (renderable_fonts, all_dg_fonts) from FH4 media/ui/Fonts.zip.
+
+    Reads `fontsettings.xml` directly: because `DG1_Arial` is absent from `<Include lang="default">`
+    and `<Include lang="*">` (which declares `DG1_ArialBold` instead), FH4 falls back to the
+    `default="true"` font (`Horizon_A.vfont`) at `baselineadjust = 0.000`.
+    """
     if not fonts_zip.is_file():
         return {}, {}
     renderable: dict[str, _Font] = {}
     all_fonts: dict[str, _Font] = {}
     try:
         with zipfile.ZipFile(fonts_zip) as fz:
-            for family, filename in _ALL_DG_VFONTS.items():
-                try:
-                    font = read_vfont(fz.read(filename), fz.read(filename + "0"))
-                except (KeyError, ValueError, struct.error):
+            settings = _parse_fontsettings(fz.read("fontsettings.xml")) if "fontsettings.xml" in fz.namelist() else None
+            declared = settings[0] if settings is not None else None
+            default_entry = settings[1] if settings is not None else None
+            for family, filename in _RENDER_VFONTS.items():
+                if declared is not None and declared.get(family) != (filename, 0.0):
                     continue
-                if font.family != family:
-                    continue
-                all_fonts[family] = font
-                if family in _RENDER_VFONTS:
+                font = _read_zip_vfont(fz, family, filename)
+                if font is not None:
                     renderable[family] = font
+                    all_fonts[family] = font
+            if (
+                declared is not None
+                and "DG1_Arial" not in declared
+                and default_entry is not None
+                and default_entry[2] == 0.0
+                and default_entry[0] in renderable
+            ):
+                fallback = renderable[default_entry[0]]
+                renderable["DG1_Arial"] = fallback
+                all_fonts["DG1_Arial"] = fallback
+            else:
+                dg1 = _read_zip_vfont(fz, "DG1_Arial", _ALL_DG_VFONTS["DG1_Arial"])
+                if dg1 is not None:
+                    all_fonts["DG1_Arial"] = dg1
     except (OSError, zipfile.BadZipFile):
         return {}, {}
     return renderable, all_fonts

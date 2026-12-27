@@ -529,7 +529,7 @@ def find(ns, z, media, meshes, *, font: _Font | dict[str, _Font] | None = None):
         fonts = {font.family: font} if font.family in _RENDER_VFONTS else {}
         all_fonts = {font.family: font}
     else:
-        fonts = {k: v for k, v in font.items() if k in _RENDER_VFONTS}
+        fonts = {k: v for k, v in font.items() if v.family in _RENDER_VFONTS}
         all_fonts = dict(font)
 
     def resolve(source):

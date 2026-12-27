@@ -10,7 +10,7 @@ from xml.etree import ElementTree as ET
 import numpy as np
 
 from dsfforza.convert import digital_dash
-from dsfforza.convert.fh4_gauges.canvas import _eval_node, _make_eval_state
+from dsfforza.convert.fh4_gauges.canvas import _eval_node, _make_eval_state, _text_node_outside_box
 from dsfforza.convert.fh4_gauges.geometry import (
     _clip_poly_cell,
     _consistent_uv_winding,
@@ -197,6 +197,8 @@ def _analog_gear_island_inner(
         tw, th = x_end - ox, y_end - oy
         tiles: list[np.ndarray] = []
         total_hits = 0
+        skipped: dict[int, tuple[ET.Element, float, float]] = {}
+        last_st = None
         for g in _GEAR_VALUES:
             st = _make_eval_state(
                 crop_s,
@@ -213,6 +215,9 @@ def _analog_gear_island_inner(
                 tiles = []
                 break
             total_hits += st.analog_hits
+            for tn, tpx, tpy in st.skipped_texts or ():
+                skipped.setdefault(id(tn), (tn, tpx, tpy))
+            last_st = st
             tiles.append(st.rgb)
         if len(tiles) != len(_GEAR_VALUES) or total_hits == 0:
             continue
@@ -221,8 +226,22 @@ def _analog_gear_island_inner(
         stack = np.stack(tiles, axis=0)
         diff_mask = np.any(stack != stack[0], axis=(0, 3))
         tri_mask = _mask(pts * scale - (ox, oy), tw, th)
-        if not np.any(diff_mask & tri_mask):
+        live_mask = diff_mask & tri_mask
+        if not np.any(live_mask):
             continue
+        if skipped and last_st is not None:
+            ly, lx = np.nonzero(live_mask)
+            diff_box = (
+                (ox + int(lx.min())) / scale,
+                (oy + int(ly.min())) / scale,
+                (ox + int(lx.max()) + 1) / scale,
+                (oy + int(ly.max()) + 1) / scale,
+            )
+            if not all(
+                _text_node_outside_box(tn, tpx, tpy, last_st, diff_box, use_font_y_bounds=True)
+                for tn, tpx, tpy in skipped.values()
+            ):
+                continue
         return "AnalogGear", scale, (ox, oy, col_w), cells, tiles
     return None
 
