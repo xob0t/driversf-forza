@@ -11,7 +11,7 @@ from unittest import mock
 
 from tests.test_dsfcar import car_sp, dds, leaf, manifest, node, png
 
-from dsfforza.build import car_manager, car_package, clone_vehicle, dsfcar
+from dsfforza.build import car_manager, car_package, clone_vehicle, dsfcar, install_ops
 from dsfforza.formats.chnk import write_chunk
 from dsfforza.formats.vehicles import SSLP_RECORD, VSCT_RECORD
 
@@ -19,6 +19,12 @@ from dsfforza.formats.vehicles import SSLP_RECORD, VSCT_RECORD
 def _uid(seed: int) -> bytes:
     """Deterministic 8-byte UID shaped like vanilla/Forza resource UIDs."""
     return clone_vehicle.vanilla_like_uid(struct.pack("<I", seed >> 12), (seed & 0xFFF) or 1)
+
+
+def _windows_lock(code: int) -> PermissionError:
+    error = PermissionError("folder in use")
+    error.winerror = code
+    return error
 
 
 def _modl_bytes(part_uids: list[bytes]) -> bytes:
@@ -435,6 +441,108 @@ class ManagerTest(unittest.TestCase):
         self.assertNotIn("forza.fh1.CAR_B_10", on_disk["ids"])
         self.assertNotIn("forza.fh1.CAR_B_10", on_disk["cars"])
         self.assertEqual(m.verify(), [])
+
+    def test_upgrade_retries_both_folder_moves(self):
+        m = self.manager()
+        key = m.install(self.package("CAR_A_10"))
+        upgrade = self.package("CAR_A_10", version=2, car=2)
+        replace = Path.replace
+        attempts = {key: 0, key + ".new": 0}
+
+        def busy(path, target):
+            if path.name in attempts:
+                attempts[path.name] += 1
+                if path.name == key and attempts[key] == 1:
+                    raise _windows_lock(32)
+                if path.name != key and attempts[path.name] <= 2:
+                    raise _windows_lock(5)
+            return replace(path, target)
+
+        with mock.patch.object(Path, "replace", busy), mock.patch.object(car_manager.time, "sleep") as sleep:
+            m.install(upgrade)
+        self.assertEqual(attempts, {key: 2, key + ".new": 3})
+        self.assertEqual(sleep.call_args_list, [mock.call(0.05), mock.call(0.05), mock.call(0.1)])
+        self.assertEqual(self.state_on_disk()["cars"][key]["version"], 2)
+        self.assertEqual((m.cars_dir / key / dsfcar.CAR).read_bytes(), dsfcar.read(upgrade)[1])
+        self.assertEqual(m.verify(), [])
+
+    def test_persistent_folder_lock_rolls_back_parallel_batch(self):
+        m = self.manager()
+        key = m.install(self.package("CAR_A_10"))
+        packages = [self.package("CAR_B_10"), self.package("CAR_A_10", version=2), self.package("CAR_C_10")]
+        replace = Path.replace
+
+        def snapshot():
+            return {p: p.read_bytes() if p.is_file() else None for p in self.game.rglob("*")}
+
+        before = snapshot()
+        state = json.loads(json.dumps(m.state))
+        for source in (key, f".stage-1-{key}.new"):
+            attempts = []
+
+            def busy(path, target, locked=source, calls=attempts):
+                if path.name == locked:
+                    calls.append(path)
+                    raise _windows_lock(5)
+                return replace(path, target)
+
+            with (
+                self.subTest(source=source),
+                mock.patch.object(Path, "replace", busy),
+                mock.patch.object(car_manager.time, "sleep") as sleep,
+                self.assertRaises(PermissionError),
+                m.batch(atomic=True),
+            ):
+                install_ops._install_packages_parallel(m, packages)
+            self.assertEqual(len(attempts), 6)
+            self.assertEqual(sleep.call_args_list, [mock.call(t) for t in (0.05, 0.1, 0.2, 0.4, 0.8)])
+            self.assertEqual(snapshot(), before)
+            self.assertEqual(m.state, state)
+            self.assertEqual(m.verify(), [])
+
+    def test_other_folder_errors_are_immediate(self):
+        with mock.patch.object(car_manager.time, "sleep") as sleep, self.assertRaises(FileNotFoundError):
+            car_manager._replace_folder(self.tmp / "missing", self.tmp / "new")
+        sleep.assert_not_called()
+
+    def test_install_scans_requirements_once_and_checks_the_staged_manifest(self):
+        build = self.tmp / "build"
+        packages = build / "packages"
+        packages.mkdir(parents=True)
+        cars = [{"game": "FH1", "media": media} for media in ("CAR_A_10", "CAR_B_10")]
+        (build / "dngvehicles.json").write_text(json.dumps({"cars": cars}))
+        for car in cars:
+            name = car["media"]
+            self.package(name).rename(packages / f"forza.fh1.{name}.dsfcar")
+        (self.game / "Driver.exe").touch()
+        plugin(build)
+        opts = install_ops.InstallOptions(
+            game=self.game, build=build, asi_path=build / car_manager.PLUGIN, skip_hook=True, check_running=False
+        )
+        with mock.patch.object(dsfcar, "requires_of", wraps=dsfcar.requires_of) as scan:
+            install_ops.install_build(opts, log=self.lines.append)
+        self.assertCountEqual(
+            [call.args[0].resolve() for call in scan.call_args_list],
+            [p.resolve() for p in packages.glob("*.dsfcar")],
+        )
+        self.assertEqual(self.manager().verify(), [])
+
+        # A package whose requirements changed since preflight must still be refused.
+        second = packages / "forza.fh1.CAR_B_10.dsfcar"
+        data, sp, images = dsfcar.read(second)
+        data["requires"].append("archive.roster_2k")
+        dsfcar.write(second, data, sp, images)
+        opts.force = True
+        before = self.state_on_disk()
+        with self.assertRaisesRegex(install_ops.InstallError, "archive.roster_2k"):
+            install_ops.install_build(opts, log=self.lines.append)
+        self.assertEqual(self.state_on_disk(), before)
+        with (
+            mock.patch.object(dsfcar, "requires_of", return_value={"archive.packages"}),
+            self.assertRaisesRegex(install_ops.InstallError, "archive.roster_2k"),
+        ):
+            install_ops.install_build(opts, log=self.lines.append)
+        self.assertEqual(self.manager().state["cars"], {})
 
     def test_failed_non_batch_remove_rolls_back_folder_and_state(self):
         """#1074: when non-batch remove() fails during save(), the set-aside folder and state
@@ -1074,6 +1182,25 @@ class ManagerTest(unittest.TestCase):
         arch_path = self.tmp / "arch_uids.sp"
         archive(arch_path, [1], vehcs=[({"TEXC": [u_texc], "SBMC": [u_sbmc]}, [u_part0])])
         self.assertEqual(car_manager.archive_uids(arch_path), frozenset({u_texc, u_sbmc, u_part0}))
+
+    def test_batch_updates_owner_indexes_without_rescanning_earlier_cars(self):
+        m = self.manager()
+        bank = _synthetic_sbak(11, 12, name="dsfforza_fh1_TEST")
+        a = self.uid_package("CAR_A_10", v0_parts=[_uid(11)], sbak=bank)
+        b = self.uid_package("CAR_B_10", v0_parts=[_uid(21)], sbak=_synthetic_sbak(21, 22, name="dsfforza_fh1_B"))
+        with (
+            mock.patch.object(m, "car_uids", wraps=m.car_uids) as read_uids,
+            mock.patch.object(m, "car_sound_ids", wraps=m.car_sound_ids) as read_sounds,
+            m.batch(atomic=True),
+        ):
+            install_ops._install_packages_parallel(m, [a, b])
+            with self.assertRaisesRegex(SystemExit, "UID clash.*CAR_A_10"):
+                m.install(self.uid_package("CAR_C_10", v0_parts=[_uid(11)]))
+            with self.assertRaisesRegex(SystemExit, "sound ID clash.*CAR_A_10"):
+                m.install(self.uid_package("CAR_D_10", sbak=bank))
+            read_uids.assert_not_called()
+            read_sounds.assert_not_called()
+        self.assertEqual(m.verify(), [])
 
     def test_install_refuses_package_to_package_uid_clashes(self):
         u_tex, u_sub, u_part, u_other = _uid(101), _uid(102), _uid(103), _uid(104)
