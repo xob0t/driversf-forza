@@ -582,7 +582,7 @@ on Hood or Trunk attachments. Every row needs finite nonnegative
 weights with at least one positive value. Binary16 rounds 0.1 and
 0.9 to 0.0999755859375 and 0.89990234375, so exact unit sum would
 reject valid rows. Ignore the index of zero-weight padding.
-Every positive index must be integral and in range. Follow Skel
+Every positive weight needs an integral, in-range index. Follow Skel
 `parent_index` to the first canonical lid. Require the same bone
 index for the entire draw, matching the attachment kind, with no
 active-aero motion on the path. A missing parent, cycle, root-only
@@ -595,6 +595,32 @@ for the same exact emitted skin or liner match and host role check
 as #1161. This predicts 6,890 mask-2 triangles moving from chassis
 (0,0) to boot (19,22) on template 266. The 594 LOD2 triangles also
 resolve to the boot in the source, before DSF selects its masks.
+
+Across 759 stock player scenes, 428 skinned wing-family draws reach
+generic body sections on Hood or Trunk attachments. Of those, 219
+have no lid ancestor and nine have no matching emitted owner
+(AST_VantageGT12_16 and LAM_Countach_88). No draw has mixed ancestry.
+The remaining 200 draws on 31 Trunk cars match the boot. None of
+those cars has an independent wing clip. The parts are `wing`,
+`wingcustom` and `winglivery`.
+
+| Driving LOD | Draws | Source triangles |
+| --- | ---: | ---: |
+| 1 | 112 | 154,035 |
+| 2 | 87 | 15,317 |
+| 3 | 1 | 106 |
+
+The usual mask selection skips LOD2. BMW_M3GTS_10,
+FOR_MustangGT500_20 and SUB_BRZ_13 only change at that source level,
+leaving 28 cars with a change at LOD1. In paired host-free builds
+both Porsche 2016 variants match all 6,890 predicted triangles by
+quantised position at mask 2. Hiding UPVH model 22 removes the whole
+wing after the change. ITA_Zerouno_18 moves 4,730 at mask 2 and
+106 at mask 4 to (19,21), including the separate boot part 20.
+Both control packages (aud_r8v10plus_16 and LAM_Countach_88) match
+byte for byte. All five pairs keep the full UPVH and the mask-1
+hull's positions and panel assignments. The five intact exterior
+views and cockpit match pixel for pixel.
 
 ## Panel draws (confirmed-runtime)
 
