@@ -33,10 +33,15 @@ class Motor:
     alone: bool
 
 
-def _has_motor(car, isos, cache, package):
+def _has_motor(car, isos, cache, package, sources):
     """Stock FM4 powertrain, including a DLC car's own database patch."""
     from dsfforza.build import forza_roster, port_car
 
+    if package and not isos:
+        configs = next((s.configs for s in sources if s.configs is not None), {})
+        if car.lower() not in configs:
+            raise LookupError(f"no cached DLC EngineConfigID for {car}")
+        return configs[car.lower()] > 5  # same CCarDynamics check as the live database below
     if package:
         dbs, _, _ = forza_roster.pack_contents(forza_roster.Package(package))
     else:
@@ -90,7 +95,7 @@ def read_motor(car, game, isos, package, sources, et, out, disabled, cache, vgms
     if not 0 < volume <= 1 or "audio_rpm_idle" not in et.settings or out.get("et_substitute"):
         return None
     if game == "fm4":
-        if not _has_motor(car, isos, cache, package):
+        if not _has_motor(car, isos, cache, package, sources):
             return None
     elif not (game == "fh1" and alone and _matches_fm4_motor(et, out, volume)):
         return None

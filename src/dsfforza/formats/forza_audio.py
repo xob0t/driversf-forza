@@ -56,6 +56,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import io
+import json
 import re
 import struct
 import subprocess
@@ -240,6 +241,8 @@ class Source:
     disc 2's packs keep none there (all four inner zips surveyed), so a disc image's
     packages aren't opened that deep."""
 
+    bank_dir: Path  # assigned by engine_sound when mounting for conversion
+
     def __init__(self, spec: str):
         self.spec, self.files, self._images = spec, [], []
         self._streams: list[BinaryIO] = []
@@ -330,6 +333,105 @@ def open_file(spec: str) -> bytes:
 
 def engine_banks(files: list[AudioFile]) -> list[AudioFile]:
     return [f for f in files if BANK_DIR in f.path.lower() and f.path.lower().endswith(".fsb")]
+
+
+TUNING_KINDS = {"enginetuning": "et", "harmonictuning": "ht", "dsptuning": "dsp", "carmodeltuning": "car_model"}
+
+
+def _tuning_kind(path: str) -> str | None:
+    low = path.lower()
+    if "/audio/cars/" not in "/" + low:
+        return None
+    parent, name = low.rsplit("/", 1)
+    if name.endswith(".zip"):
+        kind = name[:-4]
+    elif name.endswith(".xml"):
+        kind = parent.rsplit("/", 1)[-1]
+    else:
+        return None
+    return kind if kind in TUNING_KINDS else None
+
+
+def _tuning_file(folder: Path, path: str) -> Path:
+    # Keep the original case and loose XML directories. The index retains the
+    # full virtual paths for ET/HT reports and ElectricMotor event resolution.
+    name = path.rsplit("/", 1)[-1]
+    if not name or Path(name).name != name or "\\" in name or name == "..":
+        raise ValueError(f"invalid audio file name: {name}")
+    if name.lower().endswith(".xml") and (kind := _tuning_kind(path)):
+        folder /= kind
+    return folder / name
+
+
+def cache_tuning(source: Source, folder: Path, *, dlc: bool = False, refresh: bool = False) -> None:
+    """Publish the original files, then the mount inventory. Record bank ownership
+    even for banks not yet decoded, so a missing cache file can't change VFS priority."""
+    from dsfforza.build import _fs
+
+    path = Path(source.spec)
+    stat = path.stat()
+    stamp = [path.name, stat.st_size, stat.st_mtime_ns]
+    index = folder / "index.json"
+    if not refresh and (previous := _fs.read_json(index, {})).get("source") == stamp:
+        try:
+            if all(_tuning_file(folder, name).stat().st_size == size for name, size in previous["files"].items()):
+                return
+        except (OSError, KeyError):
+            pass  # repair an interrupted copy
+    files = {}
+    for f in source.files:
+        if _tuning_kind(f.path) or f.path.lower().endswith(
+            ("/cars/electricmotor/electricengine.fev", "/cars/electricmotor/electricengine.fsb")
+        ):
+            _fs.write_atomic(_tuning_file(folder, f.path), f.read(), keep_if_locked=True)
+            files[f.path] = f.size
+    data = {"source": stamp, "files": files, "banks": [f.path for f in engine_banks(source.files)]}
+    if dlc:
+        data["configs"] = _pack_configs(path)
+    _fs.write_atomic(index, json.dumps(data), keep_if_locked=True)
+
+
+def _pack_configs(path: Path) -> dict[str, int]:
+    """The same powertrain field electric_sound reads from the car's own merge.slt."""
+    from dsfforza.build import forza_roster
+
+    dbs, _, _ = forza_roster.pack_contents(forza_roster.Package(path))
+    configs = {}
+    try:
+        for db in dbs:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='Data_Car'").fetchone():
+                for media, config in db.execute("SELECT MediaName, EngineConfigID FROM Data_Car"):
+                    if media:
+                        configs.setdefault(media.lower(), config)
+    finally:
+        for db in dbs:
+            db.close()
+    return configs
+
+
+class DirSource(Source):
+    """A single cached disc or pack mount. Never open the original source path."""
+
+    def __init__(self, folder: Path, banks: Path):
+        self.spec = str(folder)
+        self.bank_dir = banks
+        self.files = []
+        try:
+            index = json.loads((folder / "index.json").read_bytes())
+            self.configs = index.get("configs")
+            for name, size in index["files"].items():
+                path = _tuning_file(folder, name)
+                if path.stat().st_size != size:
+                    raise LookupError(f"missing or incomplete cached tuning file: {path}")
+                self.files.append(AudioFile(self.spec, name, size, lambda p=path: p.open("rb")))
+            for name in index["banks"]:
+                path = banks / name.rsplit("/", 1)[-1]
+                self.files.append(AudioFile(self.spec, name, 0, lambda p=path: p.open("rb")))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise LookupError(f"incomplete tuning cache in {folder}: {error}") from error
+
+    def close(self) -> None:
+        pass
 
 
 # --------------------------------------------------------------------------- tuning
@@ -437,25 +539,23 @@ class EngineTuning:
 
 
 class Tuning:
-    """The EngineTuning and HarmonicTuning files of the given sources, first one found wins:
-    the entries of each enginetuning.zip / harmonictuning.zip, and the loose _ET.xml /
-    _HT.xml files in folders of those names (an FM4 DLC pack's). FM4 disc 1 has both folders
-    next to its zips, empty but for a "dummy for folder structure" file."""
+    """Engine, harmonic, DSP and car model tuning, first source wins. Read both
+    disc ZIP entries and loose XMLs in the same virtual folders on FM4 DLC packs."""
 
     def __init__(self, sources: list[Source]):
         # file name (lower case) -> (its path in its zip or source, reader of its bytes)
         self.et: dict[str, tuple[str, Callable[[], bytes]]] = {}
         self.ht: dict[str, tuple[str, Callable[[], bytes]]] = {}
+        self.dsp: dict[str, tuple[str, Callable[[], bytes]]] = {}
+        self.car_model: dict[str, tuple[str, Callable[[], bytes]]] = {}
         self.zips: list[AudioFile] = []
         for source in sources:
             for f in source.files:
-                low = f.path.lower()
-                if "/engines/" not in low:
+                key = _tuning_kind(f.path)
+                if key is None:
                     continue
-                if low.endswith(".zip"):
-                    kind = self._kind(f.name.lower().removesuffix(".zip"))
-                    if kind is None:
-                        continue
+                kind = getattr(self, TUNING_KINDS[key])
+                if f.name.lower().endswith(".zip"):
                     self.zips.append(f)
                     archive = ForzaZip(f.opener())
                     for info in archive.entries():
@@ -463,14 +563,8 @@ class Tuning:
                             info.filename.rsplit("/", 1)[-1].lower(),
                             (info.filename, lambda a=archive, i=info: a.read(i)),
                         )
-                elif low.endswith(".xml"):
-                    kind = self._kind(low.rsplit("/", 2)[-2])
-                    if kind is not None:
-                        kind.setdefault(f.name.lower(), (f.path, f.read))
-
-    def _kind(self, name: str) -> dict | None:
-        """The index a zip or folder of this name (lower case) feeds, or None."""
-        return {"enginetuning": self.et, "harmonictuning": self.ht}.get(name)
+                else:
+                    kind.setdefault(f.name.lower(), (f.path, f.read))
 
     def engine(self, car: str) -> EngineTuning:
         key = f"{car}_et.xml".lower()

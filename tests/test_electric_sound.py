@@ -182,12 +182,24 @@ def test_fm4_hybrid_uses_pack_config_and_disc_event():
             source = es.forza_engine("TST_EV_11", "fm4", [disc], cache, package=pack)
             assert not source["motor"].alone and source["motor"].volume == 0.3
             assert set(source["emissions"]) == set(fa.EMISSIONS)
-            try:
-                es.forza_engine("TST_EV_11", "fm4", [], cache, package=pack)
-            except LookupError as error:
-                assert "no FM4 disc" in str(error)
-            else:
-                raise AssertionError("pack alone reused disc audio")
+            pack.unlink()
+            disc.unlink()
+            cached = es.forza_engine("TST_EV_11", "fm4", [], cache, package=pack)
+            assert cached["motor"] == source["motor"]
+            assert cached["emissions"].keys() == source["emissions"].keys()
+
+
+def test_pack_without_discs_or_tuning_cache_cannot_supply_motor():
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        pack = root / "test.pack"
+        pack.write_bytes(_live({"Media/DLCZips/1.zip": _zip({"media/db/patch/1_merge.slt": _config(8)})}, "Hybrid"))
+        try:
+            es.forza_engine("TST_EV_11", "fm4", [], root / "cache", package=pack)
+        except LookupError as error:
+            assert "no FM4 disc" in str(error)
+        else:
+            raise AssertionError("pack alone reused disc audio")
 
 
 def _hybrid(root):

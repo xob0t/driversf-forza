@@ -1243,7 +1243,7 @@ def forza_sound_plan(
     type and the vanilla template banks to try, best engine match first (an explicit
     --sound-host before them). None, with the reason, when it is disabled or the
     car's Forza audio can't be resolved; the car then keeps the host's sound. package: a
-    DLC car's own pack file, whose ET, HT and banks come before the discs'."""
+    DLC car's own pack, mounted between FM4 discs 1 and 2 (its cached identity with no ISOs)."""
     if getattr(args, "no_forza_sound", False):
         return None, {"ok": False, "reason": "disabled (--no-forza-sound)"}
     from dsfforza.build import host_select
@@ -2569,7 +2569,8 @@ def convert_car(
     )
     cache_only = bool(getattr(args, "cache_only", False))
     sound_isos = [] if cache_only else isos
-    sound_package = "" if cache_only else (prep.source.package if prep.source.dlc else "")
+    # With no ISOs the package is just the source.json identity for the cached mount.
+    sound_package = prep.source.package if prep.source.dlc else ""
     plan, plan_report = forza_sound_plan(
         args,
         stream,
