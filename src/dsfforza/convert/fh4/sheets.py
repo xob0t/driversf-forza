@@ -10,8 +10,8 @@ from collections import defaultdict
 import numpy as np
 from PIL import Image
 
-from dsfforza.convert import paint
-from dsfforza.convert.fh4_dials import PrivateGauge
+from dsfforza.convert import fh4_forzavista, paint
+from dsfforza.convert.fh4_dials import PrivateGauge, joint_gauge_window
 
 from .materials import (
     ART,
@@ -49,6 +49,57 @@ def _load_texture(ns, path, cache=None):
     if cache is not None:
         cache[key] = texture
     return texture
+
+
+def _surface_cells(paths, count):
+    # The gap below leather_embossed ends at the swatch strip. Other cells
+    # are available only after gauge, named artwork and shift-pattern planning.
+    cells = [(768, 1664, 512, 128)]
+    cells.extend(rect[1:] for name, rect in ART.items() if name != "gayge_001" and name not in paths)
+    while len(cells) < count:
+        cell = max(cells, key=lambda c: c[2] * c[3])
+        cells.remove(cell)
+        x, y, w, h = cell
+        if w >= h:
+            cells.extend(((x, y, w // 2, h), (x + w // 2, y, w // 2, h)))
+        else:
+            cells.extend(((x, y, w, h // 2), (x, y + h // 2, w, h // 2)))
+    return cells
+
+
+def _surface_window(draws, size, tiling, capacity):
+    # The VS expands UNORM16, then the PS scales the unflipped coordinates.
+    # Keep the full repeat domain and padding. Reduce resolution only along
+    # axes which overflow the available sheet cell.
+    from dsfforza.convert.dsf_materials import ALIGN, PAD
+
+    if np.shape(tiling) != (2,) or not np.isfinite(tiling).all():
+        return None
+    # _padded_bounds adds 1 + PAD on both sides, up to ALIGN-1 for
+    # the packed right edge and up to ALIGN-1 per aligned end.
+    border = 2 * (1 + PAD) + 3 * (ALIGN - 1)
+    scale = np.asarray(size)
+    while True:
+        effective = tuple(scale * tiling)
+        window = joint_gauge_window(draws, effective, (math.inf, math.inf))
+        if window is None:
+            return None
+        if window.fits(capacity):
+            return window, tuple(scale)
+        reduced = np.maximum(1, np.floor(scale * (np.asarray(capacity) - border) / window.size).astype(int))
+        reduced = np.where(np.asarray(window.size) > capacity, reduced, scale)
+        if np.array_equal(reduced, scale):
+            return None
+        scale = reduced
+
+
+def _surface_fit(cells, draws, size, tiling):
+    options = []
+    for cell in cells:
+        if fit := _surface_window(draws, size, tiling, cell[2:]):
+            window, scale = fit
+            options.append((math.prod(scale), -math.prod(cell[2:]), cell, window, scale))
+    return max(options)[2:] if options else None
 
 
 def gauge_face(ns, path, size, *, draws=None, cache=None):
@@ -93,6 +144,8 @@ class Sheets:
         self.unresolved = set()
         self.printed_gauges = {}
         self.shift_patterns = {}
+        self.surfaces = {}
+        self.surface_solids = {}
         self.gauge_window = None
         self.private_gauge = None
 
@@ -109,6 +162,7 @@ class Sheets:
         gauges = []
         dash_gauges = []
         patterns = defaultdict(list)
+        surfaces = defaultdict(list)
         other_gayge = False
         other_mats = set()
         for kind, model, mask, *_ in parts:
@@ -140,6 +194,8 @@ class Sheets:
                     paths["heater_mask"].add(opacity.path.casefold())
                 if name in ART and (param := mat.params.parameters.get(ART[name][0])):
                     paths[name].add(param.path.casefold())
+                elif name != "gayge_001" and (binding := fh4_forzavista.driving_binding(mat)):
+                    surfaces[binding].append((model, mesh, mat))
         # Preserve the existing layout on cars whose gauge art is already fully
         # covered. Unify duplicate-GUID Gauges, shared-t16 Dash, or lone Dash
         # int_gauges draws only when they share one exact t16 window.
@@ -149,12 +205,44 @@ class Sheets:
             if has_uncovered and (gauges or dash_gauges):
                 self.plan_gauges(gauges, dash_gauges, paths)
         self.plan_shift_patterns(patterns, paths)
+        self.plan_surfaces(surfaces, paths)
         self.counts.update({name: len(group) for name, group in paths.items()})
         self.plan_lenses(existing, candidates)
 
-    def plan_shift_patterns(self, patterns, paths):
-        from dsfforza.convert.fh4_dials import joint_gauge_window
+    def plan_surfaces(self, surfaces, paths):
+        cells = _surface_cells(paths, len(surfaces))
+        cache = {}
+        # Prefer native resolution for the engine photo and the symbol cutouts.
+        for binding in sorted(surfaces, key=lambda key: key[0] == "undercarriage"):
+            group = surfaces[binding]
+            sheet = fh4_forzavista.driving_sheet(self.ns, group[0][2], cache)
+            if sheet is None:
+                continue
+            rgba, tiling = sheet
+            image = Image.fromarray(rgba)
+            draws = [(model, mesh) for model, mesh, _ in group]
+            fit = _surface_fit(cells, draws, image.size, tiling)
+            if fit is None and binding[0] == "undercarriage":
+                # Some LODs span thousands of periods, even at one texel
+                # per repeat. Keep a window for the other draws sharing the
+                # binding and use the linear 1x1 mip outside it.
+                linear = np.array([paint.srgb_to_linear(i / 255) for i in range(256)])
+                mean = linear[rgba[:, :, :3]].mean(axis=(0, 1))
+                rgb = tuple(round(paint.linear_to_srgb(c) * 255) for c in mean)
+                for _, _, mat in group:
+                    self.surface_solids[id(mat)] = rgb
+                bounded = [d for d in draws if any(joint_gauge_window([d], tiling, c[2:]) for c in cells)]
+                fit = _surface_fit(cells, bounded, image.size, tiling)
+            if fit is None:
+                continue
+            cell, window, size = fit
+            cells.remove(cell)
+            pos = cell[:2]
+            self.images[pos] = window.repeat(image.resize(size, Image.Resampling.LANCZOS))
+            for _, _, mat in group:
+                self.surfaces[id(mat)] = window, pos
 
+    def plan_shift_patterns(self, patterns, paths):
         for path, draws in patterns.items():
             texture = _load_texture(self.ns, path)
             if texture is None:
@@ -224,8 +312,6 @@ class Sheets:
         return chosen, chosen_path
 
     def _gauge_group_window(self, draws, image_size, capacity):
-        from dsfforza.convert.fh4_dials import joint_gauge_window
-
         if all(inset_lens_uv(model, mesh, image_size) for model, mesh, _ in draws):
             return None, True
         window = joint_gauge_window([(model, mesh) for model, mesh, _ in draws], image_size, capacity)
@@ -355,6 +441,15 @@ class Sheets:
             if self.gauge_window is not None:
                 return [tuple(p) for p in (self.gauge_window.pixels(uv) + (x, y)) / SIZE]
             return atlas_uv(uv, x, y, *self.images[x, y].size)
+        fallback = None if heater else self.surface_solids.get(id(mat))
+        if not heater and id(mat) in self.surfaces:
+            window, pos = self.surfaces[id(mat)]
+            uv = np.asarray(model.uvs[0][start : start + count], dtype=float)
+            pixels = window.pixels(uv)
+            if fallback is None or ((pixels >= 1) & (pixels + 1 <= window.size)).all():
+                return [tuple(p) for p in (pixels + pos) / SIZE]
+        if fallback is not None:
+            return self.solid(fallback, count)
         name = "heater_mask" if heater else mat.name.lower().split("|")[0]
         params = mat.params.parameters
         if gauge_art(mat, self):

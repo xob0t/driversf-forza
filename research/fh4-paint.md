@@ -931,3 +931,170 @@ evaluate GGX microfacet specular using runtime scene constant-buffer values
 rim/trim specular requires a PC RenderDoc frame capture logging those `CB2`
 constants alongside the Xbox `c42` / tone-map exposure log needed for
 `GLOSS_SPECULAR_SCALE` and `CHASSIS_ALPHA_LUM`/`CHASSIS_ALPHA_GAIN`.
+
+## Driving and SLOD base colours (#1238, #1241, #919, confirmed-static)
+
+Read the CBMP and TXMP blobs of each `<name>/<name>.shaderbin` in
+`media/_library/Shaders.zip`. In both blobs the u16 count precedes
+22-byte records. The u32 hash and u16 byte offset or texture slot are
+the first six bytes. Disassemble each matching
+`<name>CarLightScenario.pc.pso` (also `.vso` for the UV paths) with
+`d3dcompiler_47.dll` via `tools/re/gpch.py`. Brackets below index
+CB0[0] in float4s. The local dumps and binding reader are in
+`out/*.pso`, `out/*.vso`, `out/disasm.py` and `out/cb.py`.
+
+### Metal and fabric swatches
+
+The metal programs below share [0] 2434032491 (A), [1] 237580586
+(constant tint) and [2] 530277512 (multiplier). The first switch
+selects texture RGB 1284940182 over [1]. The second enables interpolation
+from A using the red channel of 2837404023. The result is F0, with
+zero diffuse. For example the dual-metal PS lines 145–155 select
+t18 or [1] into r4.yzw, then execute
+
+```text
+mul r6.xyz, r4.yzwy, CB0[0][2].xyzx
+sample r2.w, r3.xyxx, T4[16].yzwx, S1[1]
+if_nz r5.z
+  mad r3.xyz, r4.yzwy, CB0[0][2].xyzx, -CB0[0][0].xyzx
+  mad r6.xyz, r2.wwww, r3.xyzx, CB0[0][0].xyzx
+endif
+```
+
+| Shader | First CBMP / TXMP | Switches | Tint / mask | PS lines |
+| --- | --- | --- | --- | --- |
+| m_ch2normglossalphaemissive | 0x766 / 0xa56 | [13].yz | t28 / t17 | 194–205 |
+| int_m_ch2normglossalphaemissive | 0x7c6 / 0x9ee | [8].yz | t21 / t18 | 153–163 |
+| int_ch2_dualmetal_rtintmap | 0x74e / 0x8c6 | [6].yz | t18 / t16 | 145–155 |
+| int_m_ch1normglossalphaemissive | 0x7c6 / 0xa5e | [10].yz | t21 / t17 | 152–164 |
+
+CH2 switch hashes are 1870714593 and 582772019. CH1 uses 259058124
+and 1898331831. In the last row [3] 3272132913 is emission, so the
+old generic swatch could return white without reporting an unresolved
+slot. Preserve that CH1 colour on driving lamps when [11].w 200487307
+is on, including the MX-5's orange indicators. PS 189–213 multiplies
+emission by the indexed light controller. The unlit SLOD chassis
+palette has no such controller, so it takes the base F0 even there.
+As in the caliper swatches, collapse each enabled map to one
+linear texel by area averaging before evaluating the expression.
+This loses spatial variation and correlations between maps. The
+previously decoded SLOD exterior metal keeps its existing constant
+endpoint. For `ext_simplemetal` (first CBMP 0x646) line 158 is simply
+`mul r7.xyzw, CB0[0][0].xyzw, CB0[0][1].xyzw` (237580586 × 2475239088).
+
+Both fabric shaders use [0] 520862240. In `fabric_alcantara` (0x65e /
+0x6ce) PS 114–120 reads CH2 × [1].xy (2035803067), t16 3557266243.
+The fibre terms are saturate(base + 0.106715 × (R + 0.6 × G)) and
+saturate(base + R). In `fabric_suede_custom` (0x6a6 / 0x75a) PS
+110–121 [4].x 3039418349 selects weight t16.r 2722134177 at CH2 ×
+[1].xy 3808268795 or 1. The two terms are weight × base and
+saturate(weight × (base + 0.1)). The solid DSF swatch retains the
+base before fibre, normal and view dependence. For the Mustang's
+1,846-triangle steering wheel, 0.006995411 per channel predicts sRGB 20.
+
+### Opaque maps and symbols
+
+VS lines 354–361 for all three programs apply the TEXCOORD0 transform
+with `mad o0.xy, vN.xyxx, CB0[1][1].ywyy, CB0[1][1].xzxx`. Undo the
+reader's V flip before PS tiling. Use the same normal-incidence
+`D × (1 − F0) + F0` encoding as [the SLOD palette](fh4-forzavista.md).
+
+* `int_ch1diffusemap` (0x676 / 0x6fe), PS 109–120 and 136–138.
+  Sample t16 82358208 at UV × [1].xy 4135425886. [3].x 2560295535
+  selects metal (D = 0, F0 = RGB × [0]) or dielectric
+  (D = clamp(RGB, 0.02, 0.75), F0 = [0]). [0] is 2475239088.
+  [3].z 2797540840 off forces coverage to 1. The Mustang's LOD0
+  engine bay selects the 512-square linear BC7 long_v6_fi_diff and
+  dielectric F0 0.005. The M4 selects long_v8_fi_t_diff.
+* `undercarriage` (0x616 / 0x686), PS 126–128 and 630–636.
+  RGB = t16 2165207588, w = t17.r 2837404023, both at UV without
+  extra tiling. D = clamp(RGB, 0.02, 0.8). Lines 631–632 use
+  **unclamped** RGB in B = lerp([0], RGB × [1], w), hashes
+  2434032491 and 530277512. Lines 633–636 use
+  F0 = lerp(B, 0.04, lerp([2].x, [2].y, w)), hashes 3118343840
+  and 1391041955. The Mustang binds BC7 sRGB and BC4 UNORM.
+* `int_symbols` (0x5e6 / 0x6c6), PS 107–132, 1046–1047 and 1586.
+  Sample t16 2165207588 at UV × [3].xy 1972415244. [6].x 623365166
+  selects [0] 3877557170 over clamp(RGB, 0.02, 0.75). [2] 530277512
+  is F0. [6].y 4285001346 chooses texture versus [1] for emission.
+  [6].z 3154614827 enables a lerp towards that emission input with
+  the indexed controller. Use the unlit endpoint (controller zero).
+  `mul o0.w, r3.w, CB3[4][28].w` retains t16.a on both colour paths.
+  Thus the Mustang's red and blue buttons share the same source alpha
+  but need separate RGB tiles even though both use the same filename.
+
+The driving atlas reserves every existing named allocation, the gauge
+rectangle, shift patterns, the lens strip and the palette. The remaining
+512 × 128 gap below leather and unused art cells can hold periodic windows.
+Split the largest available cell along its longer side if more bindings
+need space. Use each binding's joint padded UV bounds, reducing texture
+resolution to fit where necessary. Keep triangles continuous across wrap
+seams. A name such as `int_symbolscustom_001` reserves a cell only
+when its named opacity input exists. An `int_symbols` instance with
+that name can still bind t16 without the opacity map. A shared SLOD
+photo (MX-5) or underbody uses the full entry's
+existing artwork pages, retaining opaque ownership.
+
+On 12 cars the joint undercarriage UV range exceeds every available
+cell even at one texel per period (e.g. about 6,980 periods on the
+Mustang). Plan the other draws sharing that texture separately. Where
+the decoded UVs fall outside the resulting window, use the 1 × 1 mip
+of the baked opaque reflectance, averaged in linear light. This loses
+detail on those draws while retaining the source colour.
+
+### Group paint
+
+Extend the [wheel paint branch](#wheel-paint-source-confirmed-static)
+to the other solid r7 path. Require [14].y true and [14].w and [15].x
+false before using [1] instead of the inherited unique base. Leave
+wheel artwork, primary body selection and texture branches alone. The
+Mustang rim has [1] (0.038204368, 0.045186199, 0.045186199) and
+predicts (55, 60, 60) in place of (140, 28, 4).
+
+### Stock binding check and render predictions
+
+For #1238 and #1241, replayed the stock material bindings of 759
+player scenes. Count one selected mesh once across its numbered
+LODs and driver flags, before triangle culling and the host budget.
+Exclude existing artwork, glass filters and other paths that bypass
+swatches. Unresolved driving car/slot pairs fell from 20,918 to 7,927
+on the same inputs, fewer on 755 cars. The corresponding draw counts
+fell from 111,950 to 33,767. Two further cars changed already-resolved
+colours. The only unchanged sets were LEG_Chiron_19 and LEG_Cooper_67.
+
+| Driving shader | Cars with changed bindings | Unresolved draws before | After |
+| --- | ---: | ---: | ---: |
+| ext_simplemetal | 751 | 34,748 | 0 |
+| m_ch2normglossalphaemissive | 755 | 26,688 | 0 |
+| int_m_ch2normglossalphaemissive | 167 | 591 | 0 |
+| int_ch2_dualmetal_rtintmap | 97 | 186 | 0 |
+| fabric_alcantara | 189 | 559 | 0 |
+| fabric_suede_custom | 168 | 537 | 0 |
+| undercarriage | 735 | 8,182 | 0 |
+| int_ch1diffusemap | 540 | 2,313 | 0 |
+| int_symbols | 590 | 4,386 | 7 |
+| int_m_ch1normglossalphaemissive | 238 | 0 | 0 |
+| carpaint_standard | 91 | 0 | 0 |
+
+The last two rows changed 784 and 859 already-resolved inputs
+respectively. Checking TEXCOORD0 transforms against source dimensions
+confirmed windows for all 2,313 photo and 4,379 sourced symbol draws.
+Seven symbol draws (70 triangles) have empty t16 paths in KOE_AgeraRS_17,
+koe_one_15 and POR_MecanTurbo_15. No replacement image is inferred.
+
+For opaque SLOD candidates, exclude primary paint and backfacingGeo.
+White RGB inputs fell from 1,161 to 451 draws across all shaders.
+The reductions by shader were 153 CH1 and 175 CH2 interior metals,
+190 dual metals, 35 Alcantara, 40 suede, 110 diffuse maps and seven
+undercarriages. White here counts the actual RGB, including any
+authored whites. The targeted inputs account for 5,220 formerly white
+triangles on the M4, 9,915 on the F40, 354 on the Mustang and 14 on
+the MX-5.
+
+Paired host-free builds against d12e7c03 confirmed the predicted
+unresolved slot counts in all five reports. Mustang 24 → 10, M4
+28 → 11, F40 24 → 9, 911 GT3 RS 26 → 10 and MX-5 20 → 10.
+In the physical offline viewer the Mustang's wheel and button panels
+lose their solid white areas and its red rims become grey. Hiding the
+M4 hood (UPVH role 4, model 17) exposes engine artwork on the former
+white plane in kind 2. The kind 0 view still has the detailed engine.
