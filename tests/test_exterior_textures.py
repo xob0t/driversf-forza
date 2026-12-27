@@ -779,7 +779,11 @@ class TrimArt(unittest.TestCase):
 
         with (
             mock.patch.object(fm, "AtlasCache", lambda *_a, **_k: self.atlases),
-            mock.patch.object(dm, "id", stand_in_id, create=True),
+            mock.patch.object(dm.texturing, "id", stand_in_id, create=True),
+            mock.patch.object(dm.optics, "id", stand_in_id, create=True),
+            mock.patch.object(dm.layout, "id", stand_in_id, create=True),
+            mock.patch.object(dm.gloss, "id", stand_in_id, create=True),
+            mock.patch.object(dm.routing, "id", stand_in_id, create=True),
         ):
             t = dm.Texturing(Path(), size=(48, 48)).plan([section], {1})
             self.assertEqual(t.art_flat, {2, 1})
@@ -1090,7 +1094,7 @@ class DensityFloor(unittest.TestCase):
         self.assertEqual(t.raised, {})
 
     def test_floor_share_is_capped(self):
-        with mock.patch.object(dm, "FLOOR_MAX_SHARE", 0.05):
+        with mock.patch.object(dm.layout, "FLOOR_MAX_SHARE", 0.05):
             _, picture, _ = self._plan()
         rect = (picture.src[2] - picture.src[0]) * (picture.src[3] - picture.src[1])
         self.assertLessEqual(rect * picture.floor**2, 0.05 * 128 * 128 + 1e-6)

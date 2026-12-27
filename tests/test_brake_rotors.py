@@ -275,10 +275,10 @@ class BlurRamp(unittest.TestCase):
         cache: dict = {}
         installed = mock.Mock(texture=b"\x00" * 8)
         with (
-            mock.patch.object(dm, "child", return_value=None),
-            mock.patch.object(dm, "host_texture", return_value=None),
-            mock.patch.object(dm, "install_full", return_value=installed),
-            mock.patch.object(dm, "Texturing", side_effect=lambda *_a, **kw: _DummyTex(kw["brake_rotors"])),
+            mock.patch.object(dm.pipeline, "child", return_value=None),
+            mock.patch.object(dm.pipeline, "host_texture", return_value=None),
+            mock.patch.object(dm.pipeline, "install_full", return_value=installed),
+            mock.patch.object(dm.pipeline, "Texturing", side_effect=lambda *_a, **kw: _DummyTex(kw["brake_rotors"])),
         ):
             full, _ = dm.prepare(
                 None, None, None, Path(), [], {1}, log=lambda _s: None, brake_rotors=True, retry_cache=cache
