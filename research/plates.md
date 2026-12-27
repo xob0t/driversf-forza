@@ -844,6 +844,47 @@ so the per-LOD push can change. No plate moved over 5 mm or turned over
 | FM4 | POR_31_911GT3RSR_05 | 0.968 |
 | FM4 | SUB_77_Impreza_03 | 0.043 |
 
+### First crest of a pocket wall (#527 part 2, confirmed-static)
+
+On the LOD 1 depth map, `pocket_ray` subtracts the floor tilt from each
+sample. Smaller residual depth means a greater rise towards the viewer.
+Once the ray detects a wall, its first crest ends where the residual first
+increases. Equal depths can form a shelf on the way up. A missing sample
+or the map edge also ends the wall. The rise is the floor residual minus
+the last residual on this contiguous ascent. The map dimension bounds the
+walk. `POCKET_GAP` still detects breaks in the floor before a wall.
+
+A rightward ray on FM4 `CHE_CorvetteZR1_70` rises about 5, 44, 30, 30,
+30, 38, 79, 99 and 107 mm from the floor. The 14 mm dip after 44 mm
+is smaller than the 20 mm floor gap. The old eight-cell lookahead
+therefore measured the second ridge at 107 mm. Following the first
+ascent gives 44 mm and also allows longer uninterrupted walls to reach
+their crest.
+
+Replayed both host-free planners on 170 FH1, 551 FM4 and 759 FH4 player
+cars. Separately compared all rear `pockets()` candidates, including those
+bypassed by source plates or locators. Each retained its centre, size,
+boundary kinds, tilt, paint share, seed count and `usable_pockets` decision.
+The existing 200 mm limit on the deeper side wall falls inside both gaps.
+
+| Measurement | Xbox | FH4 |
+| --- | ---: | ---: |
+| Rear candidates | 562 | 422 |
+| Usable before → after | 557 → 557 | 421 → 421 |
+| Largest accepted side wall after | 161.74 mm | 164.88 mm |
+| Smallest rejected side wall after | 208.18 mm | 286.75 mm |
+| Selected rear plates with revised wall reports | 150 | 2 |
+| Cars with changed placements | 0/721 | 0/759 |
+| Unchanged omissions | 29 | 9 |
+| Identical synthesized plate meshes across body LODs | 7,065 | 7,545 |
+
+All 14,610 meshes matched, including vertex and index bytes. The crest
+only measures a detected wall. It supplies no physical cutoff for finding
+the wall or gap, sizing the pocket or reserving clearance. The window and
+fallback thresholds, costs, bracket tilt and LOD push limit still lack
+independent bounds. The donor height prior remains a proxy for an unknown
+mount height. These rules stay marked under #527.
+
 ### Left fitted or unknown, with their issues
 
 | Rule | Value | Class | Why it stays | Issue |
@@ -852,7 +893,7 @@ so the per-LOD push can change. No plate moved over 5 mm or turned over
 | `LAMP_MARGIN`, `EMBLEM_AREA`, `BADGE_BAND`, `OPENING`, `face_cells`' 0.3 m | 2 cm, 15%, 0.4 m, 0.1 m, 0.3 m | fitted | continuous 721-car distributions, no clean physical gap | #527 |
 | `rest`: `BRACKET_TILT` | 0.25 | fitted | hit by 183/443 front and 28/73 rear fallbacks; not vanilla's tilt limit | #527 |
 | Window search: `FLAT_RMS`, `COPLANAR`, `RECESS_STEP`, 97% cover, 30% recess border, ±4-cell offsets, score `proud - 0.5 abs(dy) - 2 abs(s)`, `PRIOR_BAND`, `WIDE_BAND`, `FLAT_BAND`, walks (45 / 25 cells, 2 / 1.5 cm margins), 0.75 / 0.6 seam tests, `WINDOW_MIN_FIT` | | fitted | set on the 40 test-drive cars and Skyline R32, RS2, Mazda 2 | #527 |
-| Pockets: `POCKET_RISE`, `POCKET_GAP`, `POCKET_WALL`, upper bounds of `POCKET_WIDTH` and `POCKET_HEIGHT`, `POCKET_ROOM` | 3, 2 cm, 8, 0.80 / 0.32 m, (2, 1.5) cm | fitted | smooth 721-car distributions above 0.80 / 0.32 m | #527 |
+| Pockets: `POCKET_RISE`, `POCKET_GAP`, upper bounds of `POCKET_WIDTH` and `POCKET_HEIGHT`, `POCKET_ROOM` | 3, 2 cm, 0.80 / 0.32 m, (2, 1.5) cm | fitted | smooth 721-car distributions above 0.80 / 0.32 m | #527 |
 | Height prior (`plan`) | host plate's share of host body box mapped onto Forza body box | fitted | vanilla geometry as prior for Forza plate location (replaced by rear plate lamp when present) | #527 |
 | `LOD_PUSH_LIMIT` | 8 cm | unknown | LOD 3 max 4.27 cm across 721 cars; LOD 5 tail smooth to 21.2 cm | #527 |
 
