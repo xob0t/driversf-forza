@@ -12,7 +12,7 @@ from PIL import Image
 
 from dsfforza.convert import fh4_ext_badges, fh4_forzavista, fh4_lamps, paint
 from dsfforza.convert import forza_materials as fm
-from dsfforza.convert.fh4_dials import PrivateGauge, joint_gauge_window
+from dsfforza.convert.fh4_dials import PrivateGauge, black_mask, joint_gauge_window
 
 from .materials import (
     ART,
@@ -114,14 +114,14 @@ def _surface_fit(cells, draws, size, tiling):
     return max(options)[2:] if options else None
 
 
-def gauge_face(ns, path, size, *, draws=None, cache=None):
-    """Printed diffuse with the light controller off (research/fh4-dials.md)."""
+def gauge_face(ns, path, size, *, draws=None, cache=None, engine_start=False):
+    """Printed diffuse or engine-running artwork (research/fh4-dials.md)."""
     from dsfforza.convert.fh4_dials import decode_face
 
     texture = _load_texture(ns, path, cache)
     if texture is None:
         return None
-    return decode_face(texture.buffer, size, draws=draws)
+    return decode_face(texture.buffer, size, draws=draws, engine_start=engine_start)
 
 
 def signed_mask(data):
@@ -308,6 +308,7 @@ class Sheets:
         lamps = defaultdict(list)
         gauges = []
         auxiliary = []
+        doors = []
         patterns = defaultdict(list)
         surfaces = defaultdict(list)
         other_gayge = False
@@ -326,6 +327,8 @@ class Sheets:
                     gauges.append((model, mesh, mat) if driver else None)
                 elif aux and driver:
                     auxiliary.append((model, mesh, mat))
+                elif kind == "Doors" and driver and shader == "int_gauges" and not gauge_art(mat):
+                    doors.append((model, mesh, mat))
                 else:
                     other_mats.add(id(mat))
                 _collect_lamp(lamps, kind, part, mat, model, mesh, self)
@@ -343,10 +346,15 @@ class Sheets:
                     surfaces[binding].append((model, mesh, mat))
         # A material is promoted for all of its draws or none. Keep legacy
         # allocations when even one of their draws is outside the candidate set.
+        # Door labels participate only in the overflow path. Don't let
+        # a normal allocation claim a shared material without their UVs.
+        door_ids = {id(mat) for _, _, mat in doors}
+        other_mats.update(id(d[2]) for d in (*gauges, *auxiliary) if d and id(d[2]) in door_ids)
         if not other_gayge and all(g is not None and id(g[2]) not in other_mats for g in gauges):
             auxiliary = [d for d in auxiliary if id(d[2]) not in other_mats]
-            if any(not gauge_art(mat) for _, _, mat in (*gauges, *auxiliary)):
-                self.plan_gauges(gauges, auxiliary, paths)
+            doors = [d for d in doors if id(d[2]) not in other_mats]
+            if doors or any(not gauge_art(mat) for _, _, mat in (*gauges, *auxiliary)):
+                self.plan_gauges(gauges, auxiliary, paths, doors)
         self.plan_shift_patterns(patterns, paths)
         self.plan_surfaces(surfaces, paths)
         self.counts.update({name: len(group) for name, group in paths.items()})
@@ -502,29 +510,49 @@ class Sheets:
             return None  # The draw already has a different allocation.
         return path
 
+    def _gauge_source(self, mesh, mat, cache):
+        path = self._gauge_path(mesh, mat)
+        fields = mat.params.parameters
+        # int_gauges CBMP byte 48 selects Offset_EngineStart. t17 uses
+        # its own tiling at byte 24 (research/fh4-dials.md, Part 4B).
+        if (
+            path
+            and mat.params.shader_name == "int_gauges"
+            and getattr(fields.get(423718142), "value", None) == 12
+            and getattr(fields.get(1447328092), "value", None) == (1, 1)
+            and (lit := getattr(fields.get(3930519298), "path", None))
+            and (mask := _load_texture(self.ns, path, cache)) is not None
+            and black_mask(mask.buffer)
+        ):
+            return lit, True
+        return path, False
+
     def _resolve_gauge_group(self, draws, size, cache):
         from dsfforza.convert.fh4_dials import resolve_shared_face
 
         by_path = defaultdict(list)
         paths_for = []
         for model, mesh, mat in draws:
-            path = self._gauge_path(mesh, mat)
+            path, engine_start = self._gauge_source(mesh, mat, cache)
             if path is None:
                 return None, None
-            key = path.casefold()
+            key = path.casefold(), engine_start
             by_path[key].append((model, mesh))
             paths_for.append((model, mesh, path, key))
         decoded = {}
         for key, group_draws in by_path.items():
             raw_path = next(p for _, _, p, k in paths_for if k == key)
-            image = gauge_face(self.ns, raw_path, size, draws=group_draws, cache=cache)
+            image = gauge_face(self.ns, raw_path, size, draws=group_draws, cache=cache, engine_start=key[1])
             if image is None:
+                return None, None
+            if key[1] and joint_gauge_window(group_draws, image.size, size) is None:
                 return None, None
             decoded[key] = (image, raw_path)
         if len(decoded) == 1:
             return next(iter(decoded.values()))
         entries = [
-            (model, mesh, decoded[key][0], getattr(cache.get(key), "guid", None)) for model, mesh, _, key in paths_for
+            (model, mesh, decoded[key][0], getattr(cache.get(key[0]), "guid", None))
+            for model, mesh, _, key in paths_for
         ]
         chosen = resolve_shared_face(entries)
         if chosen is None:
@@ -538,12 +566,13 @@ class Sheets:
         window = joint_gauge_window([(model, mesh) for model, mesh, _ in draws], image_size, capacity)
         return window, window is not None
 
-    def _split_gauge_windows(self, group, image, distinct, cache):
+    def _split_gauge_windows(self, group, image, distinct, cache, first=None):
         # Even inset faces need the complete PAD + ALIGN footprint when
         # another image borders them. Each window already fits both axes.
         _, x, y, width, height = ART["gayge_001"]
         capacity = (width, height)
-        first = joint_gauge_window([(m, mesh) for m, mesh, _ in group], image.size, capacity)
+        if first is None:
+            first = joint_gauge_window([(m, mesh) for m, mesh, _ in group], image.size, capacity)
         if first is None:
             return None
         for draws in distinct:
@@ -563,9 +592,31 @@ class Sheets:
             return [(group, image, first, (x, y)), (draws, second_image, second, pos)]
         return None
 
-    def plan_gauges(self, gauges, auxiliary, paths):
-        _, x, y, w, h = ART["gayge_001"]
-        capacity = (w, h)
+    def _overflow_gauges(self, primary, secondary, paths, image, capacity, cache):
+        if len(primary) != 1 or primary[0][2].params.shader_name != "int_gauges":
+            return None
+        model, mesh, mat = primary[0]
+        face = PrivateGauge.from_overflow(model, mesh, image, capacity)
+        if "gayge_001" not in paths:
+            self.private_gauge = face
+            return None
+        if not face or not gauge_art(mat) or not secondary:
+            return None
+        # Keep all draws of the same source together, even an invalid
+        # pass that must veto the whole group in _resolve_gauge_group.
+        distinct = defaultdict(list)
+        for draw in secondary:
+            if path := getattr(draw[2].params.parameters.get(DIFFUSE), "path", None):
+                distinct[path.casefold()].append(draw)
+        # A private DDS would cost two extra textures. Only replace the
+        # legacy slot if the periodic face and new artwork fit together.
+        first = face.sheet_window(model, capacity)
+        if first is None:
+            return None
+        return self._split_gauge_windows(primary, image, distinct.values(), cache, first)
+
+    def plan_gauges(self, gauges, auxiliary, paths, doors=()):
+        capacity = ART["gayge_001"][3:]
         cache = {}
         primary_ids = {id(mat) for _, _, mat in gauges}
         primary = [*gauges, *(d for d in auxiliary if id(d[2]) in primary_ids)] if gauges else list(auxiliary)
@@ -574,15 +625,28 @@ class Sheets:
         if image is None:
             return
         window, ok = self._gauge_group_window(primary, image.size, capacity)
-        if not ok:
-            if (
-                gauges
-                and len(primary) == 1
-                and primary[0][2].params.shader_name == "int_gauges"
-                and "gayge_001" not in paths
-            ):
-                self.private_gauge = PrivateGauge.from_overflow(primary[0][0], primary[0][1], image, capacity)
+        if ok:
+            placements, chosen_path = self._shared_gauges(
+                primary, secondary, image, chosen_path, window, capacity, cache
+            )
+        elif gauges:
+            placements = self._overflow_gauges(primary, [*secondary, *doors], paths, image, capacity, cache)
+        else:
             return
+        if not placements:
+            return
+        legacy = {id(mat) for _, _, mat in (*gauges, *auxiliary) if gauge_art(mat)}
+        chosen_ids = {id(mat) for draws, *_ in placements for _, _, mat in draws}
+        if legacy and (not legacy <= chosen_ids or len(chosen_ids) <= len(legacy)):
+            return
+        for draws, source, window, pos in placements:
+            self.images[pos] = source if window is None else window.repeat(source)
+            for _, _, mat in draws:
+                self.printed_gauges[id(mat)] = mat
+                self.printed_gauge_placements[id(mat)] = window, pos
+        paths["gayge_001"] = {chosen_path.casefold()}
+
+    def _shared_gauges(self, primary, secondary, image, chosen_path, window, capacity, cache):
         group = list(primary)
         by_mat = defaultdict(list)
         for draw in secondary:
@@ -603,18 +667,7 @@ class Sheets:
                 continue
             group, image, chosen_path, window = trial, trial_image, trial_path, trial_window
         placements = self._split_gauge_windows(group, image, distinct.values(), cache) if distinct else None
-        if not placements:
-            placements = [(group, image, window, (x, y))]
-        legacy = {id(mat) for _, _, mat in (*gauges, *auxiliary) if gauge_art(mat)}
-        chosen_ids = {id(mat) for draws, *_ in placements for _, _, mat in draws}
-        if legacy and (not legacy <= chosen_ids or len(chosen_ids) <= len(legacy)):
-            return
-        for draws, source, window, pos in placements:
-            self.images[pos] = source if window is None else window.repeat(source)
-            for _, _, mat in draws:
-                self.printed_gauges[id(mat)] = mat
-                self.printed_gauge_placements[id(mat)] = window, pos
-        paths["gayge_001"] = {chosen_path.casefold()}
+        return placements or [(group, image, window, ART["gayge_001"][1:3])], chosen_path
 
     def plan_lenses(self, existing, candidates, trim_filters, black_filters):
         fits = set()

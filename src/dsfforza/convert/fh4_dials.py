@@ -151,8 +151,18 @@ def resolve_shared_face(entries):
     return None
 
 
-def decode_face(data, capacity, *, draws=None):
-    """Decode the complete native t16 base level with the t17 controller off."""
+def black_mask(data):
+    """The engine-start placeholder is a black BC4_UNORM base level."""
+    if len(data) < 148 or data[:4] != b"DDS " or data[84:88] != b"DX10" or struct.unpack_from("<I", data, 128)[0] != 80:
+        return False
+    h, w = struct.unpack_from("<II", data, 12)
+    if not w or not h or len(data) < 148 + ((w + 3) // 4) * ((h + 3) // 4) * 8:
+        return False
+    return Image.open(io.BytesIO(data)).getextrema() == (0, 0)
+
+
+def decode_face(data, capacity, *, draws=None, engine_start=False):
+    """Decode t16, or the engine-running blend of a black t16 and t17."""
     from dsfforza.convert.dsf_materials import PAINT_THROUGH_ALPHA
 
     # DDS magic, 124-byte header and 20-byte DDS_HEADER_DXT10. The reader
@@ -172,6 +182,20 @@ def decode_face(data, capacity, *, draws=None):
         data = bytearray(data)
         struct.pack_into("<I", data, 128, 71)
     image = Image.open(io.BytesIO(data)).convert("RGBA")
+    linear = [paint.srgb_to_linear(i / 255) if fmt in (72, 99) else i / 255 for i in range(256)]
+    if engine_start:
+        # Lowest alpha on the stock opaque nav maps (fh4-dials.md, Part 4B).
+        # Only t16 is clamped. Engine=1 gives lerp(0.001, t17.rgb, t17.a).
+        opaque = 253
+        if image.getextrema()[3][0] < opaque:
+            return None
+        # Tabulate the three admitted weights once, in linear light.
+        a = np.arange(opaque, 256)[:, None] / 255
+        encoded = paint.encode_srgb(0.001 + a * (np.asarray(linear) - 0.001))
+        table = np.rint(encoded * 255).astype(np.uint8)
+        rgba = np.asarray(image)
+        rgb = table[rgba[:, :, 3:] - opaque, rgba[:, :, :3]]
+        return Image.fromarray(rgb).convert("RGBA")
     if image.getextrema()[3][0] < PAINT_THROUGH_ALPHA and (
         not draws or not footprint_opaque(image, draws, PAINT_THROUGH_ALPHA)
     ):
@@ -180,7 +204,6 @@ def decode_face(data, capacity, *, draws=None):
     # sampled texel passed the opacity gate above; force out_a = 255 so
     # unused canvas padding inside Texturing's PAD/ALIGN box can never
     # trigger NODAMAGE _paint_through.
-    linear = [paint.srgb_to_linear(i / 255) if fmt in (72, 99) else i / 255 for i in range(256)]
     rgb = [round(255 * paint.linear_to_srgb(min(0.75, max(0.001, x)))) for x in linear]
     return image.point(rgb * 3 + [255] * 256)
 
@@ -190,6 +213,7 @@ class GaugeWindow:
     source_size: tuple[int, int]
     origin: tuple[int, int]
     size: tuple[int, int]
+    row_gap: tuple[int, int] | None = None  # offset and length of unused rows omitted from the copy
 
     def fits(self, capacity):
         return all(n <= limit for n, limit in zip(self.size, capacity, strict=True))
@@ -200,18 +224,23 @@ class GaugeWindow:
         x, y = self.origin
         w, h = self.size
         cols = np.arange(x, x + w) % image.width
-        rows = np.arange(y, y + h) % image.height
-        return Image.fromarray(np.asarray(image)[np.ix_(rows, cols)])
+        rows = np.arange(h)
+        if self.row_gap:
+            offset, length = self.row_gap
+            rows[offset:] += length
+        return Image.fromarray(np.asarray(image)[np.ix_((rows + y) % image.height, cols)])
 
     def pixels(self, uv):
         # The reader flipped V after applying the mesh transform.
-        return (uv * (1, -1) + (0, 1)) * self.source_size - self.origin
+        pixels = (uv * (1, -1) + (0, 1)) * self.source_size - self.origin
+        if self.row_gap:
+            offset, length = self.row_gap
+            pixels[..., 1] -= np.where(pixels[..., 1] >= offset + length, length, 0)
+        return pixels
 
 
 def _padded_bounds(model, mesh, source_size):
     """Bound the whole TEXCOORD0 domain without clipping or rescaling."""
-    from dsfforza.convert.dsf_materials import ALIGN, PAD
-
     uv = model.vertex_layouts[mesh.vertex_layout_id].elements.get("TEXCOORD0")
     if getattr(uv, "format", None) != 35 or not mesh.uv_transforms or mesh.uv_transforms[0] is None:
         return None
@@ -221,10 +250,15 @@ def _padded_bounds(model, mesh, source_size):
         return None
     offset, scale = transform.T
     ends = np.array([offset, offset + scale]) * source_size
+    return _aligned_bounds(ends.min(0), ends.max(0))
+
+
+def _aligned_bounds(low, high):
+    from dsfforza.convert.dsf_materials import ALIGN, PAD
+
     # At native scale _find_regions_arr adds one texel outside floor/ceil,
     # _pack adds PAD at both ends and rounds the right/bottom out to ALIGN.
     # Include their source data even for regions split within the face.
-    low, high = ends.min(0), ends.max(0)
     before, after = 1 + PAD, 1 + PAD + ALIGN - 1
     lo = np.floor((low - before) / ALIGN) * ALIGN
     hi = np.ceil((high + after) / ALIGN) * ALIGN
@@ -272,7 +306,7 @@ def _triangles(indices):
 
 @dataclass(frozen=True, eq=False)
 class PrivateGauge:
-    """Native t16 for one selected draw. Leave its baseline sheet assignment intact."""
+    """Native t16 for one selected draw whose full padded window overflows."""
 
     mesh: object
     image: Image.Image
@@ -288,6 +322,31 @@ class PrivateGauge:
         if window is None or window.fits(capacity):
             return None
         return cls(mesh, image)
+
+    def sheet_window(self, model, capacity):
+        """Fit a legacy face without private DDS resources if a whole strip is unused."""
+        from dsfforza.convert.fh4.mesh import decode
+
+        window = _padded_window(model, self.mesh, self.image.size)
+        if window is None or window.size[0] > capacity[0]:
+            return None
+        xyz, _, start, indices = decode(model, self.mesh)
+        uv = np.asarray(model.uvs[0][start : start + len(xyz)])
+        # Merge the padded vertical spans of actual triangles. Only a gap
+        # between spans can be removed by translating all lower UVs equally.
+        rows = window.pixels(uv[indices.reshape(-1, 3)])[..., 1]
+        bounds = _aligned_bounds(rows.min(1), rows.max(1))
+        if bounds is None or len(rows) < 2:
+            return None
+        lo, hi = bounds
+        order = lo.argsort()
+        ends = np.maximum.accumulate(hi[order])[:-1]
+        gaps = lo[order[1:]] - ends
+        i = gaps.argmax()
+        w, h = window.size
+        if gaps[i] <= 0 or h - gaps[i] > capacity[1]:
+            return None
+        return GaugeWindow(window.source_size, window.origin, (w, h - int(gaps[i])), (int(ends[i]), int(gaps[i])))
 
     def corners(self, mesh, reader_uv, indices):
         """Return UV0 in original triangle/corner order, before culling or welding."""
