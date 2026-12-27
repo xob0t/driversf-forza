@@ -832,7 +832,7 @@ def _build_report(
     if needles:
         report["needles"] = needles
     if tach_tris and tach is not None:
-        parts.append("FH4 live tach LEDs")
+        parts.append("FH4 live tach wipe" if any(layer.track.wipe for layer in tach.layers) else "FH4 live tach LEDs")
         report["tach_layers"] = len(tach.layers)
         report["tach_islands"] = {
             "islands": bound_tach_islands,

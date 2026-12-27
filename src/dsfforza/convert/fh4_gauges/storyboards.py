@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import itertools
 import math
+import re
 from dataclasses import dataclass
 from xml.etree import ElementTree as ET
 
-from dsfforza.convert.fh4_gauges.resources import _LOCAL, _TARGET_REF, _UI, _X
+from dsfforza.convert.fh4_gauges import wipe
+from dsfforza.convert.fh4_gauges.resources import _LOCAL, _NAME, _TARGET_REF, _UI, _X
 
 _OPACITY_PROPS = frozenset({"(UIElement.Opacity)", "Opacity"})
 _VISIBILITY_PROPS = frozenset({"(UIElement.Visibility)", "Visibility"})
@@ -265,6 +267,7 @@ class _TachPlan:
     # EventTrigger Loaded Shift Lights Flash targets: target_name -> prop_key -> t=0 value
     flash_t0: dict[str, dict[str, str | float]]
     unsupported: frozenset[str]
+    wipes: dict[str, wipe.Wipe]
 
 
 def _page_max_rpm(page: ET.Element) -> int | None:
@@ -407,12 +410,70 @@ def _tach_other_sbs_compatible(
     return bad
 
 
+def _wipe_property(node: ET.Element, prop: str) -> tuple[int, str] | None:
+    for axis, dim in enumerate(("Width", "Height")):
+        if prop in {dim, f"(FrameworkElement.{dim})"}:
+            return axis, "size"
+    match = re.fullmatch(r"\(UIElement\.RenderTransform\)\.\(TransformGroup\.Children\)\[(\d+)\]\.\(([^)]+)\)", prop)
+    group = node.find(f"{_UI}Rectangle.RenderTransform/{_UI}TransformGroup")
+    if not match or group is None or int(match[1]) >= len(group):
+        return None
+    child = group[int(match[1])]
+    for axis, suffix in enumerate("XY"):
+        if child.tag == _UI + "ScaleTransform" and match[2] == "ScaleTransform.Scale" + suffix:
+            return axis, "scale"
+        if child.tag == _UI + "TranslateTransform" and match[2] == "TranslateTransform." + suffix:
+            return axis, "shift"
+    return None
+
+
+def _wipe_keys(track: ET.Element) -> wipe.Keys | None:
+    if (
+        track.tag != _UI + "DoubleAnimationUsingKeyFrames"
+        or not _is_single_play(track)
+        or not _has_default_timing(track)
+        or track.attrib.keys() & {"Duration", "By", "From", "To", "EasingFunction", "KeySpline"}
+        or track.get("IsAdditive", "False") != "False"
+        or track.get("IsCumulative", "False") != "False"
+    ):
+        return None
+    keys = []
+    for child in track:
+        key = _parse_double_keyframe(child, unit_range=False)
+        if key is None or key[2] or (keys and key[0] <= keys[-1][0]):
+            return None
+        keys.append(key[:2])
+    return tuple(keys) or None
+
+
+def _parse_wipe(page: ET.Element, name: str, tracks: list[ET.Element]) -> wipe.Wipe | None:
+    nodes = [n for n in page.iter() if (n.get(_NAME) or n.get("Name")) == name]
+    if len(nodes) != 1 or nodes[0].tag != _UI + "Rectangle":
+        return None
+    curves = {}
+    axis = None
+    for track in tracks:
+        prop = _wipe_property(nodes[0], track.get("Storyboard.TargetProperty", ""))
+        keys = _wipe_keys(track)
+        if prop is None or not keys or prop[1] in curves or (axis is not None and prop[0] != axis):
+            return None
+        axis, kind = prop
+        curves[kind] = keys
+    if axis is None:
+        return None
+    try:
+        return wipe.rectangle(nodes[0], axis, curves)
+    except (KeyError, ValueError, OverflowError):
+        return None
+
+
 def _collect_tach_sbs(
     ctrls: list[ET.Element], sbs: dict[str, ET.Element], dup_keys: set[str]
-) -> tuple[set[str], dict, set[str]] | None:
+) -> tuple[set[str], dict, set[str], dict[str, list[ET.Element]]] | None:
     sb_keys: set[str] = set()
     tracks: dict[str, dict[str, tuple[tuple[float, str | float, bool], ...]]] = {}
     unsupported: set[str] = set()
+    other: dict[str, list[ET.Element]] = {}
     for ctrl in ctrls:
         match = _TARGET_REF.search(ctrl.get("Target", ""))
         if match is None:
@@ -431,7 +492,7 @@ def _collect_tach_sbs(
             parsed = _parse_vis_op_track(tr)
             if parsed is None:
                 if tn:
-                    unsupported.add(tn)
+                    other.setdefault(tn, []).append(tr)
                 continue
             ptn, pk, kfs = parsed
             entry = tracks.setdefault(ptn, {})
@@ -439,7 +500,7 @@ def _collect_tach_sbs(
                 unsupported.add(ptn)
             else:
                 entry[pk] = kfs
-    return sb_keys, tracks, unsupported
+    return sb_keys, tracks, unsupported, other
 
 
 def _parse_tach_plan(page: ET.Element) -> _TachPlan | None:
@@ -460,7 +521,14 @@ def _parse_tach_plan(page: ET.Element) -> _TachPlan | None:
     collected = _collect_tach_sbs(ctrls, sbs, dup_keys)
     if collected is None:
         return None
-    sb_keys, tracks, unsupported = collected
+    sb_keys, tracks, unsupported, other = collected
+    wipes = {}
+    for name, pending in other.items():
+        bar = _parse_wipe(page, name, pending)
+        if bar is None or name in tracks:
+            unsupported.add(name)
+        else:
+            wipes[name] = bar
     controlled_sbs = {
         m.group(1).strip()
         for c in page.findall(f".//{_LOCAL}StoryboardController")
@@ -469,21 +537,18 @@ def _parse_tach_plan(page: ET.Element) -> _TachPlan | None:
     flash_sbs, flash_t0, flash_conflicts = _parse_loaded_flash(page, sbs, dup_keys, controlled_sbs)
     unsupported.update(flash_conflicts)
     for tn in list(flash_t0):
-        if tn in tracks or tn in unsupported:
+        if tn in tracks or tn in wipes or tn in unsupported:
             unsupported.add(tn)
             flash_t0.pop(tn, None)
+    managed = set(tracks) | set(flash_t0) | set(wipes)
+    unsupported.update(_tach_other_sbs_compatible(page, sb_keys | flash_sbs, managed, tracks, controlled_sbs))
     for tn in unsupported:
         tracks.pop(tn, None)
-    if not tracks:
-        return None
-    bad = _tach_other_sbs_compatible(page, sb_keys | flash_sbs, set(tracks) | set(flash_t0), tracks, controlled_sbs)
-    for tn in bad:
-        tracks.pop(tn, None)
+        wipes.pop(tn, None)
         flash_t0.pop(tn, None)
-        unsupported.add(tn)
-    if not tracks:
+    if not tracks and not wipes:
         return None
-    return _TachPlan(max_rpm, frozenset(sb_keys), frozenset(flash_sbs), tracks, flash_t0, frozenset(unsupported))
+    return _TachPlan(max_rpm, frozenset(sb_keys), frozenset(flash_sbs), tracks, flash_t0, frozenset(unsupported), wipes)
 
 
 def _is_single_play(elem: ET.Element) -> bool:
