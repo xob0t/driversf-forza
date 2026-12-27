@@ -23,7 +23,7 @@ from dsfforza.convert.fh4_dials import DialSection, GaugeCover
 from dsfforza.formats import carbin
 
 from .clips import dial_bindings
-from .lids import LidSection, _lid_bind
+from .lids import LidSection, RootLidTracker, _lid_bind
 from .materials import COCKPIT, EXTERIOR, PANELS, WINDSCREEN_LIVERY, _mesh_role, inner_panes, pane_position, part_type
 from .mesh import _MeshPool, decode, indicator_faces, mesh_data, section_for_mesh
 from .scene import stock
@@ -366,6 +366,58 @@ def _view_roles(kind, part, mesh, mat, lods, driver, inserts, sheets, routes):
     return tech, exterior, driver, cockpit, route
 
 
+def _emit_exterior_lods(
+    sections,
+    root_lids,
+    *,
+    kind,
+    ext_name,
+    tech,
+    vertices,
+    indices,
+    lods,
+    model,
+    mesh,
+    part,
+    mat,
+    spec,
+    route,
+    aero,
+    assembly,
+    origin,
+    dial,
+):
+    ext_tech, ext_vertices = _exterior_draw(tech, vertices, route)
+    lid_bind = _lid_bind(kind, ext_name, ext_tech, model, mesh, part=part, aero=aero) if lods else None
+    exhaust = ext_name != "exhaust" and _pipe_draw(model, mesh, mat, spec)
+    for lod in lods:
+        _add_mesh(
+            sections,
+            ext_name,
+            lod,
+            ext_tech,
+            ext_vertices,
+            indices,
+            emblem=getattr(mat, "wheel_emblem", None),
+            assembly=assembly,
+            lid_bind=lid_bind,
+            exhaust=exhaust,
+            origin=origin,
+            dial=dial,
+        )
+    if lods:
+        root_lids.record(
+            kind,
+            ext_name,
+            ext_tech,
+            model,
+            mesh,
+            part,
+            lid_bind,
+            sections[ext_name].subsections[-len(lods) :],
+        )
+
+
 def read_parts(
     lib,
     scene,
@@ -389,6 +441,7 @@ def read_parts(
     displays = []
     driver_meshes = _DriverMeshes(cabin)
     deferred_cockpit = []
+    root_lids = RootLidTracker(archive)
     backing = [] if backing is None else backing
     hubs = [(m.transform[3][0], 0, -m.transform[3][2]) for m in scene.part_wheels.models]
     parts = list(models(lib, scene, tyres, spec, hidden=hidden))
@@ -465,24 +518,26 @@ def read_parts(
             if tech.startswith("indicator_") and "|" in mesh.name:
                 _add_indicators(sections, ext_name, lods, xyz, vertices, indices, origin)
                 continue
-            ext_tech, ext_vertices = _exterior_draw(tech, vertices, route)
-            lid_bind = _lid_bind(kind, ext_name, ext_tech, model, mesh, part=part, aero=aero) if lods else None
-            exhaust = ext_name != "exhaust" and _pipe_draw(model, mesh, mat, spec)
-            for lod in lods:
-                _add_mesh(
-                    sections,
-                    ext_name,
-                    lod,
-                    ext_tech,
-                    ext_vertices,
-                    indices,
-                    emblem=getattr(mat, "wheel_emblem", None),
-                    assembly=assembly,
-                    lid_bind=lid_bind,
-                    exhaust=exhaust,
-                    origin=origin,
-                    dial=dial,
-                )
+            _emit_exterior_lods(
+                sections,
+                root_lids,
+                kind=kind,
+                ext_name=ext_name,
+                tech=tech,
+                vertices=vertices,
+                indices=indices,
+                lods=lods,
+                model=model,
+                mesh=mesh,
+                part=part,
+                mat=mat,
+                spec=spec,
+                route=route,
+                aero=aero,
+                assembly=assembly,
+                origin=origin,
+                dial=dial,
+            )
             if driver and kind == "Dash" and part in inputs and part in pivots:
                 _add_mesh(cabin, part + "_min", 0, tech, vertices, indices)
                 continue
@@ -499,4 +554,5 @@ def read_parts(
     _emit_deferred_cockpit(deferred_cockpit, driver_meshes, sheets, hubs, bindings, door_bones)
     driver_meshes.finish()
     _finish_sections((*sections.values(), *cabin.values()))
+    root_lids.bind(sections)
     return displays
