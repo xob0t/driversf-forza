@@ -1356,6 +1356,21 @@ def _fit_needle_turn(pose0, poses, values, top: float):
     return pivot, rate, rest, rate * top
 
 
+def _inside_triangle(xy, pivot):
+    """Exact fallback for a negative barycentric weight on a shared edge.
+
+    Work with the represented RT coordinates, avoiding any expansion of the
+    display footprint. Subtracting two rounded weights from 1 can go negative
+    even at an exact hit (e.g. 1 - 0.8 - 0.2).
+    """
+    from fractions import Fraction
+
+    x, y = map(Fraction, pivot)
+    a, b, c = [(Fraction(u) - x, Fraction(v) - y) for u, v in xy]
+    signs = [u[0] * v[1] - u[1] * v[0] for u, v in ((a, b), (b, c), (c, a))]
+    return min(signs) >= 0 or max(signs) <= 0
+
+
 def _needle_corners(patch, pivot, rt):
     """Extend the pivot triangle's RT-to-3D map over one rigid sweep plane.
 
@@ -1363,14 +1378,25 @@ def _needle_corners(patch, pivot, rt):
     under a moving crop can be recessed or absent (Omni, Aventador, #1203).
     Project displacements perpendicular to DSF's existing rotation axis.
     """
-    k, *weights = patch._locate(*pivot)
-    if min(weights) < 0:
+    hit = patch._locate(*pivot)
+    if hit is None:  # no UV triangle with a usable area
         return None
+    k, *weights = hit
     xy = np.array([patch.rt(uv) for uv in patch.uv0[k]])
+    if min(weights) < 0 and not _inside_triangle(xy, pivot):
+        return None
     xyz = np.array(patch.points[k])
-    basis = np.linalg.solve(xy[1:] - xy[0], xyz[1:] - xyz[0])
-    offset = (np.asarray(rt) - pivot) @ basis
     normal = np.asarray(patch.towards_eye)
+    edges = xyz[1:] - xyz[0]
+    # The projected triangle needs two independent directions perpendicular
+    # to the axis. Reject a collapsed face or an edge-on face.
+    if np.linalg.matrix_rank(np.vstack((edges, normal))) < 3:
+        return None
+    try:
+        basis = np.linalg.solve(xy[1:] - xy[0], edges)
+    except np.linalg.LinAlgError:
+        return None
+    offset = (np.asarray(rt) - pivot) @ basis
     offset -= (offset @ normal)[:, None] * normal
     return (np.asarray(patch.point(*pivot, NEEDLE_LIFT)) + offset).tolist()
 
@@ -1423,8 +1449,7 @@ def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list
         if fit is None:
             continue
         pivot, rate, rest, full = fit
-        p = next((q for q in patches if q.contains(*pivot)), None)
-        if p is None or abs(full) < 1e-3:
+        if abs(full) < 1e-3:
             continue
         # PCA above only recognises needles. Keep the complete straight-alpha
         # render, including the hub and antialiasing. render_cropped returns
@@ -1443,8 +1468,11 @@ def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list
             )
             for e in ends
         ]
-        corners = _needle_corners(p, pivot, ends)
-        if corners is None:
+        # A bounding rectangle can span holes or overlap another display.
+        for p in patches:
+            if p.contains(*pivot) and (corners := _needle_corners(p, pivot, ends)) is not None:
+                break
+        else:
             continue
         # The scene turns counter-clockwise for positive angles (y up); seen on the
         # display the same, so a negative angle is clockwise for the driver.

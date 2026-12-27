@@ -125,7 +125,20 @@ def test_scene_needle_keeps_crop_edges_hub_and_orientation():
         patch.object(dd, "_fit_needle_turn", return_value=turn),
         patch.object(ds, "render_cropped", return_value=((796, 844, 396, 404), image)) as render,
     ):
-        needles, removed = dd._needles(dash, p.window(), [p], 8000, 8000)
+        # Earlier patches contain the pivot in their rectangles only or
+        # have no usable frame. Keep the first actual hit in scene order.
+        gap = _patch()
+        gap.uv0 = [[(0, 0), (1, 0), (0, 0.75)]]
+        gap.points = gap.points[:1]
+        collapsed = _patch()
+        collapsed.uv0 = [[(0, 0), (1, 1), (0.5, 0.5)]]
+        collapsed.points = collapsed.points[:1]
+        edge_on = _patch()
+        edge_on.towards_eye = (1, 0, 0)
+        patches = [gap, collapsed, edge_on, p, _patch()]
+        assert all(q.contains(500, 400) for q in patches)
+        needles, removed = dd._needles(dash, p.window(), patches, 8000, 8000)
+    assert needles[0]["patch"] is p
     assert removed == {7, 8} and render.call_args.kwargs["threshold"] == 0
     assert needles[0]["rgba"] is image
     assert np.allclose(needles[0]["rt"], [(498, 402), (498, 378), (502, 378), (502, 402)])
@@ -178,6 +191,23 @@ def test_needle_uses_the_pivot_face_across_recesses_and_beyond_the_display():
     pivot = (700, 550)
     beyond = dd._needle_corners(p, pivot, [(1000, 700)])
     np.testing.assert_allclose(beyond[0], (0.225, -0.025, p.point(*pivot)[2] + dd.NEEDLE_LIFT))
+
+
+def test_needle_pivot_on_edge_survives_rounded_barycentrics():
+    p = dd.DisplayPatch(
+        "interior",
+        0,
+        (0, 1, 0, 1),
+        [[(0, 0, 0), (1, 0, 0), (0, 1, 0)]],
+        [[(0, 0), (10 / dd.RT_W, 0), (0, 10 / dd.RT_H)]],
+        (0, 0, 1),
+    )
+    assert p._locate(2, 0)[-1] < 0
+    rt = [(0, 0), (10, 0), (10, 10), (0, 10)]
+    assert dd._needle_corners(p, (2, 0), rt) is not None
+    assert dd._needle_corners(p, (2, math.nextafter(8.0, 9.0)), rt) is None
+    p.points[0][2] = (2, 0, 0)
+    assert dd._needle_corners(p, (2, 0), rt) is None
 
 
 def test_needle_geometry_covers_exact_texels_and_splits_shared_edges():
