@@ -142,17 +142,22 @@ def _payload(vehc: chnk.Entry, tag: str) -> bytes:
     return child(child(vehc, "NONR"), tag).payload
 
 
-def test_render_only_instances_record_named_parts():
-    # One triangle per part. A chassis can contain tyre material (162) and
-    # a gauge can use stride 20 (287). Neither belongs on the hubs.
-    hierarchy = _hierarchy([WHEEL] * 4, [EXT_WHEEL] * 4, HUBS)
+def _render_kinds(hierarchy, draws):
     kinds = {}
     for kind, mask, ids in [(0, 4, [BODY, WHEEL, _sub(7)]), (2, 2, [EXT_BODY, EXT_WHEEL, _sub(8)])]:
-        modl = _modl([(uid, [(mask, [_sub(n)])]) for n, uid in enumerate(ids)])
+        modl = _modl([(uid, [(mask, [_sub(n)])]) for uid, n in zip(ids, draws, strict=True)])
         vehc = _vehc(_leaf("UPVH", hierarchy), _leaf("MODL", modl))
         drsp = chnk.Entry("DRSP", 0, 0, 2, 4, None, children=[])
         vehc.children.append(chnk.Entry("MDXN", 0, 0, 2, 4, None, children=[drsp]))
         kinds[kind] = vehc
+    return kinds
+
+
+def test_render_only_instances_record_named_parts():
+    # One triangle per part. A chassis can contain tyre material (162) and
+    # a gauge can use stride 20 (287). Neither belongs on the hubs.
+    hierarchy = _hierarchy([WHEEL] * 4, [EXT_WHEEL] * 4, HUBS)
+    kinds = _render_kinds(hierarchy, (0, 1, 2))
     mesh = vm.Mesh()
     mesh.index_buffers[b"i"] = struct.pack("<3H", 0, 1, 2)
     for n, (stride, material) in enumerate([(32, forza2dsf.TYRE), (32, b"rim"), (20, b"dial")]):
@@ -174,6 +179,66 @@ def test_render_only_instances_record_named_parts():
             assert scene.info["wheel"].tolist() == [False] + [True] * 4 + ([False] if entry == "exterior" else [])
             np.testing.assert_allclose(scene.pos[1:5, 0], HUBS)
             assert not scene.pos[~scene.info["wheel"], 0].any()
+
+
+def _upright_hierarchy():
+    data = bytearray(_hierarchy([WHEEL] * 4, [EXT_WHEEL] * 4, HUBS))
+    # Deliberately put the wheel records before their uprights and permute
+    # their table indices. Neither record order nor parentage selects a hub.
+    panels = bytearray()
+    for i, wheel in enumerate((1, 0, 3, 2)):
+        struct.pack_into("<h", data, upvh.HEADER_SIZE + i * upvh.RECORD_SIZE + 0x42, wheel)
+        r = bytearray(upvh.RECORD_SIZE)
+        struct.pack_into("<HH", r, 8, 1, 155 + i)
+        struct.pack_into("<H", r, 0x14, 1)
+        struct.pack_into("<H", r, 0x2A, 8 + i)
+        struct.pack_into("<HH", r, 0x32, 1, 5 + i)
+        panels += r
+    at = upvh.parse(data).offsets["lod_links"]
+    data[at:at] = panels
+    struct.pack_into("<I", data, 0x10, 8)
+    return bytes(data)
+
+
+def test_render_uprights_follow_rest_travel_once_in_the_body_draw():
+    # The upright part repeats part 0's draw. The wheel uses the same VB.
+    kinds = _render_kinds(_upright_hierarchy(), (1, 2, 1))
+    mesh = vm.Mesh()
+    # Last two vertices share just the slot or just the model.
+    pairs = [(5, 8), (6, 9), (7, 10), (8, 11), (5, 0), (0, 8)]
+    data = b"".join(struct.pack("<4h4B", 0, 512, 0, 4096, *pair, 0, 1) for pair in pairs)
+    layout = [vm.VertexElement(0, 4, 1, 0, 0), vm.VertexElement(9, 4, 2, 0, 8)]
+    mesh.vertex_buffers[b"v"] = vm.VertexBuffer(b"v", 6, 12, layout, data)
+    mesh.index_buffers[b"i"] = struct.pack("<6H", *range(6))
+    mesh.submodels = [
+        vm.SubModel(_sub(1), b"body", b"v", 0, b"i", 0, 6),
+        vm.SubModel(_sub(2), b"rim", b"v", 0, b"i", 0, 3),
+    ]
+    travel = np.float32([0.01, 0.02, -0.03, -0.04])
+    hubs = [(np.float32(h) + np.float32([0, dy, 0]), (0, 0, 0, 1)) for h, dy in zip(HUBS, travel)]
+    with (
+        patch.object(vm, "load", return_value=(None, mesh)),
+        patch.object(car_render.scene, "paint_colour", return_value=car_render.Paint.flat((0, 0, 0))),
+        patch.object(car_render.scene, "_rest_hubs", return_value=hubs),
+    ):
+        for kind, entry in [(0, "full"), (2, "exterior")]:
+            mesh.parts = vm.parse_modl(_payload(kinds[kind], "MODL"), mesh.submodels)
+            scene = car_render._build_scene(
+                None, None, [], kinds, {0: 0, 2: 2}, None, {}, {}, {}, {}, interior=False, entry=entry
+            )
+            assert scene.info["wheel"].tolist() == [False, False] + [True] * 4
+            np.testing.assert_allclose(scene.pos[:2, :, 1], [[0.145, 0.135, 0.085], [0.095, 0.125, 0.125]])
+            np.testing.assert_allclose(scene.pos[2:, 0, 1], travel + 0.125)
+            np.testing.assert_array_equal(scene.pos[:2, :, [0, 2]], 0)
+
+
+def test_render_ignores_unbound_uprights_and_inactive_wheels():
+    h = upvh.parse(_upright_hierarchy())
+    h.records[0].wheel = -1
+    h.records[1].wheel = 4
+    h.records[6].slot = -1
+    h.records[7].role = 190  # rear suspension, not a wheel upright
+    assert car_render.scene._upright_offsets(h, [(hub, None) for hub in HUBS]) == {}
 
 
 def test_add_modl_part_copies_the_part_and_keeps_the_others():

@@ -47,6 +47,7 @@ from dsfforza.game.car_render.model import (
 from dsfforza.game.car_render.paint import (
     _rest_hubs,
     _silhouette_hubs,
+    _upright_offsets,
     _wheel_instances,
     _wheel_part_hubs,
     paint_colour,
@@ -115,7 +116,7 @@ def load_silhouette(archive: Path, spool_id: int) -> Scene:
         idx2 = by_id[spool_id + 2000]
         entries[idx0] = full = _parse_vehc_nonr(stream, root_entries[idx0])
         entries[idx2] = ext = _parse_vehc_shallow(stream, root_entries[idx2], need_mesh=True)
-        hubs, part_hubs = _silhouette_hubs(stream, full, ext)
+        hubs, part_hubs, upright_offsets = _silhouette_hubs(stream, full, ext)
     _, mesh = vm.load(archive, idx2, entries)
     cache: dict = {}
     seen: set = set()
@@ -128,7 +129,9 @@ def load_silhouette(archive: Path, spool_id: int) -> Scene:
             if key in seen or (on and _fades_in(mesh, sub, cache)):
                 continue
             seen.add(key)
-            pos, _, _, _ = _submodel_triangles(mesh, sub, cache, positions_only=True)
+            pos, _, _, _ = _submodel_triangles(
+                mesh, sub, cache, positions_only=True, upright_offsets=None if on else upright_offsets
+            )
             if not len(pos):
                 continue
             if on:
@@ -403,6 +406,7 @@ def _build_scene(
             (np.array(struct.unpack_from("<3f", h.data, o), np.float32), struct.unpack_from("<4f", h.data, o + 16))
         )
     hubs = _rest_hubs(stream, kinds[0], hubs)
+    upright_offsets = _upright_offsets(h, hubs)
     wheel_kind = 0 if entry == "full" else 2
     part_ids = uv.modl_part_uids(payload(stream, child(child(kinds[wheel_kind], "NONR"), "MODL")))
     part_hubs = _wheel_part_hubs(h, part_ids, kind=wheel_kind)
@@ -561,7 +565,9 @@ def _build_scene(
                     continue  # the speed-blur disc: drawn only as the wheel spins (#221)
                 m = material(sub.material, kind == 1, wheel)
                 fibre = [] if materials[m].weave is not None else None
-                pos, nrm, uvs, ao = _submodel_triangles(mesh, sub, cache, fibre=fibre)
+                pos, nrm, uvs, ao = _submodel_triangles(
+                    mesh, sub, cache, fibre=fibre, upright_offsets=upright_offsets if not wheel and kind != 1 else None
+                )
                 s9 = _submodel_s9(mesh, sub, cache) if (physical or hidden_models) else None
                 # Driver.exe 008A456B / 008A3D6E zeroes g_PanelTransforms[slot] for every
                 # vmask==0 model and uploads that exact table to kind 0, kind 1 (0x40), and

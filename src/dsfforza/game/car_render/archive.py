@@ -169,16 +169,29 @@ def _vb_semantic(vb, cache: dict, semantic: int) -> np.ndarray | None:
     return arr
 
 
-def _vb_pos_ao(vb, cache: dict) -> tuple[np.ndarray, np.ndarray | None]:
-    """Per-vertex scaled positions (V, 3) and optional AO (V,), computed once per VB."""
+def _vb_pos_ao(vb, cache: dict, upright_offsets=None) -> tuple[np.ndarray, np.ndarray | None]:
+    """Per-vertex scaled positions (V, 3) and optional AO (V,), cached per mesh and pose."""
+    from dsfforza.formats import vehicle_mesh as vm
+
     p = _vb_semantic(vb, cache, 0)
     dec = cache[vb.uid]["dec"]
-    res = dec.get("_pos_ao")
+    # A wheel draw must still see local positions if it shares this VB.
+    key = "_body_pos_ao" if upright_offsets else "_pos_ao"
+    res = dec.get(key)
     if res is None:
         pos_v = p[:, :3] / 4096
+        # Upright draws can also be listed in part 0. Bind each vertex
+        # before gathering indices, independent of which part draws it first.
+        panel = cache[vb.uid]["elems"].get(9)
+        # Same four-byte VDCL layouts as forza2dsf.hubs._buffers.
+        if upright_offsets and vb.count and panel and panel.components == 4 and panel.type in (2, 6):
+            s9 = vm.element_array(vb, panel)
+            for (slot, model), dy in upright_offsets.items():
+                match = (s9[:, 0] == slot) & (s9[:, 1] == model)
+                pos_v[match, 1] += dy
         ao_v = p[:, 3] / 4096 if p.shape[1] > 3 else None
         res = (pos_v, ao_v)
-        dec["_pos_ao"] = res
+        dec[key] = res
     return res
 
 
@@ -195,7 +208,7 @@ def _vb_normals(vb, cache: dict) -> np.ndarray | None:
     return nrm_v
 
 
-def _submodel_triangles(mesh, sub, cache: dict, *, fibre=None, positions_only: bool = False):
+def _submodel_triangles(mesh, sub, cache: dict, *, fibre=None, positions_only: bool = False, upright_offsets=None):
     """(pos, nrm, uv, ao) per triangle corner of one submodel: (n, 3, ...)."""
     vb = mesh.vertex_buffers[sub.vertex_buffer]
     idx = np.frombuffer(mesh.index_buffers[sub.index_buffer], "<u2")[
@@ -203,7 +216,7 @@ def _submodel_triangles(mesh, sub, cache: dict, *, fibre=None, positions_only: b
     ].astype(np.int64)
     idx = idx[: len(idx) // 3 * 3] + sub.base_vertex
     idx = idx[(idx < vb.count).reshape(-1, 3).all(axis=1).repeat(3)]
-    pos_v, ao_v = _vb_pos_ao(vb, cache)
+    pos_v, ao_v = _vb_pos_ao(vb, cache, upright_offsets)
     pos = pos_v[idx].reshape(-1, 3, 3)
     if positions_only:
         return pos, None, None, None

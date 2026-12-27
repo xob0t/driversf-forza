@@ -91,8 +91,28 @@ def _wheel_instances(hubs, part_hubs, part: int, *, kind: int) -> list:
     return [hubs[i] for i in sorted(set(part_hubs[part]))]
 
 
-def _silhouette_hubs(stream, full, ext) -> tuple[list, dict[int, list[int]]]:
-    """Rest wheel hubs and per-exterior-part hub indices for load_silhouette."""
+def _upright_offsets(h, hubs) -> dict[tuple[int, int], float]:
+    """Body-space Y travel by semantic 9 (transform slot, model) pair."""
+    from dsfforza.convert.forza2dsf.hubs import CORNERS
+
+    # Driver 1.04 008A3D34 selects the wheel transform without spin for
+    # these roles. Follow the matching type-2 record's +0x42 wheel index,
+    # even when the upright isn't its parent (research/wheels.md, #267).
+    raw = h.vec4s("wheels")
+    travel = {
+        CORNERS[r.role][1]: hubs[r.wheel][0][1] - raw[r.wheel][1]
+        for r in h.records
+        if r.type == 2 and r.role in CORNERS and 0 <= r.wheel < len(hubs)
+    }
+    return {
+        (r.slot, r.model): travel[r.role]
+        for r in h.records
+        if r.type == 1 and r.role in travel and r.slot >= 0 and r.model >= 0
+    }
+
+
+def _silhouette_hubs(stream, full, ext) -> tuple[list, dict[int, list[int]], dict[tuple[int, int], float]]:
+    """Rest wheel hubs, per-exterior-part hub indices and upright travel."""
     from dsfforza.formats import upvh as uv
 
     h = uv.parse(payload(stream, child(child(full, "NONR"), "UPVH")))
@@ -105,4 +125,4 @@ def _silhouette_hubs(stream, full, ext) -> tuple[list, dict[int, list[int]]]:
     ]
     hubs = _rest_hubs(stream, full, hubs)
     part_ids = uv.modl_part_uids(payload(stream, child(child(ext, "NONR"), "MODL")))
-    return hubs, _wheel_part_hubs(h, part_ids, kind=2)
+    return hubs, _wheel_part_hubs(h, part_ids, kind=2), _upright_offsets(h, hubs)
