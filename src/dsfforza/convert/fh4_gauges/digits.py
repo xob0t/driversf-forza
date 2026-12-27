@@ -9,16 +9,38 @@ from xml.etree import ElementTree as ET
 
 import numpy as np
 
-from dsfforza.convert import digital_dash
-from dsfforza.convert.fh4_gauges.canvas import _eval_node, _make_eval_state, _pad_box_bc3, _text_node_outside_box
+from dsfforza.convert import dash_tracks, digital_dash
+from dsfforza.convert.fh4_gauges.canvas import (
+    _eval_node,
+    _gear_block_box,
+    _make_eval_state,
+    _needle_swept_annulus,
+    _pad_box_bc3,
+    _text_clear_of_needle,
+    _text_node_outside_box,
+)
 from dsfforza.convert.fh4_gauges.geometry import (
+    _box_clear_of_annulus,
+    _boxes_disjoint,
+    _clamped_bc3_crop,
     _clip_poly_cell,
     _consistent_uv_winding,
     _emit_sliced_quad,
-    _is_planar_3d,
+    _emit_sliced_quad_uv4,
     _locate_island,
+    _pad_clamped_rgb,
     _poly_area_2d,
+    _slice_tris_into_cutouts,
     _slots_covered_by_triangles,
+)
+from dsfforza.convert.fh4_gauges.needle import (
+    _build_needle_dict,
+    _needle_plane,
+    _NeedleIsland,
+    _NeedlePlan,
+    _pack_static_box,
+    _swept_disk_unchanged,
+    _validate_needle_hit,
 )
 from dsfforza.convert.fh4_gauges.resources import (
     _DIGIT_STEP,
@@ -33,6 +55,7 @@ from dsfforza.convert.fh4_gauges.resources import (
     _SPEED_CHARS,
     _SPEED_SLOTS,
     _UI,
+    _blit_padded_rgb,
     _Font,
     _mask,
     _speed_font_metrics,
@@ -40,7 +63,13 @@ from dsfforza.convert.fh4_gauges.resources import (
     _vfont_coverage,
     _vfont_glyph_xy,
 )
-from dsfforza.convert.fh4_gauges.storyboards import _AnalogGearPlan, _page_context
+from dsfforza.convert.fh4_gauges.storyboards import _AnalogGearPlan, _page_context, _TachPlan
+from dsfforza.convert.fh4_gauges.tach import (
+    _apply_static_op_srgb,
+    _build_tach_island_layers,
+    _eval_tach_node,
+    _TachEvalState,
+)
 from dsfforza.formats import carbin
 
 
@@ -485,6 +514,9 @@ def _render_speed_slot_column(
     s_slope: float,
     s_lo: float,
     s_hi: float,
+    needle_targets: frozenset[str] = frozenset(),
+    skip_gear: bool = False,
+    analog_gear: _AnalogGearPlan | None = None,
 ) -> _SpeedSlotColumn | None:
     font, left, top, w, sz, sx = block
     x_corners = [s_lo - s_slope * y_top, s_hi - s_slope * y_top, s_lo - s_slope * y_bot, s_hi - s_slope * y_bot]
@@ -548,6 +580,10 @@ def _render_speed_slot_column(
             resolve,
             speed_slot=slot_idx,
             speed_char=ch,
+            needle_targets=needle_targets,
+            skip_gear=skip_gear,
+            analog_gear=analog_gear,
+            analog_t=analog_gear.seek_pct(1) if analog_gear is not None else None,
         )
         if not _eval_node(root, root, 0.0, 0.0, st) or st.rgb is None or len(st.speed_blocks) != 1:
             return None
@@ -801,7 +837,7 @@ def _slice_tris_into_grid(
 def _slice_speed_island(
     section: carbin.Section, isl: _SpeedIsland, visible_tris: np.ndarray | None = None
 ) -> tuple[list[digital_dash.Quad], int] | None:
-    """Verify strict 3D planarity and slice visible island triangles into zero-T-junction complement + 3 digit quads."""
+    """Slice visible island triangles in exact 5D barycentric coords into zero-T-junction complement + 3 digit quads."""
     orig_indices = np.asarray(isl.subsection.indices).reshape(-1, 3)
     orig_verts = np.unique(orig_indices[isl.selected])
     if visible_tris is None:
@@ -811,10 +847,6 @@ def _slice_speed_island(
         if not keep.any():
             return None
         chosen = visible_tris[keep]
-    used_verts = np.unique(chosen)
-    pos3_all = np.asarray([section.lod0_vertices[i].position for i in used_verts], dtype=float)
-    if not _is_planar_3d(pos3_all):
-        return None
 
     comp_polys, digit_polys, digit_areas = _slice_tris_into_grid(section, isl, orig_verts, chosen)
     s2, s1, s0, s_hi = isl.s_edges
@@ -883,3 +915,1092 @@ def _bind_speed(
     for col in speed.columns:
         _blit_strip_column(rgba, col.col_x, col.col_w, col.cells, col.tiles)
     return s_tris
+
+
+# --- Tight-sliced Gear/AnalogGear & composite multi-feature single UV islands (#935 Part 9A-1) ---
+
+
+@dataclass
+class _GearCutout:
+    font: str
+    scale: float
+    ox: int
+    oy: int
+    col_w: int
+    col_x: int
+    cells: list[tuple[int, int, int]]
+    tiles: list[np.ndarray]
+    box: tuple[float, float, float, float]  # (x0, y0, x1, y1) Canvas cutout
+
+
+@dataclass
+class _SpeedCutout:
+    use_mph: bool
+    font: str
+    slant_em: float
+    digit_scale: float
+    y_top: float
+    y_bot: float
+    s_slope: float
+    s_edges: tuple[float, float, float, float]
+    columns: tuple[_SpeedSlotColumn, _SpeedSlotColumn, _SpeedSlotColumn]
+    box: tuple[float, float, float, float]  # (x0, y0, x1, y1) Canvas AABB of 3 digit slots
+
+
+@dataclass
+class _CompositeIsland:
+    section: str
+    subsection: carbin.SubSection
+    selected: np.ndarray
+    orig_xy: np.ndarray
+    comp_scale: float
+    comp_ox: int
+    comp_oy: int
+    comp_pixels: np.ndarray
+    comp_dst_x: int
+    comp_dst_y: int
+    comp_padded: bool = False
+    gear: _GearCutout | None = None
+    speed: _SpeedCutout | None = None
+    needles: tuple[_NeedleIsland, ...] = ()
+    tach_range: tuple[int, int] | None = None
+
+
+@dataclass
+class _CompositeCandidate:
+    item: tuple
+    comp_scale: float
+    crop_s: tuple[int, int, int, int]
+    comp_pixels: np.ndarray
+    gear: _GearCutout | None
+    speed: _SpeedCutout | None
+    needle_specs: tuple[tuple[_NeedlePlan, tuple[float, float], float, tuple, np.ndarray], ...]
+    tach_layers: list[tuple[tuple[int, int, int, int], dash_tracks.Track, np.ndarray]] | None
+
+
+def _render_tight_gear_cutout(
+    root: ET.Element,
+    page_ctx: tuple,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    pts: np.ndarray,
+    block: tuple[_Font, float, float, float, float, str, float],
+    *,
+    needle_targets: frozenset[str] = frozenset(),
+    speed_present: bool = False,
+) -> _GearCutout | None:
+    font, left, top, w, sz, align, sx = block
+    gx0, gy0, gx1, gy1 = _gear_block_box(block)
+    for scale in _gear_candidate_scales(gy1 - gy0):
+        pad = 1.0 / scale
+        cut_box = (
+            max(0.0, gx0 - pad),
+            max(0.0, gy0 - pad),
+            min(float(_PAGE[0]), gx1 + pad),
+            min(float(_PAGE[1]), gy1 + pad),
+        )
+        geom = _gear_crop_and_cells(np.array([cut_box[0], cut_box[1]]), np.array([cut_box[2], cut_box[3]]), scale)
+        if geom is None:
+            continue
+        crop_s, box_n, col_w, cells = geom
+        ox, oy, x_end, y_end = crop_s
+        tw, th = x_end - ox, y_end - oy
+        tri_mask = _mask(pts * scale - (ox, oy), tw, th)
+        if not _all_gear_glyphs_fit(font, tri_mask, crop_s, left, top, w, sz, align, sx, scale):
+            continue
+        tiles: list[np.ndarray] = []
+        for ch in _GEAR_CHARS:
+            st = _make_eval_state(
+                crop_s,
+                box_n,
+                scale,
+                fonts,
+                all_fonts,
+                page_ctx,
+                resolve,
+                ch,
+                speed_slot=-1 if speed_present else None,
+                needle_targets=needle_targets,
+            )
+            if not _eval_node(root, root, 0.0, 0.0, st) or st.rgb is None or len(st.gear_blocks or ()) != 1:
+                tiles = []
+                break
+            tiles.append(st.rgb)
+        if len(tiles) == len(_GEAR_CHARS):
+            return _GearCutout(font.family, scale, ox, oy, col_w, 0, cells, tiles, cut_box)
+    return None
+
+
+def _render_tight_analog_gear_cutout(
+    root: ET.Element,
+    page_ctx: tuple,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    analog_gear: _AnalogGearPlan,
+    pts: np.ndarray,
+    diff_box: tuple[float, float, float, float],
+    comp_scale: float,
+    *,
+    needle_targets: frozenset[str] = frozenset(),
+    speed_present: bool = False,
+) -> _GearCutout | None:
+    pad = 1.0 / comp_scale
+    cut_box = (
+        max(0.0, diff_box[0] - pad),
+        max(0.0, diff_box[1] - pad),
+        min(float(_PAGE[0]), diff_box[2] + pad),
+        min(float(_PAGE[1]), diff_box[3] + pad),
+    )
+    for scale in _gear_candidate_scales(cut_box[3] - cut_box[1]):
+        geom = _gear_crop_and_cells(np.array([cut_box[0], cut_box[1]]), np.array([cut_box[2], cut_box[3]]), scale)
+        if geom is None:
+            continue
+        crop_s, box_n, col_w, cells = geom
+        ox, oy, x_end, y_end = crop_s
+        tw, th = x_end - ox, y_end - oy
+        tiles: list[np.ndarray] = []
+        total_hits = 0
+        skipped: dict[int, tuple[ET.Element, float, float]] = {}
+        last_st = None
+        for g in _GEAR_VALUES:
+            st = _make_eval_state(
+                crop_s,
+                box_n,
+                scale,
+                fonts,
+                all_fonts,
+                page_ctx,
+                resolve,
+                analog_gear=analog_gear,
+                analog_t=analog_gear.seek_pct(g),
+                speed_slot=-1 if speed_present else None,
+                needle_targets=needle_targets,
+                defer_skip_check=True,
+            )
+            if not _eval_node(root, root, 0.0, 0.0, st) or st.rgb is None or st.gear_blocks:
+                tiles = []
+                break
+            total_hits += st.analog_hits
+            for tn, tpx, tpy in st.skipped_texts or ():
+                skipped.setdefault(id(tn), (tn, tpx, tpy))
+            last_st = st
+            tiles.append(st.rgb)
+        if len(tiles) != len(_GEAR_VALUES) or total_hits == 0 or len({t.tobytes() for t in tiles}) < 2:
+            continue
+        stack = np.stack(tiles, axis=0)
+        tri_mask = _mask(pts * scale - (ox, oy), tw, th)
+        live_mask = np.any(stack != stack[0], axis=(0, 3)) & tri_mask
+        if not np.any(live_mask):
+            continue
+        if skipped and last_st is not None:
+            pbox = _pad_box_bc3(diff_box, scale)
+            in_tile = [
+                (tn, tpx, tpy)
+                for tn, tpx, tpy in skipped.values()
+                if not _text_node_outside_box(tn, tpx, tpy, last_st, box_n, use_font_y_bounds=True)
+            ]
+            if not all(
+                _text_node_outside_box(tn, tpx, tpy, last_st, pbox, use_font_y_bounds=True) for tn, tpx, tpy in in_tile
+            ):
+                continue
+        return _GearCutout("AnalogGear", scale, ox, oy, col_w, 0, cells, tiles, cut_box)
+    return None
+
+
+def _render_speed_cutout(
+    root: ET.Element,
+    page_ctx: tuple,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    pts: np.ndarray,
+    block: tuple[_Font, float, float, float, float, float],
+    *,
+    use_mph: bool,
+    needle_targets: frozenset[str] = frozenset(),
+    skip_gear: bool = False,
+    analog_gear: _AnalogGearPlan | None = None,
+) -> _SpeedCutout | None:
+    font, left, top, w, sz, sx = block
+    metrics = _speed_font_metrics(font)
+    if metrics is None:
+        return None
+    baseline = top + sz * font.ascent
+    s_slope = sx * metrics.slant_em
+    step_local = sz * metrics.advance
+    pen_0 = round(w - step_local)
+    centre = w / 2.0
+    s_orig_0 = left + centre + sx * (pen_0 - centre) + s_slope * baseline
+    s_slot_w = sx * step_local
+    s_0_lo = s_orig_0 + sx * sz * (metrics.u_min - metrics.gap_em / 2.0)
+    s_0_hi = s_orig_0 + sx * sz * (metrics.u_max + metrics.gap_em / 2.0)
+    s_edges = (s_0_lo - 2.0 * s_slot_w, s_0_lo - s_slot_w, s_0_lo, s_0_hi)
+    h_ink_nat = sz * (metrics.y_max - metrics.y_min)
+    cand_scales = [1.0, 0.5]
+    if h_ink_nat * 0.5 > 39.0:
+        cand_scales.append(39.0 / h_ink_nat)
+    for digit_scale in cand_scales:
+        y_top = (baseline - sz * metrics.y_max) - 1.0 / digit_scale
+        y_bot = (baseline - sz * metrics.y_min) + 1.0 / digit_scale
+        if not _slots_covered_by_triangles(pts, y_top, y_bot, s_slope, s_edges):
+            continue
+        slot_bounds = [(s_edges[2], s_edges[3]), (s_edges[1], s_edges[2]), (s_edges[0], s_edges[1])]
+        cols: list[_SpeedSlotColumn] = []
+        for k, (slo, shi) in enumerate(slot_bounds):
+            col = _render_speed_slot_column(
+                root,
+                page_ctx,
+                resolve,
+                fonts,
+                all_fonts,
+                pts,
+                block,
+                k,
+                digit_scale=digit_scale,
+                y_top=y_top,
+                y_bot=y_bot,
+                s_slope=s_slope,
+                s_lo=slo,
+                s_hi=shi,
+                needle_targets=needle_targets,
+                skip_gear=skip_gear,
+                analog_gear=analog_gear,
+            )
+            if col is None:
+                cols = []
+                break
+            cols.append(col)
+        if len(cols) == _SPEED_SLOTS:
+            xs = (
+                s_edges[0] - s_slope * y_top,
+                s_edges[3] - s_slope * y_top,
+                s_edges[0] - s_slope * y_bot,
+                s_edges[3] - s_slope * y_bot,
+            )
+            sbox = (min(xs), y_top, max(xs), y_bot)
+            return _SpeedCutout(
+                use_mph, font.family, metrics.slant_em, digit_scale, y_top, y_bot, s_slope, s_edges, tuple(cols), sbox
+            )
+    return None
+
+
+def _eval_composite_backing_nontach(
+    root: ET.Element,
+    page_ctx: tuple,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    pts: np.ndarray,
+    render_s: tuple[int, int, int, int],
+    box_n: tuple[int, int, int, int],
+    scale: float,
+    *,
+    analog_gear: _AnalogGearPlan | None,
+    needle_targets: frozenset[str],
+    allow_gear: bool,
+    allow_speed: bool,
+):
+    """Evaluate non-tach backing pass, optionally across 7 AnalogGear states."""
+    if analog_gear is not None and allow_gear:
+        tiles: list[np.ndarray] = []
+        skipped: dict[int, tuple[ET.Element, float, float]] = {}
+        total_hits = 0
+        ref_st = None
+        for g in _GEAR_VALUES:
+            st = _make_eval_state(
+                render_s,
+                box_n,
+                scale,
+                fonts,
+                all_fonts,
+                page_ctx,
+                resolve,
+                analog_gear=analog_gear,
+                analog_t=analog_gear.seek_pct(g),
+                speed_slot=-1 if allow_speed else None,
+                needle_targets=needle_targets,
+                defer_skip_check=True,
+            )
+            if not _eval_node(root, root, 0.0, 0.0, st) or st.rgb is None:
+                return None
+            tiles.append(st.rgb)
+            total_hits += st.analog_hits
+            for tn, tpx, tpy in st.skipped_texts or ():
+                skipped.setdefault(id(tn), (tn, tpx, tpy))
+            if g == 1:
+                ref_st = st
+        if ref_st is None:
+            return None
+        ref_st.skipped_texts = list(skipped.values())
+        diff_box = None
+        if total_hits > 0 and len({t.tobytes() for t in tiles}) >= 2:
+            rx0, ry0, rx1, ry1 = render_s
+            tri_mask = _mask(pts * scale - (rx0, ry0), rx1 - rx0, ry1 - ry0)
+            stack = np.stack(tiles, axis=0)
+            live = np.any(stack != stack[0], axis=(0, 3)) & tri_mask
+            if np.any(live):
+                ly, lx = np.nonzero(live)
+                diff_box = (
+                    (rx0 + int(lx.min())) / scale,
+                    (ry0 + int(ly.min())) / scale,
+                    (rx0 + int(lx.max()) + 1) / scale,
+                    (ry0 + int(ly.max()) + 1) / scale,
+                )
+        return ref_st, ref_st.rgb, diff_box, None, None
+    st = _make_eval_state(
+        render_s,
+        box_n,
+        scale,
+        fonts,
+        all_fonts,
+        page_ctx,
+        resolve,
+        speed_slot=-1 if allow_speed else None,
+        skip_gear=allow_gear,
+        needle_targets=needle_targets,
+        defer_skip_check=True,
+    )
+    if not _eval_node(root, root, 0.0, 0.0, st) or st.rgb is None:
+        return None
+    return st, st.rgb, None, None, None
+
+
+def _eval_composite_backing_tach(
+    root: ET.Element,
+    page_ctx: tuple,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    pts: np.ndarray,
+    render_s: tuple[int, int, int, int],
+    box_n: tuple[int, int, int, int],
+    scale: float,
+    tach_plan: _TachPlan,
+    *,
+    analog_gear: _AnalogGearPlan | None,
+    needle_targets: frozenset[str],
+    allow_gear: bool,
+    allow_speed: bool,
+):
+    """Evaluate composite TachOp backing pass (with optional AnalogGear / Gear / Speed / Needles)."""
+    rx0, ry0, rx1, ry1 = render_s
+    tri_mask = _mask(pts * scale - (rx0, ry0), rx1 - rx0, ry1 - ry0)
+
+    def run_one(ag_t: float | None):
+        st = _make_eval_state(
+            render_s,
+            box_n,
+            scale,
+            fonts,
+            all_fonts,
+            page_ctx,
+            resolve,
+            analog_gear=analog_gear if ag_t is not None else None,
+            analog_t=ag_t,
+            speed_slot=-1 if allow_speed else None,
+            skip_gear=allow_gear and ag_t is None,
+            needle_targets=needle_targets,
+            defer_skip_check=True,
+        )
+        tst = _TachEvalState(st, tach_plan, [], composite=True)
+        if not _eval_tach_node(root, root, 0.0, 0.0, (), tst) or not tst.has_base:
+            return None
+        built = _build_tach_island_layers(tst.ops, tach_plan, render_s, box_n, scale, tri_mask, allow_empty_live=True)
+        if built is None:
+            return None
+        return st, tst, built
+
+    if analog_gear is not None and allow_gear:
+        tiles: list[np.ndarray] = []
+        skipped: dict[int, tuple[ET.Element, float, float]] = {}
+        total_hits = 0
+        ref = None
+        ref_layer_sig = None
+        for g in _GEAR_VALUES:
+            out = run_one(analog_gear.seek_pct(g))
+            if out is None:
+                return None
+            st, tst, (base_rgb, layers) = out
+            sig = tuple((box, tr.pack(), tile.shape, tile.tobytes()) for box, tr, tile in layers)
+            if ref_layer_sig is None:
+                ref_layer_sig = sig
+            elif sig != ref_layer_sig:
+                return None
+            tiles.append(base_rgb)
+            total_hits += st.analog_hits
+            for tn, tpx, tpy in st.skipped_texts or ():
+                skipped.setdefault(id(tn), (tn, tpx, tpy))
+            if g == 1:
+                ref = (st, tst, base_rgb, layers)
+        if ref is None:
+            return None
+        ref_st, ref_tst, ref_rgb, ref_layers = ref
+        ref_st.skipped_texts = list(skipped.values())
+        diff_box = None
+        if total_hits > 0 and len({t.tobytes() for t in tiles}) >= 2:
+            stack = np.stack(tiles, axis=0)
+            live = np.any(stack != stack[0], axis=(0, 3)) & tri_mask
+            if np.any(live):
+                ly, lx = np.nonzero(live)
+                diff_box = (
+                    (rx0 + int(lx.min())) / scale,
+                    (ry0 + int(ly.min())) / scale,
+                    (rx0 + int(lx.max()) + 1) / scale,
+                    (ry0 + int(ly.max()) + 1) / scale,
+                )
+        return ref_st, ref_rgb, diff_box, ref_layers, ref_tst
+    out = run_one(None)
+    if out is None:
+        return None
+    st, tst, (base_rgb, layers) = out
+    return st, base_rgb, None, layers, tst
+
+
+def _tach_static_post_needle_clear(
+    tst: _TachEvalState,
+    name: str,
+    render_s: tuple[int, int, int, int],
+    box_n: tuple[int, int, int, int],
+    scale: float,
+    piv: tuple[float, float],
+    radius: float,
+) -> bool:
+    """Confirm no static op after needle `name` in `_TachEvalState` alters the needle's swept disk."""
+    assert tst.needle_op_idx is not None
+    idx = tst.needle_op_idx.get(name, len(tst.ops))
+    ox, oy, xe, ye = render_s
+    pre = np.zeros((ye - oy, xe - ox, 3), np.uint8)
+    for op in tst.ops[:idx]:
+        if op.kind == "static" and not _apply_static_op_srgb(pre, op.payload, render_s, box_n, scale):
+            return False
+    post = pre.copy()
+    for op in tst.ops[idx:]:
+        if op.kind == "static" and not _apply_static_op_srgb(post, op.payload, render_s, box_n, scale):
+            return False
+    return _swept_disk_unchanged(pre, post, render_s, scale, piv, radius)
+
+
+def _extract_composite_needles(
+    st,
+    final_rgb: np.ndarray,
+    needle_plans: dict[str, _NeedlePlan],
+    pts: np.ndarray,
+    render_s: tuple[int, int, int, int],
+    box_n: tuple[int, int, int, int],
+    scale: float,
+    tst: _TachEvalState | None,
+):
+    """Validate every needle hit on a composite island, returning `(specs, hit_map)` or `None`."""
+    specs = []
+    hit_map: dict[str, tuple[tuple, tuple[float, float, float, float], int]] = {}
+    seen: set[str] = set()
+    for name, hit in zip(st.needle_hit_names or (), st.needle_hits or (), strict=True):
+        if name in seen or name not in needle_plans:
+            return None
+        seen.add(name)
+        plan = needle_plans[name]
+        if tst is not None:
+            validated = _validate_needle_hit(
+                hit, plan, pts, render_s, scale, final_rgb, final_rgb, check_swept_unchanged=False
+            )
+            if validated is None:
+                return None
+            piv, radius, rt_corners, rgba = validated
+            if not _tach_static_post_needle_clear(tst, name, render_s, box_n, scale, piv, radius):
+                return None
+        else:
+            post_rgb = (st.post_needle_rgbs or {}).get(name)
+            if post_rgb is None:
+                return None
+            validated = _validate_needle_hit(hit, plan, pts, render_s, scale, post_rgb, final_rgb)
+            if validated is None:
+                return None
+            piv, radius, rt_corners, rgba = validated
+        ann = _needle_swept_annulus(hit)
+        if ann is None:
+            return None
+        z_n = (st.needle_z or {}).get(name, 0)
+        specs.append((plan, piv, radius, rt_corners, rgba))
+        hit_map[name] = (hit, ann, z_n)
+    # Require distinct needles on the same island to have disjoint swept disks.
+    for i in range(len(specs)):
+        for j in range(i + 1, len(specs)):
+            _, p1, r1, _, _ = specs[i]
+            _, p2, r2, _, _ = specs[j]
+            if math.hypot(p1[0] - p2[0], p1[1] - p2[1]) < r1 + r2 + 1.0 / scale:
+                return None
+    return tuple(specs), hit_map
+
+
+def _check_needle_z_clear(
+    st,
+    scale: float,
+    gear_cut: _GearCutout | None,
+    speed_cut: _SpeedCutout | None,
+    needle_hits_map: dict[str, tuple[tuple, tuple[float, float, float, float], int]],
+    tst: _TachEvalState | None,
+) -> bool:
+    for name, (_, ann, z_n) in needle_hits_map.items():
+        piv_x, piv_y, r_min, r_max = ann
+        gear_z = st.gear_z if st.gear_z is not None else st.analog_z_max
+        if (
+            gear_cut is not None
+            and gear_z is not None
+            and gear_z > z_n
+            and not _box_clear_of_annulus(gear_cut.box, piv_x, piv_y, r_min, r_max, pad=1.0 / scale)
+        ):
+            return False
+        if (
+            speed_cut is not None
+            and st.speed_z is not None
+            and st.speed_z > z_n
+            and not _box_clear_of_annulus(speed_cut.box, piv_x, piv_y, r_min, r_max, pad=1.0 / scale)
+        ):
+            return False
+        if tst is not None and tst.needle_op_idx is not None:
+            n_idx = tst.needle_op_idx.get(name, len(tst.ops))
+            ox, oy = st.crop_s[0], st.crop_s[1]
+            step = round(1.0 / scale)
+            for op in tst.ops[n_idx:]:
+                if op.kind == "live":
+                    py0, py1, px0, px1, _, _ = op.payload
+                    obox = (
+                        float((ox + px0) * step),
+                        float((oy + py0) * step),
+                        float((ox + px1) * step),
+                        float((oy + py1) * step),
+                    )
+                    if not _box_clear_of_annulus(obox, piv_x, piv_y, r_min, r_max, pad=1.0 / scale):
+                        return False
+    return True
+
+
+def _check_skipped_texts_clear(
+    st,
+    scale: float,
+    gear_cut: _GearCutout | None,
+    speed_cut: _SpeedCutout | None,
+    needle_hits_map: dict[str, tuple[tuple, tuple[float, float, float, float], int]],
+    layer_boxes: list[tuple[float, float, float, float]],
+) -> bool:
+    for tn, tpx, tpy in st.skipped_texts or ():
+        if gear_cut is not None:
+            gbox = _pad_box_bc3(gear_cut.box, gear_cut.scale) if gear_cut.font != "AnalogGear" else gear_cut.box
+            if not _text_node_outside_box(tn, tpx, tpy, st, gbox, use_font_y_bounds=True):
+                return False
+        if speed_cut is not None:
+            spad = _pad_box_bc3(speed_cut.box, speed_cut.digit_scale)
+            if not _text_node_outside_box(tn, tpx, tpy, st, spad, use_font_y_bounds=True):
+                return False
+        for hit, _, _ in needle_hits_map.values():
+            if not _text_clear_of_needle(tn, tpx, tpy, st, hit):
+                return False
+        for lbox in layer_boxes:
+            if not _text_node_outside_box(tn, tpx, tpy, st, _pad_box_bc3(lbox, scale), use_font_y_bounds=True):
+                return False
+    return True
+
+
+def _check_composite_disjointness(
+    st,
+    scale: float,
+    gear_cut: _GearCutout | None,
+    speed_cut: _SpeedCutout | None,
+    needle_hits_map: dict[str, tuple[tuple, tuple[float, float, float, float], int]],
+    tach_layers: list | None,
+    tst: _TachEvalState | None,
+) -> bool:
+    """Enforce strict pairwise disjointness, Z-order annulus clearance, and non-DSF text BC3 isolation."""
+    if gear_cut is not None and speed_cut is not None:
+        pad = 1.0 / min(scale, gear_cut.scale, speed_cut.digit_scale)
+        if not _boxes_disjoint(gear_cut.box, speed_cut.box, pad=pad):
+            return False
+    layer_boxes = [(float(b[0]), float(b[2]), float(b[1]), float(b[3])) for b, _, _ in (tach_layers or ())]
+    for lbox in layer_boxes:
+        if gear_cut is not None and not _boxes_disjoint(lbox, gear_cut.box, pad=1.0 / scale):
+            return False
+        if speed_cut is not None and not _boxes_disjoint(lbox, speed_cut.box, pad=1.0 / scale):
+            return False
+    if not _check_needle_z_clear(st, scale, gear_cut, speed_cut, needle_hits_map, tst):
+        return False
+    return _check_skipped_texts_clear(st, scale, gear_cut, speed_cut, needle_hits_map, layer_boxes)
+
+
+def _probe_composite_island(
+    page: ET.Element,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    item: tuple,
+    *,
+    analog_gear: _AnalogGearPlan | None,
+    needle_plans: dict[str, _NeedlePlan],
+    tach_plan: _TachPlan | None,
+    allow_gear: bool,
+    allow_speed: bool,
+    max_scale: float = 1.0,
+) -> _CompositeCandidate | None:
+    """Probe one unclaimed island for tight-sliced Gear/AnalogGear and/or multi-feature composition."""
+    try:
+        return _probe_composite_island_inner(
+            page,
+            resolve,
+            fonts,
+            all_fonts,
+            item,
+            analog_gear=analog_gear,
+            needle_plans=needle_plans,
+            tach_plan=tach_plan,
+            allow_gear=allow_gear,
+            allow_speed=allow_speed,
+            max_scale=max_scale,
+        )
+    except (KeyError, ValueError, OverflowError, IndexError, struct.error):
+        return None
+
+
+def _build_composite_cutouts(
+    root: ET.Element,
+    page_ctx: tuple,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    pts: np.ndarray,
+    gear_blocks: list,
+    speed_blocks: list,
+    diff_box: tuple[float, float, float, float] | None,
+    scale: float,
+    *,
+    analog_gear: _AnalogGearPlan | None,
+    use_mph: bool | None,
+    needle_targets: frozenset[str],
+) -> tuple[_GearCutout | None, _SpeedCutout | None] | None:
+    gear_cut: _GearCutout | None = None
+    if gear_blocks:
+        gear_cut = _render_tight_gear_cutout(
+            root,
+            page_ctx,
+            resolve,
+            fonts,
+            all_fonts,
+            pts,
+            gear_blocks[0],
+            needle_targets=needle_targets,
+            speed_present=bool(speed_blocks),
+        )
+        if gear_cut is None:
+            return None
+    elif diff_box is not None and analog_gear is not None:
+        gear_cut = _render_tight_analog_gear_cutout(
+            root,
+            page_ctx,
+            resolve,
+            fonts,
+            all_fonts,
+            analog_gear,
+            pts,
+            diff_box,
+            scale,
+            needle_targets=needle_targets,
+            speed_present=bool(speed_blocks),
+        )
+        if gear_cut is None:
+            return None
+    speed_cut: _SpeedCutout | None = None
+    if speed_blocks and use_mph is not None:
+        speed_cut = _render_speed_cutout(
+            root,
+            page_ctx,
+            resolve,
+            fonts,
+            all_fonts,
+            pts,
+            speed_blocks[0],
+            use_mph=use_mph,
+            needle_targets=needle_targets,
+            skip_gear=bool(gear_blocks),
+            analog_gear=analog_gear if diff_box is not None else None,
+        )
+        if speed_cut is None:
+            return None
+    return gear_cut, speed_cut
+
+
+def _probe_composite_at_scale(
+    root: ET.Element,
+    page_ctx: tuple,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    item: tuple,
+    pts: np.ndarray,
+    lo_n: np.ndarray,
+    hi_n: np.ndarray,
+    scale: float,
+    *,
+    analog_gear: _AnalogGearPlan | None,
+    needle_plans: dict[str, _NeedlePlan],
+    tach_plan: _TachPlan | None,
+    allow_gear: bool,
+    allow_speed: bool,
+    use_mph: bool | None,
+) -> _CompositeCandidate | None:
+    clamped = _clamped_bc3_crop(lo_n, hi_n, scale)
+    if clamped is None:
+        return None
+    crop_s, render_s, box_n = clamped
+    if crop_s[2] - crop_s[0] > _SIZE or crop_s[3] - crop_s[1] > _SIZE:
+        return None
+    needle_targets = frozenset(needle_plans)
+    if tach_plan is not None:
+        if crop_s != render_s:
+            return None
+        ev = _eval_composite_backing_tach(
+            root,
+            page_ctx,
+            resolve,
+            fonts,
+            all_fonts,
+            pts,
+            render_s,
+            box_n,
+            scale,
+            tach_plan,
+            analog_gear=analog_gear,
+            needle_targets=needle_targets,
+            allow_gear=allow_gear,
+            allow_speed=allow_speed and use_mph is not None,
+        )
+    else:
+        ev = _eval_composite_backing_nontach(
+            root,
+            page_ctx,
+            resolve,
+            fonts,
+            all_fonts,
+            pts,
+            render_s,
+            box_n,
+            scale,
+            analog_gear=analog_gear,
+            needle_targets=needle_targets,
+            allow_gear=allow_gear,
+            allow_speed=allow_speed and use_mph is not None,
+        )
+    if ev is None:
+        return None
+    st, raw_rgb, diff_box, tach_layers, tst = ev
+    gear_blocks = st.gear_blocks or []
+    speed_blocks = st.speed_blocks or []
+    if len(gear_blocks) > 1 or len(speed_blocks) > 1 or (gear_blocks and diff_box is not None):
+        return None
+    if speed_blocks and use_mph is None:
+        return None
+    ext_n = _extract_composite_needles(st, raw_rgb, needle_plans, pts, render_s, box_n, scale, tst)
+    if ext_n is None:
+        return None
+    needle_specs, hit_map = ext_n
+    if not (gear_blocks or diff_box is not None or speed_blocks or needle_specs or tach_layers):
+        return None
+    cutouts = _build_composite_cutouts(
+        root,
+        page_ctx,
+        resolve,
+        fonts,
+        all_fonts,
+        pts,
+        gear_blocks,
+        speed_blocks,
+        diff_box,
+        scale,
+        analog_gear=analog_gear,
+        use_mph=use_mph,
+        needle_targets=needle_targets,
+    )
+    if cutouts is None:
+        return None
+    gear_cut, speed_cut = cutouts
+    if not _check_composite_disjointness(st, scale, gear_cut, speed_cut, hit_map, tach_layers, tst):
+        return None
+    comp_pixels = _pad_clamped_rgb(raw_rgb, crop_s, render_s)
+    return _CompositeCandidate(item, scale, crop_s, comp_pixels, gear_cut, speed_cut, needle_specs, tach_layers)
+
+
+def _probe_composite_island_inner(
+    page: ET.Element,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    item: tuple,
+    *,
+    analog_gear: _AnalogGearPlan | None,
+    needle_plans: dict[str, _NeedlePlan],
+    tach_plan: _TachPlan | None,
+    allow_gear: bool,
+    allow_speed: bool,
+    max_scale: float = 1.0,
+) -> _CompositeCandidate | None:
+    _, _, _, xy, sel_tris = item
+    if not _consistent_uv_winding(xy, sel_tris):
+        return None
+    pts = xy[sel_tris]
+    lo_n, hi_n = pts.min((0, 1)), pts.max((0, 1))
+    if (lo_n < 0).any() or (hi_n > _PAGE).any():
+        return None
+    (root,) = page.findall(_UI + "Canvas")
+    page_ctx = _page_context(page)
+    use_mph = _page_use_mph(page) if allow_speed else None
+    for scale in (s for s in (1.0, 0.5) if s <= max_scale):
+        cand = _probe_composite_at_scale(
+            root,
+            page_ctx,
+            resolve,
+            fonts,
+            all_fonts,
+            item,
+            pts,
+            lo_n,
+            hi_n,
+            scale,
+            analog_gear=analog_gear,
+            needle_plans=needle_plans,
+            tach_plan=tach_plan,
+            allow_gear=allow_gear,
+            allow_speed=allow_speed,
+            use_mph=use_mph,
+        )
+        if cand is not None:
+            return cand
+    return None
+
+
+def _pack_composite_nontach(
+    cand: _CompositeCandidate,
+    occupied: list[tuple[int, int, int, int]],
+    right_limit: int,
+) -> tuple[_CompositeIsland, int] | None:
+    """Pack a non-tach `_CompositeCandidate`'s strip columns + backing crop into the 512x512 atlas."""
+    col_need = (cand.gear.col_w if cand.gear is not None else 0) + (
+        sum(c.col_w for c in cand.speed.columns) if cand.speed is not None else 0
+    )
+    new_right = right_limit - col_need
+    th, tw = cand.comp_pixels.shape[:2]
+    dst = _pack_static_box(tw, th, new_right, occupied)
+    if dst is None:
+        return None
+    cur_x = right_limit
+    gear_placed = cand.gear
+    if gear_placed is not None:
+        cur_x -= gear_placed.col_w
+        gear_placed.col_x = cur_x
+    speed_placed = cand.speed
+    if speed_placed is not None:
+        for col in speed_placed.columns:
+            cur_x -= col.col_w
+            col.col_x = cur_x
+    section, sub, selected, xy, sel_tris = cand.item
+    used = np.unique(sel_tris)
+    ox, oy = cand.crop_s[0], cand.crop_s[1]
+    uv_norm = np.column_stack(
+        ((xy[used, 0] * cand.comp_scale - ox + dst[0]) / _SIZE, (xy[used, 1] * cand.comp_scale - oy + dst[1]) / _SIZE)
+    )
+    needles = tuple(
+        _NeedleIsland(
+            family=plan.family,
+            section=section,
+            subsection=sub,
+            selected=selected,
+            orig_xy=xy[used],
+            uv=uv_norm,
+            scale=cand.comp_scale,
+            pixels=cand.comp_pixels,
+            dst_x=dst[0],
+            dst_y=dst[1],
+            max_value=plan.max_value,
+            a0=plan.a0,
+            a1=plan.a1,
+            pivot_canvas=piv,
+            rt_corners=rt_corners,
+            needle_rgba=rgba,
+            target_name=plan.target_name,
+            swept_radius=radius,
+            shared_island=True,
+        )
+        for plan, piv, radius, rt_corners, rgba in cand.needle_specs
+    )
+    isl = _CompositeIsland(
+        section=section,
+        subsection=sub,
+        selected=selected,
+        orig_xy=xy[used],
+        comp_scale=cand.comp_scale,
+        comp_ox=ox,
+        comp_oy=oy,
+        comp_pixels=cand.comp_pixels,
+        comp_dst_x=dst[0],
+        comp_dst_y=dst[1],
+        comp_padded=False,
+        gear=gear_placed,
+        speed=speed_placed,
+        needles=needles,
+        tach_range=None,
+    )
+    return isl, new_right
+
+
+def _emit_composite_quads(
+    isl: _CompositeIsland,
+    comp_polys: list[np.ndarray],
+    cut_polys: list[list[np.ndarray]],
+    speed_indices: list[int],
+    gear_idx: int,
+    *,
+    require_all_speed: bool,
+) -> tuple[list[digital_dash.Quad], int, int, int, int] | None:
+    quads: list[digital_dash.Quad] = []
+    comp_tris = gear_tris = speed_tris = tach_tris = 0
+    if isl.tach_range is not None:
+        first, last = isl.tach_range
+        code = 1 + first + dash_tracks.ROW * last
+        cq, cn = _emit_sliced_quad_uv4(
+            comp_polys, (-code, 0), isl.comp_scale, isl.comp_ox, isl.comp_oy, isl.comp_dst_x, isl.comp_dst_y
+        )
+        if cq is not None:
+            quads.append(cq)
+            tach_tris += cn
+    else:
+        cq, cn = _emit_sliced_quad(
+            comp_polys, digital_dash.STATIC, isl.comp_scale, isl.comp_ox, isl.comp_oy, isl.comp_dst_x, isl.comp_dst_y
+        )
+        if cq is not None:
+            quads.append(cq)
+            comp_tris += cn
+    if isl.speed is not None:
+        slots = digital_dash.SPEED_DIGITS if isl.speed.use_mph else digital_dash.KMH_DIGITS
+        for k in range(_SPEED_SLOTS):
+            col = isl.speed.columns[k]
+            dq, dn = _emit_sliced_quad(
+                cut_polys[speed_indices[k]], slots[k], isl.speed.digit_scale, col.ox, col.oy, col.col_x, col.shift_v
+            )
+            if dq is None:
+                if require_all_speed:
+                    return None
+                continue
+            quads.append(dq)
+            speed_tris += dn
+    if gear_idx >= 0 and isl.gear is not None:
+        gq, gn = _emit_sliced_quad(
+            cut_polys[gear_idx], digital_dash.GEAR, isl.gear.scale, isl.gear.ox, isl.gear.oy, isl.gear.col_x, 0
+        )
+        if gq is not None:
+            quads.append(gq)
+            gear_tris += gn
+    return (quads, comp_tris, gear_tris, speed_tris, tach_tris) if quads else None
+
+
+def _slice_composite_island(
+    section: carbin.Section,
+    isl: _CompositeIsland,
+    visible_tris: np.ndarray | None = None,
+    *,
+    include_gear: bool = True,
+) -> tuple[list[digital_dash.Quad], int, int, int, int] | None:
+    """Slice visible triangles of a composite island in exact 5D barycentric coords (zero T-junctions)."""
+    orig_indices = np.asarray(isl.subsection.indices).reshape(-1, 3)
+    orig_verts = np.unique(orig_indices[isl.selected])
+    if visible_tris is None:
+        chosen = orig_indices[isl.selected]
+    else:
+        keep = np.isin(visible_tris[:, 0], orig_verts)
+        if not keep.any():
+            return None
+        chosen = visible_tris[keep]
+
+    cutouts: list[tuple[float, float, float, float, float]] = []
+    speed_indices: list[int] = []
+    if isl.speed is not None:
+        s2, s1, s0, s_hi = isl.speed.s_edges
+        for slo, shi in ((s0, s_hi), (s1, s0), (s2, s1)):
+            speed_indices.append(len(cutouts))
+            cutouts.append((isl.speed.y_top, isl.speed.y_bot, isl.speed.s_slope, slo, shi))
+    gear_idx = -1
+    if isl.gear is not None and include_gear:
+        gx0, gy0, gx1, gy1 = isl.gear.box
+        gear_idx = len(cutouts)
+        cutouts.append((gy0, gy1, 0.0, gx0, gx1))
+
+    comp_polys, cut_polys, cut_areas = _slice_tris_into_cutouts(section, isl.orig_xy, orig_verts, chosen, cutouts)
+    if isl.speed is not None:
+        s2, s1, s0, s_hi = isl.speed.s_edges
+        h = isl.speed.y_bot - isl.speed.y_top
+        expected = [(s_hi - s0) * h, (s0 - s1) * h, (s1 - s2) * h]
+        got = [cut_areas[i] for i in speed_indices]
+        if visible_tris is None:
+            if any(abs(a - e) > 1e-4 * e for a, e in zip(got, expected, strict=True)):
+                return None
+        elif any(a > e * (1.0 + 1e-4) for a, e in zip(got, expected, strict=True)):
+            return None
+    return _emit_composite_quads(
+        isl, comp_polys, cut_polys, speed_indices, gear_idx, require_all_speed=visible_tris is None
+    )
+
+
+def _bind_composite(
+    sections: list,
+    isl: _CompositeIsland,
+    rgba: np.ndarray,
+    quads: list,
+    removed: dict[tuple[int, int], np.ndarray],
+    *,
+    include_gear: bool,
+    active_needle_families: frozenset[str],
+    eye: tuple,
+) -> tuple[int, int, int, int, list[tuple[_NeedleIsland, dict, int]]]:
+    """Bind one `_CompositeIsland` (backing + sliced cutouts + any shared-island 2D needles)."""
+    if any(n.family not in active_needle_families for n in isl.needles):
+        return 0, 0, 0, 0, []
+    if not include_gear and isl.speed is None and not isl.needles and isl.tach_range is None:
+        return 0, 0, 0, 0, []
+    found = _locate_island(sections, isl)
+    if found is None:
+        return 0, 0, 0, 0, []
+    si, ui = found
+    section = sections[si]
+    sub = section.subsections[ui]
+    built_needles: list[tuple[_NeedleIsland, dict, int]] = []
+    for n in isl.needles:
+        if _needle_plane(section, n) is None:
+            return 0, 0, 0, 0, []
+        nd = _build_needle_dict(section, n, eye)
+        if nd is None:
+            return 0, 0, 0, 0, []
+        built_needles.append((n, nd, 0))
+    indices = np.asarray(isl.subsection.indices).reshape(-1, 3)
+    vertices = np.unique(indices[isl.selected])
+    visible = np.asarray(sub.indices).reshape(-1, 3)
+    keep = np.isin(visible[:, 0], vertices)
+    if not keep.any():
+        return 0, 0, 0, 0, []
+    sliced = _slice_composite_island(section, isl, visible, include_gear=include_gear)
+    if sliced is None:
+        return 0, 0, 0, 0, []
+    c_quads, comp_tris, gear_tris, speed_tris, tach_tris = sliced
+    prev = removed.get((si, ui))
+    removed[si, ui] = keep if prev is None else (prev | keep)
+    quads.extend(c_quads)
+    if isl.tach_range is None:
+        if isl.comp_padded:
+            _blit_padded_rgb(rgba, isl.comp_dst_x, isl.comp_dst_y, isl.comp_pixels)
+        else:
+            ch, cw = isl.comp_pixels.shape[:2]
+            rgba[isl.comp_dst_y : isl.comp_dst_y + ch, isl.comp_dst_x : isl.comp_dst_x + cw, :3] = isl.comp_pixels
+    if isl.gear is not None and include_gear:
+        _blit_strip_column(rgba, isl.gear.col_x, isl.gear.col_w, isl.gear.cells, isl.gear.tiles)
+    if isl.speed is not None:
+        for col in isl.speed.columns:
+            _blit_strip_column(rgba, col.col_x, col.col_w, col.cells, col.tiles)
+    total_face_tris = comp_tris + tach_tris
+    final_needles = [(n, nd, total_face_tris or len(visible[keep])) for n, nd, _ in built_needles]
+    return comp_tris, gear_tris, speed_tris, tach_tris, final_needles

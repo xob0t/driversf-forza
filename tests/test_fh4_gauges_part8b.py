@@ -635,26 +635,24 @@ class NonDsfTextSkipTests(unittest.TestCase):
         xy = np.array([[500.0, 220.0], [700.0, 220.0], [700.0, 420.0], [500.0, 420.0]], dtype=float)
         ix = np.array([[0, 1, 2], [0, 2, 3]], dtype=int)
         _, sub, uv = _make_mesh(xy, ix)
-        # Island height = 200 -> Gear candidate scale = 64/200 = 0.32 -> BC3 pad = 4 / 0.32 = 12.5 canvas px.
-        # Text_Gear at Top=300, sz=40 (DG2_LCD ascent=0.851, max y=0.72 -> glyph top = 300 + 40*(0.851-0.72) = 305.24).
-        # BC3-padded gear top = 305.24 - 12.5 = 292.74.
-        # ExternalTemp at Top=236, sz=64: DG2_LCD bot = 236 + 64*0.811 = 287.9 (< 292.74),
-        # while Horizon_A fallback 'C' bot = 236 + 64*0.9304 = 295.5 (> 292.74 -> MUST REJECT!).
+        # Tight-sliced Gear runs at scale = 1.0 -> cut_box.y0 = 305.24 - 1.0 = 304.24 -> BC3-padded top = 300.24.
+        # ExternalTemp at Top=245, sz=64: DG2_LCD bot = 245 + 64*0.811 = 296.9 (< 300.24),
+        # while Horizon_A fallback 'C' bot = 245 + 64*0.9304 = 304.55 (> 300.24 -> MUST REJECT!).
         gear_xml = (
             '<f:FastTextBlock x:Name="Text_Gear" Text="{Binding Gear}" FontFamily="DG2_LCD" '
             'Foreground="White" TextAlignment="Center" Canvas.Left="570" Canvas.Top="300" Width="60" FontSize="40"/>'
         )
         temp_hit = (
             '<f:FastTextBlock x:Name="Text_Temp" Text="{Binding ExternalTemp}" FontFamily="DG2_LCD" '
-            'Foreground="White" TextAlignment="Right" Canvas.Left="520" Canvas.Top="236" Width="160" FontSize="64"/>'
+            'Foreground="White" TextAlignment="Right" Canvas.Left="520" Canvas.Top="245" Width="160" FontSize="64"/>'
         )
         self.assertIsNone(_run_find(_page(gear_xml + temp_hit), sub, uv, ix, fonts=all_fonts))
-        # Moving ExternalTemp up by 6 px (Top=230 -> fallback bot = 289.5 < 292.74) clears the BC3-padded box -> accepted.
-        temp_clear = temp_hit.replace('Canvas.Top="236"', 'Canvas.Top="230"')
+        # Moving ExternalTemp up by 6 px (Top=239 -> fallback bot = 298.55 < 300.24) clears the BC3-padded box -> accepted.
+        temp_clear = temp_hit.replace('Canvas.Top="245"', 'Canvas.Top="239"')
         self.assertIsNotNone(_run_find(_page(gear_xml + temp_clear), sub, uv, ix, fonts=all_fonts))
 
     def test_skipped_non_dsf_text_enforces_bc3_4px_block_isolation(self):
-        # Island height = 170 -> Gear scale = 64 / 170 = 0.37647 -> 4 atlas texels = 10.625 canvas px.
+        # Tight-sliced Gear on a 170 px island runs at scale = 1.0 -> 4 atlas texels = 4.0 canvas px.
         xy = np.array([[500.0, 230.0], [700.0, 230.0], [700.0, 400.0], [500.0, 400.0]], dtype=float)
         ix = np.array([[0, 1, 2], [0, 2, 3]], dtype=int)
         _, sub, uv = _make_mesh(xy, ix)
@@ -662,16 +660,16 @@ class NonDsfTextSkipTests(unittest.TestCase):
             '<f:FastTextBlock x:Name="Text_Gear" Text="{Binding Gear}" FontFamily="DG1_Arial" '
             'Foreground="White" TextAlignment="Center" Canvas.Left="570" Canvas.Top="250" Width="60" FontSize="44"/>'
         )
-        # Gear glyph bottom (Horizon_A ascent=0.8784, min_y=0.04) = 250 + 44*0.8384 = 286.89.
-        # Odometer min_top_em = 0.8784 - 0.58 = 0.2984 -> at sz=24, glyph top = top + 7.16.
-        # At Top=284: gap = (284 + 7.16) - 286.89 = 4.27 canvas px = 1.61 atlas texels (< 4 texels -> shares BC3 block -> REJECT!).
+        # Gear glyph bottom = 250 + 44*(0.8784 - 0.04) = 286.89 -> cut_box.y1 = 287.89 -> BC3-padded bottom = 291.89.
+        # Odometer digit glyphs in _horizon_a_glyphs have y_max = 0.34 -> top = Canvas.Top + 24*(0.8784 - 0.34) = Top + 12.92.
+        # At Top=277: glyph top = 289.92 (< 291.89 -> shares BC3 block -> REJECT!).
         odo_too_close = (
             '<f:FastTextBlock x:Name="Odo" Text="{Binding Odometer}" FontFamily="DG1_Arial" '
-            'Foreground="White" TextAlignment="Right" Canvas.Left="520" Canvas.Top="284" Width="160" FontSize="24"/>'
+            'Foreground="White" TextAlignment="Right" Canvas.Left="520" Canvas.Top="277" Width="160" FontSize="24"/>'
         )
         self.assertIsNone(_run_find(_page(gear_xml + odo_too_close), sub, uv, ix, fonts=self.fonts))
-        # At Top=294: gap = (294 + 7.16) - 286.89 = 14.27 canvas px = 5.37 atlas texels (>= 4 texels -> BC3 isolated -> ACCEPT!).
-        odo_bc3_clear = odo_too_close.replace('Canvas.Top="284"', 'Canvas.Top="294"')
+        # At Top=284: glyph top = 296.92 (> 291.89 -> >= 4 BC3 texels clear -> ACCEPT!).
+        odo_bc3_clear = odo_too_close.replace('Canvas.Top="277"', 'Canvas.Top="284"')
         self.assertIsNotNone(_run_find(_page(gear_xml + odo_bc3_clear), sub, uv, ix, fonts=self.fonts))
 
 

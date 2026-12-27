@@ -13,7 +13,14 @@ import numpy as np
 
 from dsfforza.convert import digital_dash
 from dsfforza.convert.fh4_gauges.canvas import _eval_node, _make_eval_state
-from dsfforza.convert.fh4_gauges.geometry import _consistent_uv_winding, _is_planar_3d, _locate_island
+from dsfforza.convert.fh4_gauges.geometry import (
+    _clamped_bc3_crop,
+    _consistent_uv_winding,
+    _is_planar_3d,
+    _locate_island,
+    _pad_clamped_rgb,
+    _tris_intersecting_disk,
+)
 from dsfforza.convert.fh4_gauges.resources import (
     _LOCAL,
     _MPH_PER_MS,
@@ -85,6 +92,8 @@ class _NeedleIsland:
     rt_corners: tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float]]
     needle_rgba: np.ndarray  # straight-alpha sRGB sprite at native resolution
     target_name: str
+    swept_radius: float = 0.0
+    shared_island: bool = False
 
     @property
     def max_speed_ms(self) -> float:
@@ -324,6 +333,45 @@ def _swept_disk_unchanged(
     return not np.any(diff & inside)
 
 
+def _validate_needle_hit(
+    hit: tuple,
+    plan: _NeedlePlan,
+    pts: np.ndarray,
+    render_s: tuple[int, int, int, int],
+    scale: float,
+    post_rgb: np.ndarray,
+    final_rgb: np.ndarray,
+    *,
+    check_swept_unchanged: bool = True,
+) -> tuple[tuple[float, float], float, tuple, np.ndarray] | None:
+    """Validate pivot-in-island, swept-disk invariance, and extract straight-alpha needle geometry."""
+    rx, ry, rw, rh, rto_x, rto_y, sx, sy, tx, ty, sprite = hit
+    ys, xs = np.nonzero(digital_dash.needle_mask(sprite))
+    if not len(xs):
+        return None
+    sh, sw = sprite.shape[:2]
+    piv, map_pt = _needle_canvas_mapper(rx, ry, rw, rh, rto_x, rto_y, sx, sy, tx, ty, sw, sh, plan.a0)
+    rx0, ry0, rx1, ry1 = render_s
+    rw_s, rh_s = rx1 - rx0, ry1 - ry0
+    tri_mask = _mask(pts * scale - (rx0, ry0), rw_s, rh_s)
+    px_i, py_i = int(math.floor(piv[0] * scale)) - rx0, int(math.floor(piv[1] * scale)) - ry0
+    if not (0 <= px_i < rw_s and 0 <= py_i < rh_s and tri_mask[py_i, px_i]):
+        return None
+    # The WPF rotation preserves radius. Use the farthest corner of each covered texel after Stretch and Scale.
+    dx = np.maximum(abs(xs - sw * rto_x), abs(xs + 1 - sw * rto_x)) * rw * abs(sx) / sw
+    dy = np.maximum(abs(ys - sh * rto_y), abs(ys + 1 - sh * rto_y)) * rh * abs(sy) / sh
+    radius = float(np.hypot(dx, dy).max())
+    if radius <= 1.0:
+        return None
+    if check_swept_unchanged and not _swept_disk_unchanged(post_rgb, final_rgb, render_s, scale, piv, radius):
+        return None
+    # _eval_needle_image validates premultiplied sRGB; map full image through WPF transform and unpremultiply.
+    rt_corners = (map_pt(0, 0), map_pt(sw, 0), map_pt(sw, sh), map_pt(0, sh))
+    rgba = sprite.copy()
+    rgba[..., :3] = np.rint(sprite[..., :3].astype(float) * 255 / np.maximum(sprite[..., 3:], 1))
+    return piv, radius, rt_corners, rgba
+
+
 def _needle_island_inner(
     page: ET.Element,
     resolve,
@@ -349,47 +397,27 @@ def _needle_island_inner(
     (root,) = page.findall(_UI + "Canvas")
     page_ctx = _page_context(page)
     for scale in (s for s in (1.0, 0.5) if s <= max_scale):
-        ox = (math.floor(float(lo_n[0] * scale) - 1.0) // 4) * 4
-        oy = (math.floor(float(lo_n[1] * scale) - 1.0) // 4) * 4
-        x_end = ((math.ceil(float(hi_n[0] * scale) + 1.0) + 3) // 4) * 4
-        y_end = ((math.ceil(float(hi_n[1] * scale) + 1.0) + 3) // 4) * 4
-        if ox < 0 or oy < 0 or x_end > int(_PAGE[0] * scale) or y_end > int(_PAGE[1] * scale):
+        clamped = _clamped_bc3_crop(lo_n, hi_n, scale)
+        if clamped is None:
             continue
+        crop_s, render_s, box_n = clamped
+        ox, oy, x_end, y_end = crop_s
         tw, th = x_end - ox, y_end - oy
         dst = _pack_static_box(tw, th, right_limit, occupied)
         if dst is None:
             continue
-        box_n = (int(ox / scale), int(oy / scale), int(x_end / scale), int(y_end / scale))
-        crop_s = (ox, oy, x_end, y_end)
-        st = _make_eval_state(crop_s, box_n, scale, fonts, all_fonts, page_ctx, resolve, needle_target=plan.target_name)
+        st = _make_eval_state(
+            render_s, box_n, scale, fonts, all_fonts, page_ctx, resolve, needle_target=plan.target_name
+        )
         if not _eval_node(root, root, 0.0, 0.0, st) or st.rgb is None or st.post_needle_rgb is None:
             continue
         if len(st.needle_hits or ()) != 1 or st.gear_blocks or st.speed_blocks:
             continue
-        rx, ry, rw, rh, rto_x, rto_y, sx, sy, tx, ty, sprite = st.needle_hits[0]
-        ys, xs = np.nonzero(digital_dash.needle_mask(sprite))
-        if not len(xs):
+        validated = _validate_needle_hit(st.needle_hits[0], plan, pts, render_s, scale, st.post_needle_rgb, st.rgb)
+        if validated is None:
             continue
-        sh, sw = sprite.shape[:2]
-        piv, map_pt = _needle_canvas_mapper(rx, ry, rw, rh, rto_x, rto_y, sx, sy, tx, ty, sw, sh, plan.a0)
-        # Pivot must lie inside the island's UV0 triangle union.
-        tri_mask = _mask(pts * scale - (ox, oy), tw, th)
-        px_i, py_i = int(math.floor(piv[0] * scale)) - ox, int(math.floor(piv[1] * scale)) - oy
-        if not (0 <= px_i < tw and 0 <= py_i < th and tri_mask[py_i, px_i]):
-            continue
-        # The WPF rotation preserves radius. Use the farthest corner of
-        # each covered texel after Stretch and Scale, before rotation.
-        dx = np.maximum(abs(xs - sw * rto_x), abs(xs + 1 - sw * rto_x)) * rw * abs(sx) / sw
-        dy = np.maximum(abs(ys - sh * rto_y), abs(ys + 1 - sh * rto_y)) * rh * abs(sy) / sh
-        radius = float(np.hypot(dx, dy).max())
-        if radius <= 1.0 or not _swept_disk_unchanged(st.post_needle_rgb, st.rgb, crop_s, scale, piv, radius):
-            continue
-        # _eval_needle_image validates premultiplied sRGB. Map the
-        # entire image, including sub-threshold edges, through the same WPF
-        # transform. _Dials reads straight RGB. The mesh supplies coverage.
-        rt_corners = (map_pt(0, 0), map_pt(sw, 0), map_pt(sw, sh), map_pt(0, sh))
-        rgba = sprite.copy()
-        rgba[..., :3] = np.rint(sprite[..., :3].astype(float) * 255 / np.maximum(sprite[..., 3:], 1))
+        piv, radius, rt_corners, rgba = validated
+        pixels = _pad_clamped_rgb(st.rgb, crop_s, render_s)
         used = np.unique(triangles)
         uv_norm = np.column_stack(
             ((xy[used, 0] * scale - ox + dst[0]) / _SIZE, (xy[used, 1] * scale - oy + dst[1]) / _SIZE)
@@ -402,7 +430,7 @@ def _needle_island_inner(
             orig_xy=xy[used],
             uv=uv_norm,
             scale=scale,
-            pixels=st.rgb,
+            pixels=pixels,
             dst_x=dst[0],
             dst_y=dst[1],
             max_value=plan.max_value,
@@ -412,6 +440,7 @@ def _needle_island_inner(
             rt_corners=rt_corners,
             needle_rgba=rgba,
             target_name=plan.target_name,
+            swept_radius=radius,
         )
     return None
 
@@ -453,7 +482,7 @@ def _needle_island(
 
 
 def _occupied_boxes(
-    static_hit, speed_hit, speed_needle_hit: _NeedleIsland | None = None
+    static_hit, speed_hit, speed_needle_hit: _NeedleIsland | None = None, composites: tuple = ()
 ) -> list[tuple[int, int, int, int]]:
     occupied: list[tuple[int, int, int, int]] = []
     if static_hit is not None:
@@ -469,7 +498,7 @@ def _occupied_boxes(
                 speed_hit.comp_dst_y + ((ch + 3) // 4) * 4,
             )
         )
-    if speed_needle_hit is not None:
+    if speed_needle_hit is not None and not speed_needle_hit.shared_island:
         nh, nw = speed_needle_hit.pixels.shape[:2]
         occupied.append(
             (
@@ -479,6 +508,24 @@ def _occupied_boxes(
                 speed_needle_hit.dst_y + ((nh + 3) // 4) * 4,
             )
         )
+    for comp in composites:
+        if comp.tach_range is not None:
+            continue
+        ch, cw = comp.comp_pixels.shape[:2]
+        if comp.comp_padded:
+            bw, bh = ((cw + 5) // 4) * 4, ((ch + 5) // 4) * 4
+            occupied.append(
+                (comp.comp_dst_x - 1, comp.comp_dst_y - 1, comp.comp_dst_x - 1 + bw, comp.comp_dst_y - 1 + bh)
+            )
+        else:
+            occupied.append(
+                (
+                    comp.comp_dst_x,
+                    comp.comp_dst_y,
+                    comp.comp_dst_x + ((cw + 3) // 4) * 4,
+                    comp.comp_dst_y + ((ch + 3) // 4) * 4,
+                )
+            )
     return occupied
 
 
@@ -521,7 +568,17 @@ def _find_needle_island(
 
 
 def _find_speed_needle_island(
-    page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, right_limit, *, max_scale: float = 1.0
+    page,
+    resolve,
+    fonts,
+    all_fonts,
+    unclaimed,
+    static_hit,
+    speed_hit,
+    right_limit,
+    *,
+    composites: tuple = (),
+    max_scale: float = 1.0,
 ) -> _NeedleIsland | None:
     return _find_needle_island(
         _parse_analog_speed(page),
@@ -530,7 +587,7 @@ def _find_speed_needle_island(
         fonts,
         all_fonts,
         unclaimed,
-        _occupied_boxes(static_hit, speed_hit),
+        _occupied_boxes(static_hit, speed_hit, composites=composites),
         right_limit,
         max_scale=max_scale,
     )
@@ -547,6 +604,7 @@ def _find_tach_needle_island(
     speed_needle_hit,
     right_limit,
     *,
+    composites: tuple = (),
     max_scale: float = 1.0,
 ) -> _NeedleIsland | None:
     return _find_needle_island(
@@ -556,24 +614,21 @@ def _find_tach_needle_island(
         fonts,
         all_fonts,
         unclaimed,
-        _occupied_boxes(static_hit, speed_hit, speed_needle_hit),
+        _occupied_boxes(static_hit, speed_hit, speed_needle_hit, composites=composites),
         right_limit,
         max_scale=max_scale,
     )
 
 
-def _needle_plane(section: carbin.Section, isl: _NeedleIsland) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """Verify strict 3D planarity and exact planar UV->3D affine mapping for a 2D needle island."""
-    if not any(getattr(sub, "_source_sub", sub) is isl.subsection for sub in section.subsections):
+def _fit_needle_plane(
+    section: carbin.Section, verts: np.ndarray, xy: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    if len(verts) < 3:
         return None
-    orig_indices = np.asarray(isl.subsection.indices).reshape(-1, 3)
-    used_verts = np.unique(orig_indices[isl.selected])
-    if len(used_verts) != len(isl.orig_xy) or len(used_verts) < 3:
-        return None
-    pos3 = np.asarray([section.lod0_vertices[int(vi)].position for vi in used_verts], dtype=float)
+    pos3 = np.asarray([section.lod0_vertices[int(vi)].position for vi in verts], dtype=float)
     if not _is_planar_3d(pos3):
         return None
-    a_mat = np.column_stack((isl.orig_xy, np.ones(len(isl.orig_xy), dtype=float)))
+    a_mat = np.column_stack((xy, np.ones(len(xy), dtype=float)))
     coef, _, _, _ = np.linalg.lstsq(a_mat, pos3, rcond=None)
     if float(np.linalg.norm(a_mat @ coef - pos3, axis=1).max()) > _PLANAR_MAX_DEV_M:
         return None
@@ -581,6 +636,35 @@ def _needle_plane(section: carbin.Section, isl: _NeedleIsland) -> tuple[np.ndarr
     if float(np.linalg.norm(n_cross)) <= 1e-9:
         return None
     return coef, pos3.mean(axis=0), n_cross
+
+
+def _needle_plane(section: carbin.Section, isl: _NeedleIsland) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Verify 3D planarity and exact planar UV->3D affine mapping for a 2D needle island.
+
+    Uses the full island when it is globally planar (preserving exact parity on flat dials),
+    and narrows to triangles intersecting the needle's swept disk when outer bezel vertices
+    bend out of plane while the dial face itself stays planar within `_PLANAR_MAX_DEV_M`.
+    """
+    if not any(getattr(sub, "_source_sub", sub) is isl.subsection for sub in section.subsections):
+        return None
+    orig_indices = np.asarray(isl.subsection.indices).reshape(-1, 3)
+    sel_tris = orig_indices[isl.selected]
+    used_verts = np.unique(sel_tris)
+    if len(used_verts) != len(isl.orig_xy) or len(used_verts) < 3:
+        return None
+    full = _fit_needle_plane(section, used_verts, isl.orig_xy)
+    if full is not None:
+        return full
+    if isl.swept_radius <= 0.0:
+        return None
+    local_tris = np.searchsorted(used_verts, sel_tris)
+    xy_tris = isl.orig_xy[local_tris]
+    disk_mask = _tris_intersecting_disk(xy_tris, isl.pivot_canvas[0], isl.pivot_canvas[1], isl.swept_radius)
+    if not disk_mask.any():
+        return None
+    disk_verts = np.unique(sel_tris[disk_mask])
+    disk_xy = isl.orig_xy[np.searchsorted(used_verts, disk_verts)]
+    return _fit_needle_plane(section, disk_verts, disk_xy)
 
 
 def _build_needle_dict(
