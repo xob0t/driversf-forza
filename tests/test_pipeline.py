@@ -153,13 +153,13 @@ def test_merge_leaves_out_cars_with_uid_clashes():
             return [{"media": m} for m in media], [], {"B": ["aa", "bb"]}
         return [{"media": m} for m in media], [], {}
 
-    real = port_batch.register_cars
-    port_batch.register_cars = register
+    real = port_batch._merge.register_cars
+    port_batch._merge.register_cars = register
     try:
         results = [{"media": m, "spool_id": i} for i, m in enumerate("ABC", 1)]
         cars, failed = port_batch.merge(Path("vanilla.sp"), Path("out.sp"), results, Path(), log=lambda _t: None)
     finally:
-        port_batch.register_cars = real
+        port_batch._merge.register_cars = real
     assert calls == [["A", "B", "C"], ["A", "C"]]
     assert [c["media"] for c in cars] == ["A", "C"]
     assert [(f["media"], f["cause"]) for f in failed] == [("B", "UID clash")]
@@ -176,13 +176,13 @@ def test_merge_leaves_out_cars_with_wwise_sound_clashes():
             return [{"media": m} for m in media], [], {"B": ("Wwise ID clash", ["deadbeef"])}
         return [{"media": m} for m in media], [], {}
 
-    real = port_batch.register_cars
-    port_batch.register_cars = register
+    real = port_batch._merge.register_cars
+    port_batch._merge.register_cars = register
     try:
         results = [{"media": m, "spool_id": i} for i, m in enumerate("ABC", 1)]
         cars, failed = port_batch.merge(Path("vanilla.sp"), Path("out.sp"), results, Path(), log=lambda _t: None)
     finally:
-        port_batch.register_cars = real
+        port_batch._merge.register_cars = real
     assert calls == [["A", "B", "C"], ["A", "C"]]
     assert [c["media"] for c in cars] == ["A", "C"]
     assert [(f["media"], f["cause"]) for f in failed] == [("B", "Wwise ID clash")]

@@ -239,8 +239,8 @@ class FinishNoPackReusePicturesTest(unittest.TestCase):
             ok = [{"media": "TEST_Car_10", "game": "FH1", "spool_id": 1, "host": 205, "ok": True}]
             fake_gui = self._fake_gui(dds(512, 256, b"DXT5"))
             with (
-                mock.patch.object(port_batch, "merge", side_effect=fake_merge),
-                mock.patch.object(port_batch, "lint_all", side_effect=fake_lint),
+                mock.patch.object(port_batch._finish, "merge", side_effect=fake_merge),
+                mock.patch.object(port_batch._finish, "lint_all", side_effect=fake_lint),
                 mock.patch.object(gui_assets, "build", side_effect=fake_gui_build),
                 mock.patch.object(dsfcar, "_gui", return_value=fake_gui),
             ):

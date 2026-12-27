@@ -219,13 +219,24 @@ class Patched:
         self.stand = stand
 
     def __enter__(self):
-        self.saved = (port_batch.merge, port_batch.lint_all, gui_assets.build, port_batch.DirectChunks)
-        port_batch.merge, port_batch.lint_all, gui_assets.build = self.stand.merge, self.stand.lint, self.stand.gui
-        port_batch.DirectChunks = StandDirectChunks
+        self.saved = (
+            port_batch._finish.merge,
+            port_batch._finish.lint_all,
+            gui_assets.build,
+            port_batch.outputs.DirectChunks,
+        )
+        port_batch._finish.merge, port_batch._finish.lint_all, gui_assets.build = (
+            self.stand.merge,
+            self.stand.lint,
+            self.stand.gui,
+        )
+        port_batch.outputs.DirectChunks = StandDirectChunks
         return self.stand
 
     def __exit__(self, *exc):
-        port_batch.merge, port_batch.lint_all, gui_assets.build, port_batch.DirectChunks = self.saved
+        port_batch._finish.merge, port_batch._finish.lint_all, gui_assets.build, port_batch.outputs.DirectChunks = (
+            self.saved
+        )
 
 
 def setup(root: Path) -> dict[str, dict]:

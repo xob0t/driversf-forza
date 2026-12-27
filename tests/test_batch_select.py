@@ -47,7 +47,7 @@ def test_empty_explicit_selection_never_expands_to_the_roster():
         listed = Path(tmp) / "cars.txt"
         listed.write_text("# nothing selected\n", encoding="utf-8")
         for args in (_args(list=[listed]), _args(fm4_dlc_cars=True)):
-            with mock.patch.object(port_batch, "dlc_requests", return_value=[]):
+            with mock.patch.object(port_batch.roster, "dlc_requests", return_value=[]):
                 try:
                     port_batch.select(args, CARS, Path(tmp), {})
                 except SystemExit as error:
@@ -61,9 +61,11 @@ def test_mixed_selection_expands_only_the_dlc_tail():
     base, dlc = _pick("BMW_M3_08"), _pick("POR_959_87")
     for found in ([], [dlc]):
         with (
-            mock.patch.object(port_batch, "dlc_requests", return_value=[(p.media, None) for p in found]) as requests,
-            mock.patch.object(port_batch, "describe_cars", return_value=[base, *found]) as describe,
-            mock.patch.object(port_batch, "dlc_slots", return_value=found) as slots,
+            mock.patch.object(
+                port_batch.roster, "dlc_requests", return_value=[(p.media, None) for p in found]
+            ) as requests,
+            mock.patch.object(port_batch.roster, "describe_cars", return_value=[base, *found]) as describe,
+            mock.patch.object(port_batch.roster, "dlc_slots", return_value=found) as slots,
         ):
             assert port_batch.select(args, CARS, Path("game"), {}) == [base, *found]
             requests.assert_called_once_with(CARS)
@@ -118,13 +120,13 @@ def test_unique_cars_keeps_the_first_of_each():
 
 def _ids(picks, policy: str) -> dict[str, int | None]:
     """assign_ids without the vanilla garage tables (no maker groups)."""
-    saved = port_batch.garage_groups, port_batch.car_groups
-    port_batch.garage_groups = lambda: ({}, {})
-    port_batch.car_groups = lambda *_: {}
+    saved = port_batch.ids.garage_groups, port_batch.ids.car_groups
+    port_batch.ids.garage_groups = lambda: ({}, {})
+    port_batch.ids.car_groups = lambda *_: {}
     try:
         port_batch.assign_ids(picks, {2, 5}, policy, 900)
     finally:
-        port_batch.garage_groups, port_batch.car_groups = saved
+        port_batch.ids.garage_groups, port_batch.ids.car_groups = saved
     return {p.media: p.spool_id for p in picks}
 
 
