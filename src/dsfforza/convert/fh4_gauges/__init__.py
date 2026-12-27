@@ -496,6 +496,63 @@ def _drop_claimed(unclaimed: list, hit) -> list:
     ]
 
 
+def _resolve_tach_features(
+    page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, speed_needle_hit, right_limit
+) -> tuple[_NeedleIsland | None, _TachGroup | None]:
+    """Pack `{Binding Tach}` 2D needle and LED shift-light group without letting a needle drop existing LEDs."""
+    tach_needle_hit = _find_tach_needle_island(
+        page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, speed_needle_hit, right_limit
+    )
+    if tach_needle_hit is None:
+        tach_group = _find_tach_group(
+            page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, speed_needle_hit, None, right_limit
+        )
+        return None, tach_group
+    rem = _drop_claimed(unclaimed, tach_needle_hit)
+    tach_group = _find_tach_group(
+        page, resolve, fonts, all_fonts, rem, static_hit, speed_hit, speed_needle_hit, tach_needle_hit, right_limit
+    )
+    if tach_group is not None:
+        return tach_needle_hit, tach_group
+    fallback_group = _find_tach_group(
+        page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, speed_needle_hit, None, right_limit
+    )
+    if fallback_group is None:
+        return tach_needle_hit, None
+    # Full-scale tach needle crowded out a live shift-light group: retry needle at half scale so both fit,
+    # and fall back to preserving the shift-light group alone if both still cannot fit together.
+    if tach_needle_hit.scale > 0.5:
+        half_needle = _find_tach_needle_island(
+            page,
+            resolve,
+            fonts,
+            all_fonts,
+            unclaimed,
+            static_hit,
+            speed_hit,
+            speed_needle_hit,
+            right_limit,
+            max_scale=0.5,
+        )
+        if half_needle is not None:
+            half_rem = _drop_claimed(unclaimed, half_needle)
+            half_group = _find_tach_group(
+                page,
+                resolve,
+                fonts,
+                all_fonts,
+                half_rem,
+                static_hit,
+                speed_hit,
+                speed_needle_hit,
+                half_needle,
+                right_limit,
+            )
+            if half_group is not None:
+                return half_needle, half_group
+    return None, fallback_group
+
+
 def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
     static_hit: _StaticIsland | None = None
     ambiguous_static = False
@@ -541,22 +598,8 @@ def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
     )
     if speed_needle_hit is not None:
         unclaimed = _drop_claimed(unclaimed, speed_needle_hit)
-    tach_needle_hit = _find_tach_needle_island(
+    tach_needle_hit, tach_group = _resolve_tach_features(
         page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, speed_needle_hit, right_limit
-    )
-    if tach_needle_hit is not None:
-        unclaimed = _drop_claimed(unclaimed, tach_needle_hit)
-    tach_group = _find_tach_group(
-        page,
-        resolve,
-        fonts,
-        all_fonts,
-        unclaimed,
-        static_hit,
-        speed_hit,
-        speed_needle_hit,
-        tach_needle_hit,
-        right_limit,
     )
     return static_hit, tuple(gear_hits), speed_hit, speed_needle_hit, tach_needle_hit, tach_group
 

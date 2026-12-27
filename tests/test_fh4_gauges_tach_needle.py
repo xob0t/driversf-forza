@@ -245,6 +245,41 @@ class TachNeedleParseTests(unittest.TestCase):
         )
         self.assertIsNone(gauges._parse_tach_needle(self._make_sb_page(extra_sbs=other_sb)))
 
+    def test_rejects_shared_storyboard_across_multiple_controllers(self):
+        # AnalogSpeed + Tach sharing the same {StaticResource Tach} storyboard must fail closed on both parsers.
+        shared_speed_ctrl = '<f:StoryboardController SeekPct="{Binding AnalogSpeed}" Target="{StaticResource Tach}"/>'
+        page_sp_tach = self._make_sb_page(max_rpm='MaxRpm="8000" MaxSpeed="100"', extra_ctrls=shared_speed_ctrl)
+        self.assertIsNone(gauges._parse_tach_needle(page_sp_tach))
+        self.assertIsNone(gauges._parse_analog_speed(page_sp_tach))
+
+        # Tach + AnalogGear sharing the same {StaticResource Tach} storyboard must fail closed.
+        shared_gear_ctrl = '<f:StoryboardController SeekPct="{Binding AnalogGear}" Target="{StaticResource Tach}"/>'
+        self.assertIsNone(gauges._parse_tach_needle(self._make_sb_page(extra_ctrls=shared_gear_ctrl)))
+
+        # Duplicate {Binding Tach} controller pointing to the same {StaticResource Tach} must fail closed.
+        dup_tach_ctrl = '<f:StoryboardController SeekPct="{Binding Tach}" Target="{StaticResource Tach}"/>'
+        self.assertIsNone(gauges._parse_tach_needle(self._make_sb_page(extra_ctrls=dup_tach_ctrl)))
+
+        # AnalogSpeed + AnalogGear sharing {StaticResource Speedo Analog} must fail closed on _parse_analog_speed.
+        speed_page = ET.fromstring(f"""
+            <Page {_NS}>
+              <Page.Resources>
+                <f:DigitalGaugeConfig x:Key="Cfg" MaxSpeed="100" MinGear="-1" MaxGear="6"/>
+                <Storyboard x:Key="Speedo Analog">
+                  <DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.RenderTransform).(TransformGroup.Children)[2].(RotateTransform.Angle)" Storyboard.TargetName="Speedo_Needle">
+                    <EasingDoubleKeyFrame KeyTime="0" Value="-120"/>
+                    <EasingDoubleKeyFrame KeyTime="0:0:1" Value="120"/>
+                  </DoubleAnimationUsingKeyFrames>
+                </Storyboard>
+              </Page.Resources>
+              <Canvas Width="1280" Height="720">
+                <f:StoryboardController SeekPct="{{Binding AnalogSpeed}}" Target="{{StaticResource Speedo Analog}}"/>
+                <f:StoryboardController SeekPct="{{Binding AnalogGear}}" Target="{{StaticResource Speedo Analog}}"/>
+              </Canvas>
+            </Page>
+        """)
+        self.assertIsNone(gauges._parse_analog_speed(speed_page))
+
 
 class TachNeedleEndToEndTests(unittest.TestCase):
     """End-to-end 2D `{Binding Tach}` needle binding, coexistence, BC3 isolation, and guards."""
@@ -575,6 +610,135 @@ class TachNeedleEndToEndTests(unittest.TestCase):
         self.assertIsNone(
             _find_archive(self._make_tach_page(extra_children=inner_hit_odo), sub, uv, ix, imgs, fonts=self.fonts)
         )
+
+    def test_full_atlas_tach_needle_preserves_shift_lights_across_all_configurations(self):
+        # Exact review repro: 504x504 tach island (48, 108)-(552, 612) claims all 512 rows at scale=1.0
+        # alongside a separate 40x40 shift-light LED island at (620, 60)-(660, 100).
+        xy_two = np.array(
+            [
+                [48.0, 108.0],
+                [552.0, 108.0],
+                [552.0, 612.0],
+                [48.0, 612.0],
+                [620.0, 60.0],
+                [660.0, 60.0],
+                [660.0, 100.0],
+                [620.0, 100.0],
+            ],
+            dtype=float,
+        )
+        ix_two = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]], dtype=int)
+        shift_res = """
+            <Storyboard x:Key="Shift Lights Progress">
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="Shift_On">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{x:Static Visibility.Hidden}"/>
+                <DiscreteObjectKeyFrame KeyTime="0:0:0.85" Value="{x:Static Visibility.Visible}"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+        """
+        shift_ch = """
+            <f:StoryboardController SeekPct="{Binding Tach}" Target="{StaticResource Shift Lights Progress}"/>
+            <Rectangle x:Name="Shift_Off" Fill="#FF202020" Canvas.Left="620" Canvas.Top="60" Width="40" Height="40"/>
+            <Rectangle x:Name="Shift_On" Fill="#FFFF2020" Canvas.Left="625" Canvas.Top="65" Width="30" Height="30" Visibility="Hidden"/>
+        """
+        imgs = {
+            "tach_dial": np.full((128, 128, 4), (15, 25, 45, 255), dtype=np.uint8),
+            "tach_needle": _make_needle_sprite(),
+            "speed_dial": np.full((128, 128, 4), (35, 30, 20, 255), dtype=np.uint8),
+            "speed_needle": _make_needle_sprite(),
+        }
+        sec, sub, uv = _make_planar_mesh(xy_two, ix_two)
+        page = self._make_tach_page(extra_resources=shift_res, extra_children=shift_ch)
+        panel = _find_archive(page, sub, uv, ix_two, imgs, fonts=self.fonts)
+        self.assertIsNotNone(panel)
+
+        # 1. Normal full-size 504x504 tach needle + LED -> needle retries at scale=0.5 so BOTH fit.
+        self.assertIsNotNone(panel.tach_needle)
+        self.assertEqual(panel.tach_needle.scale, 0.5)
+        self.assertIsNotNone(panel.tach)
+        fit = CockpitFit(None, {}, (0.0, 0.8, 1.5), (), "", {}, {"interior": sec}, {})
+        panel.bind_gauges(fit)
+        fit_bound = panel.bind(fit, cull_sections([sec], {(0, 0): {0, 1, 2, 3}}), vo3d_data=_fake_vo3d(6))
+        self.assertEqual(fit_bound.digital_displays["needles"], ["tach"])
+        self.assertEqual(fit_bound.digital_displays["tach_layers"], 1)
+        self.assertEqual(len(fit_bound.digital_plan.needles), 1)
+        self.assertEqual(len(fit_bound.digital_plan.layers), 1)
+
+        # 2. Existing 3D tach needle + LED -> 2D tach needle skipped, live LEDs preserved.
+        sentinel = object()
+        fit_3d = CockpitFit(None, {"tach": sentinel}, (0.0, 0.8, 1.5), (), "", {}, {"interior": sec}, {})
+        panel.bind_gauges(fit_3d)
+        self.assertIs(fit_3d.gauges["tach"], sentinel)
+        fit_3d = panel.bind(fit_3d, cull_sections([sec], {(0, 0): {0, 1, 2, 3}}), vo3d_data=_fake_vo3d(6))
+        self.assertIsNotNone(fit_3d.digital_plan)
+        self.assertEqual(fit_3d.digital_plan.needles, [])
+        self.assertEqual(fit_3d.digital_displays["tach_layers"], 1)
+        self.assertEqual(len(fit_3d.digital_plan.layers), 1)
+
+        # 3. Unturned tach slot + LED -> 2D tach needle dropped, live LEDs preserved.
+        fit_ut = CockpitFit(None, {}, (0.0, 0.8, 1.5), (), "", {}, {"interior": sec}, {})
+        panel.bind_gauges(fit_ut)
+        cockpit.drop_unturned(fit_ut, {})
+        fit_ut = panel.bind(fit_ut, cull_sections([sec], {(0, 0): {0, 1, 2, 3}}), vo3d_data=_fake_vo3d(6))
+        self.assertIsNotNone(fit_ut.digital_plan)
+        self.assertEqual(fit_ut.digital_plan.needles, [])
+        self.assertEqual(fit_ut.digital_displays["tach_layers"], 1)
+        self.assertEqual(len(fit_ut.digital_plan.layers), 1)
+
+        # 4. Simultaneous packing failure (even half-scale tach needle leaves no atlas rows for LEDs):
+        #    add a 500x248 AnalogSpeed island taking rows [0, 256) at scale=1.0 so half-scale tach
+        #    needle takes rows [256, 512), leaving 0 rows for the LED -> drop tach needle, keep LEDs!
+        xy_three = np.array(
+            [
+                [48.0, 108.0],
+                [552.0, 108.0],
+                [552.0, 612.0],
+                [48.0, 612.0],
+                [720.0, 240.0],
+                [1220.0, 240.0],
+                [1220.0, 488.0],
+                [720.0, 488.0],
+                [620.0, 60.0],
+                [660.0, 60.0],
+                [660.0, 100.0],
+                [620.0, 100.0],
+            ],
+            dtype=float,
+        )
+        ix_three = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7], [8, 9, 10], [8, 10, 11]], dtype=int)
+        speed_res = """
+            <Storyboard x:Key="Speedo Analog">
+              <DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.RenderTransform).(TransformGroup.Children)[2].(RotateTransform.Angle)" Storyboard.TargetName="Speedo_Needle">
+                <EasingDoubleKeyFrame KeyTime="0" Value="-130"/>
+                <EasingDoubleKeyFrame KeyTime="0:0:1" Value="130"/>
+              </DoubleAnimationUsingKeyFrames>
+            </Storyboard>
+        """
+        speed_ch = """
+            <f:StoryboardController SeekPct="{Binding AnalogSpeed}" Target="{StaticResource Speedo Analog}"/>
+            <Canvas x:Name="Speedo_Canvas" Canvas.Left="700" Canvas.Top="160" Width="540" Height="400">
+              <Image x:Name="Speedo_Dial" Source="game:/media/cars/TEST/UI/speed_dial.png" Stretch="Fill"
+                  Canvas.Left="0" Canvas.Top="0" Width="540" Height="400"/>
+              <Image x:Name="Speedo_Needle" Source="game:/media/cars/TEST/UI/speed_needle.png" Stretch="Fill"
+                  Canvas.Left="258" Canvas.Top="100" Width="24" Height="120" RenderTransformOrigin="0.5,0.8">
+                <Image.RenderTransform>
+                  <TransformGroup><ScaleTransform/><SkewTransform/><RotateTransform Angle="-130"/><TranslateTransform/></TransformGroup>
+                </Image.RenderTransform>
+              </Image>
+            </Canvas>
+        """
+        sec3, sub3, uv3 = _make_planar_mesh(xy_three, ix_three)
+        page3 = self._make_tach_page(extra_resources=shift_res + speed_res, extra_children=shift_ch + speed_ch)
+        panel3 = _find_archive(page3, sub3, uv3, ix_three, imgs, fonts=self.fonts)
+        self.assertIsNotNone(panel3)
+        self.assertIsNotNone(panel3.speed_needle)
+        self.assertIsNone(panel3.tach_needle)
+        self.assertIsNotNone(panel3.tach)
+        fit3 = CockpitFit(None, {}, (0.0, 0.8, 1.5), (), "", {}, {"interior": sec3}, {})
+        panel3.bind_gauges(fit3)
+        fit3 = panel3.bind(fit3, cull_sections([sec3], {(0, 0): {0, 1, 2, 3, 4, 5}}), vo3d_data=_fake_vo3d(6))
+        self.assertEqual(fit3.digital_displays["needles"], ["speed"])
+        self.assertEqual(fit3.digital_displays["tach_layers"], 1)
 
 
 if __name__ == "__main__":

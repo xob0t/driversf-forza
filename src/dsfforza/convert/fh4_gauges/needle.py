@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import struct
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -41,6 +42,7 @@ from dsfforza.formats import carbin
 
 _TACH_NEEDLE_SOURCE = "FH4 Tach 2D needle"
 _NEEDLE_SOURCES = {"speed": _NEEDLE_SOURCE, "tach": _TACH_NEEDLE_SOURCE}
+_ANY_RESOURCE_REF = re.compile(r"(?:Static|Dynamic)Resource\s+([^}]+)")
 
 
 @dataclass(frozen=True)
@@ -159,6 +161,16 @@ def _target_exclusive_to_storyboard(page: ET.Element, sb: ET.Element, target_nam
     return True
 
 
+def _storyboard_exclusive_controller(page: ET.Element, sb_key: str, expected_seek: str) -> bool:
+    """True when `sb_key` is targeted by exactly one `<StoryboardController>`, with `SeekPct == expected_seek`."""
+    hits: list[str | None] = []
+    for ctrl in page.findall(f".//{_LOCAL}StoryboardController"):
+        match = _ANY_RESOURCE_REF.search(ctrl.get("Target", ""))
+        if match is not None and match.group(1).strip() == sb_key:
+            hits.append(ctrl.get("SeekPct"))
+    return hits == [expected_seek]
+
+
 def _is_single_play_storyboard(sb: ET.Element) -> bool:
     return _is_single_play(sb) and _has_default_timing(sb) and "Duration" not in sb.attrib
 
@@ -185,6 +197,8 @@ def _parse_analog_speed(page: ET.Element) -> _NeedlePlan | None:
     if parsed is None:
         return None
     target_name, a0, a1 = parsed
+    if not _storyboard_exclusive_controller(page, sb_key, "{Binding AnalogSpeed}"):
+        return None
     if not _target_exclusive_to_storyboard(page, sb, target_name):
         return None
     return _NeedlePlan("speed", sb_key, target_name, max_speed, a0, a1)
@@ -238,6 +252,8 @@ def _parse_tach_needle(page: ET.Element) -> _NeedlePlan | None:
     if len(candidates) != 1:
         return None
     sb_key, target_name, a0, a1 = candidates[0]
+    if not _storyboard_exclusive_controller(page, sb_key, "{Binding Tach}"):
+        return None
     if not _target_exclusive_to_storyboard(page, sbs[sb_key], target_name):
         return None
     return _NeedlePlan("tach", sb_key, target_name, float(max_rpm), a0, a1)
@@ -322,6 +338,7 @@ def _needle_island_inner(
     selected: np.ndarray,
     occupied: list[tuple[int, int, int, int]],
     right_limit: int,
+    max_scale: float = 1.0,
 ) -> _NeedleIsland | None:
     if not _consistent_uv_winding(xy, triangles):
         return None
@@ -331,7 +348,7 @@ def _needle_island_inner(
         return None
     (root,) = page.findall(_UI + "Canvas")
     page_ctx = _page_context(page)
-    for scale in (1.0, 0.5):
+    for scale in (s for s in (1.0, 0.5) if s <= max_scale):
         ox = (math.floor(float(lo_n[0] * scale) - 1.0) // 4) * 4
         oy = (math.floor(float(lo_n[1] * scale) - 1.0) // 4) * 4
         x_end = ((math.ceil(float(hi_n[0] * scale) + 1.0) + 3) // 4) * 4
@@ -400,7 +417,20 @@ def _needle_island_inner(
 
 
 def _needle_island(
-    page, resolve, fonts, all_fonts, plan, xy, triangles, *, section, sub, selected, occupied, right_limit
+    page,
+    resolve,
+    fonts,
+    all_fonts,
+    plan,
+    xy,
+    triangles,
+    *,
+    section,
+    sub,
+    selected,
+    occupied,
+    right_limit,
+    max_scale: float = 1.0,
 ) -> _NeedleIsland | None:
     try:
         return _needle_island_inner(
@@ -416,6 +446,7 @@ def _needle_island(
             selected=selected,
             occupied=occupied,
             right_limit=right_limit,
+            max_scale=max_scale,
         )
     except (KeyError, ValueError, OverflowError, IndexError, struct.error):
         return None
@@ -460,6 +491,8 @@ def _find_needle_island(
     unclaimed,
     occupied: list[tuple[int, int, int, int]],
     right_limit: int,
+    *,
+    max_scale: float = 1.0,
 ) -> _NeedleIsland | None:
     if plan is None or not unclaimed:
         return None
@@ -478,6 +511,7 @@ def _find_needle_island(
             selected=selected,
             occupied=occupied,
             right_limit=right_limit,
+            max_scale=max_scale,
         )
         if ndata is not None:
             if hit is not None:
@@ -487,7 +521,7 @@ def _find_needle_island(
 
 
 def _find_speed_needle_island(
-    page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, right_limit
+    page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, right_limit, *, max_scale: float = 1.0
 ) -> _NeedleIsland | None:
     return _find_needle_island(
         _parse_analog_speed(page),
@@ -498,11 +532,22 @@ def _find_speed_needle_island(
         unclaimed,
         _occupied_boxes(static_hit, speed_hit),
         right_limit,
+        max_scale=max_scale,
     )
 
 
 def _find_tach_needle_island(
-    page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, speed_needle_hit, right_limit
+    page,
+    resolve,
+    fonts,
+    all_fonts,
+    unclaimed,
+    static_hit,
+    speed_hit,
+    speed_needle_hit,
+    right_limit,
+    *,
+    max_scale: float = 1.0,
 ) -> _NeedleIsland | None:
     return _find_needle_island(
         _parse_tach_needle(page),
@@ -513,6 +558,7 @@ def _find_tach_needle_island(
         unclaimed,
         _occupied_boxes(static_hit, speed_hit, speed_needle_hit),
         right_limit,
+        max_scale=max_scale,
     )
 
 

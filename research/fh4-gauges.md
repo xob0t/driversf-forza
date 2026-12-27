@@ -672,7 +672,7 @@ Scanning all 784 FH4 archives (`485` XAMLs) on `61614324` before vs after:
   builds (`FER_F12_13`, `POR_Panamera_17`, `MAZ_MX5_16`, `POR_911GT3RS_16`)
   produce `6/6` byte-identical `.dsfcar` members per car (`0` diffs).
 - **`_parse_tach_needle` matches all 20 linear single-track `{Binding Tach}`
-  XAMLs** (`0` false positives across all `9` non-linear/clamped single-track
+  XAMLs** (`0` false positives across all `8` non-linear/clamped single-track
   tach XAMLs — `AST_DB11_17`, `AST_DB11_RETAIL_17`, `AST_DBSSuperleggera_19`,
   `AST_Vantage_18`, `ATS_GT_18`, `CHE_CorvetteZR1_19`, `REN_MeganeRS_18`,
   `VUH_05_17` — and all `16` multi-track composite tach XAMLs):
