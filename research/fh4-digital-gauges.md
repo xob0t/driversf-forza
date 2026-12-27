@@ -1873,3 +1873,55 @@ Compare `ocean-20261227-063758` against `ocean-20261227-064320`.
 Neither strip showed visible Z-fighting in the burst pairs. The probe
 logs road speed, so these frames check live switching and visibility.
 The RPM thresholds come from the XAML tracks.
+
+## Swept rotation bounds (Part 7, #935, confirmed-static)
+
+On `FIA_695Abarth_16`, the `Tach_Black` image is 210 × 210 with
+`RenderTransformOrigin="1,0"`. Its base angle and first
+`RotateTransform.Angle` key are −302.659°. The last key is −232.714°.
+The old crop test let the far corner travel all 360° around the upper
+right corner. The authored sweep covers only 69.945°.
+
+### Separation proof
+
+`_record_geom_anim` already takes the minimum and maximum of the numeric
+keys over all storyboards for the target. Include the base angle as well,
+since the element can start there. Sort the endpoints before reducing
+angles modulo 360°. For example, 350° to 380° spans 30°, while 350° to
+20° spans 330°. A fixed transform has a zero-length interval.
+
+For each stroke-padded corner, subtract the unpadded element's pivot and
+apply the two scale factors. For the resulting vector `(x,y)`, let
+`r = hypot(x,y)` and `φ = atan2(y,x)`. At angle θ the offset is
+`r (cos(φ + θ), sin(φ + θ))`. Each coordinate reaches its extrema at
+the endpoints or where its derivative vanishes. Check each of the four
+axis directions whose positive angular distance from the start is within
+the sweep. At 360° or more the largest radius reaches all four axes.
+The box of these extrema contains the entire rectangle at every angle
+because the transformed rectangle is the convex hull of its corners.
+
+For any fixed θ, each coordinate is affine in each of width, height,
+scale X and scale Y separately, including the pivot terms proportional
+to width and height. Taking extrema over the independent endpoint
+combinations therefore covers simultaneous animations, even when some
+combinations never occur. Add translation extrema last. Ancestor Canvas
+offsets already contribute to the element position. Nonidentity parent
+transforms, nested transform groups, matrices, nonzero transform centres
+and unsupported animation tracks still block the separation proof.
+The change only skips elements proven clear of the padded crop.
+
+### Finder replay
+
+At `14d4cec4`, run `fh4_gauges.find` on all 485 stock pages using the
+static survey's selected UV triangles, stock archives and DG fonts.
+118 pages have no selected digital mesh and return immediately.
+Coverage rises from 68 to 71. Comparing protocol-5 pickles including the
+array bytes, 67 existing plans match exactly. The Fiat gains the tenth
+LED. All four differences use the existing tach path.
+
+| Car | Islands before → after | Layers before → after | XAML MaxRpm |
+| --- | ---: | ---: | ---: |
+| `FIA_695Abarth_16` | 9 → 10 | 24 → 26 | 8000 |
+| `FOR_25_MustangRTRFD_18` | 0 → 10 | 0 → 28 | 10000 |
+| `FOR_88_MustangRTRFD_18` | 0 → 10 | 0 → 28 | 10000 |
+| `HOL_530_MalooFD_16` | 0 → 6 | 0 → 16 | 8000 |

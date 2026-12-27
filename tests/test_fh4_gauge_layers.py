@@ -14,6 +14,7 @@ from dsfforza.convert import fh4_gauges as gauges
 from dsfforza.convert.cockpit.geometry import CockpitFit
 from dsfforza.convert.cockpit.visibility import cull_sections
 from dsfforza.convert.fh4_gauge_layers import native_crop
+from dsfforza.convert.fh4_gauges.geometry import _hull_for_params
 from dsfforza.formats import carbin
 
 _IMAGE = '<Image x:Name="Art" Source="art" Stretch="Fill" Width="2" Height="1" />'
@@ -35,6 +36,35 @@ def _page(children, resources="", background="#FF204060"):
             {children}
           </Canvas>
         </Page>""")
+
+
+class SweptBoundsTests(unittest.TestCase):
+    def test_exact_quarter_turn_and_interior_extremum(self):
+        # The (3, 4) corner crosses +Y strictly inside the sweep.
+        args = (0, 0, 3, 4, (0, 0), 1, 1)
+        self.assertEqual(_hull_for_params(*args, angles=(0, 90)), (-4, 0, 3, 5))
+        self.assertEqual(_hull_for_params(*args, angles=(-90, -90)), (0, -3, 4, 0))
+        self.assertEqual(_hull_for_params(*args, angles=(180, -180)), (-5, -5, 5, 5))
+
+    def test_scaled_padded_corners_over_continuous_sweeps(self):
+        rng = np.random.default_rng(935)
+        sweeps = [(350, 380), (270, 450), (-180, 180), (415, -30), (90, -90), (-230, -303), (17, 17)]
+        for lo, hi in [*sweeps, *rng.uniform(-360, 360, (20, 2))]:
+            with self.subTest(lo=lo, hi=hi):
+                origin = rng.uniform(-0.5, 1.5, 2)
+                scale = rng.uniform(-2, 2, 2)
+                bounds = np.array(_hull_for_params(15, 9, 40, 20, origin, *scale, angles=(lo, hi), pad=2))
+                pivot = (15, 9) + origin * (40, 20)
+                corners = (np.array([[13, 7], [57, 7], [57, 31], [13, 31]]) - pivot) * scale
+                theta = np.deg2rad(np.linspace(lo, hi, math.ceil(abs(hi - lo) * 10) + 1))
+                c, s = np.cos(theta), np.sin(theta)
+                points = (pivot + corners @ np.array([[c, s], [-s, c]]).transpose(2, 0, 1)).reshape(-1, 2)
+                sampled = np.r_[points.min(axis=0), points.max(axis=0)]
+                # An interior extremum lies within half a sample interval of a sample.
+                gap = np.linalg.norm(corners, axis=1).max() * (1 - math.cos(math.radians(0.05)))
+                excess = (sampled - bounds) * [1, 1, -1, -1]
+                self.assertGreaterEqual(excess.min(), -1e-12)
+                self.assertLessEqual(excess.max(), gap + 1e-12)
 
 
 class GaugeLayerTests(unittest.TestCase):
@@ -965,6 +995,42 @@ class LiveGearIslandTests(unittest.TestCase):
             )
             self.assertIsNone(self._find(page, with_capture=False), track)
 
+    def test_nested_rotating_bar_clears_or_crosses_gear_crop(self):
+        # Two Canvas offsets plus translation put the pivot at (730, 420).
+        # The scaled 100-pixel bar reaches x=796 only on the rightward sweep,
+        # even though the endpoints of both sweeps miss the gear crop.
+        def find(start, end, base):
+            page = self._build_xaml(
+                include_static=False,
+                extra_text=f"""
+                <Canvas Canvas.Left="60" Canvas.Top="243">
+                  <Rectangle x:Name="Bar" Width="50" Height="4" Fill="White">
+                    <Rectangle.RenderTransform><TransformGroup>
+                      <ScaleTransform ScaleX="2"/>
+                      <RotateTransform Angle="{base}"/>
+                      <TranslateTransform X="30"/>
+                    </TransformGroup></Rectangle.RenderTransform>
+                  </Rectangle>
+                </Canvas>""",
+            )
+            resources = _page(
+                "",
+                resources=f"""
+                <Storyboard x:Key="Sweep">
+                  <DoubleAnimationUsingKeyFrames Storyboard.TargetName="Bar"
+                      Storyboard.TargetProperty="(UIElement.RenderTransform).(TransformGroup.Children)[1].(RotateTransform.Angle)">
+                    <LinearDoubleKeyFrame KeyTime="0" Value="{start}"/>
+                    <LinearDoubleKeyFrame KeyTime="0:0:1" Value="{end}"/>
+                  </DoubleAnimationUsingKeyFrames>
+                </Storyboard>""",
+            )
+            page.find("{*}Page.Resources").extend(resources.find("{*}Page.Resources"))
+            return self._find(page, with_capture=False)
+
+        self.assertIsNotNone(find(90, 270, 90))
+        self.assertIsNone(find(90, -90, 90))
+        self.assertIsNone(find(90, 270, 0))  # Base pose intersects.
+
     def test_rejects_out_of_order_and_duplicate_transform_group(self):
         ns = 'xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"'
         bad_groups = [
@@ -974,6 +1040,8 @@ class LiveGearIslandTests(unittest.TestCase):
             # Duplicate transform types.
             '<TransformGroup><TranslateTransform X="10"/><TranslateTransform X="20"/></TransformGroup>',
             '<TransformGroup><ScaleTransform ScaleX="1"/><ScaleTransform ScaleX="1"/></TransformGroup>',
+            '<TransformGroup><RotateTransform/><MatrixTransform Matrix="1,0,0,1,720,0"/></TransformGroup>',
+            "<TransformGroup><TransformGroup><RotateTransform/></TransformGroup></TransformGroup>",
         ]
         for group in bad_groups:
             page = self._build_xaml(include_static=False)
