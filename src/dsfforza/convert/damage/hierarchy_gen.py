@@ -655,6 +655,14 @@ def _section_tris_by_name(car, place, *, exclude_sections: frozenset[str] = froz
     return {k: (v[0] if len(v) == 1 else np.concatenate(v, axis=0)) for k, v in groups.items()}
 
 
+# Xbox carbin internal structural shader techniques (forza_materials.py TRIM table)
+# representing underbody, frame rails, engine-bay panels, roll cages, or black
+# wheel-well liners rather than exterior painted/carbon/matte/plastic bodywork.
+_INTERNAL_STRUCTURAL_MATS = frozenset(
+    {"black", "frame", "bottom", "bottom_2", "undercarriage", "engine", "cage", "bumper_frame"}
+)
+
+
 @dataclass(frozen=True, slots=True)
 class _BodyComponent:
     """One vertex-index connected component of Forza's ``body`` section."""
@@ -665,11 +673,13 @@ class _BodyComponent:
     area: float
     paint_area: float
     door_role: int | None = None
+    internal_only: bool = False
 
 
-def _collect_body_mesh(car, place) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
-    """Collect finest-LOD placed vertices, triangle indices, per-triangle paint flags, and
-    proved FH4 ``DoorSection`` roles across all ``body`` sections."""
+def _collect_body_mesh(car, place) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Collect finest-LOD placed vertices, triangle indices, per-triangle paint flags,
+    proved FH4 ``DoorSection`` roles, and internal-structural material flags across
+    all ``body`` sections."""
     from dsfforza.convert import fh4_doors, fh4_glass
 
     door_bone_role = dict(fh4_doors.DOOR_ROLES)
@@ -679,6 +689,7 @@ def _collect_body_mesh(car, place) -> tuple[np.ndarray, np.ndarray, np.ndarray, 
     tri_chunks: list[np.ndarray] = []
     paint_chunks: list[np.ndarray] = []
     door_chunks: list[np.ndarray] = []
+    internal_chunks: list[np.ndarray] = []
     nv = 0
     for s in car.body:
         if s.name.lower() != "body":
@@ -705,19 +716,22 @@ def _collect_body_mesh(car, place) -> tuple[np.ndarray, np.ndarray, np.ndarray, 
             paint_chunks.append(np.full(len(t_arr), fm.classify(sub.material)[0] == fm.PAINT, dtype=bool))
             d_role = door_bone_role.get(sub.origin.bone, 0) if isinstance(sub, fh4_glass.DoorSection) else 0
             door_chunks.append(np.full(len(t_arr), d_role, dtype=np.int16))
+            internal_chunks.append(np.full(len(t_arr), sub.material.lower() in _INTERNAL_STRUCTURAL_MATS, dtype=bool))
     if not tri_chunks:
         return (
             np.empty((0, 3), dtype=np.float64),
             np.empty((0, 3), dtype=np.int64),
             np.empty(0, dtype=bool),
             np.empty(0, dtype=np.int16),
+            np.empty(0, dtype=bool),
             0,
         )
     all_pts = pts_chunks[0] if len(pts_chunks) == 1 else np.concatenate(pts_chunks, axis=0)
     all_tris = tri_chunks[0] if len(tri_chunks) == 1 else np.concatenate(tri_chunks, axis=0)
     all_paint = paint_chunks[0] if len(paint_chunks) == 1 else np.concatenate(paint_chunks, axis=0)
     all_door = door_chunks[0] if len(door_chunks) == 1 else np.concatenate(door_chunks, axis=0)
-    return all_pts, all_tris, all_paint, all_door, nv
+    all_internal = internal_chunks[0] if len(internal_chunks) == 1 else np.concatenate(internal_chunks, axis=0)
+    return all_pts, all_tris, all_paint, all_door, all_internal, nv
 
 
 def _body_shutline_components(car, place) -> tuple[list[_BodyComponent], list[int]]:
@@ -725,9 +739,9 @@ def _body_shutline_components(car, place) -> tuple[list[_BodyComponent], list[in
     (shared vertex indices within each vertex pool, matching ``damage/parts.py``).
 
     Returns ``(components, all_tri_comp_ids)`` with per-triangle paint flags, painted area,
-    and proved FH4 ``fh4_glass.DoorSection`` roles (``31``/``32``).
+    proved FH4 ``fh4_glass.DoorSection`` roles (``31``/``32``), and internal-material flags.
     """
-    all_pts, all_tris, all_paint, all_door, nv = _collect_body_mesh(car, place)
+    all_pts, all_tris, all_paint, all_door, all_internal, nv = _collect_body_mesh(car, place)
     if not len(all_tris):
         return [], []
     comps = part_components_arrays(all_tris, nv)
@@ -747,50 +761,102 @@ def _body_shutline_components(car, place) -> tuple[list[_BodyComponent], list[in
             continue
         c_paint = all_paint[idxs]
         paint_area = float(c_areas[c_paint].sum()) if c_paint.any() else 0.0
+        internal_only = bool(all_internal[idxs].all())
         pts = tri_pts[idxs].reshape(-1, 3)
         lo, hi = pts.min(axis=0), pts.max(axis=0)
         box = Box((float(lo[0]), float(lo[1]), float(lo[2])), (float(hi[0]), float(hi[1]), float(hi[2])))
-        out.append(_BodyComponent(pts, c_paint, box, area, paint_area, door_role))
+        out.append(_BodyComponent(pts, c_paint, box, area, paint_area, door_role, internal_only))
     return out, comps
+
+
+def _under_box(inner: Box, outer: Box) -> bool:
+    """True when ``inner`` lies horizontally within ``outer`` and below ``outer.hi[1]``
+    (e.g. an under-hood inner arch tucked beneath a flip-front clamshell bonnet)."""
+    return (
+        inner.lo[0] >= outer.lo[0]
+        and inner.hi[0] <= outer.hi[0]
+        and inner.lo[2] >= outer.lo[2]
+        and inner.hi[2] <= outer.hi[2]
+        and inner.hi[1] <= outer.hi[1]
+    )
+
+
+def _valid_unpainted_wing(
+    comp: _BodyComponent,
+    side_sign: float,
+    front_hub: Vec3,
+    hood_box: Box | None,
+) -> bool:
+    """Verify an unpainted front-wing candidate is a genuine exterior fender rather than an
+    inner wheel-well liner, under-hood arch, engine-bay wall, undertray, or structural frame.
+
+    Uses pure 3D geometry and Forza material classification (zero fitted thresholds):
+    1. Not exclusively internal Xbox structural techniques (``_INTERNAL_STRUCTURAL_MATS``).
+    2. Not tucked underneath ``hood`` (clamshell bonnet inner arch).
+    3. Area-weighted mean normal points into the exterior outward/upward half-space
+       ``(side_sign, +1, 0) > 0`` (rejects inward engine-bay walls and downward undertrays).
+    4. Area-weighted mean normal faces away from the front wheel hub
+       ``(n · (centroid - hub) > 0)`` (rejects concave wheel-well liners facing the wheel).
+    """
+    if comp.internal_only or (hood_box is not None and _under_box(comp.box, hood_box)):
+        return False
+    tri_pts = comp.pts.reshape(-1, 3, 3)
+    cr = np.cross(tri_pts[:, 1] - tri_pts[:, 0], tri_pts[:, 2] - tri_pts[:, 0])
+    clen = np.linalg.norm(cr, axis=1)
+    valid = clen > 1e-12
+    if not valid.any():
+        return False
+    areas = 0.5 * clen[valid]
+    nrms = cr[valid] / clen[valid, None]
+    if float(((nrms[:, 0] * side_sign + nrms[:, 1]) * areas).sum()) <= 0.0:
+        return False
+    cents = tri_pts[valid].mean(axis=1)
+    hub = np.array([abs(front_hub[0]) * side_sign, front_hub[1], front_hub[2]], dtype=np.float64)
+    rel = cents - hub
+    rlen = np.maximum(np.linalg.norm(rel, axis=1, keepdims=True), 1e-6)
+    return float((((nrms * (rel / rlen)).sum(axis=1)) * areas).sum()) > 0.0
 
 
 def _pick_side_component(
     components: list[_BodyComponent],
     side_sign: float,
-    z_lo: float,
-    z_hi: float,
+    z_window: tuple[float, float],
     body_box: Box,
     used: set[int],
     *,
-    min_z_lo: float | None = None,
+    z_bounds: tuple[float | None, float | None] = (None, None),
+    min_outer_frac: float = 0.0,
     require_paint: bool = False,
+    unpainted_ok=None,
 ) -> tuple[int, _BodyComponent] | None:
     """Pick the best unclaimed side-skin shut-line component on ``side_sign`` (+1/-1)
-    whose z-centre lies in ``[z_lo, z_hi]`` and sits near the outer side of ``body_box``.
+    whose z-centre lies in ``z_window`` and sits near the outer side of ``body_box``.
 
-    Ranks painted components by ``(paint_area, area)`` so painted exterior panels beat
-    unpainted liners/trim; when ``require_paint=True`` (front wings), unpainted components
-    such as wheel-well liners are rejected outright.
+    Ranks painted exterior skins ahead of unpainted ones via ``(paint_area > 0, paint_area,
+    area)``. Unpainted candidates are rejected when ``require_paint=True`` or when
+    ``unpainted_ok(comp, side_sign)`` returns False.
     """
     half_w = max(abs(body_box.lo[0]), abs(body_box.hi[0]))
-    best: tuple[tuple[float, float], int, _BodyComponent] | None = None
+    z_lo, z_hi = z_window
+    min_z_lo, max_z_hi = z_bounds
+    best: tuple[tuple[bool, float, float], int, _BodyComponent] | None = None
     for idx, comp in enumerate(components):
         if idx in used or comp.area < 0.05:
             continue
-        if require_paint and comp.paint_area <= 0.0:
-            continue
         box = comp.box
         cx, _, cz = box.centre
-        if cx * side_sign <= 0.35 * half_w:
+        outer_x = box.hi[0] if side_sign > 0 else -box.lo[0]
+        if cx * side_sign <= 0.35 * half_w or outer_x <= min_outer_frac * half_w:
             continue
-        if not (z_lo <= cz <= z_hi):
+        if not (z_lo <= cz <= z_hi) or box.size[2] > 0.65 * body_box.size[2]:
             continue
-        if min_z_lo is not None and box.lo[2] < min_z_lo:
+        if (min_z_lo is not None and box.lo[2] < min_z_lo) or (max_z_hi is not None and box.hi[2] > max_z_hi):
             continue
-        # Reject full-car monocoque shells spanning > 65% of the car length.
-        if box.size[2] > 0.65 * body_box.size[2]:
+        if comp.paint_area <= 0.0 and (
+            require_paint or (unpainted_ok is not None and not unpainted_ok(comp, side_sign))
+        ):
             continue
-        score = (comp.paint_area, comp.area)
+        score = (comp.paint_area > 0.0, comp.paint_area, comp.area)
         if best is None or score > best[0]:
             best = (score, idx, comp)
     return (best[1], best[2]) if best is not None else None
@@ -825,13 +891,14 @@ def _assign_side_pair(
     panel_tris_paint: dict[int, np.ndarray] | None,
     *,
     fallback: tuple[float, float, float, float, float] | None = None,
-    min_z_lo: float | None = None,
+    z_bounds: tuple[float | None, float | None] = (None, None),
+    min_outer_frac: float = 0.0,
     require_paint: bool = False,
+    unpainted_ok=None,
     claim_proved: bool = False,
 ) -> None:
     """Resolve a symmetric +x/-x panel pair from shut-line components (or synthetic fallback box)."""
     half_w = max(abs(body_box.lo[0]), abs(body_box.hi[0]))
-    z_lo, z_hi = z_window
     for role, sign in role_pair:
         if claim_proved:
             proved = _claim_proved_door(comps, role, used)
@@ -841,7 +908,15 @@ def _assign_side_pair(
                     panel_tris_paint[role] = tri_paint
                 continue
         hit = _pick_side_component(
-            comps, sign, z_lo, z_hi, body_box, used, min_z_lo=min_z_lo, require_paint=require_paint
+            comps,
+            sign,
+            z_window,
+            body_box,
+            used,
+            z_bounds=z_bounds,
+            min_outer_frac=min_outer_frac,
+            require_paint=require_paint,
+            unpainted_ok=unpainted_ok,
         )
         if hit is not None:
             used.add(hit[0])
@@ -865,6 +940,8 @@ def _detect_doors_and_wings(
     has_side_doors: bool = False,
     front_rad: float = 0.0,
     rear_rad: float = 0.0,
+    front_hub: Vec3 | None = None,
+    hood_box: Box | None = None,
     panel_tris_paint: dict[int, np.ndarray] | None = None,
 ) -> tuple[dict[int, Box], dict[int, np.ndarray], np.ndarray]:
     """Derive door (31/32, 54/55, optional 52/53) and front-wing (33/34) boxes and point
@@ -873,6 +950,13 @@ def _detect_doors_and_wings(
     comps, _ = _body_shutline_components(car, place)
     wb = max(front_z - rear_z, 1.0)
     mid_z = 0.5 * (front_z + rear_z)
+    half_w = max(abs(body_box.lo[0]), abs(body_box.hi[0]))
+    has_body_paint = any(c.paint_area > 0.0 for c in comps)
+    # Partition door and front-wing z-zones before selecting unproved doors so front fenders
+    # centered in the front-wing zone [fw_z_lo, fw_z_hi] are never claimed as doors on
+    # doorless cars (proved FH4 DoorSection bones bypass via claim_proved=True).
+    fw_z_lo = min(front_z - 0.22 * wb, front_z - front_rad)
+    fw_z_hi = min(body_box.hi[2], front_z + 0.28 * wb)
     panels: dict[int, Box] = {}
     panel_pts: dict[int, np.ndarray] = {}
     used: set[int] = set()
@@ -886,14 +970,16 @@ def _detect_doors_and_wings(
         _assign_side_pair(
             comps,
             ((31, 1.0), (32, -1.0)),
-            (fd_z_lo - 0.15, fd_z_hi + 0.15),
+            (fd_z_lo - 0.15, min(fd_z_hi + 0.15, fw_z_lo)),
             body_box,
             used,
             panels,
             panel_pts,
             panel_tris_paint,
             fallback=(0.72, y_lo, y_door_hi, fd_z_lo, fd_z_hi),
-            min_z_lo=rear_z,
+            z_bounds=(rear_z, front_z),
+            min_outer_frac=0.5,
+            require_paint=has_body_paint,
             claim_proved=True,
         )
 
@@ -910,7 +996,9 @@ def _detect_doors_and_wings(
             panel_pts,
             panel_tris_paint,
             fallback=(0.72, y_lo, y_door_hi, rd_z_lo, rd_z_hi),
-            min_z_lo=rear_z - rear_rad,
+            z_bounds=(rear_z - rear_rad, front_z),
+            min_outer_frac=0.5,
+            require_paint=has_body_paint,
         )
 
     if has_side_doors and doors < 4:
@@ -925,10 +1013,12 @@ def _detect_doors_and_wings(
             panels,
             panel_pts,
             panel_tris_paint,
+            z_bounds=(rear_z - rear_rad, front_z),
+            min_outer_frac=0.5,
+            require_paint=has_body_paint,
         )
 
-    fw_z_lo = min(front_z - 0.22 * wb, front_z - front_rad)
-    fw_z_hi = min(body_box.hi[2], front_z + 0.28 * wb)
+    hub = front_hub if front_hub is not None else (0.75 * half_w, body_box.lo[1] + front_rad, front_z)
     _assign_side_pair(
         comps,
         ((33, 1.0), (34, -1.0)),
@@ -939,7 +1029,7 @@ def _detect_doors_and_wings(
         panel_pts,
         panel_tris_paint,
         fallback=(0.78, y_lo, y_mid_hi, fw_z_lo, fw_z_hi),
-        require_paint=True,
+        unpainted_ok=lambda comp, sign: _valid_unpainted_wing(comp, sign, hub, hood_box),
     )
 
     rem = [comp for idx, comp in enumerate(comps) if idx not in used]
@@ -1307,6 +1397,8 @@ def detect_layout(
         has_side_doors=has_side_doors,
         front_rad=front_tyre[0],
         rear_rad=rear_tyre[0],
+        front_hub=wheel_hubs[27],
+        hood_box=panels.get(4),
         panel_tris_paint=dw_paint,
     )
     panels.update(dw_panels)

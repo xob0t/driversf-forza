@@ -702,6 +702,180 @@ class SyntheticHierarchyGen(unittest.TestCase):
         self.assertAlmostEqual(panels_fh4[31].hi[0], 0.94, places=4)
         self.assertEqual(paint_fh4[32].tolist(), [True, True])
 
+    def test_detect_doors_and_wings_doorless_fender_not_claimed_as_door(self):
+        from types import SimpleNamespace
+
+        from dsfforza.convert import fh4_glass
+        from dsfforza.formats import carbin
+
+        def _outward_quad(x0, x1, y0, y1, z0, z1, side_sign):
+            # Placed quad whose cross(p1-p0, p2-p0) points outward (+x for side_sign>0, -x for <0).
+            if side_sign > 0:
+                pts = [(-x0, y0, -z1), (-x1, y0, -z0), (-x1, y1, -z0), (-x0, y1, -z1)]
+            else:
+                pts = [(-x0, y0, -z0), (-x1, y0, -z1), (-x1, y1, -z1), (-x0, y1, -z0)]
+            return pts, [0, 1, 2, 0, 2, 3]
+
+        def _build_body(pieces):
+            verts, subs = [], []
+            for mat, coords, side_sign, door_bone in pieces:
+                pts, idxs = _outward_quad(*coords, side_sign)
+                base = len(verts)
+                verts.extend(carbin.Vertex(p, (0.0, 0.0), (0.0, 0.0), (1.0, 0.0, 0.0)) for p in pts)
+                shifted = [i + base for i in idxs]
+                if door_bone is not None:
+                    origin = fh4_glass.DoorDraw(0, "p", 0, "Doors", "doorlf", "carpaint_standard", door_bone, ())
+                    subs.append(fh4_glass.DoorSection(mat, 1, 4, (0.0, 1.0, 0.0, 1.0) * 2, shifted, origin))
+                else:
+                    subs.append(carbin.SubSection(mat, 1, 4, (0.0, 1.0, 0.0, 1.0) * 2, shifted))
+            sec = carbin.Section("body", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), verts, [], subs)
+            return SimpleNamespace(body=[sec])
+
+        body_box = Box((-1.00, -0.40, -2.10), (1.00, 0.70, 2.10))
+        front_z, rear_z = 1.25, -1.25  # wb = 2.50, fd_z_hi = 0.80, fd_z_hi+0.15 = 0.95
+        front_rad, rear_rad = 0.45, 0.45  # fw_z_lo = min(0.70, 0.80) = 0.70 (< fd_z_hi+0.15)
+        place = SimpleNamespace(dy=0.0, dz=0.0)
+
+        # 1. LOT_2Eleven_09 pattern: painted front fenders centered in [fw_z_lo, fd_z_hi+0.15]
+        #    plus unpainted inner backing in the door zone -> 31/32 claim neither, 33/34 keep fenders.
+        car_2eleven = _build_body(
+            [
+                ("body_fh4", (0.90, 0.90, -0.10, 0.35, 0.55, 1.15), 1.0, None),  # cz=0.85 >= fw_z_lo
+                ("body_fh4", (-0.90, -0.90, -0.10, 0.35, 0.55, 1.15), -1.0, None),
+                ("dsf_trim_art", (0.88, 0.88, -0.10, 0.35, -0.40, 0.40), 1.0, None),
+                ("dsf_trim_art", (-0.88, -0.88, -0.10, 0.35, -0.40, 0.40), -1.0, None),
+            ]
+        )
+        _, pts_2e, _ = hg._detect_doors_and_wings(
+            car_2eleven, place, body_box, front_z, rear_z, doors=2, front_rad=front_rad, rear_rad=rear_rad
+        )
+        self.assertNotIn(31, pts_2e)
+        self.assertNotIn(32, pts_2e)
+        self.assertIn(33, pts_2e)
+        self.assertIn(34, pts_2e)
+
+        # 2. TG_TrackTor_18 pattern: painted front fender crossing front_z (hi_z > front_z)
+        #    plus inboard painted cowling (outer_x <= 0.5 * half_w) -> 31/32 claim neither, 33/34 keep fender.
+        car_tractor = _build_body(
+            [
+                ("body_fh4", (0.85, 0.85, -0.10, 0.45, -0.10, 1.70), 1.0, None),  # cz=0.80, hi_z=1.70 > front_z
+                ("body_fh4", (-0.85, -0.85, -0.10, 0.45, -0.10, 1.70), -1.0, None),
+                ("body_fh4", (0.42, 0.48, -0.05, 0.40, -0.20, 0.60), 1.0, None),  # outer_x=0.48 <= 0.50
+                ("body_fh4", (-0.48, -0.42, -0.05, 0.40, -0.20, 0.60), -1.0, None),
+            ]
+        )
+        _, pts_tr, _ = hg._detect_doors_and_wings(
+            car_tractor, place, body_box, front_z, rear_z, doors=2, front_rad=front_rad, rear_rad=rear_rad
+        )
+        self.assertNotIn(31, pts_tr)
+        self.assertNotIn(32, pts_tr)
+        self.assertIn(33, pts_tr)
+        self.assertIn(34, pts_tr)
+
+        # 3. Proved FH4 cab-over DoorSection crossing front_z is still claimed directly for 31/32.
+        car_cabover = _build_body(
+            [
+                ("body_fh4", (0.92, 0.92, -0.10, 0.55, 0.50, 1.55), 1.0, "boneDoorLF"),
+                ("body_fh4", (-0.92, -0.92, -0.10, 0.55, 0.50, 1.55), -1.0, "boneDoorRF"),
+            ]
+        )
+        _, pts_co, _ = hg._detect_doors_and_wings(
+            car_cabover, place, body_box, front_z, rear_z, doors=2, front_rad=front_rad, rear_rad=rear_rad
+        )
+        self.assertIn(31, pts_co)
+        self.assertIn(32, pts_co)
+
+    def test_detect_doors_and_wings_unpainted_exterior_fender_and_clamshell(self):
+        from types import SimpleNamespace
+
+        from dsfforza.formats import carbin
+
+        def _quad(p0, p1, p2, p3):
+            # Convert placed DSF coords (x, y, z) to Forza coords (-x, y, -z).
+            return [(-p[0], p[1], -p[2]) for p in (p0, p1, p2, p3)], [0, 1, 2, 0, 2, 3]
+
+        def _build_body(pieces):
+            verts, subs = [], []
+            for mat, quad_pts in pieces:
+                pts, idxs = _quad(*quad_pts)
+                base = len(verts)
+                verts.extend(carbin.Vertex(p, (0.0, 0.0), (0.0, 0.0), (1.0, 0.0, 0.0)) for p in pts)
+                subs.append(carbin.SubSection(mat, 1, 4, (0.0, 1.0, 0.0, 1.0) * 2, [i + base for i in idxs]))
+            sec = carbin.Section("body", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), verts, [], subs)
+            return SimpleNamespace(body=[sec])
+
+        body_box = Box((-1.00, -0.40, -2.20), (1.00, 0.70, 2.20))
+        front_z, rear_z = 1.30, -1.30
+        front_rad = 0.40
+        front_hub = (0.75, 0.0, front_z)
+        place = SimpleNamespace(dy=0.0, dz=0.0)
+
+        # Horizontal top-facing (+y: (+z) x (+x)) fender above +x wheel hub (rdot > 0, out_x + out_y > 0).
+        ext_fender_pos = ((0.65, 0.42, 1.00), (0.65, 0.42, 1.60), (0.95, 0.42, 1.60), (0.95, 0.42, 1.00))
+        # Concave wheel-well liner facing downward (-y: (+x) x (+z)) toward +x wheel hub (rdot < 0, larger area).
+        liner_pos = ((0.55, 0.38, 0.85), (0.92, 0.38, 0.85), (0.92, 0.38, 1.75), (0.55, 0.38, 1.75))
+        # -x side bad candidates: concave liner (-y), inward wall (+x: (+y) x (+z)), Xbox `frame` outward (+y).
+        liner_neg = ((-0.92, 0.38, 0.85), (-0.55, 0.38, 0.85), (-0.55, 0.38, 1.75), (-0.92, 0.38, 1.75))
+        inward_wall_neg = ((-0.60, -0.10, 1.00), (-0.60, 0.35, 1.00), (-0.60, 0.35, 1.60), (-0.60, -0.10, 1.60))
+        frame_out_neg = ((-0.95, 0.42, 1.00), (-0.95, 0.42, 1.60), (-0.65, 0.42, 1.60), (-0.65, 0.42, 1.00))
+
+        # 1. Zero-paint / unpainted-fender car: +x picks exterior carbon fender over larger liner;
+        #    -x rejects concave liner, inward wall, and Xbox internal `frame`.
+        car_unp = _build_body(
+            [
+                ("dsf_trim_art", liner_pos),
+                ("dsf_trim_art", ext_fender_pos),
+                ("dsf_trim_art", liner_neg),
+                ("dsf_trim_art", inward_wall_neg),
+                ("frame", frame_out_neg),
+            ]
+        )
+        panels_u, pts_u, _ = hg._detect_doors_and_wings(
+            car_unp, place, body_box, front_z, rear_z, doors=2, front_rad=front_rad, front_hub=front_hub
+        )
+        self.assertIn(33, pts_u)
+        self.assertAlmostEqual(panels_u[33].hi[1], 0.42, places=4)
+        self.assertNotIn(34, pts_u)
+
+        # 2. Painted fender always beats a larger valid unpainted exterior fender on the same side.
+        painted_small_pos = ((0.84, 0.45, 1.05), (0.84, 0.45, 1.55), (0.98, 0.45, 1.55), (0.98, 0.45, 1.05))
+        car_mix = _build_body([("dsf_trim_art", ext_fender_pos), ("body_fh4", painted_small_pos)])
+        panels_m, pts_m, _ = hg._detect_doors_and_wings(
+            car_mix, place, body_box, front_z, rear_z, doors=2, front_rad=front_rad, front_hub=front_hub
+        )
+        self.assertIn(33, pts_m)
+        self.assertAlmostEqual(panels_m[33].hi[1], 0.45, places=4)
+
+        # 3. Clamshell hood enclosing an unpainted under-hood arch rejects it, while an exterior
+        #    fender extending outside hood_box is kept.
+        clamshell_hood = Box((-0.98, -0.05, 0.50), (0.98, 0.55, 2.00))
+        narrow_hood = Box((-0.50, -0.05, 0.50), (0.50, 0.55, 2.00))
+        car_clam = _build_body([("dsf_trim_art", ext_fender_pos)])
+        _, pts_clam, _ = hg._detect_doors_and_wings(
+            car_clam,
+            place,
+            body_box,
+            front_z,
+            rear_z,
+            doors=2,
+            front_rad=front_rad,
+            front_hub=front_hub,
+            hood_box=clamshell_hood,
+        )
+        self.assertNotIn(33, pts_clam)
+        _, pts_narrow, _ = hg._detect_doors_and_wings(
+            car_clam,
+            place,
+            body_box,
+            front_z,
+            rear_z,
+            doors=2,
+            front_rad=front_rad,
+            front_hub=front_hub,
+            hood_box=narrow_hood,
+        )
+        self.assertIn(33, pts_narrow)
+
 
 class VanillaAndCacheValidation(unittest.TestCase):
     def test_role_templates_266_match_live_vanilla_desanne(self):
