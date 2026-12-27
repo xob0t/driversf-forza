@@ -109,13 +109,19 @@ def _solve_arm_ik(arm: ArmRestPose, rim_centre, axis_dsf, radius: float):
 def posed_arm_triangles(wheel: Wheel):
     """Pose the 6 seam-inclusive 3D convex hulls of tanner_in_car_arms onto `wheel`
     (Forza space) using mod_hands.cpp's 2-bone IK. Returns an (868, 3, 3) float64 array."""
+    return posed_arms(wheel)[0]
+
+
+def posed_arms(wheel: Wheel):
+    """Return all arm triangles and just the two hand vertex pools in Forza space.
+    The pod sweep and the rest-pose raster must use the same IK solution."""
     import numpy as np
 
     axis_dsf = _norm((-wheel.axis[0], wheel.axis[1], -wheel.axis[2]))
     shift = hand_shift((0.0, 0.0, 0.0), axis_dsf, wheel.radius)
     rim_centre = _scale(shift, -1.0)
     a_forza = _add(wheel.centre, (-shift[0], shift[1], -shift[2]))
-    tris_out = []
+    tris_out, hands = [], []
     for arm in COCKPIT_ARMS:
         q1, q2, W2, t3 = _solve_arm_ik(arm, rim_centre, axis_dsf, wheel.radius)
         W = np.array(arm.wrist, dtype=np.float64)
@@ -129,8 +135,10 @@ def posed_arm_triangles(wheel: Wheel):
             fverts[:, 0] = a_forza[0] - verts[:, 0]
             fverts[:, 1] = a_forza[1] + verts[:, 1]
             fverts[:, 2] = a_forza[2] - verts[:, 2]
+            if verts is hv:
+                hands.append(fverts)
             tris_out.append(fverts[np.array(tris, dtype=np.int64)])
-    return np.concatenate(tris_out, axis=0)
+    return np.concatenate(tris_out, axis=0), np.concatenate(hands, axis=0)
 
 
 COCKPIT_ARMS: tuple[ArmRestPose, ArmRestPose] = (

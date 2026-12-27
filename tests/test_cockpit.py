@@ -224,11 +224,12 @@ def test_virtual_display_past_the_steering_wheel():
     screen = cockpit.section_points(housing, {"dsf_dial_display"})
     assert all(-0.85 < p[2] < -0.85 + 0.1 for p in screen), screen  # the housing's sides reach into the dash
     assert d.normal[2] < -0.9 and d.centre[1] > wheel.centre[1]
+    _, fists = displays.arms.posed_arms(wheel)
     for u in d.rect[:2]:
         for v in d.rect[2:]:
             ray = cockpit._norm(d.point(u, v))
             t = cockpit._dot(cockpit._sub(wheel.centre, eye), axis) / cockpit._dot(ray, axis)
-            assert math.dist(cockpit._scale(ray, t), wheel.centre) > wheel.radius + cockpit.POD_WHEEL_CLEAR
+            assert math.dist(cockpit._scale(ray, t), wheel.centre) > displays._wheel_sweep_radius(wheel, fists)
     # A Forza needle where the display would go keeps it away.
     needle = _needle_pose("tach_min", 0)
     tach = cockpit.Gauge("tach", (0.0, 0.0, 0.0), (0.0, 0.0, -1.0), 270.0, needle)
@@ -1032,7 +1033,7 @@ def test_pod_projection_hud_frustum_near_clip_and_arms():
     # and pod_display(hands=True) (now the default) keeps every pod pixel clear of the arms.
     arm_tris = cockpit.posed_arm_triangles(wheel_open)
     assert arm_tris.shape == (868, 3, 3) and np.isfinite(arm_tris).all()
-    assert cockpit.POD_WHEEL_CLEAR == cockpit.FIST_RIM_OVERHANG
+    assert displays._wheel_sweep_radius(wheel_open, None) == wheel_open.radius + cockpit.FIST_RIM_OVERHANG
     grips = cockpit.rim_grips(wheel_open)
     for g in grips:
         assert abs(math.dist(g, wheel_open.centre) - wheel_open.radius) < 1e-9 and g[1] > wheel_open.centre[1]
@@ -1052,6 +1053,72 @@ def test_pod_projection_hud_frustum_near_clip_and_arms():
         "POD_MAX_RANGE",
     ):
         assert not hasattr(cockpit, dead) and not hasattr(displays, dead), dead
+
+
+def test_hand_sweep_uses_just_the_posed_fists():
+    import numpy as np
+
+    for radius, tilt in ((0.13, 0.0), (0.177, 0.36)):
+        wheel = cockpit.Wheel((0.31, -0.25, -0.45), cockpit._norm((0.0, tilt, 1.0)), radius)
+        tris, fists = displays.arms.posed_arms(wheel)
+        assert fists.shape == (104 + 108, 3)
+        assert np.array_equal(tris, cockpit.posed_arm_triangles(wheel))
+        # Independently select the hand triangles from the six rasterized segments.
+        hand_tris = []
+        start = 0
+        for arm in cockpit.COCKPIT_ARMS:
+            hand_tris.extend(tris[start : start + len(arm.hand_tris)])
+            start += len(arm.hand_tris) + len(arm.forearm_tris) + len(arm.upper_tris)
+        assert np.array_equal(np.unique(np.vstack(hand_tris), axis=0), np.unique(fists, axis=0))
+        axial, radii = displays._hand_sweep(wheel, fists)
+        # Project off the steering column without using the cross product.
+        rel = fists - wheel.centre
+        expected_z = np.array([cockpit._dot(p, wheel.axis) for p in rel])
+        expected_r = np.linalg.norm(rel - expected_z[:, None] * wheel.axis, axis=1)
+        np.testing.assert_allclose(axial, expected_z, atol=1e-15)
+        np.testing.assert_allclose(radii, expected_r, atol=1e-15)
+        assert axial.min() < 0 < axial.max()
+        assert displays._wheel_sweep_radius(wheel, fists) == radii.max() > radius + cockpit.FIST_RIM_OVERHANG
+        if tilt == 0:
+            assert math.isclose(radii.max(), 0.181201584057115)
+            np.testing.assert_allclose([axial.min(), axial.max()], [-0.041475, 0.121415])
+
+
+def test_wheel_sweep_uses_the_rim_as_its_only_lower_bound():
+    import numpy as np
+
+    wheel = cockpit.Wheel((1.0, 2.0, 3.0), (0.0, 0.0, 2.0), 0.15)
+    fists = np.array([[1.0, 2.1, 3.4], [1.0, 2.18, 2.9]])
+    axial, radii = displays._hand_sweep(wheel, fists)
+    np.testing.assert_allclose(axial, [0.4, -0.1])
+    np.testing.assert_allclose(radii, [0.1, 0.18])
+    assert displays._wheel_sweep_radius(wheel, fists[:1]) == wheel.radius
+    assert math.isclose(displays._wheel_sweep_radius(wheel, fists), 0.18)
+    assert displays._wheel_sweep_radius(wheel, fists[:0]) == wheel.radius + cockpit.FIST_RIM_OVERHANG
+
+
+def test_pod_bezel_in_small_rim_overhang():
+    # Bottom centre sample of a bezel 50.9 mm outside a 130 mm wheel. The
+    # nominal 50.6 mm disc misses it, the rotated 51.202 mm fist reaches it.
+    eye = (0.0, 0.0, 0.0)
+    row, col = 145, 128
+    half = displays.POD_RESOLUTION / 2
+    depth, radius = 0.45, 0.13
+    x = (col + 0.5 - half) * depth / half
+    y = (half - row - 0.5) * depth / half
+    wheel = cockpit.Wheel((x, y - radius - 0.0509, -depth), (0.0, 0.0, 1.0), radius)
+    dash = _quad_section("interior", [(-1, -1, -0.9), (1, -1, -0.9), (1, 0, -0.9), (-1, 0, -0.9)])
+
+    def fits(view):
+        n = view.rays[(row - 4) * displays.POD_RESOLUTION + col]
+        return displays._fits_pod(view, n, view.hits[row - 4, col] @ n, lambda _: (0.05, 0.046), cowl=False, hud=False)
+
+    view = displays._prepare_pod_view({"interior": dash}, eye, wheel, {}, hud=False)
+    assert view.bad[row, col] and fits(view) is None
+    # With no pose, keep the old measured guard. The next sample is inside it.
+    fallback = displays._prepare_pod_view({"interior": dash}, eye, wheel, {}, hud=False, hands=False)
+    assert not fallback.bad[row, col] and fallback.bad[row + 1, col]
+    assert fits(fallback) is not None
 
 
 def test_pod_swept_speed_fov_hud_keepout():
@@ -2648,8 +2715,8 @@ def test_cockpit_callers_handle_lexan_cagerace_and_synthetic_pods():
         ("dsf_dash_panel", True, True),
     ):
         sec = _quad_section(sec_name, quad, ("matte_colors",))
-        _, flags_closed = displays._collect_pod_triangles([sec], wheel, None, cowl=False, hands=False)
-        _, flags_cowl = displays._collect_pod_triangles([sec], wheel, None, cowl=True, hands=False)
+        _, flags_closed, _ = displays._collect_pod_triangles([sec], wheel, None, cowl=False, hands=False)
+        _, flags_cowl, _ = displays._collect_pod_triangles([sec], wheel, None, cowl=True, hands=False)
         assert bool(flags_closed.all()) is expect_bad_closed, sec_name
         assert bool(flags_cowl.all()) is expect_bad_cowl, sec_name
 
