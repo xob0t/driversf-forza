@@ -2,6 +2,7 @@
 
 import hashlib
 import math
+import os
 import unittest
 import zipfile
 from contextlib import ExitStack
@@ -97,7 +98,7 @@ def test_dial_identity_before_and_after_pitch():
 
 def _write(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(path, "w") as archive:
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("Dir/Item", data)
 
 
@@ -109,7 +110,6 @@ def _library(stack, cars, name):
 class WorkerCaches(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
-        self.addCleanup(scene._shared.close)
         self.addCleanup(scene._reader_code.cache_clear)
 
     def test_lazy_overlay_and_car_lifetime(self):
@@ -137,8 +137,51 @@ class WorkerCaches(unittest.TestCase):
                 assert second.read("game:/media/_library/shaderspg/objects/dir/item") == b"shader"
                 assert opened.call_count == 5
             (cars / "B.zip").unlink()
-        scene._shared.close()
-        (cars / "_library/Materials.zip").unlink()
+        assert all(archive.fp is None for lib in (first, second) for archive in lib.handles.values())
+
+    def test_temporary_media_cleanup_needs_no_cache_clear(self):
+        with TemporaryDirectory() as tmp:
+            cars = Path(tmp) / "cars"
+            _write(cars / "Car.zip", b"car")
+            _write(cars / "_library/Textures.zip", b"texture")
+            with ExitStack() as stack:
+                lib = _library(stack, cars, "Car")
+                assert lib.read("game:/media/cars/_library/textures/dir/item") == b"texture"
+        assert not Path(tmp).exists()
+
+    def test_added_replaced_and_removed_overlay(self):
+        cars = self.root / "cars"
+        _write(cars / "Car.zip", b"car")
+        _write(cars / "_library/Materials.zip", b"base")
+        overlay = cars / "_library/Materials_pri_45.zip"
+
+        def read():
+            with ExitStack() as stack:
+                return _library(stack, cars, "Car").read("game:/media/cars/_library/materials/dir/item")
+
+        assert read() == b"base"
+        _write(overlay, b"overlay")
+        assert read() == b"overlay"
+        stamp = overlay.stat().st_mtime_ns
+        _write(overlay, b"updated")
+        os.utime(overlay, ns=(stamp, stamp + 2_000_000_000))
+        assert read() == b"updated"
+        _write(overlay, b"replacement")
+        assert read() == b"replacement"
+        overlay.unlink()
+        assert read() == b"base"
+
+    def test_explicit_mount_overrides_shared_entry(self):
+        cars = self.root / "cars"
+        _write(cars / "Car.zip", b"car")
+        _write(cars / "_library/Materials.zip", b"shared")
+        key = "game:/media/cars/_library/materials/dir/item"
+        with ExitStack() as stack:
+            lib = _library(stack, cars, "Car")
+            assert lib.read(key) == b"shared"
+            archive, _ = lib.index["game:/media/cars/car/dir/item"]
+            lib.mount(archive, "cars/_library/Materials")
+            assert lib.read(key) == b"car"
 
     def test_switching_roots_keeps_live_overlays_isolated(self):
         a, b = (self.root / root / "cars" for root in ("one", "two"))
@@ -151,9 +194,10 @@ class WorkerCaches(unittest.TestCase):
             assert first.read(key) == b"one"
             assert second.read(key) == b"two"
             assert first.read(key) == b"one"
-            (b.parent / "_library/Textures.zip").unlink()
+        (b.parent / "_library/Textures.zip").unlink()
 
     def test_verify_once_and_rebind_classes(self):
+        scene._reader_code.cache_clear()
         path = self.root / "_ref/ForzaTech-extraction-tools/scripts/carbin_importer.py"
         path.parent.mkdir(parents=True)
         classes = (
@@ -174,8 +218,16 @@ class WorkerCaches(unittest.TestCase):
                 first = scene.reader()
                 first["open"] = object()
                 first["MaterialInstance"].deserialize = None
-                path.unlink()
                 second = scene.reader()
+                assert scene._reader_code.cache_info().hits == 1
+                with patch.object(scene, "READER", "wrong pin"), self.assertRaises(ValueError):
+                    scene.reader()
+                path.write_bytes(source.encode() + b"\n")
+                with self.assertRaises(ValueError):
+                    scene.reader()
+                path.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    scene.reader()
         assert "open" not in second
         assert first["Modelbin"] is not second["Modelbin"]
         assert second["MaterialInstance"].deserialize is not None

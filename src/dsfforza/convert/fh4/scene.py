@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import atexit
 import hashlib
 import io
 import math
@@ -11,10 +10,10 @@ import os
 import struct
 import zipfile
 from collections import defaultdict
-from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import lru_cache
-from threading import Lock
+from pathlib import Path
+from typing import override
 from uuid import UUID
 
 from dsfforza import REPO
@@ -24,13 +23,17 @@ from dsfforza.convert import fh4_calipers, fh4_emblems, fh4_forzavista, fh4_lamp
 READER = "edb0636ece7ff59473c637618100561837224c424941d395030145ebefaeec84"
 
 
+def _signature(path):
+    stat = path.stat()
+    return path, stat.st_mtime_ns, stat.st_size
+
+
 @lru_cache(maxsize=1)
-def _reader_code(path):
+def _reader_code(signature, pin):
     """Verify and compile only the pinned importer's class definitions."""
-    if not path.is_file():
-        raise FileNotFoundError(f"Install ForzaTech-extraction-tools d126767b under _ref, missing {path}")
+    path = signature[0]
     source = path.read_text(encoding="utf-8")
-    if hashlib.sha256(source.encode()).hexdigest() != READER:
+    if hashlib.sha256(source.encode()).hexdigest() != pin:
         raise ValueError(f"Need ForzaTech-extraction-tools d126767b at {path}")
     tree = ast.parse(source)
     tree.body = [node for node in tree.body if isinstance(node, ast.ClassDef)]
@@ -39,7 +42,10 @@ def _reader_code(path):
 
 def reader():
     """Create fresh classes and globals for each car's archive and method bindings."""
-    code = _reader_code(REPO / "_ref/ForzaTech-extraction-tools/scripts/carbin_importer.py")
+    path = REPO / "_ref/ForzaTech-extraction-tools/scripts/carbin_importer.py"
+    if not path.is_file():
+        raise FileNotFoundError(f"Install ForzaTech-extraction-tools d126767b under _ref, missing {path}")
+    code = _reader_code(_signature(path), READER)
     # Reference importer settings for Horizon, all seven LOD bits, no Blender materials.
     ns = {
         "io": io,
@@ -115,63 +121,32 @@ def _library_paths(cars):
     # The PG library is split by category, e.g. the Megane R26.R
     # references materialspg/characters/ZeroBlack.materialbin.
     for category in ("materialspg", "shaderspg", "texturespg"):
-        for path in (cars.parent / "_library" / category).glob("*.zip"):
+        for path in sorted((cars.parent / "_library" / category).glob("*.zip")):
             paths[f"game:/media/_library/{category}/{path.stem.lower()}/"].append(path)
     return paths
 
 
-class _SharedArchives:
-    """Keep one media root warm per worker. Never cache a car or sibling archive."""
-
-    def __init__(self):
-        self.lock = Lock()
-        self.stack = ExitStack()
-        self.root = None
-        self.paths = {}
-        self.indices = {}
-
-    def close(self):
-        with self.lock:
-            self._reset()
-
-    def _reset(self):
-        self.stack.close()
-        self.indices.clear()
-        self.paths.clear()
-        self.root = None
-
-    def read(self, cars, key):
-        with self.lock:
-            if cars != self.root:
-                self._reset()
-                self.paths = _library_paths(cars)
-                self.root = cars
-            for prefix, paths in self.paths.items():
-                if key.startswith(prefix):
-                    if prefix not in self.indices:
-                        self.indices[prefix] = self._mount(paths)
-                    hit = self.indices[prefix].get(key[len(prefix) :])
-                    if hit is not None:
-                        archive, member = hit
-                        return archive.read(member)
-                    break
-        return None
-
-    def _mount(self, paths):
-        # Preserve sorted overlay order for split libraries. Publish the
-        # index only when all ZIPs for this directory opened successfully.
-        index = {}
-        with ExitStack() as stack:
-            for path in paths:
-                archive = stack.enter_context(zipfile.ZipFile(path))
-                for name in archive.namelist():
-                    index[name.lower()] = archive, name
-            self.stack.enter_context(stack.pop_all())
-        return index
+# A full FH4 media tree has about 25 shared ZIPs. Bound the number of
+# cached directory versions when a worker sees multiple roots or updates.
+@lru_cache(maxsize=32)
+def _library_index(signature):
+    """Parse a split library in overlay order. Only ZipInfo metadata survives."""
+    index = {}
+    for path, _, _ in signature:
+        with zipfile.ZipFile(path) as archive:
+            for info in archive.infolist():
+                index[info.filename.lower()] = path, info
+    return index
 
 
-_shared = _SharedArchives()
-atexit.register(_shared.close)
+class _MemberZip(zipfile.ZipFile):
+    """Per-car handle for read(ZipInfo), never used for name lookups."""
+
+    @override
+    def _RealGetContents(self):
+        # Python 3.13 ZipFile.__init__ calls this to parse the central
+        # directory. read(ZipInfo) already has the offsets and CRC from it.
+        pass
 
 
 class Library:
@@ -180,8 +155,11 @@ class Library:
     def __init__(self, stack, cars, archive, ns, media):
         self.ns = ns
         self.stack = stack
-        self.cars = cars.absolute()
+        self.cars = Path(os.path.normcase(cars.resolve()))
         self.index = {}
+        self.paths = _library_paths(self.cars)
+        self.indices = {}
+        self.handles = {}
         self.mount(archive, "cars/" + media)
         ns["path_resolver"] = self
         ns["open"] = self.open
@@ -195,10 +173,25 @@ class Library:
     def resolve(self, path):
         return path.replace("\\", "/").lower()
 
+    def _shared_read(self, key):
+        # Discover overlays per car and validate each prefix on first use.
+        for prefix, paths in self.paths.items():
+            if key.startswith(prefix):
+                if prefix not in self.indices:
+                    self.indices[prefix] = _library_index(tuple(map(_signature, paths)))
+                hit = self.indices[prefix].get(key[len(prefix) :])
+                if hit is None:
+                    return None
+                path, info = hit
+                if path not in self.handles:
+                    self.handles[path] = self.stack.enter_context(_MemberZip(path))
+                return self.handles[path].read(info)
+        return None
+
     def read(self, path):
         key = self.resolve(path)
-        if key.startswith(("game:/media/cars/_library/", "game:/media/_library/")):
-            data = _shared.read(self.cars, key)
+        if key not in self.index and key.startswith(("game:/media/cars/_library/", "game:/media/_library/")):
+            data = self._shared_read(key)
             if data is not None:
                 return data
         if key not in self.index and key.startswith("game:/media/cars/"):
