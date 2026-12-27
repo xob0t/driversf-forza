@@ -3611,6 +3611,34 @@ class AccelLoaderTest(unittest.TestCase):
         ):
             self.assertIn(token, text)
 
+    def test_wheel_turn_gaplist_shared_vertex_exact_parity(self):
+        """TurnBvh GapList must preserve exact unclipped quadratic partition at shared vertices."""
+        r = np.array([[0.0, 0.1, 0.0, 0.0, 1.0]], dtype=np.float64)
+        t = np.array(
+            [
+                [[0.0, 0.4, 0.4], [-1.0, -0.9, 0.7], [1.0, -0.6, 0.5]],
+                [[0.0, 0.4, 0.4], [0.2, -1.0, 0.0], [0.4, -0.1, -0.7]],
+            ],
+            dtype=np.float64,
+        )
+        pad = np.tile(np.array([[[-1.0, 1.0, 0.0], [-1.0, 2.0, 0.0], [-1.0, 1.0, 1.0]]], dtype=np.float64), (30, 1, 1))
+        b_lin, f_lin = wheels._arch_tree(t)
+        b_bvh, f_bvh = wheels._arch_tree(np.concatenate([t, pad], axis=0))
+        got_lin = _accel.wheel_turn(r, b_lin, f_lin)
+        got_bvh = _accel.wheel_turn(r, b_bvh, f_bvh)
+        self.assertIsNotNone(got_lin)
+        self.assertIsNotNone(got_bvh)
+        self.assertTrue(
+            np.array_equal(got_bvh, got_lin),
+            f"BVH {float(got_bvh[0]).hex()} != linear {float(got_lin[0]).hex()}",
+        )
+        with _no_accel():
+            want_py = wheels._blocked_turn(r, (b_lin, f_lin))
+        self.assertTrue(
+            np.array_equal(got_bvh, want_py),
+            f"BVH {float(got_bvh[0]).hex()} != python {float(want_py[0]).hex()}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

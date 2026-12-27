@@ -533,37 +533,6 @@ struct GapList {
     }
 };
 
-inline bool quadratic_split_range(const Quadratic& qf, double lo, double hi, double* cuts, int& count) {
-    const double disc = qf.b * qf.b - 4.0 * qf.a * qf.c;
-    if (disc < 0.0) return true;
-    const double flo = qf.eval(lo);
-    const double fhi = qf.eval(hi);
-    if (flo > 0.0 && fhi > 0.0) {
-        if (qf.a <= 0.0) return true;
-        const double two_a = 2.0 * qf.a;
-        if (-qf.b <= two_a * lo * (1.0 - 1e-12) - 1e-12 || -qf.b >= two_a * hi * (1.0 + 1e-12) + 1e-12) {
-            return true;
-        }
-    } else if (flo < 0.0 && fhi < 0.0) {
-        if (qf.a >= 0.0) return true;
-        const double two_a = 2.0 * qf.a;
-        if (-qf.b >= two_a * lo * (1.0 - 1e-12) + 1e-12 || -qf.b <= two_a * hi * (1.0 + 1e-12) - 1e-12) {
-            return true;
-        }
-    }
-    const double q = -0.5 * (qf.b + std::copysign(std::sqrt(disc), qf.b));
-    const int prev = count;
-    if (qf.a != 0.0) {
-        const double r1 = q / qf.a;
-        if (r1 > lo && r1 < hi) cuts[count++] = r1;
-    }
-    if (q != 0.0) {
-        const double r2 = qf.c / q;
-        if (r2 > lo && r2 < hi) cuts[count++] = r2;
-    }
-    return (count == prev) && ((flo > 0.0 && fhi > 0.0) || (flo < 0.0 && fhi < 0.0));
-}
-
 inline void triangle_turn_gaps(
     double x,
     double y,
@@ -576,10 +545,11 @@ inline void triangle_turn_gaps(
     const double* tri,
     GapList& gaps
 ) {
-    const double rlo = gaps.rem_lo;
-    const double rhi = gaps.rem_hi;
+    // Keep the exact unclipped [-1, 1] quadratic partition and midpoint classification
+    // as triangle_turn so shared-vertex roots are bit-identical to linear visit_turn;
+    // skip sub-intervals that lie completely outside [gaps.rem_lo, gaps.rem_hi].
     Quadratic tests[4];
-    double cuts[10] = {rlo, rhi};
+    double cuts[10] = {-1.0, 1.0};
     int count = 2;
     bool can_pos = true;
     bool can_neg = true;
@@ -591,11 +561,18 @@ inline void triangle_turn_gaps(
         const double base = (c[0] - x) * e[0] + c[1] * e[1] + c[2] * e[2];
         const double cosine = -y * e[1] - z * e[2];
         const double sine = z * e[1] - y * e[2];
-        tests[3] = {base - cosine, 2.0 * sine, base + cosine};
-        if (quadratic_split_range(tests[3], rlo, rhi, cuts, count)) {
-            const double mv = tests[3].eval(0.5 * (rlo + rhi));
-            if (mv > 0.0) can_neg = false;
-            else if (mv < 0.0) can_pos = false;
+        const double qa = base - cosine;
+        const double qb = 2.0 * sine;
+        const double qc = base + cosine;
+        tests[3] = {qa, qb, qc};
+        const int prev = count;
+        if (tests[3].split_or_const(cuts, count)) {
+            if (qc > 0.0) can_neg = false;
+            else if (qc < 0.0) can_pos = false;
+        } else if (count == prev) {
+            const double abs_b = std::fabs(qb);
+            if (qc > 0.0 && qa + qc > abs_b) can_neg = false;
+            else if (qc < 0.0 && qa + qc < -abs_b) can_pos = false;
         }
     }
 
@@ -605,13 +582,25 @@ inline void triangle_turn_gaps(
         const double base = dx * c[0] - zdy * e[0];
         const double cosine = dy * c[1] + zdx * e[1] + moment * e[2];
         const double sine = dy * c[2] - moment * e[1] + zdx * e[2];
-        tests[k] = {base - cosine, 2.0 * sine, base + cosine};
-        if (quadratic_split_range(tests[k], rlo, rhi, cuts, count)) {
-            const double mv = tests[k].eval(0.5 * (rlo + rhi));
-            if (mv > 0.0) {
+        const double qa = base - cosine;
+        const double qb = 2.0 * sine;
+        const double qc = base + cosine;
+        tests[k] = {qa, qb, qc};
+        const int prev = count;
+        if (tests[k].split_or_const(cuts, count)) {
+            if (qc > 0.0) {
                 can_neg = false;
                 if (!can_pos) return;
-            } else if (mv < 0.0) {
+            } else if (qc < 0.0) {
+                can_pos = false;
+                if (!can_neg) return;
+            }
+        } else if (count == prev) {
+            const double abs_b = std::fabs(qb);
+            if (qc > 0.0 && qa + qc > abs_b) {
+                can_neg = false;
+                if (!can_pos) return;
+            } else if (qc < 0.0 && qa + qc < -abs_b) {
                 can_pos = false;
                 if (!can_neg) return;
             }
@@ -619,11 +608,9 @@ inline void triangle_turn_gaps(
     }
 
     if (count == 2) {
-        const double t = 0.5 * (rlo + rhi);
-        const double a = tests[0].eval(t), b = tests[1].eval(t);
-        const double c = tests[2].eval(t), d = tests[3].eval(t);
+        const double a = tests[0].c, b = tests[1].c, c = tests[2].c, d = tests[3].c;
         if (((a >= 0 && b >= 0 && c >= 0 && d >= 0) || (a <= 0 && b <= 0 && c <= 0 && d <= 0)) && a + b + c != 0) {
-            gaps.subtract(rlo, rhi);
+            gaps.subtract(-1.0, 1.0);
         }
         return;
     }
@@ -637,12 +624,14 @@ inline void triangle_turn_gaps(
         cuts[j + 1] = key;
     }
     for (int k = 1; k < count; ++k) {
-        if (cuts[k] == cuts[k - 1]) continue;
-        const double t = (cuts[k - 1] + cuts[k]) * 0.5;
+        const double lo = cuts[k - 1];
+        const double hi = cuts[k];
+        if (hi == lo || hi <= gaps.rem_lo || lo >= gaps.rem_hi) continue;
+        const double t = (lo + hi) * 0.5;
         const double a = tests[0].eval(t), b = tests[1].eval(t);
         const double c = tests[2].eval(t), d = tests[3].eval(t);
         if (((a >= 0 && b >= 0 && c >= 0 && d >= 0) || (a <= 0 && b <= 0 && c <= 0 && d <= 0)) && a + b + c != 0) {
-            gaps.subtract(cuts[k - 1], cuts[k]);
+            gaps.subtract(lo, hi);
             if (gaps.full() || gaps.overflow) return;
         }
     }

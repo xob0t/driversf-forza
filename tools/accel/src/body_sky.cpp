@@ -56,9 +56,10 @@ bool cpu_has_avx2() {
         __cpuid(regs, 0);
         if (regs[0] < 7) return false;
         __cpuid(regs, 1);
+        const bool fma = (regs[2] & (1 << 12)) != 0;
         const bool osxsave = (regs[2] & (1 << 27)) != 0;
         const bool avx = (regs[2] & (1 << 28)) != 0;
-        if (!osxsave || !avx) return false;
+        if (!fma || !osxsave || !avx) return false;
         const uint64_t xcr0 = _xgetbv(0);
         if ((xcr0 & 0x6ULL) != 0x6ULL) return false;
         __cpuidex(regs, 7, 0);
@@ -72,7 +73,7 @@ bool cpu_has_avx2() {
             return false;
         }
         __builtin_cpu_init();
-        return __builtin_cpu_supports("avx2") != 0;
+        return __builtin_cpu_supports("avx2") != 0 && __builtin_cpu_supports("fma") != 0;
     }();
     return detected;
 #else
