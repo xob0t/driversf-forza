@@ -462,7 +462,7 @@ def _pre_lens_role(kind, part, name, mat, sheets=None):
         return "cockpit_badge"
     if name == "backfacinggeo":
         return None
-    if GLASS_TINT in mat.params.parameters and (function := fh4_lamps.cover_function(kind, part, mat.params)):
+    if GLASS_TINT in mat.params.parameters and (function := fh4_lamps.cover_function(kind, part, mat.params, name)):
         return fh4_lamps.EMITTING_LENS + function
     if lamp := emitter_role(kind, part, name, mat.params):
         return lamp
