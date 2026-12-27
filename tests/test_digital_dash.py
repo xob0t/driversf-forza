@@ -153,11 +153,28 @@ def test_scene_needle_keeps_crop_edges_hub_and_orientation():
 
 
 def test_needle_alpha_test_does_not_cut_out_the_volt_display():
-    from dsfforza.convert.cockpit.interior import alpha_tested_needle
+    from types import SimpleNamespace
 
-    params = {"g_hAlphaTestRefValue"}
-    assert alpha_tested_needle({"path": "Desanne_Dials.matxml", "params": params})
-    assert not alpha_tested_needle({"path": "Volt_Digital_Dials.matxml", "params": params})
+    from dsfforza.convert.cockpit import previews
+    from dsfforza.game import car_render
+
+    # The red needle draws first. A discarded fragment must leave the depth
+    # buffer untouched so the green dial face behind it remains visible.
+    red, green = (255, 0, 0), (0, 255, 0)
+    for name, cutout in [("Desanne_Dials.matxml", True), ("Volt_Digital_Dials.matxml", False)]:
+        info = {"path": name, "params": {"g_hAlphaTestRefValue"}, "textures": {b"atlas"}}
+        mat = SimpleNamespace(alpha_test=False)
+        car_render._configure_vehicle_material(mat, b"id", info, name.lower(), None, None, physical=False)
+        assert mat.alpha_test == cutout
+        for alpha in (127, 128):
+            tex = previews._preview_texture({b"atlas": (1, 1, bytes((*red, alpha)))}, info)
+            tris = [
+                ([(-1, -1, 1), (1, -1, 1), (0, 1, 1)], [(0, 0)] * 3, tex, None),
+                ([(-1, -1, 2), (1, -1, 2), (0, 1, 2)], None, None, green),
+            ]
+            pixels, _ = previews.render_eye_view(tris, (0, 0, 0), None, 8, 8, pitch_deg=0, unshaded=True)
+            centre = (4 * 8 + 4) * 3
+            assert tuple(pixels[centre : centre + 3]) == (green if cutout and alpha == 127 else red)
 
 
 def test_needle_texture_keeps_alpha_and_separates_mips():

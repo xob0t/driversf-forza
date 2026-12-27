@@ -1457,20 +1457,18 @@ regressions across all 60 prior cars):
      deviation via `_NEEDLE_LINEAR_TOL_DEG = 1e-3`; all 22 linear `AnalogSpeed`
      cars have 2 keyframes = `0.0°`, while the 5 non-linear multi-keyframe cars
      deviate `>= 0.514°`).
-   - **Exact 2D WPF pivot & sprite contour geometry**: `_needle_canvas_mapper`
+   - **Exact 2D WPF pivot and sprite geometry**: `_needle_canvas_mapper`
      applies `piv + R(a0) * (S * (local - C))` (including `ScaleX="-1"
      ScaleY="-1"` and `RenderTransformOrigin="0.484,0.276"`), verified against
-     `digitalGaugeCapture.swatchbin` at `speed = 0`. `_extract_needle_sprite_quads`
-     thresholds the sprite at the exact D3D9/WPF half-alpha (`0.5`) coverage
-     boundary (`alpha >= 128`, `_NEEDLE_ALPHA_CUTOFF`), simplifies the opaque
-     row-run silhouette with Ramer-Douglas-Peucker at the exact half-texel
-     pixel-grid quantization bound (`_NEEDLE_CONTOUR_TOL_PX = 0.5`), and
-     computes a single alpha-weighted linear mean RGB colour via
-     `forza_materials.srgb_to_linear` / `linear_to_srgb` (`(187, 181, 185)` on
-     `FER_F12_13_Gauge_Needle.swatchbin`, producing `19` coplanar quads / `76`
-     double-sided triangles in `1` subsection), matching `digital_dash._needles`'s
-     single-colour `mats.needles` contract without any colour-clustering
-     heuristics. Post-needle overlays inside the swept disk are rejected
+     `digitalGaugeCapture.swatchbin` at `speed = 0`. The original results below
+     used 19 silhouette quads with a mean colour of (187, 181, 185) on the F12.
+     Since #1203 the four corners of the full sprite go through the same
+     mapping and the unpremultiplied image goes on one double-sided quad
+     ([moving needle artwork](cockpit.md#moving-needle-artwork-1203)).
+     The swept disk uses the farthest corner of any covered texel
+     (`alpha >= 128`, the `_Dials` half-alpha test) after stretch and scale.
+     Rotation about the pivot preserves that distance. Post-needle overlays
+     inside the swept disk are rejected
      (`_swept_disk_unchanged`), and `<Image.OpacityMask>` / non-`RenderTransform`
      children on the needle `<Image>` are rejected defensively.
    - **Strict 3D planarity & existing `dash_needles` pipeline**:

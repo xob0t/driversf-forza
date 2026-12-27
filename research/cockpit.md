@@ -966,8 +966,8 @@ off-wheel LOD-0 `digital_gauge` (`DisplayPatch` barycentric UV0 -> 3D) into one
    and convex-hull whole segments (`_segment_labels`, `bar_segments`) for shift
    lights/segmented bars, avoiding static detail (`static_detail`). Up to 16
    k-means (12-colour) sequence columns; `v = (0.5 + 0.5 / 512) - min(BAR_MAX, 0.5 × rpm / redline)`.
-5. **Scene needles (`dash_needles`):** Turning needles in scenes (10 on 9 cars +
-   Omni GLHS after XDS fix) become real `_Dials` needles (ids 1/2), rate fitted
+5. **Scene needles (`dash_needles`):** Turning needles in scenes (12 on 10 cars)
+   become real `_Dials` needles (ids 1/2), rate fitted
    over the full `0..top` scale (matching `calibrate_gauge`).
 6. **Layer geometry:** Coplanar, non-overlapping partition of `DisplayPatch`
    into artwork, live tracks, sampled bars and digit/gear strips (`lift = 0`,
@@ -978,6 +978,54 @@ off-wheel LOD-0 `digital_gauge` (`DisplayPatch` barycentric UV0 -> 3D) into one
 [36 km/h], gear 145, rpm pieces 91–93, scene needles 10); 225 have no
 `digital_gauge`; 30 are wheel-only (moved by #147 below). Confirmed-runtime
 (Panoz, S2000, LFA, Viper, Virage, RCZ, C63 AMG).
+
+### Moving needle artwork (#1203)
+
+**Confirmed-static.** The turning Anark subtree includes the hub, tapered
+shaft and antialiased edge. The old conversion turned its principal-axis
+bounds into a solid rectangle. The three FH4 `AnalogSpeed` needles used the
+same one-colour contract with a polygonal outline (see
+[FH4 digital gauges](fh4-digital-gauges.md), part 5C). Both lost all colour
+variation before the kind-1 mesh was written. A larger hub made the whole
+shaft wider on the 458, 458 Spider, FF and Aventador.
+
+- `render_cropped` returns straight RGBA and half-open bounds relative to
+  `view`. Keep every nonzero-alpha texel. Only recognition uses the PCA of
+  alpha > 0.3. For each TL, TR, BR, BL edge point, divide by `SCALE`, add the
+  view origin, rotate about the scene pivot by the fitted rest angle in
+  y-up coordinates and map through the original display patch with the
+  existing 2.5 mm lift. The UV corners follow that same order. For FH4
+  unpremultiply the WPF sprite and map the four image edges through the
+  authored stretch, scale, rotation origin, rest rotation and translation.
+- `DashboardInstrument` semantic 8 carries `(u, v, gauge_id, 0)`.
+  Changing only the first two components and the rest mesh leaves
+  `FUN_00891670` / `FUN_008A2610` above in charge of the sweep. All 145
+  vanilla `_Dials` MACOs share the cabin diffuse texture and test alpha
+  at 0.5. All 14 `_Digital_Dials` MACOs declare the same parameter with
+  a separate texture. The Volt program ignores it (disassembly below).
+- The ordinary DXT1 cabin atlas discards coverage. Retarget only the host
+  needle material's diffuse map to a kind-1 BC3 texture, preserving the
+  host DDS flags. A moving image keeps its source resolution. For the
+  four-level decal mip chain a final-level bilinear neighbour spans eight
+  base texels. Leave that margin transparent, box-filter in premultiplied
+  form, then extend edge RGB into zero-alpha neighbours. Align rows and
+  solid companion cells to a full BC3 block at the last level (32 base
+  texels) so different colours never share endpoints.
+
+**Scope.** The 721 Xbox reports contain 12 moving sprites on 10 cars.
+Of 172 turning elements in 416 cached scenes (164 tach, 8 speed), 13
+pass the existing aspect test. The Zonda R's tach element 28 is outside
+its display (pivot x = 199, visible x = 349..934). The other 12 reach
+`dash_needles`. Across 783 FH4 car archives, 485 have a single XAML page,
+50 bind `AnalogSpeed`, 22 have eligible single linear tracks and three have supported
+needle islands, unchanged by using the image corners. Native 3D needles
+have different semantics. Of 2,074 speed/tach subsections in 718 cached
+cockpits, 2,064 have readable texture bounds. In 1,261 the entire bound
+is below half alpha, 706 are opaque throughout at that threshold and 97
+straddle it. None of the 97 is a simple quad (at most four triangles).
+Applying sprite alpha to those meshes would erase real needles. Keep
+their existing opaque colour and geometry, including when they share
+`_Dials` with a sprite.
 
 ### Flicker, glare (#161, #171) and shimmer (#188)
 
