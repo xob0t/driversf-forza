@@ -42,6 +42,39 @@ def _crossings(tris, y, z):
     return a[hit, 0] + s[hit] * u[hit, 0] + t[hit] * v[hit, 0]
 
 
+def _profile_contact(wheel, centre):
+    """First wheel face touched by a wall of the open shaft.
+
+    A narrow cone can protrude through the opening without touching a
+    single wall (Bora, research/wheels.md). In the YZ projection, clip
+    each profile edge against the wheel triangles. X varies linearly on
+    the clipped interval, so its minimum is at one of the endpoints.
+    """
+    yz = wheel[:, :, 1:]
+    near = (yz.min(axis=1) <= _PROFILE.max(axis=0)) & (yz.max(axis=1) >= _PROFILE.min(axis=0))
+    a, b, c = wheel[near.all(axis=1)].transpose(1, 0, 2)
+    u, v = b - a, c - a
+    det = u[:, 1] * v[:, 2] - u[:, 2] * v[:, 1]
+    valid = det != 0
+    a, u, v, det = a[valid], u[valid], v[valid], det[valid]
+    dy, dz = (_PROFILE[:, None, :] - a[:, 1:]).transpose(2, 0, 1)
+    s = (dy * v[:, 2] - dz * v[:, 1]) / det
+    t = (dz * u[:, 1] - dy * u[:, 2]) / det
+    x = a[:, 0] + s * u[:, 0] + t * v[:, 0]
+    # Parameter q along an edge must satisfy weight + q * delta >= 0
+    # for each of the three barycentric weights, and 0 <= q <= 1.
+    weight = np.stack((s, t, 1 - s - t))
+    delta = np.roll(weight, -1, axis=1) - weight
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cut = -weight / delta
+    lo = np.where(delta > 0, cut, 0).max(axis=0).clip(min=0)
+    hi = np.where(delta < 0, cut, 1).min(axis=0).clip(max=1)
+    hit = (lo <= hi) & ~((delta == 0) & (weight < 0)).any(axis=0)
+    dx = np.roll(x, -1, axis=0) - x
+    first = (x + dx * np.where(dx < 0, hi, lo))[hit]
+    return max(centre, first.min()) if len(first) else centre
+
+
 def _section_mount(body, hub, sign, inboard):
     """Closest mount to the hub on the body's transverse section at the axle.
 
@@ -95,6 +128,7 @@ def spans(body, wheel, hub):
     if not len(rim):
         return []
     contact = x + rim.min()
+    outer = x + _profile_contact(wheel, rim.min())
     hits = _crossings(body, y, z)
     links = []
     for sign in (1, -1):
@@ -109,7 +143,7 @@ def spans(body, wheel, hub):
             inner, mount_y = mount
         if round(inner * POSITION_SCALE) >= round(contact * POSITION_SCALE):
             continue
-        links.append((sign * float(inner), sign * float(contact), float(mount_y)))
+        links.append((sign * float(inner), sign * float(outer), float(mount_y)))
     return links
 
 

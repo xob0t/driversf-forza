@@ -63,6 +63,21 @@ def test_section_clipping_and_existing_overlap():
     assert not sus.spans(floor + [0, 0, 1], wheel, hub)
 
 
+def test_open_link_reaches_the_flank_of_a_tapered_hub():
+    # Cone tip 100 mm inboard. Each side recedes by one millimetre
+    # per millimetre away from the axis. The first contact is between
+    # corners where |Y| = |Z| on each sloping side of the trapezoid.
+    tip = (-0.1, 0, 0)
+    corners = [(0, y, z) for y, z in ((-0.1, -0.1), (-0.1, 0.1), (0.1, 0.1), (0.1, -0.1))]
+    wheel = np.array([[tip, a, b] for a, b in zip(corners, corners[1:] + corners[:1])])
+    links = sus.spans(_walls(0.5), wheel, (0.75, 0, 0))
+    # In half position units: 233 - 466t = 209 + 130t.
+    fraction = (233 - 209) / (466 + 130)
+    assert np.isclose(links[0][1], 0.65 + (209 + 130 * fraction) / (2 * POSITION_SCALE))
+    # Preserve existing overlaps even if the tip is inside the profile.
+    assert not sus.spans(_walls(0.66), wheel, (0.75, 0, 0))
+
+
 def test_mirrored_links_use_the_same_stock_section_and_outward_winding():
     points, faces, normals = sus._mesh([(0.5, 0.625, 0), (-0.5, -0.625, 0)], (0.75, 0, 0))
     assert np.allclose(points[:8] * (-1, 1, 1), points[8:])
