@@ -42,8 +42,50 @@ def _crossings(tris, y, z):
     return a[hit, 0] + s[hit] * u[hit, 0] + t[hit] * v[hit, 0]
 
 
+def _section_mount(body, hub, sign, inboard):
+    """Closest mount to the hub on the body's transverse section at the axle.
+
+    Simplified floors can end above the axle. A hollow axle can also surround
+    the centre line. Keep the mount on this side, inboard of the wheel's
+    inner lip, so the arch over the tyre cannot serve as a suspension mount.
+    """
+    x, y, z = hub
+    # Each straddling triangle has two crossing edges. Include edges lying
+    # exactly in the plane separately, including fully coplanar faces.
+    a = body.reshape(-1, 3)
+    b = np.roll(body, -1, axis=1).reshape(-1, 3)
+    flat = (a[:, 2] == z) & (b[:, 2] == z)
+    on_plane = np.stack((a[flat, :2], b[flat, :2]), axis=1)
+    cross = (a[:, 2] < z) != (b[:, 2] < z)
+    a, b = a[cross], b[cross]
+    t = (z - a[:, 2]) / (b[:, 2] - a[:, 2])
+    cuts = a[:, :2] + t[:, None] * (b[:, :2] - a[:, :2])
+    segments = np.concatenate((cuts.reshape(-1, 2, 2), on_plane))
+    segments[:, :, 0] *= sign
+
+    # Clip each segment to the space between the centre and the wheel.
+    xs = segments[:, :, 0]
+    segments = segments[(xs.max(axis=1) >= 0) & (xs.min(axis=1) <= inboard)]
+    if not len(segments) or inboard < 0:
+        return None
+    start, end = segments.transpose(1, 0, 2)
+    dx = end[:, 0] - start[:, 0]
+    slope = np.divide(end[:, 1] - start[:, 1], dx, out=np.zeros_like(dx), where=dx != 0)
+    for point in (start, end):
+        clipped = np.clip(point[:, 0], 0, inboard)
+        point[:, 1] += (clipped - point[:, 0]) * slope
+        point[:, 0] = clipped
+
+    delta = end - start
+    length2 = (delta * delta).sum(axis=1)
+    dot = (([x, y] - start) * delta).sum(axis=1)
+    t = np.divide(dot, length2, out=np.zeros_like(dot), where=length2 != 0)
+    points = start + np.clip(t, 0, 1)[:, None] * delta
+    return points[((points - [x, y]) ** 2).sum(axis=1).argmin()]
+
+
 def spans(body, wheel, hub):
-    """Car-space X from the wheel well to the hub, independently for each side.
+    """Signed inner and outer X and fixed mount Y, independently for each side.
 
     The shared wheel is local, with +X outboard. Its opposite instance turns
     180 degrees about Y. A centre line is invariant under the wheel spin.
@@ -58,32 +100,38 @@ def spans(body, wheel, hub):
     for sign in (1, -1):
         side = sign * hits
         mounts = side[(side >= 0) & (side <= x)]
-        if not len(mounts):
-            continue
-        inner = mounts.max()
+        if len(mounts):
+            inner, mount_y = mounts.max(), y
+        else:
+            mount = _section_mount(body, hub, sign, x + wheel[:, :, 0].min())
+            if mount is None:
+                continue
+            inner, mount_y = mount
         if round(inner * POSITION_SCALE) >= round(contact * POSITION_SCALE):
             continue
-        links.append((sign * float(inner), sign * float(contact)))
+        links.append((sign * float(inner), sign * float(contact), float(mount_y)))
     return links
 
 
 def _mesh(links, hub):
     """Open trapezoidal links, winding reversed on the right side."""
     points, faces = [], []
-    for inner, outer in links:
+    for inner, outer, mount_y in links:
         base = len(points)
-        for x in (inner, outer):
-            points.extend((x, hub[1] + y, hub[2] + z) for y, z in _PROFILE)
+        for x, centre_y in ((inner, mount_y), (outer, hub[1])):
+            points.extend((x, centre_y + y, hub[2] + z) for y, z in _PROFILE)
         for i in range(4):
             j = (i + 1) % 4
             for face in ((i, i + 4, j), (j, i + 4, j + 4)):
                 faces.append([base + k for k in (face if outer > 0 else face[::-1])])
     # Smooth around the profile, as on 126. The tangent joins the neighbours
-    # of each corner, with the vertex normal perpendicular to it and to X.
+    # of each corner. Its cross product with the shaft gives the normal,
+    # including on sloping links. Orient the shaft towards +X on both sides.
     tangent = np.roll(_PROFILE, -1, axis=0) - np.roll(_PROFILE, 1, axis=0)
-    normals = np.array([(0, -dz, dy) for dy, dz in tangent])
-    normals /= np.linalg.norm(normals, axis=1)[:, None]
-    return np.array(points), np.array(faces), np.tile(normals, (2 * len(links), 1))
+    slopes = [(hub[1] - mount_y) / (outer - inner) for inner, outer, mount_y in links]
+    normals = np.array([[(slope * dz, -dz, dy) for dy, dz in tangent] for slope in slopes])
+    normals /= np.linalg.norm(normals, axis=2, keepdims=True)
+    return np.array(points), np.array(faces), np.tile(normals, (1, 2, 1)).reshape(-1, 3)
 
 
 def _encode(mesh, pair, body):

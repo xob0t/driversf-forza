@@ -1137,8 +1137,8 @@ def convert(
         # provide their own running gear and have a different wheel hierarchy.
         if hf_gen is None or dmg is None or car.scene is not None:
             return
-        if not any(sec.name.lower().startswith("undercarriage") for sec in car.body):
-            return
+        # Some Xbox cars have the entire floor and wheel wells in "body".
+        # Check the actual surfaces in both models (research/wheels.md, #1324).
         from dsfforza.convert.forza2dsf import suspension
 
         centres = (

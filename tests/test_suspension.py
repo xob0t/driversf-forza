@@ -22,15 +22,49 @@ def _walls(*xs):
 def test_spans_require_an_open_interval_on_each_side():
     hub = (0.75, 0, 0)
     wheel = _walls(-0.0625, 0.0625)
-    assert sus.spans(_walls(-0.5, 0.25, 0.6875), wheel, hub) == [(-0.5, -0.6875)]
+    assert sus.spans(_walls(-0.5, 0.25, 0.6875), wheel, hub) == [(-0.5, -0.6875, 0)]
     assert not sus.spans(_walls(0.7, -0.7), wheel, hub)
     assert not sus.spans(_walls(0.25), wheel + [0, 2, 0], hub)
     assert not sus.spans(_walls(-1, 1), wheel, hub)
-    assert sus.spans(_walls(0.5), _walls(0.0625), hub) == [(0.5, 0.8125)]
+    assert sus.spans(_walls(0.5), _walls(0.0625), hub) == [(0.5, 0.8125, 0)]
+
+
+def test_floor_above_hub_and_hollow_axle_use_actual_section_height():
+    hub = (0.75, 0, 0)
+    wheel = _walls(-0.125, 0.125)
+    # A raised floor to the left and the lower lip of an uncapped tube on
+    # the right. The closer outboard fender and a floor beyond the axle
+    # plane are not possible mounts.
+    body = np.array(
+        [
+            [(0, 0.125, -1), (0.5, 0.125, -1), (0.5, 0.125, 1)],
+            [(0, -0.0625, 1), (-0.375, -0.0625, -1), (-0.375, -0.0625, 1)],
+            [(0.6875, 0.0625, 0), (0.75, 0.0625, -1), (0.75, 0.0625, 1)],
+            [(0, 0, 1), (0.5, 0, 1), (0.5, 0, 2)],
+        ]
+    )
+    links = sus.spans(body, wheel, hub)
+    assert links == [(0.5, 0.625, 0.125), (-0.375, -0.625, -0.0625)]
+    points, faces, normals = sus._mesh(links, hub)
+    assert np.allclose(points.reshape(-1, 4, 3).mean(axis=1)[:, 1], [0.125, 0, -0.0625, 0])
+    assert np.allclose(((points[4::8] - points[::8]) * normals[::8]).sum(axis=1), 0)
+    a, b, c = points[faces].transpose(1, 0, 2)
+    assert np.all((np.cross(b - a, c - a) * normals[faces].mean(axis=1)).sum(axis=1) > 0)
+
+
+def test_section_clipping_and_existing_overlap():
+    hub = (0.75, 0, 0)
+    wheel = _walls(-0.125, 0.125)
+    # Coplanar triangle spanning the centre line. The floor is sloped, so
+    # clipping to the wheel's inner X must interpolate the height as well.
+    floor = np.array([[(-1, 0.125, 0), (1, 0.375, 0), (1, 0.5, 0)]])
+    assert np.allclose(sus._section_mount(floor, hub, 1, 0.625), [0.625, 0.328125])
+    assert not sus.spans(np.concatenate((floor, _walls(-0.7, 0.7))), wheel, hub)
+    assert not sus.spans(floor + [0, 0, 1], wheel, hub)
 
 
 def test_mirrored_links_use_the_same_stock_section_and_outward_winding():
-    points, faces, normals = sus._mesh([(0.5, 0.625), (-0.5, -0.625)], (0.75, 0, 0))
+    points, faces, normals = sus._mesh([(0.5, 0.625, 0), (-0.5, -0.625, 0)], (0.75, 0, 0))
     assert np.allclose(points[:8] * (-1, 1, 1), points[8:])
     assert np.allclose(np.ptp(points[:4, 1:], axis=0) * POSITION_SCALE, [233, 339])
     a, b, c = points[faces].transpose(1, 0, 2)
@@ -81,7 +115,7 @@ def test_link_draws_shared_with_correct_parts_in_both_models():
 
 def test_settle_preserves_fixed_mount_and_travel():
     full, exterior = _host()
-    mesh = sus._mesh([(0.5, 0.625)], (0.75, 0.125, 0))
+    mesh = sus._mesh([(0.5, 0.625, 0.125)], (0.75, 0.125, 0))
     raw = sus._encode(mesh, (2, 3), _walls(0.5))
     data = raw + bytes(28)
     reports = {}
