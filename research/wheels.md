@@ -2063,14 +2063,16 @@ to obtain metres. At |X| 504 the vertices are fixed. At |X| 2055 they have
 axis. For each side of each axle it intersects the line through the rest
 hub with the emitted triangles in the closest full model and the exterior.
 The inner ring goes at the first body hit towards the car centre. The outer
-ring goes at the first wheel or rotor face seen from inboard. The right
+ring reaches the wheel or rotor face from inboard, accounting for the
+shaft opening as described below. The right
 wheel turns 180 degrees around Y, so its local X is negated. Calculate both
 ends before adding the calipers. The coarse model often folds the wheel
 well into a body panel. Requiring a chassis skin pair alone missed three
-corners on each Range Rover's full model. Skip an absent surface or an
-interval that is closed after position quantization. Keep the body and
-wheel meshes untouched. The added draw is shared by part 0 and the part
-resolved through the suspension record or its exterior LOD link.
+corners on each Range Rover's full model. If the line misses the body, use
+the axle section below. Skip an absent surface or an interval that is
+closed after position quantization. Keep the body and wheel meshes
+untouched. The added draw is shared by part 0 and the part resolved
+through the suspension record or its exterior LOD link.
 
 The stationary ring uses its own position as the morph target. The wheel
 ring adds `1 / 10` metre in Y, the inverse of the compression multiplier
@@ -2081,7 +2083,7 @@ sides this predicts the same vertical translation as the wheel. Unequal
 inputs retain DSF's own interpolation across X. The link does not spin
 or steer with the wheel.
 
-### Checks and limits
+### Initial checks at `cf4ce233`
 
 A read-only replay on the 442 installed Xbox cars at the time of #1324
 started with all suspension parts empty. It used the packed body without
@@ -2115,6 +2117,118 @@ shots 05 and 16, the rear links in 07 and 17. The damaged wheels still
 steer apart. These views check the visible connections, while the travel
 figures above are from the packed vertices. Unequal wheel travel was
 not measured in game.
+
+### Integrated floors and open axle sections
+
+Confirmed-static. Six Xbox cars have no separate `undercarriage*` mesh.
+Using `CarPartPositions` at LOD1, the first surface inboard of each hub is
+part of `body` on all six. The material is `black` on `BUS_TOUR_12`,
+`TOY_RAV4Sport_04`, `AST_007_AMRLola_09` and `AST_6_AMRLola_11`, and
+`matte_colors` on `AUD_A4Avant_04` and `KEN_T440_12`. The two Aston
+Martin LOD0 models still have gaps. Their first body hits are 212.4 mm
+and 240.6 mm inboard of the front and rear pivots. Use the emitted
+triangles regardless of the section name.
+
+The straight line misses 18 of 1,768 full-model positions. Eight axle
+pairs run below the simplified floor. On the Kenworth rear axle it runs
+through an uncapped tube. The four boundary vertices of the left opening
+lie 300.3 to 300.5 mm inboard and span -49.1 to +82.0 mm relative to
+the hub in Y. On the exterior the ray reaches the differential inside
+the tube. The link emerges from the same opening.
+
+When the ray misses, cut the body triangles at the hub's Z. Clip each
+segment in that plane to the space between the centre line and the
+innermost X of the wheel assembly on that side, excluding the arch above
+the tyre. Project the hub onto each clipped segment and choose the
+nearest point. This gives a mount on the car's surface without moving
+the outer end. For a shaft of slope `m = delta Y / delta X`, the normal
+is parallel to `(1, m, 0) x (0, dy, dz)` for profile tangent `(dy, dz)`.
+Stock 126 also has sloping links. On exterior role 188 a fixed edge at
+`(1575, -30, 4682)` and `(1467, -216, 4682)` joins a moving edge at
+`(2037, -670, 4682)` and `(1899, -788, 4682)` in packed units.
+
+Measured left mounts relative to the wheel centre, rounded to a millimetre,
+on the previously missed full-model axles.
+
+| Source | Axle | Inboard (mm) | Up (mm) |
+| --- | --- | ---: | ---: |
+| `CHE_Express2500Cargo_05` | front | 304 | 31 |
+| `CHE_Express2500Cargo_05` | rear | 295 | 56 |
+| `DOD_Durango_99` | rear | 264 | 45 |
+| `FOR_Explorer_10` | rear | 192 | 51 |
+| `FOR_F350SuperDuty_08` | front | 233 | 61 |
+| `FOR_F350SuperDuty_08` | rear | 216 | 147 |
+| `KEN_T440_12` | rear | 300 | -49 |
+| `VW_BoraVR6_03` | rear | 317 | 9 |
+| `VW_IECorrado_95` | rear | 183 | 8 |
+
+The same 442-car replay now yields 3,514 links, 1,768 full and 1,746
+exterior. All 64 additional links reach the body to within 0.27 mm
+after position packing, measuring the nearest of 64 samples around each
+fixed ring against the triangles. The other 22 exterior positions have
+overlapping parts on nine cars. The survey predicts 433 cars with eight
+links, seven with six and two with four. All 442 have front and rear
+links in the full model.
+
+### Tapered wheel faces
+
+The stock transverse member has no end cap. A cone protruding from a
+wheel can enter the shaft opening without touching its walls. In the
+Bora full model the axial hit is 41.75 mm inboard of the hub but the
+first wall contact is 27.14 mm inboard. On the Durango the two surfaces
+are 102.29 and 106.09 mm outboard. A centre-line test alone leaves a
+14.61 or 3.79 mm gap in those cases.
+
+Project each wheel triangle into YZ. On a profile edge parameterised
+by `q` from 0 to 1, each triangle barycentric weight is affine in `q`.
+Intersect the three nonnegative intervals with `[0, 1]`. The smallest
+X on the clipped edge occurs at one endpoint. Take the first such
+contact across all four edges and all faces. Extend the link to that
+point only if the tip would otherwise fall inside the opening. Retain
+the axial overlap test so this never adds a link through an existing
+connection. The wheel is straight ahead in this construction. The
+suspension stays transverse as DSF steers the wheel.
+
+On the same archive survey this changes the quantized outer X of 496
+links on 77 cars (224 full, 272 exterior). The largest extension is
+32.23 mm on the `INF_G35Coupe_03` rear exterior. Counting X as stored
+in either the packed position or the half-precision morph target gives
+504 links on 79 cars, adding the F-350 and Mercedes C63. Three of the
+79 also needed the axle-section fallback above. Across both changes
+88 cars differ from the initial version. All 22 existing overlaps are
+preserved (1.85 to 50.92 mm on the axle).
+
+### Follow-up verification
+
+At `e494cbc2` the 14-car build (`out/remaining-complete`) used the
+same IDs and options as `out/remaining-base` at `8c05886d`. All twelve
+affected cars now have four links in each model. The Range Rover 2008
+and GT-R SpecV 2010 controls have byte-identical chunks. UPVH, VO3D and
+indexed draws outside suspension still match on all fourteen. In both
+models the wheel ends followed hub Y to within 0.320 mm at zero, rest
+and symmetric +/-50 mm of travel. On the bus the front link vertices
+are more than four metres from the origin in Z. The largest difference
+between packed position and half-precision morph Z is 1.953125 mm,
+half the binary16 spacing there. All X and Z values are within the
+combined rounding bounds of those two formats.
+
+A separate static check turned the front wheel triangles to half and
+full lock in either direction using VO3D `p298`. All straight-ahead
+profiles met the wheel and all half-lock checks retained contact. At
+full lock the largest axial clearance to the profile was 4.14 mm on
+the F-350 full model. Other positive clearances were 3.43 mm on the
+Durango, 1.73 mm on the Kenworth, 1.05 mm on the A4, and 0.45 mm on the
+two Aston exteriors. These are geometric projections with a fixed wheel
+spin angle. Live unequal compression and the extreme steering poses
+after crush have not been measured.
+
+In DSF, `vm1-20261228-210011` and `vm1-20261228-210555` ran full visual
+damage and opened panels on all six integrated-floor cars plus the F-350
+and Corrado. Both runs finished without crashes. The second run used
+`4d64d2c2`, before the tapered hub change. Seven of those eight chunks
+match the final build byte for byte. The F-350's full-model end moves
+0.17 mm before packing, affecting its morph target. The final exterior
+was unchanged.
 
 ## Open
 
