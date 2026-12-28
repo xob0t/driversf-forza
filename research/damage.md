@@ -398,24 +398,55 @@ to V (see [Glass](vehicle-model.md#glass)). A different `s9.byte0` can also
 pull the neighbours apart when the door opens. The old assignment tested the
 centroid of each triangle separately against a door span extended for trim.
 
-The host-free Xbox path now resolves conflicting votes before caching the
+The host-free Xbox path resolves conflicting votes before caching the
 section membership. In a named side window (`glassLF/RF/LM/RM/LR/RR` or the
 corresponding `lexan` section), group glass triangles by **shared edge** in
 the packed DSF position grid (4096 units/m). DSF projects one UV frame for
 this section, so duplicated source indices at a texture seam still meet.
-A single common point leaves two panes independent. Badges, trim, roof glass,
-lamp covers and FH4 bone assignment keep their own rules.
+A single common point leaves two panes independent.
+
+Include the opaque ceramic border when it shares edges with a pane.
+Forza places `black_glass` and `black_glass_breakable` in the glass group
+in `Cars/shaders_v16.fxobj` (FH1 #34–46, FM4 #32–42). The converter maps
+them to DSF trim to keep the border opaque. Only use the clear surface to
+measure area and vote for the panel. Keep unrelated trim, badges, roof
+glass, lamp covers and FH4 bone assignments separate.
 
 For a split pane, compute its surface centroid from the triangle centroids
 weighted by cross-product magnitude. A candidate swinging door must be on
 that side and span the centre in Z. Use the unpadded bounds of the finest
-Forza shut-line component from `_detect_doors_and_wings`. This avoids moving
-a quarter light just because its edge falls within the trim allowance.
-Among overlapping candidates take the largest area of existing votes. When
-none qualifies, retain the chassis if present, otherwise the largest existing
-area vote. An already unanimous pane keeps its owner. The original votes stay
-available for mirror mounts, collision boxes and pivots, including when a
-subset of the body reuses an assignment.
+Forza shut-line component from `_detect_doors_and_wings`. Consider all these
+doors even where a coarse LOD has lost a shut line. Prefer the largest area
+of existing votes if the centre falls over multiple doors. The left front
+window of FM4 `BMW_M5_09` at LOD2 has 17 chassis votes and two rear-door
+votes. Its centre at Z 0.141 m lies over the front door (−0.203 to
+0.921 m). That front door also owns the pane at LOD1 and LOD3.
+
+A sloping door can extend under the edge of a separate fixed window.
+Identify each door's largest pane whose entire Z extent fits over its
+skin. Keep a smaller split light on the chassis if it crosses the edge
+of that skin and has chassis votes. This distinguishes the main pane
+from an overhanging quarter light even when the centre alone lies inside.
+The comparison uses the panes in the same LOD on the same door, including
+panes from different named sections.
+
+| Source | Smaller pane Z range (m) | Centroid Z (m) | Door Z range (m) | Clear areas, smaller and main (m²) |
+| --- | --- | ---: | --- | --- |
+| `TOY_Prius_11` LOD1 | 0.895 to 1.106 | 0.992 | −0.084 to 1.035 | 0.021 and 0.280 |
+| `CHR_Cuda426_71` LOD1 | −0.823 to −0.444 | −0.600 | −0.607 to 0.817 | 0.059 and 0.317 |
+| `AUD_R8GT_11` LOD1 | −0.390 to −0.164 | −0.274 | −0.308 to 1.027 | 0.043 and 0.294 |
+
+The smaller panes above already have unanimous chassis votes at LOD2.
+Stock Audi R8 V10 (139) keeps the four full-model and five exterior
+triangles of the left rear quarter on transform 0, model 19. The left
+door uses slot 8. Both stock Challengers (172, 173) also keep the quarter
+on slot 0, separate from the front door on slot 9 or 10.
+
+When no door covers the centre, retain the chassis if present, otherwise
+the largest existing area vote. An already unanimous clear pane with its
+edge-connected inserts keeps its owner. The original votes stay available
+for mirror mounts, collision boxes and pivots, including when a subset of
+the body reuses an assignment.
 
 - FH1 `CHR_JeepGCSRT8_12` LOD1 left quarter light had five triangles on the
   door and 17 on the chassis. All 22 are fixed. Its separate 19-triangle
@@ -440,43 +471,88 @@ and 80 exterior shared edges.
 
 The offline survey compared `DamagePlan.assignment` before and after for all
 available body LODs 1 through 5 on 722 cached sources (170 FH1 and 552 FM4).
-Of 14,933 nonzero-area side panes, 3,009 had multiple owners before the
-change and zero did afterwards. This counts a pane separately at each LOD.
-The fix changed 27,639 triangle assignments across 672 FH1 and 2,337 FM4
-panes. Every changed pane kept one of its existing owners and no changed
-pane moved to a door on the opposite side.
+Each LOD counts separately. Among 14,933 nonzero-area clear islands,
+3,009 had multiple owners before and zero did afterwards. Including
+edge-connected ceramic borders gives 14,913 components, with 3,260 split
+before and zero afterwards. 28,246 clear and 4,773 border triangles
+changed owners across 726 FH1 and 2,534 FM4 components. None moved to a
+door on the opposite side.
 
-140 FH1 and 460 FM4 sources changed, covering 599 of 721 distinct names
-because both games have `LAM_MiuraP400_67`. The affected source counts by
-LOD were 270, 503, 244, 283 and 148 respectively. 346 changed at LOD1 or
-LOD3. A build selects a subset of these LODs according to its budgets.
-Only the seven cars below had paired packed builds.
+The change affects 141 FH1 and 465 FM4 sources covering 605 distinct names.
+The affected source counts by LOD are 308, 507, 277, 306 and 153 respectively.
+378 changed at LOD1 or LOD3. A build selects a subset according to its budgets.
+The contact sheets show both sides at the most affected LOD per car.
+`out/revision-all-*.png` compares with master and `out/revision-delta-0.png`
+covers the 119 cars changed by the review. The final change to the Hyundai's
+LOD5 insert below leaves those views unchanged.
 
-I checked both sides at the most affected LOD of each changed source in
-`out/contact-0.png` through `out/contact-4.png` (details in `out/panes.csv`).
-The check establishes that a pane stays together. It cannot guarantee that
-an already unanimous pane has the right owner. For example, the right front
-pane of `CHR_300C_08` at LOD2 stays on the chassis with all ten votes. Its
-left counterpart now moves with the door. Both move at LOD1 and LOD3.
+Twelve split front panes gained a door that was absent from their votes.
+Seven were at LOD2 (Lancer Evo VI GSR, M5, CTS-V and Legacy B4 GT) and
+five at LOD5 (Mazda 2, E63 AMG, Sentra and Liana). Another two clear
+islands gained a new owner where the black border joins them to the main
+pane of the Corvette ZR1 #4. The other 18 such bridges preserved the same
+owners as the clear-only fix. No bridge joined two islands with different
+unanimous votes.
 
-Seven paired builds at `1d875dce` and `84ad5cdc` in `out/before` and
-`out/after` used the same IDs, `--damage --vehicle-buffer --no-forza-sound`.
-The four packed masks (full 4, 8, 16 and exterior 2) contained 1,987
-glass triangles in the two side slots, counting every triangle with
-`u >= 0.67`. Positions and UVs matched throughout. 261 triangle bindings
-changed and 117 shared edges with conflicting records became zero.
-The Grand Cherokee, Prius and RAV4 account for 12, 57 and 6 changed
-triangles. The V12 Zagato had 182 more, including the Lexan vent, and
-the ML63 AMG had four in mask 8 only. Both Range Rovers stayed unchanged.
-The merged UPVH and VO3D payloads match byte for byte on all seven cars.
-The five standard views in `out/rc/side-glass` have no changed regions.
+An unbroken pane can still have the wrong owner (#1327). The right front
+pane of `CHR_300C_08` at LOD2 stays on the chassis with all ten votes.
+Its left counterpart moves with the door. Both move at LOD1 and LOD3.
+On `HYU_ix20_11` the right rear quarter is fixed and the main pane moves
+at LOD1 through LOD4. At LOD5 the main pane has all three votes on the
+chassis. Using the geometry alone for the larger pane's support keeps
+the two-triangle insert fixed there too. Confirmed in full mask 16 of
+`out/review-ix20` at `fd5984d9`. All left windows at that LOD remain
+unanimously assigned to the front door.
+
+Other uncertain cases in the contact sheets and LOD comparisons follow.
+
+- The front corner windows move on the Leaf (LOD1 and 3), SX4 and Leon
+  Supercup (LOD1) where the large pane overhangs the rear of the door.
+- Where there is no distinct painted upper door frame, rear quarter
+  ownership remains uncertain on the M5 E28, Lancer Evo X GSR, S4, Leon
+  Cupra, Insignia VXR, G8 GXP and Ceed. For example, the Lancer and
+  Insignia have fixed inserts at LOD1 and unanimous door votes at LOD3.
+- Disconnected black strips retain their separate votes. Splits remain
+  on the 599XX (LOD5), #8 TT R (1/2), #55 787B (1/4) and #12 Skyline
+  (1/3/4), tracked in #1330. Roof glazing and donor-based conversions
+  have separate reports #1328 and #1329.
+
+The first seven cars at `1d875dce` and `b83cbf19` in `out/before` and
+`out/review-after` used the same IDs and options
+`--damage --vehicle-buffer --no-forza-sound`. The four packed masks (full 4, 8, 16 and exterior 2)
+contained 1,987 glass triangles in the two side slots, counting every
+triangle with `u >= 0.67`. Positions and UVs matched throughout.
+277 triangle bindings changed and 117 shared edges with conflicting
+records became zero. The Grand Cherokee, Prius and RAV4 account for
+12, 73 and 6 changed triangles. The V12 Zagato had 182 more, including
+the Lexan vent, and the ML63 AMG had four in mask 8 only. Both Range
+Rovers stayed unchanged. The merged UPVH and VO3D payloads match byte
+for byte on all seven cars. The original comparison in `out/rc/side-glass`
+found no changed regions.
+
+The review comparison at `e13247b3` and `b83cbf19` in `out/review-base`
+and `out/review-after` used 14 cars with the same options. All UPVH and
+VO3D entries still match. The Prius, Cuda and R8 GT changed 44, 34 and 16
+clear-glass bindings. The M5, A4 Avant, Challenger SRT8, Peugeot 905 and
+Corvette ZR1 #4 changed 26, 16, 36, 48 and 126 opaque bindings. The other
+six chunks are byte-identical. The A4 and Corvette shrank by 4 KiB each.
+The other sizes did not change. The five standard views in
+`out/rc/side-glass-review` had zero changed regions.
+
+At `--exterior-lod 2` (`out/review-lod2`), each M5 front window has all
+19 triangles on the front door (left pair 10/11, right 8/9). The Corvette
+has 33 and 16 clear triangles in two islands per side, joined by a black
+Lexan border. Both islands use the door (left 9/10, right 8/9), matching
+LODs 1, 3 and 4.
 
 Confirmed-runtime. VM runs `vm1-20261228-211215` and `vm1-20261228-211451`
 successfully applied `fullVisualDamage` then `forceOpenPanels` to IDs 2,
 4 and 1. In the matching side view the Jeep's diagonal cut through the
-fixed glass is gone (shot 03). The Prius quarter window is intact after
+fixed glass is gone (shot 03). The Prius rear quarter window is intact after
 the same hit (09 and 14). The RAV4's exterior was already consistent
 (16 and 21). Its full-model fix is visible in the packed triangle data.
+The VM used the initial fix. The Jeep and RAV4 still match those chunks.
+The Prius subsequently changed only at the front exterior windows.
 
 ## Visible trims keep their trim
 
