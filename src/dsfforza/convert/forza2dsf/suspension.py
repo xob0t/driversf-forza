@@ -14,11 +14,6 @@ from dsfforza.formats import upvh
 _PROFILE = np.array([(-233, -209), (-233, 209), (233, 339), (233, -339)]) / (2 * POSITION_SCALE)
 
 
-# The moving housing on the same part measures 391 x 405 units across.
-# Its depth here is the recess of the wheel face inside the inboard rim.
-_HOUSING = np.sign(_PROFILE) * (391, 405) / (2 * POSITION_SCALE)
-
-
 def _triangles(builder, draws):
     """Read emitted, indexed faces so both LOD selection and rotor retries are respected."""
     batches = []
@@ -58,10 +53,6 @@ def spans(body, wheel, hub):
     if not len(rim):
         return []
     contact = x + rim.min()
-    # End inside the hub at the steering pivot when the wheel encloses it.
-    # Otherwise stop at the face. Never extend through the outside of a wheel.
-    outer = x if rim.min() <= 0 <= rim.max() else contact
-    lip = x + wheel[:, :, 0].min()
     hits = _crossings(body, y, z)
     links = []
     for sign in (1, -1):
@@ -72,47 +63,40 @@ def spans(body, wheel, hub):
         inner = mounts.max()
         if round(inner * POSITION_SCALE) >= round(contact * POSITION_SCALE):
             continue
-        links.append((sign * float(inner), sign * float(lip), sign * float(outer)))
+        links.append((sign * float(inner), sign * float(contact)))
     return links
 
 
 def _mesh(links, hub):
-    """A transverse arm and, where the wheel has a recess, a moving hub housing."""
-    points, faces, moving, normals = [], [], [], []
-    for inner, lip, outer in links:
-        rings = [(inner, _PROFILE)]
-        if abs(round(inner * POSITION_SCALE)) < abs(round(lip * POSITION_SCALE)) < abs(round(outer * POSITION_SCALE)):
-            rings.extend(((lip, _PROFILE), (lip, _HOUSING)))
-        rings.append((outer, rings[-1][1]))
-        for index, (x, profile) in enumerate(rings):
-            base = len(points)
-            points.extend((x, hub[1] + y, hub[2] + z) for y, z in profile)
-            moving.extend([index != 0] * 4)
-            # Average the adjacent face directions around each ring.
-            tangent = np.roll(profile, -1, axis=0) - np.roll(profile, 1, axis=0)
-            normals.extend((0, -dz, dy) for dy, dz in tangent)
-            if not index:
-                continue
-            for i in range(4):
-                j = (i + 1) % 4
-                for face in ((i - 4, i, j - 4), (j - 4, i, j)):
-                    faces.append([base + k for k in (face if outer > 0 else face[::-1])])
-    normals = np.array(normals)
+    """Open trapezoidal links, winding reversed on the right side."""
+    points, faces = [], []
+    for inner, outer in links:
+        base = len(points)
+        for x in (inner, outer):
+            points.extend((x, hub[1] + y, hub[2] + z) for y, z in _PROFILE)
+        for i in range(4):
+            j = (i + 1) % 4
+            for face in ((i, i + 4, j), (j, i + 4, j + 4)):
+                faces.append([base + k for k in (face if outer > 0 else face[::-1])])
+    # Smooth around the profile, as on 126. The tangent joins the neighbours
+    # of each corner, with the vertex normal perpendicular to it and to X.
+    tangent = np.roll(_PROFILE, -1, axis=0) - np.roll(_PROFILE, 1, axis=0)
+    normals = np.array([(0, -dz, dy) for dy, dz in tangent])
     normals /= np.linalg.norm(normals, axis=1)[:, None]
-    return np.array(points), np.array(faces), np.array(moving), normals
+    return np.array(points), np.array(faces), np.tile(normals, (2 * len(links), 1))
 
 
 def _encode(mesh, pair, body):
     from dsfforza.convert.damage.mesh_fields import SUSPENSION_TRAVEL_DY
     from dsfforza.convert.damage.normals import _write_normal_deltas
 
-    points, faces, moving, normals = mesh
+    points, faces, normals = mesh
     n = len(points)
     sky = vertices.body_sky(points, normals, body)
     uv = np.tile(TRIM_UV, (n, 1))
     raw = bytearray(vertices.encode_vertices_batch(28, points, uv, None, normals, bytes((*pair, 0, 1)) * n, sky))
     target = points.copy()
-    target[moving, 1] += SUSPENSION_TRAVEL_DY
+    target.reshape(-1, 8, 3)[:, 4:, 1] += SUSPENSION_TRAVEL_DY
     np.ndarray((n, 3), "<f2", raw, 20, (28, 2))[:] = target
     _write_normal_deltas(raw, 28, 16, 0, faces.ravel(), list(range(n)), points, target)
     return raw
@@ -129,6 +113,8 @@ def add_parts(builder, lods, mask, hierarchy, template, centres, *, exterior):
         return ids.index(uid)
 
     records = {r.role: r for r in h.records if r.type in (1, 2)}
+    # Resolve the wheel well before the upright and caliper draws join the
+    # body. Coarser Forza LODs put the well in body instead of undercarriage.
     body = _triangles(builder, lods[0][mask])
     report = {}
     for role, wheel_role, hub in ((188, 27, centres[0]), (190, 29, centres[1])):
