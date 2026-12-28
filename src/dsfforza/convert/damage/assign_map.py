@@ -222,6 +222,7 @@ class _AssignMap(Mapping):
             if owner is not None:
                 out._extra[(sid, k)] = pr
                 members[pr].add(owner)
+        out.box_votes = {sid: votes for sid, votes in self.box_votes.items() if sid in sub_owner}
         out._len = None
         return out, members
 
