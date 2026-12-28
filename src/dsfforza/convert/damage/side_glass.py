@@ -99,11 +99,14 @@ def bind_panes(plan, sections, lod, pool_cache, out, per_section):
             if pair is None:
                 continue
             area = _areas(tris).sum()
-            inside = pair in boxes and _inside(tris, boxes[pair])
-            if inside:
-                supported[pair] = max(supported[pair], area)
+            # Support is geometric. A coarse LOD may put the main window
+            # entirely on the chassis even where the door skin fits it.
+            x = tris[:, :, 0].mean()
+            for door, box in boxes.items():
+                if x * box.centre[0] > 0 and _inside(tris, box):
+                    supported[door] = max(supported[door], area)
             if len({out[ref] for ref in refs}) > 1:
-                crosses = not inside and plan.chassis in labels
+                crosses = pair in boxes and plan.chassis in labels and not _inside(tris, boxes[pair])
                 pending.append((section.name, pair, refs, area, crosses))
 
     # A lower corner of the skin can extend under a separate quarter

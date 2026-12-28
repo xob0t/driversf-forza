@@ -121,6 +121,10 @@ def test_overhanging_quarter_light_and_main_pane_in_any_section_order():
     insert = ("glassLR", "window", quarter, [BODY, DOOR])
     assert _resolve([insert, primary]) == [[BODY, BODY], [DOOR, DOOR]]
     assert _resolve([primary, insert]) == [[DOOR, DOOR], [BODY, BODY]]
+    # The finest door still fits the main window when a coarse LOD loses
+    # its shut line. Preserve unanimous votes and still recognise the insert.
+    fixed = (*primary[:3], [BODY, BODY])
+    assert _resolve([insert, fixed]) == [[BODY, BODY], [BODY, BODY]]
     # A whole insert inside the door also moves. A separate smaller
     # insert alone cannot displace the main pane when that overhangs.
     inside = ("glassLF", "window", quarter + [0, 0, 0.15], [BODY, DOOR])
