@@ -1814,6 +1814,10 @@ def build_car(
             car = fh4_forzavista.without_detail(car)
             continue
         caliper_blob = None
+        if not early_over and "suspension" in report:
+            from dsfforza.convert.forza2dsf import suspension
+
+            suspension.settle(stream, clones[0], None if probe else clones[2], report["suspension"])
         if not early_over and "brake_calipers" in report:
             calipers.settle(stream, clones[0], None if probe else clones[2], report["brake_calipers"])
             if "decals" in report:

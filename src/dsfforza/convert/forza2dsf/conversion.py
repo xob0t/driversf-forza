@@ -307,6 +307,15 @@ def _interior_glass_bindings(dmg, car: ForzaCar, opts: ConvertOptions, host_link
     return skin, doors or None
 
 
+def _cabin_reports(report):
+    """Snapshot the reports that follow a recovered exterior (including its link draws).
+
+    Each cabin attempt replaces the exterior fields but reuses the suspension
+    dictionary containing the full model. The draw records themselves are immutable.
+    """
+    return {key: report[key].copy() for key in ("exterior", "suspension") if key in report}
+
+
 def convert(
     stream,
     full: Entry,
@@ -1132,6 +1141,22 @@ def convert(
             added.append(target_builder.add_flat(pm.material, pm.vertices, idx_list))
         return added
 
+    def add_links(builder, lods, mask, template, *, exterior):
+        # Xbox host-free builds have empty suspension parents. PC scenes can
+        # provide their own running gear and have a different wheel hierarchy.
+        if hf_gen is None or dmg is None or car.scene is not None:
+            return
+        # Some Xbox cars have the entire floor and wheel wells in "body".
+        # Check the actual surfaces in both models (research/wheels.md, #1324).
+        from dsfforza.convert.forza2dsf import suspension
+
+        centres = (
+            (half_track, hw.hub_y, axle_mid + dims.wheelbase / 2),
+            (rear_half_track, rear_hub_y, axle_mid - dims.wheelbase / 2),
+        )
+        links = suspension.add_parts(builder, lods, mask, dmg.upvh, template, centres, exterior=exterior)
+        report.setdefault("suspension", {})["exterior" if exterior else "full"] = links
+
     variant_delta = 0
     if not opts.skip_full:
         # Full entry: part 0 gets the body per LOD, the wheel part gets the wheel.
@@ -1202,6 +1227,7 @@ def convert(
         nonr = child(full, "NONR")
         modl = child(nonr, "MODL")
         host_modl = payload(stream, modl)
+        add_links(builder, part_lods, min(opts.lods), host_modl, exterior=False)
         if brakes:
             # One upright bake for both entries, using the sharpest fitted wheel.
             lod = min(opts.lods[min(opts.lods)], opts.exterior_lod)
@@ -1392,6 +1418,7 @@ def convert(
                     textures=tex_ext,
                 )
             }
+        add_links(ext_builder, ext_lods, EXTERIOR_MASK, ext_template, exterior=True)
         if brakes:
             calipers.add_parts(ext_builder, ext_lods, EXTERIOR_MASK, tex_ext, brakes, exterior=True)
         if car.scene is not None:
@@ -1453,7 +1480,8 @@ def convert(
                 elif rejected:
                     recovered = opts.recover_cabin(stream, full, seed, exterior, rejected, opts.exterior_check)
                     if recovered is not None:
-                        name, flat, report["exterior"] = recovered
+                        name, flat, recovered_reports = recovered
+                        report.update(recovered_reports)
                         size = entry_size(child(exterior, "MDXN"))
                         log(f"exterior entry: packed {name} to fit")
                 report["chase_cabin"] = {**chase.report, "cabin": name, "mdxn": size, **flat}
@@ -1467,7 +1495,7 @@ def convert(
                 )
                 return
             if opts.recover_cabin is not None:
-                rejected.append((_copy.deepcopy(exterior), (name, flat, report["exterior"])))
+                rejected.append((_copy.deepcopy(exterior), (name, flat, _cabin_reports(report))))
             log(f"exterior entry: the cabin from {name}: MDXN {size:#x}, over: {'; '.join(problems)}")
 
     chase = None
