@@ -2183,10 +2183,11 @@ Project each wheel triangle into YZ. On a profile edge parameterised
 by `q` from 0 to 1, each triangle barycentric weight is affine in `q`.
 Intersect the three nonnegative intervals with `[0, 1]`. The smallest
 X on the clipped edge occurs at one endpoint. Take the first such
-contact across all four edges and all faces. Extend the link to that
-point only if the tip would otherwise fall inside the opening. Retain
-the axial overlap test so this never adds a link through an existing
-connection. The wheel is straight ahead in this construction. The
+contact across all four edges and all faces. The first version at
+`e494cbc2` only extended the link if the tip fell inside the opening.
+The domed-disc check below supersedes that one-sided rule. Retain the
+axial overlap test to preserve existing connections. The wheel is
+straight ahead in this construction. The
 suspension stays transverse as DSF steers the wheel.
 
 On the same archive survey this changes the quantized outer X of 496
@@ -2229,6 +2230,49 @@ and Corrado. Both runs finished without crashes. The second run used
 match the final build byte for byte. The F-350's full-model end moves
 0.17 mm before packing, affecting its morph target. The final exterior
 was unchanged.
+
+### Domed discs and cabin retries (#1324)
+
+Confirmed-static. On a convex wheel disc the apex at the axle lies
+outboard of the surrounding face. An open trapezoid has no vertex at the
+apex. Stop at the minimum X on the clipped walls in both directions,
+using the axial hit only when no projected wall intersects. Skip the
+link if either the centre or the first wall already reaches the body
+after packing. For a square pyramid receding at unit slope the widest
+two corners touch first, 339 / 8192 metres before the apex. The
+synthetic dome test checks that distance and its mirror.
+
+The 442-car replay (`out/wheels-check/survey-dome.csv`) still has 3,514
+links and 22 overlaps. Relative to `905f505c`, 118 ends on 25 cars move
+inward in packed position or morph X (76 full, 42 exterior, 100 with a
+position change). The largest move is 23.93 mm to the inboard lip of
+the Honda #33 Lola front hub. Six FH1 full models with domed discs
+account for 24 ends. The Explorer and Kenworth shorten by 16.11 and
+11.34 mm before packing. The other four are the Corolla DX, Focus ZX4,
+Express and A4 Avant. Together with the earlier tapered faces, 622
+ends on 99 cars differ from the axial hit. The change from the first
+version including the missing mounts affects 104 cars.
+
+Paired builds at `905f505c` and `bfa5c18e` in `out/dome-base` and
+`out/dome-fixed` changed the six FH1 cars. The Bora and 2008 Range
+Rover were unchanged. UPVH, VO3D and indexed geometry outside suspension
+matched for all eight. The standard exterior and cockpit comparison
+reported no changed regions. For the full model, recomputing first
+contact from the packed left link rings at rest gave a maximum absolute
+axial difference of 0.43 mm on these six cars, down from 16.23 mm
+(`out/dome-rest.log`). In the same static projection, turning the wheel
+about Y while the shaft remains transverse can leave clearance at the
+end. At half lock the Explorer measured 4.18 mm and at full lock the
+Kenworth measured 12.93 mm. These projections use one spin angle.
+They do not establish a visible gap in game.
+
+Cabin selection can change the set of triangles in the exterior body
+used for these intersections. `spool_limits.recover_cabin` restores
+the saved entry's children and returns the paired report. Snapshot
+the suspension dictionary with each candidate because the next attempt
+replaces its exterior key. Otherwise settling could use a discarded
+candidate's list of moving ends. The regression test exercises an
+omitted axle in the fallback. No affected production car was confirmed.
 
 ## Open
 
