@@ -72,7 +72,9 @@ def _profile_contact(wheel, centre):
     hit = (lo <= hi) & ~((delta == 0) & (weight < 0)).any(axis=0)
     dx = np.roll(x, -1, axis=0) - x
     first = (x + dx * np.where(dx < 0, hi, lo))[hit]
-    return max(centre, first.min()) if len(first) else centre
+    # On a domed wheel disc the centre projects beyond the face. Stop at
+    # the first wall contact in either direction (research/wheels.md).
+    return first.min() if len(first) else centre
 
 
 def _section_mount(body, hub, sign, inboard):
@@ -141,7 +143,8 @@ def spans(body, wheel, hub):
             if mount is None:
                 continue
             inner, mount_y = mount
-        if round(inner * POSITION_SCALE) >= round(contact * POSITION_SCALE):
+        # A protruding tip or a domed face can already reach the body.
+        if round(inner * POSITION_SCALE) >= round(min(contact, outer) * POSITION_SCALE):
             continue
         links.append((sign * float(inner), sign * float(outer), float(mount_y)))
     return links

@@ -9,6 +9,7 @@ from tests.test_lamp_shaders import _container
 from tests.test_rear_wheel_part import _host, _leaf
 
 from dsfforza.convert.damage import hierarchy_gen as hg
+from dsfforza.convert.forza2dsf import conversion
 from dsfforza.convert.forza2dsf import suspension as sus
 from dsfforza.convert.forza2dsf.builder import Builder
 from dsfforza.convert.forza2dsf.materials import POSITION_SCALE, TRIM, TRIM_LOD1
@@ -78,6 +79,20 @@ def test_open_link_reaches_the_flank_of_a_tapered_hub():
     assert not sus.spans(_walls(0.66), wheel, (0.75, 0, 0))
 
 
+def test_open_link_stops_at_domed_disc_before_the_centre_peak():
+    tip = (0.1, 0, 0)
+    corners = [(0, y, z) for y, z in ((-0.1, -0.1), (-0.1, 0.1), (0.1, 0.1), (0.1, -0.1))]
+    wheel = np.array([[tip, a, b] for a, b in zip(corners, corners[1:] + corners[:1])])
+    # The square pyramid recedes by max(|Y|, |Z|). The widest corners
+    # of the trapezoid touch first, at |Z| = half the upper edge.
+    end = 0.6 + 0.1 - 339 / (2 * POSITION_SCALE)
+    links = sus.spans(_walls(0.5, -0.5), wheel, (0.6, 0, 0))
+    assert np.allclose(links, [(0.5, end, 0), (-0.5, -end, 0)])
+    # A recessed wheel centre can also put first contact inboard of the hub.
+    wheel[:, :, 0] -= 0.1
+    assert not sus.spans(_walls(0.59), wheel, (0.6, 0, 0))
+
+
 def test_mirrored_links_use_the_same_stock_section_and_outward_winding():
     points, faces, normals = sus._mesh([(0.5, 0.625, 0), (-0.5, -0.625, 0)], (0.75, 0, 0))
     assert np.allclose(points[:8] * (-1, 1, 1), points[8:])
@@ -126,6 +141,19 @@ def test_link_draws_shared_with_correct_parts_in_both_models():
             data = builder.buffers[28]
             assert data[start + 12 : start + 16] == bytes((rec.slot, rec.model, 0, 1))
         assert not sus.add_parts(builder, lods, mask, gen.upvh, template, centres, exterior=bool(kind))
+
+
+def test_recovered_cabin_keeps_its_own_suspension_draws():
+    full = {"188": {"wheel": 0}}
+    original = {"190": {"wheel": 2}}
+    report = {"exterior": {"submodels": 5}, "suspension": {"full": full, "exterior": original}}
+    saved = conversion._cabin_reports(report)
+    report["exterior"] = {"submodels": 4}
+    report["suspension"]["exterior"] = {}
+    report.update(saved)
+    assert report["exterior"] == {"submodels": 5}
+    assert report["suspension"] == {"full": full, "exterior": original}
+    assert conversion._cabin_reports({"exterior": {}}) == {"exterior": {}}
 
 
 def test_settle_preserves_fixed_mount_and_travel():

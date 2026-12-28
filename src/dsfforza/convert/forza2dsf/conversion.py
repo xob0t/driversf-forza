@@ -307,6 +307,15 @@ def _interior_glass_bindings(dmg, car: ForzaCar, opts: ConvertOptions, host_link
     return skin, doors or None
 
 
+def _cabin_reports(report):
+    """Snapshot the reports that follow a recovered exterior (including its link draws).
+
+    Each cabin attempt replaces the exterior fields but reuses the suspension
+    dictionary containing the full model. The draw records themselves are immutable.
+    """
+    return {key: report[key].copy() for key in ("exterior", "suspension") if key in report}
+
+
 def convert(
     stream,
     full: Entry,
@@ -1471,7 +1480,8 @@ def convert(
                 elif rejected:
                     recovered = opts.recover_cabin(stream, full, seed, exterior, rejected, opts.exterior_check)
                     if recovered is not None:
-                        name, flat, report["exterior"] = recovered
+                        name, flat, recovered_reports = recovered
+                        report.update(recovered_reports)
                         size = entry_size(child(exterior, "MDXN"))
                         log(f"exterior entry: packed {name} to fit")
                 report["chase_cabin"] = {**chase.report, "cabin": name, "mdxn": size, **flat}
@@ -1485,7 +1495,7 @@ def convert(
                 )
                 return
             if opts.recover_cabin is not None:
-                rejected.append((_copy.deepcopy(exterior), (name, flat, report["exterior"])))
+                rejected.append((_copy.deepcopy(exterior), (name, flat, _cabin_reports(report))))
             log(f"exterior entry: the cabin from {name}: MDXN {size:#x}, over: {'; '.join(problems)}")
 
     chase = None
