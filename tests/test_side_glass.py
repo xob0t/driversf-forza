@@ -73,3 +73,71 @@ def test_two_panes_in_one_section_keep_separate_owners_and_original_box_votes():
     assert subset.box_votes[sid][DOOR].tolist() == [0, 3]
     assert subset.box_votes[sid][BODY].tolist() == [1, 2]
     assert set(members) == {DOOR, BODY}
+
+
+def test_coarse_mesh_can_lose_all_front_door_votes_even_with_a_front_shut_line():
+    rear = (19, 22)
+    boxes = {rear: Box((0.7, -0.4, -2.0), (0.8, 0.3, -1.0)), DOOR: BOX}
+    assert _owner(_quad(-0.7), [BODY, rear], boxes, BODY) == DOOR
+    assert _owner(_quad(-0.7), [BODY, BODY], boxes, BODY) == BODY
+    assert _owner(_quad(-0.7) * [-1, 1, 1], [BODY, rear], boxes, BODY) == BODY
+
+
+def _resolve(draws):
+    plan = SimpleNamespace(
+        _hf_panel_boxes={31: BOX},
+        panels={DOOR: SimpleNamespace(role=31)},
+        swinging={DOOR},
+        chassis=BODY,
+        place=SimpleNamespace(dy=0, dz=0),
+        _get_placed_pool=lambda _, sub, *_args: (0, [None, sub.points]),
+    )
+    sections, counts, assignments, subs = {}, {}, _AssignMap(), []
+    for name, material, tris, labels in draws:
+        n = len(tris)
+        sub = SimpleNamespace(
+            material=material,
+            lod=1,
+            points=tris.reshape(-1, 3),
+            tri_array=lambda n=n: np.arange(n * 3).reshape(-1, 3),
+        )
+        subs.append(sub)
+        sections.setdefault(name, SimpleNamespace(name=name, subsections=[])).subsections.append(sub)
+        for k, pair in enumerate(labels):
+            assignments[id(sub), k] = pair
+        counts.setdefault(name, Counter()).update(labels)
+    bind_panes(plan, list(sections.values()), 1, {}, assignments, counts)
+    for name, section in sections.items():
+        assert counts[name] == Counter(
+            assignments[id(sub), k] for sub in section.subsections for k in range(len(sub.tri_array()))
+        )
+    return [[assignments[id(sub), k] for k in range(len(sub.tri_array()))] for sub in subs]
+
+
+def test_overhanging_quarter_light_and_main_pane_in_any_section_order():
+    primary = ("glassLF", "window", _quad(-0.5), [DOOR, DOOR])
+    quarter = _quad(-0.98)
+    quarter[:, :, 1] *= 0.5
+    insert = ("glassLR", "window", quarter, [BODY, DOOR])
+    assert _resolve([insert, primary]) == [[BODY, BODY], [DOOR, DOOR]]
+    assert _resolve([primary, insert]) == [[DOOR, DOOR], [BODY, BODY]]
+    # A whole insert inside the door also moves. A separate smaller
+    # insert alone cannot displace the main pane when that overhangs.
+    inside = ("glassLF", "window", quarter + [0, 0, 0.15], [BODY, DOOR])
+    assert _resolve([primary, inside]) == [[DOOR, DOOR], [DOOR, DOOR]]
+    assert _resolve([inside, ("glassLF", "window", _quad(-0.04), [BODY, DOOR])]) == [[DOOR, DOOR], [DOOR, DOOR]]
+
+
+def test_only_frit_connected_to_a_glass_edge_follows_the_clear_pane():
+    clear = _quad(-0.5)
+    adjacent = _quad(-0.3)
+    isolated = _quad(-1.5)
+    for material in ("black_glass", "black_glass_breakable"):
+        result = _resolve(
+            [
+                ("lexanLF", "window", clear, [DOOR, DOOR]),
+                ("lexanLF", material, np.vstack((adjacent, isolated)), [BODY, BODY, BODY, DOOR]),
+                ("lexanLF", "badge", adjacent, [BODY, BODY]),
+            ]
+        )
+        assert result == [[DOOR, DOOR], [DOOR, DOOR, BODY, DOOR], [BODY, BODY]]
