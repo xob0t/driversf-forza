@@ -35,6 +35,8 @@ from .materials import (
     ART,
     CHECK_LENS,
     DIFFUSE,
+    DIFFUSE_GLASS_SHADERS,
+    DIFFUSE_GLASS_TINT,
     GLASS_TINT,
     ILLUMINATING_GLASS,
     LBK_SCALES,
@@ -44,7 +46,16 @@ from .materials import (
     LENS_MIN,
     LENS_STRIP_X,
     LENS_TILING,
+    LIT_GLASS_SHADERS,
+    MASK_TINT_ENABLED,
+    MASK_TINT_GLASS,
+    MASK_TINT_MAP,
     OPACITY,
+    PATTERN_GLASS_SHADERS,
+    PATTERN_MASK,
+    PATTERN_TINT,
+    PATTERN_TINT_2,
+    RIDGED_TINT,
     ROTOR_SHADERS,
     RTNT_SW,
     SIZE,
@@ -67,6 +78,7 @@ from .materials import (
     lens_tint,
     masked_lens,
     part_type,
+    pattern_mask_active,
     role,
     rotor_swatch,
     section_name,
@@ -376,9 +388,13 @@ def _emission_maps(shader, fields):
     def enabled(key):
         return getattr(fields.get(key), "value", False)
 
-    if shader in ILLUMINATING_GLASS or shader in ("gls_ch1glossopacityemissive", "lighting_ch1normlitertint"):
+    if (
+        shader in ILLUMINATING_GLASS
+        or shader in LIT_GLASS_SHADERS
+        or shader in ("gls_ch1glossopacityemissive", "lighting_ch1normlitertint")
+    ):
         yield 1156339763, 763429556, int(shader.startswith("glm_ch2"))
-        if enabled(3589082118):
+        if shader not in LIT_GLASS_SHADERS and enabled(3589082118):
             yield 3714532035, 2949269687, 0  # optional T8.r
     elif shader.startswith("lighting_ch1simple"):
         # The scalar branch always takes T5.r even when the RGB switch is off.
@@ -429,7 +445,139 @@ def _project_ch2(window, draws, image, tiling):
     return result
 
 
-def _lamp_image(window, rgb, maps, colour, draws):
+def _mip_plane_for_samples(plane: np.ndarray, pos: np.ndarray, samples: np.ndarray, tris: np.ndarray) -> np.ndarray:
+    """Box-downsample power-of-two plane axes to match D3D11 mip footprint (texels per window pixel)."""
+    if not len(tris):
+        return plane
+    p0, p1, p2 = pos[tris[:, 0], :2], pos[tris[:, 1], :2], pos[tris[:, 2], :2]
+    s0, s1, s2 = samples[tris[:, 0]], samples[tris[:, 1]], samples[tris[:, 2]]
+    dp = np.concatenate((np.linalg.norm(p1 - p0, axis=1), np.linalg.norm(p2 - p0, axis=1)))
+    du = np.concatenate((np.abs(s1[:, 0] - s0[:, 0]), np.abs(s2[:, 0] - s0[:, 0])))
+    dv = np.concatenate((np.abs(s1[:, 1] - s0[:, 1]), np.abs(s2[:, 1] - s0[:, 1])))
+    valid = dp > 0.5
+    if not valid.any():
+        return plane
+    # Median periods per output pixel along each source texture axis.
+    pu = float(np.median(du[valid] / dp[valid]))
+    pv = float(np.median(dv[valid] / dp[valid]))
+    out = plane
+    for axis, periods_per_px in ((0, pu), (1, pv)):
+        dim = out.shape[1 - axis]
+        rho = periods_per_px * dim
+        while dim >= 2 and dim % 2 == 0 and rho >= 2.0:
+            out = 0.5 * (out[:, 0::2] + out[:, 1::2]) if axis == 0 else 0.5 * (out[0::2, :] + out[1::2, :])
+            dim //= 2
+            rho *= 0.5
+    return out
+
+
+def _project_uv_plane(window, draws, plane, tiling, *, channel: int = 1, rot_deg: float = 0.0):
+    """Resample a linear float64 mask plane on TEXCOORD<channel> onto window's TEXCOORD0 grid."""
+    from dsfforza.convert.dsf_materials.zbuffer import _zbuffer_fragments
+
+    from .mesh import decode
+
+    result = np.zeros(window.size[::-1], dtype=np.float64)
+    if plane is None or not plane.size:
+        return result
+    rad = rot_deg * 0.017453292519943295
+    sin_r, cos_r = math.sin(rad), math.cos(rad)
+    sx, sy = tiling
+    for model, mesh in reversed(draws):
+        xyz, _, start, indices = decode(model, mesh)
+        if not len(indices) or len(getattr(model, "uvs", ())) <= channel:
+            continue
+        uv = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=np.float64)
+        uv_src = np.asarray(model.uvs[channel][start : start + len(xyz)], dtype=np.float64)
+        pos = np.column_stack((window.pixels(uv), np.zeros(len(xyz))))
+        su = uv_src[:, 0]
+        sv = 1.0 - uv_src[:, 1]
+        if rot_deg:
+            ru = cos_r * su - sin_r * sv
+            rv = cos_r * sv + sin_r * su
+            samples = np.column_stack((ru * sx, rv * sy))
+        else:
+            samples = np.column_stack((su * sx, sv * sy))
+        tris = indices.reshape(-1, 3)
+        mip = _mip_plane_for_samples(plane, pos, samples, tris)
+        idx, _, u, v = _zbuffer_fragments(pos[tris], samples[tris], 0, 0, *window.size, step_x=1, step_y=1)
+        result.flat[idx] = _sample_wrap(mip, u, v)
+    return result
+
+
+def _b2_ch2_equal_uv0(draws, channel: int) -> bool:
+    from .mesh import decode
+
+    for model, mesh in draws:
+        xyz, _, start, indices = decode(model, mesh)
+        if not len(indices):
+            continue
+        if len(getattr(model, "uvs", ())) <= channel:
+            return False
+        uv0 = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=np.float64)[indices]
+        uvc = np.asarray(model.uvs[channel][start : start + len(xyz)], dtype=np.float64)[indices]
+        if not np.allclose(uv0, uvc, atol=1e-5):
+            return False
+    return bool(draws)
+
+
+def _b2_emission_alpha(window, draws, ns, shader, fields, mask_lin, mask_cache):
+    """Exact CarLightScenario.pc.pso spatial emission mask in [0, 1] for B2 shaders."""
+    x, y = _window_grid(window)
+    plane_w = _downsample_plane(mask_lin, window, (1.0, 1.0))
+    w = _sample_wrap(plane_w, x[None, :], y[:, None])
+    c_e0 = valid_lens_tint(getattr(fields.get(fh4_lamps.PATTERN_EMISSION_COLOURS[0]), "value", None))
+    c_e1 = valid_lens_tint(getattr(fields.get(fh4_lamps.PATTERN_EMISSION_COLOURS[1]), "value", None))
+    if c_e0 is None or c_e1 is None:
+        return np.ones(window.size[::-1], dtype=np.float64)
+    e0, e1 = max(c_e0), max(c_e1)
+    e_max = max(e0, e1)
+    if e_max <= 0.0:
+        return np.zeros(window.size[::-1], dtype=np.float64)
+    col_w = np.clip((e0 + w * (e1 - e0)) / e_max, 0.0, 1.0)
+
+    def _rot(key):
+        val = getattr(fields.get(key), "value", 0.0)
+        return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) else 0.0
+
+    def _tile(key):
+        val = getattr(fields.get(key), "value", (1.0, 1.0))
+        if isinstance(val, (tuple, list)) and len(val) == 2:
+            return float(val[0]), float(val[1])
+        return 1.0, 1.0
+
+    p24 = getattr(fields.get(2784679285), "path", None)
+    plane24 = _decode_pattern_mask_red(ns, p24, mask_cache) if p24 else None
+    m0 = (
+        _project_uv_plane(window, draws, plane24, _tile(898915583), channel=1, rot_deg=_rot(4009315450))
+        if plane24 is not None
+        else np.ones_like(w)
+    )
+    use_m1 = shader != "lighting_gls_2ch2maps_ch1lerp" or getattr(fields.get(2432376131), "value", None) is True
+    if use_m1:
+        p25 = getattr(fields.get(2625104304), "path", None)
+        plane25 = _decode_pattern_mask_red(ns, p25, mask_cache) if p25 else None
+        m1 = (
+            _project_uv_plane(window, draws, plane25, _tile(3139132188), channel=1, rot_deg=_rot(97449849))
+            if plane25 is not None
+            else np.ones_like(w)
+        )
+    else:
+        m1 = np.zeros_like(w)
+    m = m0 + w * (m1 - m0)
+    if shader != "lighting_gls_2ch2maps_ch1lerp" and getattr(fields.get(71343150), "value", None) is True:
+        p26 = getattr(fields.get(1494378059), "path", None)
+        plane26 = _decode_pattern_mask_red(ns, p26, mask_cache) if p26 else None
+        if plane26 is not None:
+            if _b2_ch2_equal_uv0(draws, 2):
+                p26_mip = _downsample_plane(plane26, window, (1.0, 1.0))
+                m = m * _sample_wrap(p26_mip, x[None, :], y[:, None])
+            else:
+                m = m * _project_uv_plane(window, draws, plane26, (1.0, 1.0), channel=2)
+    return np.clip(m * col_w, 0.0, 1.0)
+
+
+def _lamp_image(window, rgb, maps, colour, draws, *, b2_alpha=None):
     w, h = window.size
     x, y = (
         (np.arange(n) + off + 0.5) / scale
@@ -438,21 +586,29 @@ def _lamp_image(window, rgb, maps, colour, draws):
     y = y[:, None]
     image = Image.new("RGBA", (w, h), rgb)
     if colour:
-        src, (sx, sy), tint, minimum = colour
-        if minimum is None:  # T7/T8.rgb reflectance
-            linear = np.stack([_sample_channel(src, x * sx, y * sy, c) for c in "RGB"], axis=-1) * tint[:3]
-        else:  # T9.r transmission
-            linear = np.maximum(_sample_channel(src, x * sx, y * sy), minimum)[:, :, None] * tint[:3]
-        linear = np.clip(linear, 0.0, 1.0)
-        encoded = np.where(linear <= 0.0031308, 12.92 * linear, 1.055 * linear ** (1 / 2.4) - 0.055)
-        image = Image.fromarray(np.rint(encoded * 255).astype(np.uint8)).convert("RGBA")
-    alpha = np.ones((h, w), dtype=float)
-    for src, (sx, sy), channel in maps:
-        if channel:
-            alpha *= _project_ch2(window, draws, src, (sx, sy))
+        if colour[0] == "rgb":
+            image = _rgb_lens_image(window, colour[1])
+        elif colour[0] == "lerp":
+            image = _pattern_lens_image(window, colour[1], colour[2], colour[3])
         else:
-            alpha *= _sample_channel(src, x * sx, y * sy)
-    image.putalpha(Image.fromarray(np.rint(alpha * 255).astype(np.uint8)))
+            src, (sx, sy), tint, minimum = colour
+            if minimum is None:  # T7/T8.rgb reflectance
+                linear = np.stack([_sample_channel(src, x * sx, y * sy, c) for c in "RGB"], axis=-1) * tint[:3]
+            else:  # T9.r transmission
+                linear = np.maximum(_sample_channel(src, x * sx, y * sy), minimum)[:, :, None] * tint[:3]
+            linear = np.clip(linear, 0.0, 1.0)
+            encoded = np.where(linear <= 0.0031308, 12.92 * linear, 1.055 * linear ** (1 / 2.4) - 0.055)
+            image = Image.fromarray(np.rint(encoded * 255).astype(np.uint8)).convert("RGBA")
+    if b2_alpha is not None:
+        alpha = b2_alpha(window)
+    else:
+        alpha = np.ones((h, w), dtype=float)
+        for src, (sx, sy), channel in maps:
+            if channel:
+                alpha *= _project_ch2(window, draws, src, (sx, sy))
+            else:
+                alpha *= _sample_channel(src, x * sx, y * sy)
+    image.putalpha(Image.fromarray(np.rint(np.clip(alpha, 0.0, 1.0) * 255).astype(np.uint8)))
     return image
 
 
@@ -501,6 +657,113 @@ def _decode_lens_mask_bytes(data: bytes | None) -> np.ndarray | None:
     return red_u8.astype(np.float64) / 255.0
 
 
+def _decode_pattern_mask_bytes(data: bytes | None) -> np.ndarray | None:
+    """Decode B2 pattern mask red channel: UNORM formats plus BC4_SNORM (81)."""
+    plane = _decode_lens_mask_bytes(data)
+    if plane is not None:
+        return plane
+    if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) < 148:
+        return None
+    if bytes(data[:4]) != b"DDS " or bytes(data[84:88]) != b"DX10":
+        return None
+    if struct.unpack_from("<I", data, 128)[0] != 81:
+        return None
+    h, w = struct.unpack_from("<II", data, 12)
+    if w <= 0 or h <= 0 or len(data) < 148 + ((w + 3) // 4) * ((h + 3) // 4) * 8:
+        return None
+    arr = np.asarray(fh4_badge_bake.signed_red(bytes(data)), dtype=np.float64)
+    return arr if arr.shape == (h, w) and np.isfinite(arr).all() else None
+
+
+def _decode_pattern_mask_red(ns, path: str, cache: dict[str, np.ndarray | None]) -> np.ndarray | None:
+    if not isinstance(ns, dict) or "Texture" not in ns or not isinstance(path, str) or not path:
+        return None
+    key = ("pat", path.replace("\\", "/").casefold())
+    if key in cache:
+        return cache[key]
+    data = fh4_calipers._load_dds_bytes(ns, path, {})
+    plane = _decode_pattern_mask_bytes(data)
+    cache[key] = plane
+    return plane
+
+
+def _decode_lens_rgb_bytes(data: bytes | None) -> np.ndarray | None:
+    """Decode an UNORM DX10 DDS texture to hardware-linear float64 RGB (H, W, 3).
+
+    Honors D3D11 sRGB decode on DXGI 29/72/75/78/99, linear UNORM on
+    28/71/74/77/80/98, and BC4 missing-channel zero fill. Fails closed on
+    float, signed, truncated, or corrupt payloads.
+    """
+    if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) < 148:
+        return None
+    if bytes(data[:4]) != b"DDS " or bytes(data[84:88]) != b"DX10":
+        return None
+    fmt = struct.unpack_from("<I", data, 128)[0]
+    if fmt not in UNORM_MASK_FORMATS:
+        return None
+    h, w = struct.unpack_from("<II", data, 12)
+    if w <= 0 or h <= 0:
+        return None
+    if fmt in (28, 29):
+        if len(data) < 148 + w * h * 4:
+            return None
+        rgb_u8 = np.frombuffer(data, np.uint8, w * h * 4, 148).reshape(h, w, 4)[:, :, :3]
+    else:
+        block_bytes = 8 if fmt in (71, 72, 80) else 16
+        if len(data) < 148 + ((w + 3) // 4) * ((h + 3) // 4) * block_bytes:
+            return None
+        decoded = fh4_calipers._decode_dds_rgba(bytes(data))
+        if decoded is None or decoded[0].shape[:2] != (h, w):
+            return None
+        rgb_u8 = decoded[0][:, :, :3]
+    if fmt == 80:
+        out = np.zeros((h, w, 3), dtype=np.float64)
+        out[:, :, 0] = rgb_u8[:, :, 0].astype(np.float64) / 255.0
+        return out
+    if fmt in SRGB_MASK_FORMATS:
+        return fh4_emblems._SRGB_TO_LINEAR[rgb_u8]
+    return rgb_u8.astype(np.float64) / 255.0
+
+
+def _decode_lens_rgb(ns, path: str, cache: dict[str, np.ndarray | None]) -> np.ndarray | None:
+    if not isinstance(ns, dict) or "Texture" not in ns or not isinstance(path, str) or not path:
+        return None
+    key = path.replace("\\", "/").casefold()
+    if key in cache:
+        return cache[key]
+    data = fh4_calipers._load_dds_bytes(ns, path, {})
+    rgb = _decode_lens_rgb_bytes(data)
+    cache[key] = rgb
+    return rgb
+
+
+def _draw_hit_mask(model, mesh, h: int, w: int, tiling: tuple[float, float]) -> np.ndarray | None:
+    """Boolean (H, W) mask of texels inside a draw's bilinear tap support."""
+    from .mesh import decode
+
+    try:
+        xyz, _, start, indices = decode(model, mesh)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, StopIteration, FloatingPointError):
+        return None
+    if not len(indices) or len(indices) % 3 or not getattr(model, "uvs", None):
+        return None
+    if start < 0 or start + len(xyz) > len(model.uvs[0]):
+        return None
+    uv = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=np.float64)
+    if uv.ndim != 2 or uv.shape[1] != 2 or not np.isfinite(uv).all():
+        return None
+    with np.errstate(over="ignore", invalid="ignore"):
+        xy = np.column_stack((uv[:, 0] * tiling[0] * w, (1.0 - uv[:, 1]) * tiling[1] * h))
+    if not np.isfinite(xy).all():
+        return None
+    hit = np.zeros((h, w), dtype=bool)
+    for a, b, c in xy[indices.reshape(-1, 3)]:
+        _mark_triangle(hit, a, b, c, 1.0)
+        if hit.all():
+            break
+    return hit if hit.any() else None
+
+
 def _mask_region_stats(
     model,
     mesh,
@@ -520,35 +783,57 @@ def _mask_region_stats(
     g_spread = max(g_hi[i] - g_lo[i] for i in range(3))
     if g_spread <= 1:
         return g_spread, max(float(red_lin.mean()), lmin)
-    from .mesh import decode
-
-    try:
-        xyz, _, start, indices = decode(model, mesh)
-    except (AttributeError, IndexError, KeyError, TypeError, ValueError, StopIteration, FloatingPointError):
-        return None
-    if not len(indices) or len(indices) % 3 or not getattr(model, "uvs", None):
-        return None
-    if start < 0 or start + len(xyz) > len(model.uvs[0]):
-        return None
-    uv = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=np.float64)
-    if uv.ndim != 2 or uv.shape[1] != 2 or not np.isfinite(uv).all():
-        return None
     h, w = red_lin.shape
-    with np.errstate(over="ignore", invalid="ignore"):
-        xy = np.column_stack((uv[:, 0] * tiling[0] * w, (1.0 - uv[:, 1]) * tiling[1] * h))
-    if not np.isfinite(xy).all():
-        return None
-    hit = np.zeros((h, w), dtype=bool)
-    for a, b, c in xy[indices.reshape(-1, 3)]:
-        _mark_triangle(hit, a, b, c, 1.0)
-        if hit.all():
-            break
-    if not hit.any():
+    hit = _draw_hit_mask(model, mesh, h, w, tiling)
+    if hit is None:
         return None
     vals = red_lin[hit]
     r_lo = srgb_tint_rgb(tint, max(float(vals.min()), lmin))
     r_hi = srgb_tint_rgb(tint, max(float(vals.max()), lmin))
     return max(r_hi[i] - r_lo[i] for i in range(3)), max(float(vals.mean()), lmin)
+
+
+def _pattern_region_stats(
+    model,
+    mesh,
+    mask_lin: np.ndarray,
+    c0: tuple[float, float, float],
+    c1: tuple[float, float, float],
+) -> tuple[int, tuple[int, int, int]] | None:
+    """Return (max_srgb_spread, mean_srgb) of lerp(c0, c1, T_mask.r) on a draw's tap support."""
+
+    def _lerp_rgb(w_val: float) -> tuple[int, int, int]:
+        return srgb_tint_rgb(tuple(c0[i] + w_val * (c1[i] - c0[i]) for i in range(3)))
+
+    w_min, w_max = float(mask_lin.min()), float(mask_lin.max())
+    g_a, g_b = _lerp_rgb(w_min), _lerp_rgb(w_max)
+    g_spread = max(abs(g_b[i] - g_a[i]) for i in range(3))
+    if g_spread <= 1:
+        return g_spread, _lerp_rgb(float(mask_lin.mean()))
+    h, w = mask_lin.shape
+    hit = _draw_hit_mask(model, mesh, h, w, (1.0, 1.0))
+    if hit is None:
+        return None
+    vals = mask_lin[hit]
+    r_a, r_b = _lerp_rgb(float(vals.min())), _lerp_rgb(float(vals.max()))
+    return max(abs(r_b[i] - r_a[i]) for i in range(3)), _lerp_rgb(float(vals.mean()))
+
+
+def _rgb_region_stats(model, mesh, rgb_lin: np.ndarray) -> tuple[int, tuple[int, int, int]] | None:
+    """Return (max_srgb_spread, mean_srgb) of direct linear T8[18].rgb on a draw's tap support."""
+    g_lo = srgb_tint_rgb(tuple(float(x) for x in rgb_lin.min(axis=(0, 1))))
+    g_hi = srgb_tint_rgb(tuple(float(x) for x in rgb_lin.max(axis=(0, 1))))
+    g_spread = max(g_hi[i] - g_lo[i] for i in range(3))
+    if g_spread <= 1:
+        return g_spread, srgb_tint_rgb(tuple(float(x) for x in rgb_lin.mean(axis=(0, 1))))
+    h, w = rgb_lin.shape[:2]
+    hit = _draw_hit_mask(model, mesh, h, w, (1.0, 1.0))
+    if hit is None:
+        return None
+    vals = rgb_lin[hit]
+    r_lo = srgb_tint_rgb(tuple(float(x) for x in vals.min(axis=0)))
+    r_hi = srgb_tint_rgb(tuple(float(x) for x in vals.max(axis=0)))
+    return max(r_hi[i] - r_lo[i] for i in range(3)), srgb_tint_rgb(tuple(float(x) for x in vals.mean(axis=0)))
 
 
 def _cluster_passive_draws(draws, eff_size):
@@ -582,6 +867,29 @@ def _cluster_passive_draws(draws, eff_size):
     return [group for group, _ in clusters]
 
 
+def _window_grid(window):
+    return tuple(
+        (np.arange(n) + off + 0.5) / scale
+        for n, off, scale in zip(window.size, window.origin, window.source_size, strict=True)
+    )
+
+
+def _downsample_plane(plane: np.ndarray, window, tiling: tuple[float, float]) -> np.ndarray:
+    """Box-downsample power-of-two axes before periodic sampling to avoid minification aliasing."""
+    for axis, (scale, rep) in enumerate(zip(window.source_size, tiling, strict=True)):
+        target = abs(scale / rep) if rep else plane.shape[1 - axis]
+        while True:
+            dim = plane.shape[1 - axis]
+            if dim < 2 or dim % 2 or dim < 2 * target:
+                break
+            plane = (
+                0.5 * (plane[:, 0::2, ...] + plane[:, 1::2, ...])
+                if axis == 0
+                else 0.5 * (plane[0::2, :, ...] + plane[1::2, :, ...])
+            )
+    return plane
+
+
 def _passive_lens_image(
     window,
     red_lin: np.ndarray,
@@ -590,37 +898,59 @@ def _passive_lens_image(
     minimum: float,
 ) -> Image.Image:
     """Bake periodic LinearWrap max(T_mask.r, minimum) * tint into a Lights cell."""
-    x, y = (
-        (np.arange(n) + off + 0.5) / scale
-        for n, off, scale in zip(window.size, window.origin, window.source_size, strict=True)
-    )
-    plane = red_lin
-    for axis, (scale, rep) in enumerate(zip(window.source_size, tiling, strict=True)):
-        target = abs(scale / rep) if rep else plane.shape[1 - axis]
-        while True:
-            dim = plane.shape[1 - axis]
-            if dim < 2 or dim % 2 or dim < 2 * target:
-                break
-            plane = 0.5 * (plane[:, 0::2] + plane[:, 1::2]) if axis == 0 else 0.5 * (plane[0::2, :] + plane[1::2, :])
+    x, y = _window_grid(window)
+    plane = _downsample_plane(red_lin, window, tiling)
     samples = _sample_wrap(plane, x[None, :] * tiling[0], y[:, None] * tiling[1])
     linear = np.clip(np.maximum(samples, minimum)[:, :, None] * tint, 0.0, 1.0)
     encoded = np.rint(paint.encode_srgb(linear) * 255.0).astype(np.uint8)
     return Image.fromarray(encoded).convert("RGBA")
 
 
+def _pattern_lens_image(
+    window,
+    mask_lin: np.ndarray,
+    c0: tuple[float, float, float],
+    c1: tuple[float, float, float],
+) -> Image.Image:
+    """Bake periodic LinearWrap lerp(c0, c1, T_mask.r) into a Lights cell."""
+    x, y = _window_grid(window)
+    plane = _downsample_plane(mask_lin, window, (1.0, 1.0))
+    samples = _sample_wrap(plane, x[None, :], y[:, None])[:, :, None]
+    c0_arr = np.asarray(c0, dtype=np.float64)
+    c1_arr = np.asarray(c1, dtype=np.float64)
+    linear = np.clip(c0_arr + samples * (c1_arr - c0_arr), 0.0, 1.0)
+    encoded = np.rint(paint.encode_srgb(linear) * 255.0).astype(np.uint8)
+    return Image.fromarray(encoded).convert("RGBA")
+
+
+def _rgb_lens_image(window, rgb_lin: np.ndarray) -> Image.Image:
+    """Bake periodic LinearWrap hardware-linear T8[18].rgb into a Lights cell."""
+    x, y = _window_grid(window)
+    plane = _downsample_plane(rgb_lin, window, (1.0, 1.0))
+    linear = np.stack([_sample_wrap(plane[:, :, ch], x[None, :], y[:, None]) for ch in range(3)], axis=-1)
+    encoded = np.rint(paint.encode_srgb(np.clip(linear, 0.0, 1.0)) * 255.0).astype(np.uint8)
+    return Image.fromarray(encoded).convert("RGBA")
+
+
 def _collect_passive_candidate(out, kind, part, model, mesh, mat, lods):
+    if not lods or mesh.render_pass != 0x3C or not _passive_lamp_assembly(kind, part):
+        return
+    shader = getattr(mat.params, "shader_name", None)
+    fields = mat.params.parameters
     if (
-        lods
-        and mesh.render_pass == 0x3C
-        and getattr(mat.params, "shader_name", None) in ILLUMINATING_GLASS
-        and _passive_lamp_assembly(kind, part)
-        and getattr(mat.params.parameters.get(LENS_MASK_ENABLED), "value", None) is True
+        (shader in ILLUMINATING_GLASS and getattr(fields.get(LENS_MASK_ENABLED), "value", None) is True)
+        or pattern_mask_active(shader, fields)
+        or shader in DIFFUSE_GLASS_SHADERS
+        or (shader == MASK_TINT_GLASS and getattr(fields.get(MASK_TINT_ENABLED), "value", None) is True)
     ):
         out.append((kind, part, model, mesh, mat))
 
 
+_LAMP_GLASS_SHADERS = fh4_lamps.GLASS_EMISSIVE_SHADERS | PATTERN_GLASS_SHADERS | LIT_GLASS_SHADERS
+
+
 def _collect_lamp(lamps, kind, part, mat, model, mesh, sheets):
-    if getattr(mat.params, "shader_name", "") not in fh4_lamps.GLASS_EMISSIVE_SHADERS and not backing_pbr(mat.params):
+    if getattr(mat.params, "shader_name", "") not in _LAMP_GLASS_SHADERS and not backing_pbr(mat.params):
         return
     tech = backing_technique(role(kind, part, mat, sheets=sheets), mat.params)
     if not tech or fm.classify(tech) != (fm.TEXTURED, fm.LIGHTS):
@@ -818,7 +1148,7 @@ class Sheets:
 
         self.cabin_emboss = fh4_emboss.plan_cabin_emboss(draws, load)
 
-    def _lamp_maps(self, mat, *, lens):
+    def _lamp_maps(self, mat, *, lens, mask_cache=None, rgb_cache=None):
         fields = mat.params.parameters
 
         def load(texture, tiling):
@@ -834,7 +1164,26 @@ class Sheets:
         shader = mat.params.shader_name
         maps = [(*m, ch) for key, scale, ch in _emission_maps(shader, fields) if (m := load(key, scale))]
         colour_map = None
-        if (
+        if lens and shader in PATTERN_GLASS_SHADERS:
+            if pattern_mask_active(shader, fields):
+                c0 = valid_lens_tint(getattr(fields.get(PATTERN_TINT), "value", None))
+                c1 = valid_lens_tint(getattr(fields.get(PATTERN_TINT_2), "value", None))
+                path = getattr(fields.get(PATTERN_MASK), "path", None)
+                if c0 is not None and c1 is not None and c0 != c1 and path:
+                    mask_lin = _decode_pattern_mask_red(self.ns, path, mask_cache if mask_cache is not None else {})
+                    if mask_lin is not None:
+                        colour_map = ("lerp", mask_lin, c0, c1)
+        elif lens and (
+            shader in DIFFUSE_GLASS_SHADERS
+            or (shader == MASK_TINT_GLASS and getattr(fields.get(MASK_TINT_ENABLED), "value", None) is True)
+        ):
+            key = DIFFUSE_GLASS_TINT if shader in DIFFUSE_GLASS_SHADERS else MASK_TINT_MAP
+            path = getattr(fields.get(key), "path", None)
+            if path:
+                rgb_lin = _decode_lens_rgb(self.ns, path, rgb_cache if rgb_cache is not None else {})
+                if rgb_lin is not None:
+                    colour_map = ("rgb", rgb_lin)
+        elif (
             lens
             and getattr(fields.get(LENS_MASK_ENABLED), "value", False)
             and fields[LENS_MIN].value < 1
@@ -850,79 +1199,196 @@ class Sheets:
             colour_map = (*texture, scale, None)
         return maps, colour_map
 
+    def _lamp_lens_rgb(self, mat, rgb_cache):
+        """Fallback sRGB transmission tint for an active EMITTING_LENS cell."""
+        shader = mat.params.shader_name
+        fields = mat.params.parameters
+        if shader in PATTERN_GLASS_SHADERS:
+            c0 = valid_lens_tint(getattr(fields.get(PATTERN_TINT), "value", None))
+            return srgb_tint_rgb(c0) if c0 is not None else None
+        if shader == "lighting_gls_ch2norm_ch1patternmask":
+            c0 = valid_lens_tint(getattr(fields.get(RIDGED_TINT), "value", None))
+            return srgb_tint_rgb(c0) if c0 is not None else None
+        if shader == MASK_TINT_GLASS:
+            use_map = getattr(fields.get(MASK_TINT_ENABLED), "value", None)
+            if use_map is False:
+                c0 = valid_lens_tint(getattr(fields.get(RIDGED_TINT), "value", None))
+                return srgb_tint_rgb(c0) if c0 is not None else None
+            if use_map is True:
+                path = getattr(fields.get(MASK_TINT_MAP), "path", None)
+                rgb_lin = _decode_lens_rgb(self.ns, path, rgb_cache) if path else None
+                if rgb_lin is not None:
+                    return srgb_tint_rgb(tuple(float(x) for x in rgb_lin.mean(axis=(0, 1))))
+            return None
+        if shader in DIFFUSE_GLASS_SHADERS:
+            path = getattr(fields.get(DIFFUSE_GLASS_TINT), "path", None)
+            rgb_lin = _decode_lens_rgb(self.ns, path, rgb_cache) if path else None
+            if rgb_lin is not None:
+                return srgb_tint_rgb(tuple(float(x) for x in rgb_lin.mean(axis=(0, 1))))
+            return None
+        return swatch(self.ns, mat, texture_fallback=True)
+
     def has_passive_lens(self, model, mesh) -> bool:
         key = (id(model), id(mesh))
         return key in self.passive_lens_solids or key in self.passive_lens_cells
 
-    def _eligible_passive_mask(self, kind, part, mat):
-        k = part_type(kind)
-        name = mat.name.lower().split("|")[0]
-        if _pre_lens_role(k, part, name, mat, self) is not CHECK_LENS:
+    @staticmethod
+    def _is_trim_or_ps_black(kind: str, name: str, fallback) -> bool:
+        return fallback == "dsf_trim_art" or (
+            fallback == "black_glass" and kind in ("PrimaryLights", "SecondaryLights") and name == "blackglass"
+        )
+
+    def _eligible_illuminating_mask(self, kind, part, name, mat, fields):
+        if not fh4_lamps.glass_emission_zero(fields):
             return None
-        fields = mat.params.parameters
-        if fh4_lamps.LIGHT_OFFSET in fields or not fh4_lamps.glass_emission_zero(fields):
+        if zero_emission_lens(kind, part, mat, self) or constant_transmission(fields, self):
             return None
-        if not _valid_lens_opacity(mat.params.shader_name, fields):
+        if not lamp_cover(kind, part) and not self._is_trim_or_ps_black(kind, name, _slot_role(kind, part, name, mat)):
             return None
-        if zero_emission_lens(k, part, mat, self) or constant_transmission(fields, self):
-            return None
-        if not lamp_cover(k, part):
-            fallback = _slot_role(k, part, name, mat)
-            if fallback != "dsf_trim_art" and not (
-                fallback == "black_glass" and k in ("PrimaryLights", "SecondaryLights") and name == "blackglass"
-            ):
-                return None
         tint = valid_lens_tint(getattr(fields.get(GLASS_TINT), "value", None))
         lmin = valid_lens_min(fields)
         tiling = valid_lens_tiling(fields)
         path = getattr(fields.get(LENS_MASK), "path", None)
         if tint is None or lmin is None or tiling is None or not isinstance(path, str) or not path:
             return None
-        return path, tint, lmin, tiling
+        return "mask", path, tint, lmin, tiling
 
-    def plan_passive_lenses(self, candidates):
-        """Classify masked zero-emission ILLUMINATING_GLASS draws into B1a solids and B1b+c Lights cells."""
-        if not candidates:
-            return []
-        mask_cache: dict[str, np.ndarray | None] = {}
-        varying = defaultdict(list)
-        for kind, part, model, mesh, mat in candidates:
-            spec = self._eligible_passive_mask(kind, part, mat)
-            if spec is None:
-                continue
-            path, tint, lmin, tiling = spec
-            red_lin = _decode_lens_mask_red(self.ns, path, mask_cache)
-            if red_lin is None:
-                continue
-            stats = _mask_region_stats(model, mesh, red_lin, tiling, tint, lmin)
+    def _eligible_passive_mask(self, kind, part, mat):
+        k = part_type(kind)
+        name = mat.name.lower().split("|")[0]
+        if _pre_lens_role(k, part, name, mat, self) is not CHECK_LENS:
+            return None
+        shader = mat.params.shader_name
+        fields = mat.params.parameters
+        if fh4_lamps.LIGHT_OFFSET in fields or not _valid_lens_opacity(shader, fields):
+            return None
+        if shader in ILLUMINATING_GLASS:
+            return self._eligible_illuminating_mask(k, part, name, mat, fields)
+        if not self._is_trim_or_ps_black(k, name, _slot_role(k, part, name, mat)):
+            return None
+        if shader in PATTERN_GLASS_SHADERS:
+            if not fh4_lamps.pattern_emission_zero(fields) or not pattern_mask_active(shader, fields):
+                return None
+            c0 = valid_lens_tint(getattr(fields.get(PATTERN_TINT), "value", None))
+            c1 = valid_lens_tint(getattr(fields.get(PATTERN_TINT_2), "value", None))
+            path = getattr(fields.get(PATTERN_MASK), "path", None)
+            if c0 is None or c1 is None or c0 == c1 or not isinstance(path, str) or not path:
+                return None
+            return "lerp", path, c0, c1
+        if shader in DIFFUSE_GLASS_SHADERS or shader == MASK_TINT_GLASS:
+            if not fh4_lamps.lit_glass_emission_zero(fields):
+                return None
+            if shader == MASK_TINT_GLASS and getattr(fields.get(MASK_TINT_ENABLED), "value", None) is not True:
+                return None
+            tex_key = DIFFUSE_GLASS_TINT if shader in DIFFUSE_GLASS_SHADERS else MASK_TINT_MAP
+            path = getattr(fields.get(tex_key), "path", None)
+            return ("rgb", path) if isinstance(path, str) and path else None
+        return None
+
+    def _classify_passive_candidate(self, spec, model, mesh, mask_cache, rgb_cache, varying):
+        mode = spec[0]
+        if mode == "mask":
+            _, path, tint, lmin, tiling = spec
+            plane = _decode_lens_mask_red(self.ns, path, mask_cache)
+            stats = _mask_region_stats(model, mesh, plane, tiling, tint, lmin) if plane is not None else None
             if stats is None:
-                continue
+                return
             spread, mean_scale = stats
             if spread <= 1:
                 self.passive_lens_solids[id(model), id(mesh)] = srgb_tint_rgb(tint, mean_scale)
             else:
-                key = (path.replace("\\", "/").casefold(), tint, lmin, tiling)
-                varying[key].append((model, mesh, red_lin))
+                varying["mask", path.replace("\\", "/").casefold(), tint, lmin, tiling].append((model, mesh, plane))
+        elif mode == "lerp":
+            _, path, c0, c1 = spec
+            plane = _decode_pattern_mask_red(self.ns, path, mask_cache)
+            stats = _pattern_region_stats(model, mesh, plane, c0, c1) if plane is not None else None
+            if stats is None:
+                return
+            spread, mean_rgb = stats
+            if spread <= 1:
+                self.passive_lens_solids[id(model), id(mesh)] = mean_rgb
+            else:
+                varying["lerp", path.replace("\\", "/").casefold(), c0, c1].append((model, mesh, plane))
+        elif mode == "rgb":
+            _, path = spec
+            plane = _decode_lens_rgb(self.ns, path, rgb_cache)
+            stats = _rgb_region_stats(model, mesh, plane) if plane is not None else None
+            if stats is None:
+                return
+            spread, mean_rgb = stats
+            if spread <= 1:
+                self.passive_lens_solids[id(model), id(mesh)] = mean_rgb
+            else:
+                varying["rgb", path.replace("\\", "/").casefold()].append((model, mesh, plane))
+
+    def plan_passive_lenses(self, candidates):
+        """Classify masked/textured passive B1, B2, and B3 draws into solid swatches and Lights cells."""
+        if not candidates:
+            return []
+        mask_cache: dict[str, np.ndarray | None] = {}
+        rgb_cache: dict[str, np.ndarray | None] = {}
+        varying = defaultdict(list)
+        for kind, part, model, mesh, mat in candidates:
+            spec = self._eligible_passive_mask(kind, part, mat)
+            if spec is not None:
+                self._classify_passive_candidate(spec, model, mesh, mask_cache, rgb_cache, varying)
         groups = []
-        for (_, tint, lmin, tiling), items in varying.items():
-            red_lin = items[0][2]
-            src_size = (red_lin.shape[1], red_lin.shape[0])
+        for key, items in varying.items():
+            mode = key[0]
+            plane = items[0][2]
+            src_size = (plane.shape[1], plane.shape[0])
+            tiling = key[4] if mode == "mask" else (1.0, 1.0)
             eff_size = np.maximum(np.ceil(np.asarray(src_size) * np.abs(tiling)), 1)
             for cluster in _cluster_passive_draws([(m, mesh) for m, mesh, _ in items], eff_size):
-                groups.append((cluster, red_lin, tiling, tint, lmin))
+                if mode == "mask":
+                    groups.append(("mask", cluster, plane, tiling, key[2], key[3]))
+                elif mode == "lerp":
+                    groups.append(("lerp", cluster, plane, key[2], key[3]))
+                else:
+                    groups.append(("rgb", cluster, plane))
         return groups
 
-    def _fit_passive_group(self, draws, red_lin, tiling, tint, lmin, pos, cell_size):
-        src_size = (red_lin.shape[1], red_lin.shape[0])
+    def _fit_passive_spec(self, group, pos, cell_size):
+        mode = group[0]
+        draws, plane = group[1], group[2]
+        tiling = group[3] if mode == "mask" else (1.0, 1.0)
+        src_size = (plane.shape[1], plane.shape[0])
         eff_size = np.maximum(np.ceil(np.asarray(src_size) * np.abs(tiling)), 1)
         fit = _surface_window(draws, eff_size, (1, 1), cell_size) or _uv_window(draws, eff_size, (1, 1), cell_size)
         if fit is None:
             return
         window = fit[0]
-        image = _passive_lens_image(window, red_lin, tiling, tint, lmin)
+        if mode == "mask":
+            image = _passive_lens_image(window, plane, tiling, group[4], group[5])
+        elif mode == "lerp":
+            image = _pattern_lens_image(window, plane, group[3], group[4])
+        else:
+            image = _rgb_lens_image(window, plane)
         self.lamp_images[pos] = image
         for model, mesh in draws:
             self.passive_lens_cells[id(model), id(mesh)] = window, pos, image.size
+
+    def _fit_passive_group(self, draws, red_lin, tiling, tint, lmin, pos, cell_size):
+        self._fit_passive_spec(("mask", draws, red_lin, tiling, tint, lmin), pos, cell_size)
+
+    def _b2_lamp_alpha(self, mat, draws, size_terms, mask_cache):
+        shader = mat.params.shader_name
+        fields = mat.params.parameters
+        p28 = getattr(fields.get(PATTERN_MASK), "path", None)
+        mask_lin = _decode_pattern_mask_red(self.ns, p28, mask_cache) if p28 else None
+        if mask_lin is None:
+            return None
+        size_terms.append(np.asarray((mask_lin.shape[1], mask_lin.shape[0]), dtype=float))
+        if shader != "lighting_gls_2ch2maps_ch1lerp" and getattr(fields.get(71343150), "value", None) is True:
+            p26 = getattr(fields.get(1494378059), "path", None)
+            plane26 = _decode_pattern_mask_red(self.ns, p26, mask_cache) if p26 else None
+            if plane26 is not None:
+                size_terms.append(np.asarray((plane26.shape[1], plane26.shape[0]), dtype=float))
+
+        def eval_alpha(win):
+            return _b2_emission_alpha(win, draws, self.ns, shader, fields, mask_lin, mask_cache)
+
+        return eval_alpha
 
     def plan_lamps(self, lamps, passive_groups=()):
         # The lights sheet can reuse the 2048 x 1024 gauge rectangle. Keep
@@ -933,26 +1399,37 @@ class Sheets:
         _, _, _, w, h = ART["gayge_001"]
         columns = math.ceil(math.sqrt(total * w / h))
         cw, ch = w // columns, h // math.ceil(total / columns)
+        mask_cache: dict[str, np.ndarray | None] = {}
+        rgb_cache: dict[str, np.ndarray | None] = {}
         for i, (key, group) in enumerate(lamps.items()):
             _, _, mat, lens = group[0]
             x, y = (i % columns) * cw, (i // columns) * ch
             # Use the shader's constant F0 branch if T7/T8 is missing or the
             # UV window cannot fit. A fitted colour map replaces RGB below.
-            rgb = swatch(self.ns, mat, texture_fallback=True)
+            rgb = self._lamp_lens_rgb(mat, rgb_cache) if lens else swatch(self.ns, mat, texture_fallback=True)
             if rgb is None:
                 continue
-            maps, colour_map = self._lamp_maps(mat, lens=lens)
-            sources = [m[:2] for m in maps] + ([colour_map[:2]] if colour_map else [])
+            maps, colour_map = self._lamp_maps(mat, lens=lens, mask_cache=mask_cache, rgb_cache=rgb_cache)
             draws = [(model, mesh) for model, mesh, _, _ in group]
-            size = (
-                np.ceil(np.max([np.asarray(src.size) * np.abs(scale) for src, scale in sources], axis=0))
-                if sources
+            size_terms = [np.asarray(src.size) * np.abs(scale) for src, scale, _ in maps]
+            if colour_map:
+                if colour_map[0] in ("rgb", "lerp"):
+                    plane = colour_map[1]
+                    size_terms.append(np.asarray((plane.shape[1], plane.shape[0]), dtype=float))
+                else:
+                    size_terms.append(np.asarray(colour_map[0].size) * np.abs(colour_map[1]))
+            b2_alpha = (
+                self._b2_lamp_alpha(mat, draws, size_terms, mask_cache)
+                if lens and mat.params.shader_name in PATTERN_GLASS_SHADERS
                 else None
             )
-            fit = _surface_window(draws, np.maximum(size, 1), (1, 1), (cw, ch)) if sources else None
+            size = np.ceil(np.max(size_terms, axis=0)) if size_terms else None
+            fit = _surface_window(draws, np.maximum(size, 1), (1, 1), (cw, ch)) if size is not None else None
+            if fit is None and lens and size is not None and all(hasattr(m, "uvs") for m, _ in draws):
+                fit = _uv_window(draws, np.maximum(size, 1), (1, 1), (cw, ch))
             if fit:
                 window = fit[0]
-                image = _lamp_image(window, rgb, maps, colour_map, draws)
+                image = _lamp_image(window, rgb, maps, colour_map, draws, b2_alpha=b2_alpha)
             else:
                 window = None
                 image = Image.new("RGBA", (cw, ch), rgb)
@@ -960,10 +1437,10 @@ class Sheets:
             self.lamp_images[x, y] = image
             if not lens:
                 self.backings.append((x / SIZE, y / SIZE, (x + cw) / SIZE, (y + ch) / SIZE, backing_pbr(mat.params)))
-        for offset, (draws, red_lin, tiling, tint, lmin) in enumerate(passive_groups):
+        for offset, group in enumerate(passive_groups):
             idx = len(lamps) + offset
             pos = (idx % columns) * cw, (idx // columns) * ch
-            self._fit_passive_group(draws, red_lin, tiling, tint, lmin, pos, (cw, ch))
+            self._fit_passive_spec(group, pos, (cw, ch))
 
     def _collect_art(self, model, mesh, mat, driver, name, labels, paths, surfaces, cache) -> None:
         if self._collect_interior_label(model, mesh, mat, driver, name, labels, paths, cache):
@@ -1378,7 +1855,7 @@ class Sheets:
         if struct.unpack_from("<I", data, 128)[0] not in UNORM_MASK_FORMATS:
             return None
         height, width = struct.unpack_from("<II", data, 12)
-        return width, height
+        return (width, height) if width > 0 and height > 0 else None
 
     def bc4_size(self, path):
         try:
@@ -1393,7 +1870,7 @@ class Sheets:
             return None
         # DDS_HEADER.dwHeight and dwWidth follow the magic, size and flags.
         height, width = struct.unpack_from("<II", data, 12)
-        return width, height
+        return (width, height) if width > 0 and height > 0 else None
 
     def texture(self, path):
         dds = self.ns["Texture"].from_path(path)

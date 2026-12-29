@@ -264,10 +264,22 @@ def lamp_role(kind, part, name, shader, *, fields=None, controller=None):
 # Keep emissive bulbs and LEGO's combined emitter/glass on their own routes.
 # See research/fh4-lenses.md.
 GLASS_TINT = 421910975
-# gls_ch1normmaskglossch2norm CB0[0][0] and [13].x, see fh4-lenses.md.
+# gls_ch1normmaskglossch2norm & lighting_gls_2ch2maps_ch1lerp CB0[0][0], [1],
+# [13].x, and T18[28]/T16[26] (3686404753); see research/fh4-lenses.md (#1243 PR 2).
 PATTERN_GLASS = "gls_ch1normmaskglossch2norm"
 PATTERN_TINT = 1833211687
+PATTERN_TINT_2 = 4104581414
 PATTERN_MASK_ENABLED = 1037986871
+PATTERN_MASK = 3686404753
+PATTERN_OPACITY_2 = 691601806
+PATTERN_OPACITY_LERP = 3869656548
+PATTERN_GLASS_SHADERS = fh4_lamps.PATTERN_GLASS_SHADERS
+LIT_GLASS_SHADERS = fh4_lamps.LIT_GLASS_SHADERS
+DIFFUSE_GLASS_SHADERS = frozenset({"lighting_gls_ch1diffuse_ch2norm", "lighting_gls_ch1diffuse_ch1norm"})
+DIFFUSE_GLASS_TINT = 2380495562  # T8[18].rgb on lighting_gls_ch1diffuse_ch{1,2}norm
+MASK_TINT_GLASS = "gls_litch2bump_ch1masktint"
+MASK_TINT_ENABLED = 3234666774  # CB0[0][9].x on gls_litch2bump_ch1masktint
+MASK_TINT_MAP = 4008505140  # T8[18].rgb on gls_litch2bump_ch1masktint
 # glm_ch1_illuminatingglass_ch1mask CB0[0][1] and [11].w (fh4-lenses.md).
 EMISSION_COLOUR = fh4_lamps.GLASS_EMISSION_COLOUR
 EMISSION_RGB_MAP = fh4_lamps.GLASS_EMISSION_RGB_MAP
@@ -328,11 +340,23 @@ def _finite_nonbool(value) -> float | None:
 
 
 def _valid_lens_opacity(shader, fields) -> bool:
-    opacity_key = RIDGED_OPACITY if shader in (RIDGED_GLASS, RAD_RIDGED_GLASS) else GLASS_OPACITY
-    if opacity_key not in fields:
-        return True
-    opacity = _finite_nonbool(getattr(fields[opacity_key], "value", None))
-    return opacity is not None and opacity < 1.0
+    if shader in (RIDGED_GLASS, RAD_RIDGED_GLASS) or shader in LIT_GLASS_SHADERS:
+        opacity_key = RIDGED_OPACITY
+    else:
+        opacity_key = GLASS_OPACITY
+    if opacity_key in fields:
+        opacity = _finite_nonbool(getattr(fields[opacity_key], "value", None))
+        if opacity is None or opacity >= 1.0:
+            return False
+    if (
+        shader in PATTERN_GLASS_SHADERS
+        and getattr(fields.get(PATTERN_OPACITY_LERP), "value", None) is True
+        and PATTERN_OPACITY_2 in fields
+    ):
+        op2 = _finite_nonbool(getattr(fields[PATTERN_OPACITY_2], "value", None))
+        if op2 is None or op2 >= 1.0:
+            return False
+    return True
 
 
 def valid_lens_tint(tint) -> tuple[float, float, float] | None:
@@ -392,11 +416,33 @@ def _passive_lamp_assembly(kind, part) -> bool:
     )
 
 
+def pattern_mask_active(shader, fields) -> bool:
+    """True when a B2 pattern glass shader evaluates lerp(c0, c1, T_mask.r)."""
+    if shader == "lighting_gls_2ch2maps_ch1lerp":
+        return True
+    return shader == PATTERN_GLASS and getattr(fields.get(PATTERN_MASK_ENABLED), "value", None) is True
+
+
 def lens_tint(mat):
     """Linear transmission colour for the flat FH4 lens swatch."""
     shader = mat.params.shader_name
     fields = mat.params.parameters
-    key = PATTERN_TINT if shader == PATTERN_GLASS else GLASS_TINT
+    if shader in PATTERN_GLASS_SHADERS:
+        c0 = getattr(fields.get(PATTERN_TINT), "value", None)
+        if not pattern_mask_active(shader, fields):
+            return c0
+        v0 = valid_lens_tint(c0)
+        v1 = valid_lens_tint(getattr(fields.get(PATTERN_TINT_2), "value", None))
+        return c0 if v0 is not None and v0 == v1 else None
+    if shader == "lighting_gls_ch2norm_ch1patternmask":
+        return getattr(fields.get(RIDGED_TINT), "value", None)
+    if shader == MASK_TINT_GLASS:
+        if getattr(fields.get(MASK_TINT_ENABLED), "value", None) is not False:
+            return None
+        return getattr(fields.get(RIDGED_TINT), "value", None)
+    if shader in DIFFUSE_GLASS_SHADERS:
+        return None
+    key = GLASS_TINT
     if shader in (RIDGED_GLASS, RAD_RIDGED_GLASS):
         # Only the unmasked second tint is resolved. rad_glm_ch2bump_ch1mask
         # has no LENS_MASK_ENABLED parameter; [7].z/[16].y controls the
@@ -408,6 +454,66 @@ def lens_tint(mat):
     return getattr(fields.get(key), "value", None)
 
 
+def _has_cover_tint(mat) -> bool:
+    """Validate that an active cover shader carries its DXBC transmission tint binding."""
+    shader = mat.params.shader_name
+    fields = mat.params.parameters
+    if shader in ILLUMINATING_GLASS or shader == "gls_ch1glossopacityemissive":
+        return GLASS_TINT in fields
+    if not _valid_lens_opacity(shader, fields):
+        return False
+    if shader in PATTERN_GLASS_SHADERS:
+        c0 = valid_lens_tint(getattr(fields.get(PATTERN_TINT), "value", None))
+        if c0 is None:
+            return False
+        if not pattern_mask_active(shader, fields):
+            return shader == PATTERN_GLASS and getattr(fields.get(PATTERN_MASK_ENABLED), "value", None) is False
+        c1 = valid_lens_tint(getattr(fields.get(PATTERN_TINT_2), "value", None))
+        return c1 is not None and bool(getattr(fields.get(PATTERN_MASK), "path", None))
+    if shader == "lighting_gls_ch2norm_ch1patternmask":
+        return valid_lens_tint(getattr(fields.get(RIDGED_TINT), "value", None)) is not None
+    if shader in DIFFUSE_GLASS_SHADERS:
+        return bool(getattr(fields.get(DIFFUSE_GLASS_TINT), "path", None))
+    if shader == MASK_TINT_GLASS:
+        use_map = getattr(fields.get(MASK_TINT_ENABLED), "value", None)
+        if use_map is True:
+            return bool(getattr(fields.get(MASK_TINT_MAP), "path", None))
+        if use_map is False:
+            return valid_lens_tint(getattr(fields.get(RIDGED_TINT), "value", None)) is not None
+    return False
+
+
+def _passive_b2_transmission(shader, fields, sheets, *, source=None) -> bool:
+    if fh4_lamps.LIGHT_OFFSET in fields or not fh4_lamps.pattern_emission_zero(fields):
+        return False
+    if shader == PATTERN_GLASS and getattr(fields.get(PATTERN_MASK_ENABLED), "value", None) is False:
+        return valid_lens_tint(getattr(fields.get(PATTERN_TINT), "value", None)) is not None
+    if not pattern_mask_active(shader, fields):
+        return False
+    c0 = valid_lens_tint(getattr(fields.get(PATTERN_TINT), "value", None))
+    c1 = valid_lens_tint(getattr(fields.get(PATTERN_TINT_2), "value", None))
+    if c0 is None or c1 is None:
+        return False
+    if c0 == c1:
+        return True
+    return sheets is not None and source is not None and sheets.has_passive_lens(*source)
+
+
+def _passive_b3_transmission(shader, fields, sheets, *, source=None) -> bool:
+    if fh4_lamps.LIGHT_OFFSET in fields or not fh4_lamps.lit_glass_emission_zero(fields):
+        return False
+    if shader == "lighting_gls_ch2norm_ch1patternmask":
+        return valid_lens_tint(getattr(fields.get(RIDGED_TINT), "value", None)) is not None
+    if shader == MASK_TINT_GLASS:
+        use_map = getattr(fields.get(MASK_TINT_ENABLED), "value", None)
+        if use_map is False:
+            return valid_lens_tint(getattr(fields.get(RIDGED_TINT), "value", None)) is not None
+        if use_map is True:
+            return sheets is not None and source is not None and sheets.has_passive_lens(*source)
+        return False
+    return sheets is not None and source is not None and sheets.has_passive_lens(*source)
+
+
 def _passive_transmission(shader, fields, sheets, *, source=None):
     if not _valid_lens_opacity(shader, fields):
         return False
@@ -417,6 +523,10 @@ def _passive_transmission(shader, fields, sheets, *, source=None):
         return not any(
             k in fields for k in (fh4_lamps.EMISSIVE_OFFSET, fh4_lamps.LIGHT_OFFSET, fh4_lamps.EMISSIVE_OFFSET_ALT)
         )
+    if shader in PATTERN_GLASS_SHADERS:
+        return _passive_b2_transmission(shader, fields, sheets, source=source)
+    if shader in LIT_GLASS_SHADERS:
+        return _passive_b3_transmission(shader, fields, sheets, source=source)
     if shader not in PASSIVE_EMISSIVE_GLASS or fh4_lamps.LIGHT_OFFSET in fields:
         return False
     if not fh4_lamps.glass_emission_zero(fields):
@@ -433,10 +543,17 @@ def _passive_transmission(shader, fields, sheets, *, source=None):
 
 def passive_lamp_lens(kind, part, mat, *, sheets=None, source=None):
     shader = mat.params.shader_name
-    if (shader not in PASSIVE_GLASS and shader not in PASSIVE_EMISSIVE_GLASS) or not _passive_lamp_assembly(kind, part):
+    if (
+        shader not in PASSIVE_GLASS
+        and shader not in PASSIVE_EMISSIVE_GLASS
+        and shader not in PATTERN_GLASS_SHADERS
+        and shader not in LIT_GLASS_SHADERS
+    ) or not _passive_lamp_assembly(kind, part):
         return False
     if not _passive_transmission(shader, mat.params.parameters, sheets, source=source):
         return False
+    if sheets is not None and source is not None and sheets.has_passive_lens(*source):
+        return True
     return valid_lens_tint(lens_tint(mat)) is not None
 
 
@@ -455,7 +572,8 @@ def passive_pattern_lens(kind, part, mat):
     return (
         mat.params.shader_name == PATTERN_GLASS
         and (lamp_cover(kind, part) or sidemarker_cover(kind, part))
-        and PATTERN_TINT in fields
+        and _valid_lens_opacity(PATTERN_GLASS, fields)
+        and valid_lens_tint(getattr(fields.get(PATTERN_TINT), "value", None)) is not None
         and getattr(fields.get(PATTERN_MASK_ENABLED), "value", None) is False
         and getattr(fields.get(fh4_lamps.EMISSIVE_ENABLED), "value", None) is False
     )
@@ -668,7 +786,7 @@ def _pre_lens_role(kind, part, name, mat, sheets=None):
         return "cockpit_badge"
     if name == "backfacinggeo":
         return None
-    if GLASS_TINT in mat.params.parameters and (function := fh4_lamps.cover_function(kind, part, mat.params, name)):
+    if _has_cover_tint(mat) and (function := fh4_lamps.cover_function(kind, part, mat.params, name)):
         return fh4_lamps.EMITTING_LENS + function
     if lamp := emitter_role(kind, part, name, mat.params):
         return lamp
