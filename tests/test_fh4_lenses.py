@@ -422,6 +422,49 @@ class PassiveLampCovers(unittest.TestCase):
         del rad_ridged.params.parameters[3655031411]
         self.assertEqual(self.draw(rad_ridged, "SecondaryLights", "taillightl"), "dsf_trim_art")
 
+    def test_opaque_scalar_opacity_keeps_all_seven_shaders_out_of_glass(self):
+        # DXBC multiplies transmission by (1 - opacity); opacity >= 1.0 leaves
+        # zero clean transmission and must stay on opaque dsf_trim_art.
+        def build_mat(shader):
+            if shader == "rad_glm_ch2bump_ch1mask":
+                m = glass("reflector_002", shader)
+                m.params.parameters = {
+                    31643094: Obj(value=(0.0, 0.0, 0.0, 1.0)),
+                    1661209993: Obj(value=(1.0, 0.3613068163394928, 0.0, 1.0)),
+                    3655031411: Obj(value=False),
+                    3745540453: Obj(value=True),
+                }
+                return m, materials.RIDGED_OPACITY
+            m = glass("gls_colored", shader)
+            if shader in materials.PASSIVE_EMISSIVE_GLASS:
+                m.params.parameters.update(
+                    {
+                        fh4_lamps.EMISSIVE_OFFSET: Obj(type=4, value=70),
+                        fh4_lamps.EMISSIVE_ENABLED: Obj(value=True),
+                        fh4_lamps.GLASS_EMISSION_RGB_MAP: Obj(value=False),
+                        fh4_lamps.GLASS_EMISSION_COLOUR: Obj(value=(1.0, 0.5, 0.0, 1.0)),
+                        fh4.LENS_MASK_ENABLED: Obj(value=False),
+                    }
+                )
+            return m, materials.GLASS_OPACITY
+
+        for shader in (
+            "gls_ch1glossopacityemissive",
+            "glm_ch1_illuminatingglass",
+            "glm_ch1_illuminatingglass_ch1mask",
+            "glm_ch2_illuminatingglass_ch1mask",
+            "rad_gls_ch2bumpglass",
+            "rad_glm_ch1bumpglass",
+            "rad_glm_ch2bump_ch1mask",
+        ):
+            with self.subTest(shader=shader):
+                mat, opac_key = build_mat(shader)
+                mat.params.parameters[opac_key] = Obj(value=0.9)
+                self.assertEqual(self.draw(mat, "SecondaryLights", "taillightl"), "detail_glass_fh4")
+                for opaque in (1.0, 1.25, float("nan")):
+                    mat.params.parameters[opac_key] = Obj(value=opaque)
+                    self.assertEqual(self.draw(mat, "SecondaryLights", "taillightl"), "dsf_trim_art")
+
 
 class LampLenses(unittest.TestCase):
     def test_light_cell_clips_linear_colour_before_srgb_power(self):

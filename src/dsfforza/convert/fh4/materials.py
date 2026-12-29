@@ -295,6 +295,11 @@ RIDGED_GLASS = "glm_ch2bumpch1mask"
 RAD_RIDGED_GLASS = "rad_glm_ch2bump_ch1mask"
 RIDGED_TINT = 1661209993
 RIDGED_TINT_SELECTOR = 3655031411
+# CarLightScenario clean opacity floor: 1769197932 on the two ridged shaders
+# (CB0[0][3].z / CB0[0][11].y), 3255745165 on the remaining passive glass shaders.
+# When opacity >= 1.0, (1 - opacity) == 0 leaves zero clean transmission.
+GLASS_OPACITY = 3255745165
+RIDGED_OPACITY = 1769197932
 PASSIVE_GLASS = {
     "glm_ch1bumpglass",
     "gls_ch2glossopacityemissive",
@@ -324,6 +329,12 @@ def lens_tint(mat):
 
 
 def _passive_transmission(shader, fields, sheets):
+    opacity_key = RIDGED_OPACITY if shader in (RIDGED_GLASS, RAD_RIDGED_GLASS) else GLASS_OPACITY
+    opacity = getattr(fields.get(opacity_key), "value", None)
+    if opacity is not None and (
+        isinstance(opacity, bool) or not isinstance(opacity, (int, float)) or not (opacity < 1.0)
+    ):
+        return False
     if shader in PASSIVE_GLASS:
         # None of these programs binds a controller. Leave unexpected bindings
         # (including the unresolved Offset_MarkerLight) on their previous route.

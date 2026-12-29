@@ -1145,6 +1145,12 @@ covers across the 759 stock FH4 player scenes fall into two decodable families:
    `o1.xyz` at lines 3159–3163, with no `LENS_MASK_ENABLED` parameter and no
    indexed emission controller. All 36 stock `dsf_trim_art` draws bind
    `3655031411 = False` and `1661209993`.
+3. **Scalar opacity floor guard**: every program above multiplies clean
+   transmission by `(1 - opacity)`, fed by `1769197932` (`CB0[0][3].z` /
+   `CB0[0][11].y`) on `glm_ch2bumpch1mask` / `rad_glm_ch2bump_ch1mask` and
+   `3255745165` on the remaining shaders. Reject `opacity >= 1.0` (or NaN) so
+   zero-transmission bindings stay on opaque `dsf_trim_art`. All 3,717 stock
+   draws bind float opacity in `[0.0, 0.9]`.
 
 ### Stock replay and paired verification
 
@@ -1168,8 +1174,9 @@ existing cockpit `glass` binding, `0` `opacity >= 1.0`, `0` pure-black tints,
 
 Nine paired host-free `fh4 fleet` builds (7 changed cars covering all 7 shaders
 plus 2 unchanged controls) pass `dsfcar.validate` (`0` errors on all 18
-packages), preserve identical lamp tables and `MODL` transparent submodel
-counts (`TVR_Sagaris_05` stays at `10/15` exterior, `8/15` full), and produce
+packages), preserve identical lamp tables and peak `MODL` transparent submodel
+counts (`TVR_Sagaris_05` peaks stay unchanged at `10/15` exterior and `8/15`
+full, while its full-model parts 15 and 16 mask 4 change `0 -> 2`), and produce
 byte-identical `car.sp` SHA-256 on both unchanged controls (`FOR_MustangGT_18`,
 `MAZ_RX7_97`). Physical `car_render.DARK` (`560 × 260`, 12 layers, lit mask vs
 off) verifies clean transmission recovery:
