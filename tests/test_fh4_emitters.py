@@ -3,11 +3,14 @@
 import struct
 import unittest
 from types import SimpleNamespace as Obj
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+from PIL import Image
 
 from dsfforza.build import fh4 as build
 from dsfforza.convert import fh4
 from dsfforza.convert import fh4_lamps as lamps
+from dsfforza.convert.fh4 import materials
 
 
 def material(
@@ -36,6 +39,67 @@ def emitting_glass(offset):
         }
     )
     return mat
+
+
+class ReflectorCells(unittest.TestCase):
+    def test_ch3_bucket_selects_metal_or_dielectric_without_assigning_a_lamp(self):
+        mat = material("chrome_polished", "ch3_nonmetallightbuckets", 70)
+        fields = mat.params.parameters
+        fields[1472405926] = Obj(value=(0.004777,) * 3 + (1,))
+        fields[2475239088] = Obj(value=(0.549585, 0.556114, 0.554256, 1))
+        fields[1391041955] = Obj(value=0.948)
+        ns = {"ShaderParameterName": Mock(ColorColorParam=1472405926)}
+        for metal, rgb in [(True, (196, 197, 196)), (False, (15, 15, 15))]:
+            fields[2560295535] = Obj(value=metal)
+            tech = fh4.role("SecondaryLights", "taillightc", mat)
+            self.assertEqual(tech, "dsf_trim_art")
+            self.assertEqual(materials.backing_technique(tech, mat.params), "fh4_reflector")
+            self.assertEqual(materials.backing_technique("taillightst", mat.params), "taillightst")
+            self.assertEqual(materials.backing_pbr(mat.params), (metal, 0.948))
+            self.assertEqual(fh4.swatch(ns, mat), rgb)
+
+    def test_textured_reflector_uses_constant_f0_only_when_the_map_cannot_be_baked(self):
+        model = Obj(vertex_layouts=[Obj(elements={"TEXCOORD0": Obj(format=35)})])
+        for shader, fallback, mapped in (
+            ("lighting_ch1normlitertint", (188, 255, 0), (0, 0, 255)),
+            ("lbk_ch1normal_ch1illumination", (137, 188, 0), (0, 0, 188)),
+            ("lbk_ch1normal_ch3illumination", (99, 137, 0), (0, 0, 137)),
+        ):
+            mat = material("lights_smooth_CH1_custom_off", shader, 70)
+            fields = mat.params.parameters
+            fields[259058124] = Obj(value=True)
+            fields[237580586] = Obj(value=(0.5, 1, 0, 1))
+            fields[2475239088] = Obj(value=(0.5,) * 4)
+            fields[530277512] = Obj(value=(0.25,) * 4)
+            fields[3272132913] = Obj(value=(0, 0, 0, 1))
+            fields[1284940182] = Obj(path="reflectance")
+            for missing, repeats, expected in [(True, 1, fallback), (False, 4096, fallback), (False, 1, mapped)]:
+                with self.subTest(shader=shader, missing=missing, repeats=repeats):
+                    mesh = Obj(vertex_layout_id=0, uv_transforms=[((0, repeats), (0, 1))])
+                    sheets = fh4.Sheets({})
+                    with patch.object(sheets, "texture", return_value=Image.new("RGB", (2, 2), "blue")) as texture:
+                        if missing:
+                            texture.side_effect = FileNotFoundError
+                        sheets.plan_lamps({id(mat): [(model, mesh, mat, False)]})
+                    self.assertEqual(sheets.lamp_images[0, 0].getpixel((0, 0)), (*expected, 255))
+
+    def test_missing_rtint_colour_map_keeps_the_emission_mask(self):
+        mat = material("lights", "lighting_ch1normlitertint", 13)
+        fields = mat.params.parameters
+        fields[259058124] = Obj(value=True)
+        fields[237580586] = Obj(value=(0.5, 1, 0, 1))
+        fields[1156339763] = Obj(path="emission")
+        model = Obj(vertex_layouts=[Obj(elements={"TEXCOORD0": Obj(format=35)})])
+        mesh = Obj(vertex_layout_id=0, uv_transforms=[((0, 1), (0, 1))])
+        sheets = fh4.Sheets({})
+        with patch.object(sheets, "texture", return_value=Image.new("L", (2, 2), 64)):
+            sheets.plan_lamps({id(mat): [(model, mesh, mat, False)]})
+        self.assertEqual(sheets.lamp_images[0, 0].getpixel((0, 0)), (188, 255, 0, 64))
+
+    def test_flashing_lights_use_their_own_gloss_binding(self):
+        mat = material("flashing", "lighting_flashinglights_001", 70)
+        mat.params.parameters[2982486073] = Obj(value=0.625)
+        self.assertEqual(materials.backing_pbr(mat.params), (True, 0.625))
 
 
 class Controller(unittest.TestCase):

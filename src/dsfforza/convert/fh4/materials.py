@@ -685,7 +685,11 @@ LIGHTING_IS_METAL = 2560295535
 RTNT_F0 = 237580586
 RTNT_SW = 259058124
 LBK_CH3_F0 = 530277512
-METAL_LIGHTING = fh4_lamps.LIGHTING | {"lighting_rainlightch1", "lighting_rainlightch1_nofade"}
+METAL_LIGHTING = fh4_lamps.LIGHTING | {
+    "lighting_rainlightch1",
+    "lighting_rainlightch1_nofade",
+    "ch3_nonmetallightbuckets",  # CB0[0][11].x selects metal despite the name (fh4-lenses.md, #1244).
+}
 LBK_SCALES = {
     "lbk_ch1normal_ch1illumination": LIGHTING_METAL_F0,
     "lbk_ch1normal_ch3illumination": LBK_CH3_F0,
@@ -710,14 +714,18 @@ def backing_pbr(params):
         metal = False
     else:
         return None
-    # CBMP gloss for lighting/lbk CH1 and rtint/lbk CH3/glass respectively.
-    gloss = fields.get(1610174055) or fields.get(1391041955)
+    # Flashing lights bind gloss at [4].x. Other programs use the lighting/lbk
+    # CH1 or rtint/lbk CH3/glass hashes (fh4-lenses.md, #1244).
+    if shader == "lighting_flashinglights_001":
+        gloss = fields.get(2982486073)
+    else:
+        gloss = fields.get(1610174055) or fields.get(1391041955)
     if metal is None or getattr(gloss, "value", None) is None:
         return None
     return metal, gloss.value
 
 
-def reflector_f0(shader, params):
+def reflector_f0(shader, params, *, texture_fallback=False):
     """Linear normal-incidence reflectance, before the sheet's sRGB encode."""
     if shader == "lighting_flashinglights_001" or (
         shader in METAL_LIGHTING and getattr(params.get(LIGHTING_IS_METAL), "value", None) is True
@@ -726,7 +734,8 @@ def reflector_f0(shader, params):
     if shader != "lighting_ch1normlitertint" and shader not in LBK_SCALES:
         return None
     colour = getattr(params.get(RTNT_F0), "value", None)
-    if getattr(params.get(RTNT_SW), "value", None) is not False or colour is None:
+    textured = getattr(params.get(RTNT_SW), "value", None)
+    if colour is None or textured is None or (textured and not texture_fallback):
         return None
     if shader == "lighting_ch1normlitertint":
         return colour
@@ -736,7 +745,7 @@ def reflector_f0(shader, params):
     return None
 
 
-def swatch(ns, mat):
+def swatch(ns, mat, *, texture_fallback=False):
     if (colour := getattr(mat, "wheel_paint", None)) is not None:
         return tuple(round(paint.linear_to_srgb(x) * 255) for x in colour[:3])
     # This reflection-only program has no diffuse term (fh4-glass.md).
@@ -746,7 +755,7 @@ def swatch(ns, mat):
     if (rgb := fh4_forzavista.surface_swatch(ns, mat)) is not None:
         return rgb
     params = mat.params.parameters
-    if (f0 := reflector_f0(mat.params.shader_name, params)) is not None:
+    if (f0 := reflector_f0(mat.params.shader_name, params, texture_fallback=texture_fallback)) is not None:
         return tuple(round(paint.linear_to_srgb(x) * 255) for x in f0[:3])
     keys = ns["ShaderParameterName"]
     # carpaint_standard [14].y selects [1]. [14].w replaces it with
