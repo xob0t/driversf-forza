@@ -1186,10 +1186,8 @@ class DecalTests(unittest.TestCase):
         sub_sw.dial_alpha = sheet
         sub_empty = carbin.SubSection("z_gauge_emissive_alpha", 0, 4, xform, [0, 1, 2])
         sub_empty.dial_alpha = sheet
-        sub_bad = carbin.SubSection("z_gauge_emissive_alpha", 0, 4, xform, [0, 1, 2])
-        sub_bad.dial_alpha = fh4_dials.DialAlphaSheet("bad", np.zeros((4, 4, 3), dtype=np.uint8))
 
-        sec_int = carbin.Section("interior", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, [], v_wrap, [sub_int, sub_bad])
+        sec_int = carbin.Section("interior", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, [], v_wrap, [sub_int])
         sec_sw = carbin.Section("steering_wheel", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, [], v_wrap, [sub_sw])
         sec_emp = carbin.Section("interior_2", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, [], v_empty, [sub_empty])
 
@@ -1214,7 +1212,6 @@ class DecalTests(unittest.TestCase):
             self.assertIn(id(sub_int), plan.sub_info)
             self.assertIn(id(sub_sw), plan.sub_info)
             self.assertIn(id(sub_empty), plan.empty_subs)
-            self.assertNotIn(id(sub_bad), plan.sub_info)
             self.assertIn(("interior", "z_gauge_emissive_alpha"), plan.routed_keys)
             self.assertIn(("steering_wheel", "z_gauge_emissive_alpha"), plan.routed_keys)
             blob = plan.textures["dial_alpha_0"]
@@ -1250,3 +1247,55 @@ class DecalTests(unittest.TestCase):
             )
             self.assertEqual(plan2.textures["dial_alpha_0"], blob)
             self.assertIsNone(decals._cockpit_family_image(_NoAtlases(), {}, "dial_alpha_99"))
+
+    def test_plan_cockpit_dial_alpha_fail_closed_into_empty_subs(self):
+        import tempfile
+        from pathlib import Path
+
+        from dsfforza.convert import fh4_dials
+        from dsfforza.convert import forza_materials as fm
+        from dsfforza.formats import carbin
+
+        xform = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
+        ok_verts = [
+            carbin.Vertex((0.0, 0.0, 0.0), (0.1, 0.1), (0.0, 0.0), (0.0, 1.0, 0.0)),
+            carbin.Vertex((0.1, 0.0, 0.0), (0.5, 0.1), (0.0, 0.0), (0.0, 1.0, 0.0)),
+            carbin.Vertex((0.0, 0.1, 0.0), (0.3, 0.5), (0.0, 0.0), (0.0, 1.0, 0.0)),
+        ]
+        nan_verts = [
+            carbin.Vertex((0.0, 0.0, 0.0), (float("nan"), 0.5), (0.0, 0.0), (0.0, 1.0, 0.0)),
+            carbin.Vertex((0.1, 0.0, 0.0), (0.5, 0.5), (0.0, 0.0), (0.0, 1.0, 0.0)),
+            carbin.Vertex((0.0, 0.1, 0.0), (0.5, 0.6), (0.0, 0.0), (0.0, 1.0, 0.0)),
+        ]
+        sub_bad = carbin.SubSection("z_gauge_emissive_alpha", 0, 4, xform, [0, 1, 2])
+        sub_bad.dial_alpha = fh4_dials.DialAlphaSheet("bad", np.zeros((4, 4, 3), dtype=np.uint8))
+        sub_bad_dtype = carbin.SubSection("z_gauge_emissive_alpha", 0, 4, xform, [0, 1, 2])
+        sub_bad_dtype.dial_alpha = fh4_dials.DialAlphaSheet("bad_dtype", np.zeros((4, 4, 4), dtype=np.float32))
+        sub_bad_small = carbin.SubSection("z_gauge_emissive_alpha", 0, 4, xform, [0, 1, 2])
+        sub_bad_small.dial_alpha = fh4_dials.DialAlphaSheet("bad_small", np.zeros((2, 4, 4), dtype=np.uint8))
+        sub_bad_uv = carbin.SubSection("z_gauge_emissive_alpha", 0, 4, xform, [0, 1, 2])
+        sub_bad_uv.dial_alpha = fh4_dials.DialAlphaSheet("ok", np.full((8, 8, 4), 255, dtype=np.uint8))
+
+        sec_bad = carbin.Section(
+            "interior", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, [], ok_verts, [sub_bad, sub_bad_dtype, sub_bad_small]
+        )
+        sec_nan = carbin.Section("interior_nan", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, [], nan_verts, [sub_bad_uv])
+
+        class _NoAtlases:
+            def get(self, _fam):
+                raise AssertionError("rejected dial_alpha must not fall back to scene_atlas")
+
+        with tempfile.TemporaryDirectory() as td:
+            plan = decals.plan_cockpit(
+                Path(td),
+                [sec_bad, sec_nan],
+                atlases=_NoAtlases(),
+                classifier=fm.classify_cockpit,
+                outside=lambda _s: False,
+                settings={},
+                lod0=True,
+            )
+            self.assertEqual(plan.textures, {})
+            for rejected in (sub_bad, sub_bad_dtype, sub_bad_small, sub_bad_uv):
+                self.assertNotIn(id(rejected), plan.sub_info)
+                self.assertIn(id(rejected), plan.empty_subs)

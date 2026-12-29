@@ -1697,15 +1697,19 @@ def _collect_cockpit_dial_alpha(
             img = getattr(sheet, "rgba", None)
             if (
                 not isinstance(img, np.ndarray)
+                or img.dtype != np.uint8
                 or img.ndim != 3
                 or img.shape[2] != 4
-                or not img.shape[0]
-                or not img.shape[1]
+                or img.shape[0] < 4
+                or img.shape[1] < 4
             ):
+                seen.add(sid)
+                result.empty_subs.add(sid)
                 continue
             seen.add(sid)
             uv = source_uv(section, sub)
             if not np.isfinite(uv).all():
+                result.empty_subs.add(sid)
                 continue
             family = sheet_fams.setdefault(sheet.key, f"dial_alpha_{len(sheet_fams)}")
             if family not in images:

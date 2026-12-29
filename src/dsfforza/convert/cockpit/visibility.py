@@ -765,8 +765,14 @@ def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16
     return covered, bbox
 
 
+def _non_occluding(material: str, want_lod: int) -> bool:
+    """True for glass and alpha-cutout gauge overlays that must not occlude solid surfaces behind them."""
+    role = fm.classify_cockpit(material)[0] if want_lod == 0 else fm.classify(material)[0]
+    return role == fm.GLASS or (want_lod == 0 and fm.technique_source(material).lower() == "z_gauge_emissive_alpha")
+
+
 def _visibility_blocks(sections: list[carbin.Section], lods: list[int] | tuple[int, ...] | None):
-    """Collect per-subsection triangle coordinates, global vertex IDs and glass mask."""
+    """Collect per-subsection triangle coordinates, global vertex IDs and non-occluding mask."""
     blocks, points, vertex_ids, glass = [], [], [], []
     vertex_base = 0
     for si, s in enumerate(sections):
@@ -782,10 +788,7 @@ def _visibility_blocks(sections: list[carbin.Section], lods: list[int] | tuple[i
             blocks.append(((si, ui), len(t)))
             points.append(pool[t])
             vertex_ids.append(t + vertex_base)
-            is_glass = (
-                fm.classify_cockpit(sub.material)[0] if want_lod == 0 else fm.classify(sub.material)[0]
-            ) == fm.GLASS
-            glass.append(np.full(len(t), is_glass))
+            glass.append(np.full(len(t), _non_occluding(sub.material, want_lod)))
         vertex_base += len(vpool)
     return blocks, points, vertex_ids, glass, vertex_base
 

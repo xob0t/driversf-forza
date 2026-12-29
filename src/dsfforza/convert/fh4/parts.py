@@ -380,7 +380,7 @@ class _DriverMeshes:
             drv_sec = self.cabin[drv_name]
             drv_sub = drv_sec.subsections[drv_idx]
             if type(drv_sub) is carbin.SubSection:
-                drv_sec.subsections[drv_idx] = LidSection(
+                lid_sub = LidSection(
                     drv_sub.material,
                     drv_sub.lod,
                     drv_sub.index_type,
@@ -389,6 +389,9 @@ class _DriverMeshes:
                     ext_sub.lid_bind,
                     None,
                 )
+                if (dial_alpha := getattr(drv_sub, "dial_alpha", None)) is not None:
+                    lid_sub.dial_alpha = dial_alpha
+                drv_sec.subsections[drv_idx] = lid_sub
 
 
 def _fork_rear_wheel(sections, *, shared, kind):
@@ -439,11 +442,22 @@ def _dial_alpha_vertices(model, decoded, vertices, *, cell, sheet):
     return _MeshPool((xyz, nrm, uv, uv, None), np.ones((len(xyz), 2), dtype=bool))
 
 
+def _dial_alpha_maps(sheets):
+    """Return (dial_alpha_cells, dial_alpha_sheets) dicts from `sheets`, failing closed on stubs/mocks."""
+    cells = getattr(sheets, "dial_alpha_cells", None)
+    alpha_sheets = getattr(sheets, "dial_alpha_sheets", None)
+    return (
+        cells if isinstance(cells, dict) else {},
+        alpha_sheets if isinstance(alpha_sheets, dict) else {},
+    )
+
+
 def _driver_dial_alpha(model, mesh, decoded, vertices, sheets, material):
     """Override DriverEye vertices and material when (model, mesh) is a planned alpha-cutout dial."""
     key = (id(model), id(mesh))
-    cell = sheets.dial_alpha_cells.get(key)
-    sheet = sheets.dial_alpha_sheets.get(key)
+    alpha_cells, alpha_sheets = _dial_alpha_maps(sheets)
+    cell = alpha_cells.get(key)
+    sheet = alpha_sheets.get(key)
     if (cell is None and sheet is None) or decoded is None:
         return material, vertices, None
     alpha_verts = _dial_alpha_vertices(model, decoded, vertices, cell=cell, sheet=sheet)
@@ -675,9 +689,8 @@ def read_parts(
                 and tech == "interior"
                 and lods == [1]
             )
-            has_dial_alpha = driver and (
-                (id(model), id(mesh)) in sheets.dial_alpha_cells or (id(model), id(mesh)) in sheets.dial_alpha_sheets
-            )
+            alpha_cells, alpha_sheets = _dial_alpha_maps(sheets)
+            has_dial_alpha = driver and ((id(model), id(mesh)) in alpha_cells or (id(model), id(mesh)) in alpha_sheets)
             decoded = decode(model, mesh, shift) if digital or private or has_dial_alpha else None
             # Exterior decals read UV1. Reuse chrome's unused UV0 placeholder
             # unless this draw also needs a real swatch in the driver view.

@@ -297,7 +297,10 @@ def _visible_reference(sections, eyes, resolution=256, near_keep=0.25, tiny_slac
         for ui, sub in enumerate(s.subsections):
             if sub.lod != 0:
                 continue
-            is_glass = fm.classify_cockpit(sub.material)[0] == fm.GLASS
+            is_glass = (
+                fm.classify_cockpit(sub.material)[0] == fm.GLASS
+                or fm.technique_source(sub.material).lower() == "z_gauge_emissive_alpha"
+            )
             pool = s.lod0_vertices
             for k, t in enumerate(sub.triangles()):
                 if is_glass:

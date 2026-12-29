@@ -835,3 +835,93 @@ class DialAlphaCutouts(unittest.TestCase):
         self.assertEqual(mat_f, "interior")
         self.assertIs(verts_f, verts)
         self.assertIsNone(sheet_f)
+
+        # Mock() sheets fail closed cleanly without raising TypeError on membership / get.
+        from unittest.mock import Mock
+
+        mock_sheets = Mock()
+        self.assertEqual(fh4_parts._dial_alpha_maps(mock_sheets), ({}, {}))
+        mat_m, verts_m, sheet_m = fh4_parts._driver_dial_alpha(model, mesh, decoded, verts, mock_sheets, "interior")
+        self.assertEqual(mat_m, "interior")
+        self.assertIs(verts_m, verts)
+        self.assertIsNone(sheet_m)
+
+    def test_z_gauge_emissive_alpha_does_not_occlude_backplate(self):
+        from tests.test_speed import _visible_reference
+
+        from dsfforza.convert.cockpit import visibility
+        from dsfforza.formats import carbin
+
+        xform = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
+        # Solid dial backplate at z = +1.0, completely behind a larger card at z = +0.8.
+        back_verts = [
+            carbin.Vertex((-0.1, -0.1, 1.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0, -1.0)),
+            carbin.Vertex((0.1, -0.1, 1.0), (1.0, 0.0), (0.0, 0.0), (0.0, 0.0, -1.0)),
+            carbin.Vertex((0.1, 0.1, 1.0), (1.0, 1.0), (0.0, 0.0), (0.0, 0.0, -1.0)),
+            carbin.Vertex((-0.1, 0.1, 1.0), (0.0, 1.0), (0.0, 0.0), (0.0, 0.0, -1.0)),
+        ]
+        front_verts = [
+            carbin.Vertex((-0.3, -0.3, 0.8), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0, -1.0)),
+            carbin.Vertex((0.3, -0.3, 0.8), (1.0, 0.0), (0.0, 0.0), (0.0, 0.0, -1.0)),
+            carbin.Vertex((0.3, 0.3, 0.8), (1.0, 1.0), (0.0, 0.0), (0.0, 0.0, -1.0)),
+            carbin.Vertex((-0.3, 0.3, 0.8), (0.0, 1.0), (0.0, 0.0), (0.0, 0.0, -1.0)),
+        ]
+        eyes = [(0.0, 0.0, 0.0)]
+
+        back = carbin.Section(
+            "interior_back",
+            (0.0,) * 3,
+            (0.0,) * 3,
+            (1.0,) * 3,
+            [],
+            back_verts,
+            [carbin.SubSection("interior", 0, 4, xform, [0, 1, 2, 0, 2, 3])],
+        )
+        # Sanity: an opaque card at z=0.8 occludes the backplate at z=1.0.
+        opaque_front = carbin.Section(
+            "interior_front",
+            (0.0,) * 3,
+            (0.0,) * 3,
+            (1.0,) * 3,
+            [],
+            front_verts,
+            [carbin.SubSection("interior", 0, 4, xform, [0, 1, 2, 0, 2, 3])],
+        )
+        self.assertNotIn((0, 0), visibility.visible_triangles([back, opaque_front], eyes, resolution=64))
+
+        # z_gauge_emissive_alpha card at z=0.8 must NOT occlude the solid backplate behind it.
+        alpha_front = carbin.Section(
+            "interior_front",
+            (0.0,) * 3,
+            (0.0,) * 3,
+            (1.0,) * 3,
+            [],
+            front_verts,
+            [carbin.SubSection("z_gauge_emissive_alpha", 0, 4, xform, [0, 1, 2, 0, 2, 3])],
+        )
+        kept = visibility.visible_triangles([back, alpha_front], eyes, resolution=64)
+        self.assertEqual(kept[(0, 0)], {0, 1})
+        self.assertEqual(kept[(1, 0)], {0, 1})
+        self.assertEqual(kept, _visible_reference([back, alpha_front], eyes, resolution=64))
+
+    def test_sync_root_lids_preserves_dial_alpha(self):
+        from dsfforza.convert.fh4 import parts as fh4_parts
+        from dsfforza.convert.fh4.lids import LidSection
+        from dsfforza.formats import carbin
+
+        xform = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
+        verts = [carbin.Vertex((0.0, 0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0))] * 3
+        ext_sub = LidSection("interior", 1, 4, xform, [0, 1, 2], "hooda", None)
+        ext_sec = carbin.Section("body", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, verts, [], [ext_sub])
+        drv_sub = carbin.SubSection("z_gauge_emissive_alpha", 0, 4, xform, [0, 1, 2])
+        sheet = fh4_dials.DialAlphaSheet("hood_dial.swatchbin", np.zeros((4, 4, 4), dtype=np.uint8))
+        drv_sub.dial_alpha = sheet
+        drv_sec = carbin.Section("interior", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, [], verts, [drv_sub])
+
+        dm = fh4_parts._DriverMeshes({"interior": drv_sec})
+        dm.root_links.append(("body", 0, "interior", 0))
+        dm.sync_root_lids({"body": ext_sec})
+        promoted = drv_sec.subsections[0]
+        self.assertIsInstance(promoted, LidSection)
+        self.assertEqual(promoted.lid_bind, "hooda")
+        self.assertIs(promoted.dial_alpha, sheet)

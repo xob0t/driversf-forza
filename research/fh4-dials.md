@@ -1000,7 +1000,10 @@ preserving linear source alpha. Gate selection on the actual covered
 `0.5` alpha-test threshold). Skip any draw already covered by opaque
 `printed_gauges`, legacy `gauge_art`, `private_gauge`, or a `gayge_001`
 slot. Key planned draws by unambiguous `(id(model), id(mesh))` identity
-and emit only in DriverEye (kind 1), leaving exterior LODs untouched:
+and emit only in DriverEye (kind 1), leaving exterior LODs untouched.
+Exclude LOD-0 `z_gauge_emissive_alpha` subsections from cockpit
+visibility occluders (`cockpit/visibility.py`) so mostly-transparent
+dial cards do not cull solid dial backplates behind them:
 
 1. **Vacant `gayge_001` cell (8 cars / 10 draws)**: when `gayge_001`
    is unused and `joint_gauge_window` fits inside the `ALIGN=4` inset
