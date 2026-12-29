@@ -1160,7 +1160,8 @@ def _detect_doors_and_wings(
     wb = max(front_z - rear_z, 1.0)
     mid_z = 0.5 * (front_z + rear_z)
     half_w = max(abs(body_box.lo[0]), abs(body_box.hi[0]))
-    claimed_door_roles = ({31, 32} if doors >= 2 else set()) | ({54, 55} if doors >= 4 else set())
+    proved_rear_roles = {c.door_role for c in comps if c.door_role in (54, 55)}
+    claimed_door_roles = ({31, 32} if doors >= 2 else set()) | ({54, 55} if doors >= 4 else proved_rear_roles)
     has_body_paint = any(c.paint_area > 0.0 for c in comps if c.area >= 0.05 or c.door_role in claimed_door_roles)
     # Partition door and front-wing z-zones before selecting unproved doors so front fenders
     # centered in the front-wing zone [fw_z_lo, fw_z_hi] are never claimed as doors on
@@ -1211,7 +1212,7 @@ def _detect_doors_and_wings(
             omit_unproved_partner=getattr(car, "scene", None) is None,
         )
 
-    if doors >= 4:
+    if doors >= 4 or proved_rear_roles:
         rd_z_lo = rear_z - 0.05 * wb
         rd_z_hi = mid_z - 0.05 * wb
         _assign_side_pair(
@@ -1223,7 +1224,7 @@ def _detect_doors_and_wings(
             panels,
             panel_pts,
             panel_tris_paint,
-            fallback=(0.72, y_lo, y_door_hi, rd_z_lo, rd_z_hi),
+            fallback=(0.72, y_lo, y_door_hi, rd_z_lo, rd_z_hi) if doors >= 4 else None,
             z_bounds=(rear_z - rear_rad, front_z),
             require_paint=has_body_paint,
             cand_ok=_not_low_sill,
@@ -1231,7 +1232,7 @@ def _detect_doors_and_wings(
             align_pair=True,
         )
 
-    if has_side_doors and doors < 4:
+    if has_side_doors and doors < 4 and not proved_rear_roles:
         sd_z_lo = rear_z + 0.05 * wb
         sd_z_hi = mid_z + 0.05 * wb
         fd_real = [panels[r] for r in (31, 32) if r in panel_pts]
@@ -1274,7 +1275,7 @@ def _detect_doors_and_wings(
         rank_by_area=True,
     )
 
-    # Drop unclaimed <0.05 m^2 proved-door pieces (e.g. rear-door bones on doors<4 cars)
+    # Drop unclaimed <0.05 m^2 proved-door pieces (e.g. front-door bones on doors<2 cars)
     # that were only retained in `comps` for `_claim_proved_door`.
     rem = [comp for idx, comp in enumerate(comps) if idx not in used and comp.area >= 0.05]
     chassis_pts = np.concatenate([c.pts for c in rem], axis=0) if rem else np.zeros((0, 3), dtype=np.float64)

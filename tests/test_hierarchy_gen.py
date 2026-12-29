@@ -1498,27 +1498,21 @@ class SyntheticHierarchyGen(unittest.TestCase):
         self.assertIn(gen.role_to_pair[54], dmg.swinging)
         self.assertIn(gen.role_to_pair[55], dmg.swinging)
 
-    def test_unclaimed_small_proved_rear_door_pieces_do_not_leak_on_two_door_or_van(self):
+    def test_unclaimed_small_proved_door_pieces_and_unproved_van_stay_clean(self):
         from types import SimpleNamespace
 
-        # FOR_Transit_65 / MIN_Traveller_65 / HYU_VelosterN_19 pattern:
-        # doors=2 (including has_side_doors=True vans) carrying proved boneDoorLR/boneDoorRR
-        # components with < 0.05 m^2 handles/hinges must NOT leak those small unclaimed pieces
-        # into chassis_pts, pollute has_body_paint, or disturb 52/53 van side doors.
+        # 1. Post-#1396 FOR_Transit_65 van pattern (non-side rear tailgates rejected by
+        #    fh4_doors.door_bindings -> unboned): unpainted front cab doors (31/32) and
+        #    right cargo door (53) are claimed without emitting 54/55.
         place = SimpleNamespace(dy=0.0, dz=0.0)
         van_box = Box((-1.02, -0.46, -2.83), (1.02, 1.31, 2.80))
         car_van = self._build_door_test_body(
             [
-                # Front cab doors (unpainted to also test has_body_paint isolation)
                 ("dsf_trim_art", 0.98, -0.25, 0.35, 0.42, 1.46, 1.0, None),
                 ("dsf_trim_art", -0.98, -0.25, 0.35, 0.42, 1.46, -1.0, None),
-                # Right side cargo door (unpainted, should still be claimed as 53)
                 ("dsf_trim_art", -0.99, -0.24, 0.35, -0.40, 0.41, -1.0, None),
-                # Rear tailgate doors on boneDoorLR/boneDoorRR: one >=0.05 m^2 leaf + tiny <0.05 m^2 painted handle
-                ("dsf_trim_art", 0.90, -0.20, 0.80, -2.75, -2.10, 1.0, "boneDoorLR"),
-                ("body_fh4", 0.92, 0.15, 0.20, -2.60, -2.45, 1.0, "boneDoorLR"),  # 0.0075 m^2 painted!
-                ("dsf_trim_art", -0.90, -0.20, 0.80, -2.75, -2.10, -1.0, "boneDoorRR"),
-                ("body_fh4", -0.92, 0.15, 0.20, -2.60, -2.45, -1.0, "boneDoorRR"),  # 0.0075 m^2 painted!
+                ("dsf_trim_art", 0.90, -0.20, 0.80, -2.75, -2.10, 1.0, None),
+                ("dsf_trim_art", -0.90, -0.20, 0.80, -2.75, -2.10, -1.0, None),
             ]
         )
         dw_paint: dict[int, np.ndarray] = {}
@@ -1540,10 +1534,225 @@ class SyntheticHierarchyGen(unittest.TestCase):
         self.assertIn(31, pts)
         self.assertIn(32, pts)
         self.assertIn(53, pts)
-        # Only the two >=0.05 m^2 rear tailgate leaves remain in chassis_pts (4 tris = 12 pts);
-        # the two 0.0075 m^2 painted handles did NOT leak into chassis_pts or flip has_body_paint.
         self.assertEqual(len(chassis_pts), 12)
         self.assertFalse(dw_paint[38].any())
+
+        # 2. Unclaimed <0.05 m^2 proved front-door pieces (e.g. doors=0) must not leak
+        #    into chassis_pts or flip has_body_paint.
+        car_d0 = self._build_door_test_body(
+            [
+                ("dsf_trim_art", 0.90, -0.20, 0.80, -1.00, 0.00, 1.0, "boneDoorLF"),
+                ("body_fh4", 0.92, 0.15, 0.20, -0.50, -0.35, 1.0, "boneDoorLF"),  # 0.0075 m^2 painted
+            ]
+        )
+        d0_paint: dict[int, np.ndarray] = {}
+        p0, pts0, ch0 = hg._detect_doors_and_wings(
+            car_d0, place, van_box, 1.83, -1.60, doors=0, panel_tris_paint=d0_paint
+        )
+        self.assertNotIn(31, p0)
+        self.assertNotIn(31, pts0)
+        self.assertEqual(len(ch0), 6)  # only the >=0.05 m^2 piece
+        self.assertFalse(d0_paint[38].any())
+
+    @staticmethod
+    def _make_hf_damage_plan(car, place, gen, layout, body_box):
+        from types import SimpleNamespace
+
+        from dsfforza.convert.damage import plan as plan_mod
+        from dsfforza.convert.damage.host import host_panels
+        from dsfforza.convert.damage.plan_fields import _build_host_free_field
+
+        fm = hg.build_modl_skeleton(gen, kind=0)
+        panels = host_panels(gen.upvh, fm)
+        field = _build_host_free_field(panels, layout, gen.upvh, norm_box=body_box)
+        dmg = object.__new__(plan_mod.DamagePlan)
+        dmg.__dict__.update(
+            _host_free_mesh=True,
+            car=car,
+            place=place,
+            upvh=gen.upvh,
+            panels=panels,
+            full_field=field,
+            ext_field=field,
+            forza_box=body_box,
+            forza_hull_box=body_box,
+            chassis=(0, 0),
+            _host_cache=None,
+            _assign={},
+            _members={},
+            _grids={},
+            _finest_spans={},
+            swinging=set(),
+            report={"panels": {}},
+            independent=None,
+            opts=SimpleNamespace(hull=False),
+            boxes={},
+            log=lambda *_a: None,
+        )
+        return dmg
+
+    def test_asymmetric_three_door_single_proved_rear_door_and_van_suppression(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+
+        from dsfforza.convert import fh4_doors, fh4_glass
+        from dsfforza.formats import carbin
+
+        place = SimpleNamespace(dy=0.0, dz=0.0)
+        body_box = Box((-0.92, -0.45, -2.20), (0.92, 0.80, 2.25))
+
+        # HYU_VelosterN_19 / VW_DoubleCab_61 asymmetric 3-door pattern (doors=2):
+        # proved boneDoorLF (31), boneDoorRF (32), boneDoorRR (55), plus a disjoint +x
+        # bed/quarter panel that must NOT fabricate a phantom left rear door 54.
+        car_3d = self._build_door_test_body(
+            [
+                ("body_fh4", 0.88, -0.30, 0.55, -0.45, 0.90, 1.0, "boneDoorLF"),
+                ("body_fh4", -0.88, -0.30, 0.55, -0.15, 0.90, -1.0, "boneDoorRF"),
+                ("body_fh4", -0.88, -0.30, 0.55, -1.05, -0.16, -1.0, "boneDoorRR"),
+                ("body_fh4", 0.88, -0.20, 0.30, 0.95, 1.30, 1.0, None),
+            ]
+        )
+        rr_glass_origin = fh4_glass.DoorDraw(0, "p", 0, "InteriorWindows", "glassrrint", "car_window", "boneDoorRR", ())
+        rr_glass_verts = [
+            carbin.Vertex((0.86, y, z), (0.0, 0.0), (0.0, 0.0), (-1.0, 0.0, 0.0))
+            for y, z in ((0.20, 0.25), (0.20, 0.95), (0.50, 0.95), (0.50, 0.25))
+        ]
+        rr_glass_sec = carbin.Section(
+            "glassRR",
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            rr_glass_verts,
+            [],
+            [fh4_glass.DoorSection("window", 1, 4, (0.0, 1.0, 0.0, 1.0) * 2, [0, 1, 2, 0, 2, 3], rr_glass_origin)],
+        )
+        hinge_55 = fh4_doors.DoorHinge(pivot=(0.86, 0.20, 0.16), axis=(0.0, 1.0, 0.0))
+        car_3d.name = "SYN_Veloster3D"
+        car_3d.scene = SimpleNamespace(
+            door_bones=("boneDoorLF", "boneDoorRF", "boneDoorRR"),
+            door_hinges={55: hinge_55},
+            cockpit=[rr_glass_sec],
+            panel_groups=None,
+        )
+        dw_paint: dict[int, np.ndarray] = {}
+        dw_panels, dw_pts, chassis_pts = hg._detect_doors_and_wings(
+            car_3d,
+            place,
+            body_box,
+            1.38,
+            -1.32,
+            doors=2,
+            front_rad=0.33,
+            rear_rad=0.33,
+            panel_tris_paint=dw_paint,
+            cabin_z=(0.05, 0.48),
+            steer_y=0.25,
+        )
+        self.assertIn(55, dw_pts)
+        self.assertNotIn(54, dw_panels)
+
+        base = _synthetic_layout(doors=2)
+        panels_map = {r: b for r, b in base.panels.items() if r not in (31, 32, 54, 55)} | dw_panels | {38: body_box}
+        panel_tris = {r: pts.reshape(-1, 3, 3) for r, pts in dw_pts.items() if len(pts)}
+        if len(chassis_pts):
+            panel_tris[38] = chassis_pts.reshape(-1, 3, 3)
+        layout = replace(base, body_box=body_box, panels=panels_map, panel_tris=panel_tris, panel_tris_paint=dw_paint)
+        gen = hg.generate_hierarchy(layout, spool_id=304, uid_prefix=b"vel3")
+        fm = hg.build_modl_skeleton(gen, kind=0)
+        im = hg.build_modl_skeleton(gen, kind=1)
+        em = hg.build_modl_skeleton(gen, kind=2)
+        self.assertEqual(hg.validate_invariants(gen.upvh, full_modl=fm, int_modl=im, ext_modl=em, strict_modl=True), [])
+        self.assertIn(55, gen.role_to_pair)
+        self.assertNotIn(54, gen.role_to_pair)
+
+        dmg = self._make_hf_damage_plan(car_3d, place, gen, layout, body_box)
+        dmg.assignment(car_3d.body, 1)
+
+        pair_55 = gen.role_to_pair[55]
+        self.assertIn(pair_55, dmg.swinging)
+        self.assertIsNone(dmg._partner(pair_55))
+        self.assertEqual(fh4_doors.swinging_doors(dmg, car_3d.scene.door_bones).get("boneDoorRR"), pair_55)
+        skin: dict[str, bytes] = {}
+        fh4_doors.cabin_door_glass(dmg, car_3d, skin)
+        self.assertEqual(skin.get("glassRR"), bytes((*pair_55, 0, 1)))
+        h0 = upvh.parse(gen.upvh)
+        rec_55 = next(r for r in h0.records if r.type == 1 and r.role == 55)
+        self.assertEqual(fh4_doors.active_door_hinge(dmg, rec_55, pair_55), hinge_55)
+        patched = bytearray(gen.upvh)
+        struct.pack_into("<3f", patched, h0.offsets["hinges"] + rec_55.hinge * 0x30, -0.86, 0.20, -0.16)
+        struct.pack_into("<3f", patched, h0.offsets["hinges"] + rec_55.hinge * 0x30 + 0x10, 0.0, 1.0, 0.0)
+        fin = hg.finalize_host_free_upvh(bytes(patched), dmg, gen)
+        got_piv = struct.unpack_from("<3f", upvh.parse(fin).table("hinges")[rec_55.hinge], 0)
+        for a, b in zip(got_piv, (-0.86, 0.20, -0.16), strict=True):
+            self.assertAlmostEqual(a, b, places=5)
+
+    def test_asymmetric_rear_door_van_suppression_mirror_lr_and_aligned_partner(self):
+        from types import SimpleNamespace
+
+        place = SimpleNamespace(dy=0.0, dz=0.0)
+        body_box = Box((-0.92, -0.45, -2.20), (0.92, 0.80, 2.25))
+
+        # 1. VW_Type2_63 van pattern (doors=2, has_side_doors=True, proved boneDoorRR):
+        #    role 55 claims boneDoorRR, 54 is omitted, and 52/53 van side doors are suppressed
+        #    so the adjacent unboned front cargo leaf (boneDoorRM) does not become a bogus 53.
+        van_box = Box((-0.90, -0.50, -2.00), (0.90, 1.00, 2.20))
+        car_type2 = self._build_door_test_body(
+            [
+                ("body_fh4", 0.85, -0.30, 0.85, 0.92, 2.00, 1.0, "boneDoorLF"),
+                ("body_fh4", -0.85, -0.30, 0.85, 0.92, 2.00, -1.0, "boneDoorRF"),
+                ("body_fh4", -0.83, -0.30, 0.75, -0.32, 0.30, -1.0, "boneDoorRR"),
+                ("body_fh4", -0.83, -0.30, 0.28, 0.31, 0.90, -1.0, None),  # adjacent unboned RM leaf
+            ]
+        )
+        p_t2, pts_t2, ch_t2 = hg._detect_doors_and_wings(
+            car_type2,
+            place,
+            van_box,
+            1.32,
+            -1.08,
+            doors=2,
+            has_side_doors=True,
+            front_rad=0.33,
+            rear_rad=0.33,
+            cabin_z=(1.05, 1.50),
+        )
+        self.assertIn(55, pts_t2)
+        self.assertNotIn(54, p_t2)
+        self.assertNotIn(52, p_t2)
+        self.assertNotIn(53, p_t2)
+        self.assertGreater(len(ch_t2), 0)  # unboned RM leaf stays on chassis
+
+        # 3. Mirror-symmetric single proved boneDoorLR (role 54) on doors=2 omits 55.
+        car_lr = self._build_door_test_body(
+            [
+                ("body_fh4", 0.88, -0.30, 0.55, -0.15, 0.90, 1.0, "boneDoorLF"),
+                ("body_fh4", -0.88, -0.30, 0.55, -0.45, 0.90, -1.0, "boneDoorRF"),
+                ("body_fh4", 0.88, -0.30, 0.55, -1.05, -0.16, 1.0, "boneDoorLR"),
+            ]
+        )
+        p_lr, pts_lr, _ = hg._detect_doors_and_wings(
+            car_lr, place, body_box, 1.38, -1.32, doors=2, front_rad=0.33, rear_rad=0.33
+        )
+        self.assertIn(54, pts_lr)
+        self.assertNotIn(55, p_lr)
+
+        # 4. AUD_RS7_13 pattern (doors=2 fallback with proved boneDoorRR + aligned unproved +x
+        #    left rear door): claims 55 verbatim and recovers aligned partner 54.
+        car_rs7 = self._build_door_test_body(
+            [
+                ("body_fh4", 0.90, -0.35, 0.25, -0.12, 1.00, 1.0, None),
+                ("body_fh4", -0.90, -0.35, 0.25, -0.12, 1.00, -1.0, "boneDoorRF"),
+                ("body_fh4", 0.90, -0.35, 0.25, -1.12, -0.10, 1.0, None),
+                ("body_fh4", -0.90, -0.35, 0.25, -1.12, -0.10, -1.0, "boneDoorRR"),
+            ]
+        )
+        p_rs7, pts_rs7, _ = hg._detect_doors_and_wings(
+            car_rs7, place, body_box, 1.55, -1.34, doors=2, front_rad=0.35, rear_rad=0.35, cabin_z=(0.05, 0.50)
+        )
+        self.assertIn(54, pts_rs7)
+        self.assertIn(55, pts_rs7)
+        self.assertIn(54, p_rs7)
+        self.assertIn(55, p_rs7)
 
     def test_single_proved_fh4_rear_door_aligns_or_omits_partner(self):
         from types import SimpleNamespace
