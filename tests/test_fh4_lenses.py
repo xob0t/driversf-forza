@@ -237,9 +237,9 @@ class Reflectors(unittest.TestCase):
 
 class PassiveLampCovers(unittest.TestCase):
     @staticmethod
-    def draw(mat, kind="SecondaryLights", part="taillightl", *, render_pass=0x3C, exterior=True):
+    def draw(mat, kind="SecondaryLights", part="taillightl", *, render_pass=0x3C, exterior=True, sheets=None):
         mesh = Obj(render_pass=render_pass)
-        return materials._mesh_role(kind, part, mesh, mat, [1] if exterior else [], True, set(), None)[0]
+        return materials._mesh_role(kind, part, mesh, mat, [1] if exterior else [], True, set(), sheets)[0]
 
     @staticmethod
     def ridge(name="gls_ridgesCH2_002"):
@@ -334,6 +334,138 @@ class PassiveLampCovers(unittest.TestCase):
         for key in fh4_lamps.GLASS_EMISSION_GAINS:
             fields[key] = Obj(value=1.0)
         self.assertEqual(self.draw(active, part="glassrtl"), "detail_glass_fh4_reverse_light")
+
+    def test_passive_emissive_glass_inner_and_sidemarker_covers(self):
+        # gls_ch1glossopacityemissive and ILLUMINATING_GLASS with proven zero emission
+        # and constant transmission route to detail_glass_fh4 on inner light-group parts
+        # and dedicated exterior side-marker assemblies.
+        dds = bytearray(132)
+        dds[84:88] = b"DX10"
+        dds[128] = 80  # DXGI_FORMAT_BC4_UNORM
+        dds[12] = dds[16] = 32
+        sheets = fh4.Sheets({"Texture": Obj(from_path=lambda _: Obj(buffer=dds))})
+
+        for shader in (*fh4_lamps.ILLUMINATING_GLASS, "gls_ch1glossopacityemissive"):
+            with self.subTest(shader=shader):
+                mat = glass("gls_lightbulb", shader)
+                mat.params.parameters.update(
+                    {
+                        fh4_lamps.EMISSIVE_OFFSET: Obj(type=4, value=70),
+                        fh4_lamps.EMISSIVE_ENABLED: Obj(value=True),
+                        fh4_lamps.GLASS_EMISSION_RGB_MAP: Obj(value=False),
+                        fh4_lamps.GLASS_EMISSION_COLOUR: Obj(value=(1.0, 0.5, 0.0, 1.0)),
+                        fh4.LENS_MASK_ENABLED: Obj(value=False),
+                    }
+                )
+                for kind, part in (
+                    ("SecondaryLights", "taillightlbulbs"),
+                    ("PrimaryLights", "headlightr"),
+                    ("BumperF", "glassbumperfsidemarkerl"),
+                    ("Fenders", "fenderssidemarkerr"),
+                    ("Platform", "glassbodysidemarkerl"),
+                ):
+                    self.assertEqual(self.draw(mat, kind, part, sheets=sheets), "detail_glass_fh4")
+                sheets.uv(mat, None, 0, 3, lamp_lens=True)
+                self.assertFalse(sheets.lens_cells)
+
+                # Offset_MarkerLight (72) and active non-70 controllers fail closed.
+                mat.params.parameters[fh4_lamps.EMISSIVE_OFFSET].value = 72
+                self.assertEqual(self.draw(mat, "SecondaryLights", "taillightl", sheets=sheets), "dsf_trim_art")
+                mat.params.parameters[fh4_lamps.EMISSIVE_OFFSET].value = 13
+                self.assertEqual(self.draw(mat, "SecondaryLights", "taillightl", sheets=sheets), "dsf_trim_art")
+                # Explicit disable or black scalar emission proves zero emission even at live offset.
+                mat.params.parameters[fh4_lamps.EMISSIVE_ENABLED].value = False
+                self.assertEqual(self.draw(mat, "SecondaryLights", "taillightl", sheets=sheets), "detail_glass_fh4")
+                mat.params.parameters[fh4_lamps.EMISSIVE_ENABLED].value = True
+                mat.params.parameters[fh4_lamps.GLASS_EMISSION_COLOUR].value = (0.0, 0.0, 0.0, 1.0)
+                self.assertEqual(self.draw(mat, "SecondaryLights", "taillightl", sheets=sheets), "detail_glass_fh4")
+
+                # Constant BC4 mask (LENS_MIN == 1.0) qualifies only for ILLUMINATING_GLASS;
+                # gls_ch1glossopacityemissive keeps masked_lens()=True so it stays unmasked-only.
+                mat.params.parameters[fh4.LENS_MASK_ENABLED].value = True
+                mat.params.parameters[fh4.LENS_MASK] = Obj(path="mask.swatchbin")
+                mat.params.parameters[fh4.LENS_MIN] = Obj(value=1.0)
+                expected_bc4 = "dsf_trim_art" if shader == "gls_ch1glossopacityemissive" else "detail_glass_fh4"
+                self.assertEqual(self.draw(mat, "SecondaryLights", "taillightl", sheets=sheets), expected_bc4)
+                # Variable transmission (< 1.0) stays off this solid-swatch path.
+                mat.params.parameters[fh4.LENS_MIN].value = 0.5
+                self.assertEqual(self.draw(mat, "SecondaryLights", "taillightl", sheets=sheets), "dsf_trim_art")
+
+        self.assertEqual(list(sheets.cells), [(255, 30, 10)])
+
+    def test_radiosity_bumpglass_and_ridged_ch1mask_covers(self):
+        sheet = fh4.Sheets(None)
+        for shader in ("rad_gls_ch2bumpglass", "rad_glm_ch1bumpglass"):
+            mat = glass("gls_colored", shader)
+            self.assertEqual(self.draw(mat, "PrimaryLights", "headlightl"), "detail_glass_fh4")
+            self.assertEqual(self.draw(mat, "SecondaryLights", "taillightr"), "detail_glass_fh4")
+            self.assertEqual(self.draw(mat, "Fenders", "fenders"), "dsf_trim_art")
+            sheet.uv(mat, None, 0, 3, lamp_lens=True)
+
+        # rad_glm_ch2bump_ch1mask binds RIDGED_TINT at CB0[0][1].rgb and RIDGED_TINT_SELECTOR
+        # at CB0[0][16].x without a LENS_MASK_ENABLED parameter (AUD_R8Plus_13, POR_356CEmory_64).
+        rad_ridged = glass("reflector_002", "rad_glm_ch2bump_ch1mask")
+        rad_ridged.params.parameters = {
+            31643094: Obj(value=(0.0, 0.0, 0.0, 1.0)),
+            1661209993: Obj(value=(1.0, 0.3613068163394928, 0.0, 1.0)),
+            3655031411: Obj(value=False),
+            3745540453: Obj(value=True),
+        }
+        self.assertEqual(self.draw(rad_ridged, "SecondaryLights", "taillightl"), "detail_glass_fh4")
+        self.assertEqual(self.draw(rad_ridged, "PrimaryLights", "glasslhl"), "detail_glass_fh4")
+        sheet.uv(rad_ridged, None, 0, 3, lamp_lens=True)
+        self.assertEqual(list(sheet.cells), [(255, 30, 10), (255, 162, 0)])
+        self.assertFalse(sheet.lens_cells)
+
+        rad_ridged.params.parameters[3655031411].value = True
+        self.assertEqual(self.draw(rad_ridged, "SecondaryLights", "taillightl"), "dsf_trim_art")
+        del rad_ridged.params.parameters[3655031411]
+        self.assertEqual(self.draw(rad_ridged, "SecondaryLights", "taillightl"), "dsf_trim_art")
+
+    def test_opaque_scalar_opacity_keeps_all_seven_shaders_out_of_glass(self):
+        # DXBC multiplies transmission by (1 - opacity); opacity >= 1.0 leaves
+        # zero clean transmission and must stay on opaque dsf_trim_art.
+        def build_mat(shader):
+            if shader == "rad_glm_ch2bump_ch1mask":
+                m = glass("reflector_002", shader)
+                m.params.parameters = {
+                    31643094: Obj(value=(0.0, 0.0, 0.0, 1.0)),
+                    1661209993: Obj(value=(1.0, 0.3613068163394928, 0.0, 1.0)),
+                    3655031411: Obj(value=False),
+                    3745540453: Obj(value=True),
+                }
+                return m, materials.RIDGED_OPACITY
+            m = glass("gls_colored", shader)
+            if shader in materials.PASSIVE_EMISSIVE_GLASS:
+                m.params.parameters.update(
+                    {
+                        fh4_lamps.EMISSIVE_OFFSET: Obj(type=4, value=70),
+                        fh4_lamps.EMISSIVE_ENABLED: Obj(value=True),
+                        fh4_lamps.GLASS_EMISSION_RGB_MAP: Obj(value=False),
+                        fh4_lamps.GLASS_EMISSION_COLOUR: Obj(value=(1.0, 0.5, 0.0, 1.0)),
+                        fh4.LENS_MASK_ENABLED: Obj(value=False),
+                    }
+                )
+            return m, materials.GLASS_OPACITY
+
+        for shader in (
+            "gls_ch1glossopacityemissive",
+            "glm_ch1_illuminatingglass",
+            "glm_ch1_illuminatingglass_ch1mask",
+            "glm_ch2_illuminatingglass_ch1mask",
+            "rad_gls_ch2bumpglass",
+            "rad_glm_ch1bumpglass",
+            "rad_glm_ch2bump_ch1mask",
+        ):
+            with self.subTest(shader=shader):
+                mat, opac_key = build_mat(shader)
+                mat.params.parameters[opac_key] = Obj(value=0.9)
+                self.assertEqual(self.draw(mat, "SecondaryLights", "taillightl"), "detail_glass_fh4")
+                for opaque in (1.0, 1.25, float("nan"), None, True):
+                    mat.params.parameters[opac_key] = Obj(value=opaque)
+                    self.assertEqual(self.draw(mat, "SecondaryLights", "taillightl"), "dsf_trim_art")
+                mat.params.parameters[opac_key] = Obj()
+                self.assertEqual(self.draw(mat, "SecondaryLights", "taillightl"), "dsf_trim_art")
 
 
 class LampLenses(unittest.TestCase):

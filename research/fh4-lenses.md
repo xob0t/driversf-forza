@@ -1109,6 +1109,91 @@ Still open under #1244 are the lit emission gain pending runtime
 capture of CB2[3][1141].z, RGB emission maps and the LBK view-projected
 T9[21] reflectance and T6[18] illumination terms.
 
+## Passive emissive-capable and radiosity inner lenses (#1243 Part 3, confirmed-static)
+
+After `#1294` restored `glm_ch1bumpglass`, `gls_ch2glossopacityemissive` and
+`glm_ch2bumpch1mask`, the remaining constant-transmission opaque `dsf_trim_art`
+covers across the 759 stock FH4 player scenes fall into two decodable families:
+
+1. **Zero-emission constant-transmission glass** (`gls_ch1glossopacityemissive`
+   and the three `ILLUMINATING_GLASS` programs): inner `PrimaryLights`/
+   `SecondaryLights` draws and exterior side-marker/lamp assemblies were
+   previously excluded because `PASSIVE_GLASS` rejected controller-carrying
+   programs and `zero_emission_cover` required a `glass*`/`lens*` part inside
+   the two light groups. In `gls_ch1glossopacityemissiveCarLightScenario.pc.pso`
+   (CBMP `@0x766`, lines 117–127 and 2723–2727), when `LENS_MASK_ENABLED`
+   (`3570293091`, `[11].x`) is `False`, `o1.xyz` multiplies destination by
+   `(1 - opacity) * CB0[0][0].xyz * (1 - F)` (`GLASS_TINT = 421910975`), and
+   its emission branch (lines 1184–1204) is identically zero under
+   `fh4_lamps.glass_emission_zero(fields)` (`Offset_Null = 70` without a
+   same-GUID `20`/`21` turn override, `EMISSIVE_ENABLED = False`, any
+   `GLASS_EMISSION_GAINS <= 0`, or scalar `GLASS_EMISSION_COLOUR == (0, 0, 0)`,
+   never `Offset_MarkerLight = 72`). Require `LENS_MASK_ENABLED is False` on
+   `gls_ch1glossopacityemissive` (so `masked_lens` stays `False` and never
+   allocates unplanned lens strip cells; 0 `LENS_MASK_ENABLED=True`
+   `dsf_trim_art` draws exist across 759 cars) and `constant_transmission`
+   (`LENS_MASK_ENABLED is False` or BC4_UNORM `LENS_MIN == 1.0`) on
+   `ILLUMINATING_GLASS`.
+2. **Radiosity bump-glass** (`rad_gls_ch2bumpglass`, `rad_glm_ch1bumpglass`,
+   `rad_glm_ch2bump_ch1mask`): the first two already bind `GLASS_TINT`
+   (`421910975`, CBMP `@0x6be`, `o1.xyz` at lines 2665–2668 / 3122–3125) and
+   have no indexed emission controller. Disassembling
+   `rad_glm_ch2bump_ch1maskCarLightScenario.pc.pso` (CBMP `@0x706`) confirms
+   `CB0[0][16].x` (`3655031411`, `RIDGED_TINT_SELECTOR`, `@0x9b0`) selects
+   `CB0[0][0].xyz` (`31643094`) vs `CB0[0][1].xyz` (`1661209993`, `RIDGED_TINT`,
+   `@0x71c`) at lines 121–127 and writes `(1 - opacity) * r1.xyz * (1 - F)` to
+   `o1.xyz` at lines 3159–3163, with no `LENS_MASK_ENABLED` parameter and no
+   indexed emission controller. All 36 stock `dsf_trim_art` draws bind
+   `3655031411 = False` and `1661209993`.
+3. **Scalar opacity floor guard**: every program above multiplies clean
+   transmission by `(1 - opacity)`, fed by `1769197932` (`CB0[0][3].z` /
+   `CB0[0][11].y`) on `glm_ch2bumpch1mask` / `rad_glm_ch2bump_ch1mask` and
+   `3255745165` on the remaining shaders. Reject `opacity >= 1.0` (or NaN) so
+   zero-transmission bindings stay on opaque `dsf_trim_art`. All 3,717 stock
+   draws bind float opacity in `[0.0, 0.9]`.
+
+### Stock replay and paired verification
+
+Replaying all 759 stock player scenes against `0ee5a18b` (`0` errors, `607,249`
+selected non-wheel draws including `161,870` exterior light-group draws) moves
+**3,717 draws across 433 cars**, all `dsf_trim_art -> detail_glass_fh4` in pass
+`0x3c` (`0` cockpit-only changes, `175` shared driver-view draws using the
+existing cockpit `glass` binding, `0` `opacity >= 1.0`, `0` pure-black tints,
+`0` swatch/UV errors, `0` emitter changes).
+
+| Shader | Light groups | Side markers | Total | Cars |
+| --- | ---: | ---: | ---: | ---: |
+| `gls_ch1glossopacityemissive` | 2,364 | 587 | 2,951 | 388 |
+| `glm_ch1_illuminatingglass` | 213 | 161 | 374 | 48 |
+| `glm_ch1_illuminatingglass_ch1mask` | 20 | 172 | 192 | 27 |
+| `rad_gls_ch2bumpglass` | 87 | 0 | 87 | 13 |
+| `glm_ch2_illuminatingglass_ch1mask` | 19 | 20 | 39 | 6 |
+| `rad_glm_ch1bumpglass` | 38 | 0 | 38 | 7 |
+| `rad_glm_ch2bump_ch1mask` | 36 | 0 | 36 | 5 |
+| **Total** | **2,777** | **940** | **3,717** | **433** |
+
+Nine paired host-free `fh4 fleet` builds (7 changed cars covering all 7 shaders
+plus 2 unchanged controls) pass `dsfcar.validate` (`0` errors on all 18
+packages), preserve identical lamp tables and peak `MODL` transparent submodel
+counts (`TVR_Sagaris_05` peaks stay unchanged at `10/15` exterior and `8/15`
+full, while its full-model parts 15 and 16 mask 4 change `0 -> 2`), and produce
+byte-identical `car.sp` SHA-256 on both unchanged controls (`FOR_MustangGT_18`,
+`MAZ_RX7_97`). Physical `car_render.DARK` (`560 × 260`, 12 layers, lit mask vs
+off) verifies clean transmission recovery:
+
+| Car | View / Switch | DARK responsive px (Before -> After) | Shaders covered |
+| --- | --- | ---: | --- |
+| `CHE_ColoradoZR2_17` | Rear / Brake (`2`) | 298 -> 1,915 | `rad_gls_ch2bumpglass`, `rad_glm_ch1bumpglass` |
+| `POR_356CEmory_64` | Front / Headlights (`1`) | 5,580 -> 5,808 | `rad_glm_ch2bump_ch1mask` |
+| `MIT_EclipseGSX_95` | Front / Headlights (`1`) | 3,522 -> 3,751 | `glm_ch2_illuminatingglass_ch1mask`, `gls_ch1glossopacityemissive` |
+| `AUD_R8Plus_13` | Rear / Brake (`2`) | 2,571 -> 2,575 (`1,084` lit / `1,553` day diff px) | `rad_glm_ch2bump_ch1mask` |
+| `VW_SciroccoR_11` | Rear / Brake (`2`) | 1,213 -> 1,213 (`807` lit / `815` day diff px) | `glm_ch1_illuminatingglass`, `gls_ch1glossopacityemissive` |
+
+Still open under `#1243`: masked passive `ILLUMINATING_GLASS` covers blocked by
+the 3-cell `LENS_STRIP_X` / BC4-only / shared-key planner in `fh4/sheets.py`
+(`POR_CarreraGT_03` and ~130 cars), `Offset_MarkerLight` (`eo == 72`, pending
+RenderDoc capture), and per-texel opacity patterns / perturbed normals.
+
 ## Remaining work
 
 FH4 normal maps, other shader layers and view-dependent coefficients
