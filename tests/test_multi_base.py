@@ -220,6 +220,38 @@ class MultiBasePaletteTests(unittest.TestCase):
                 [plain_lod0, plain_lod0],
             )
 
+    def test_cache_only_loose_root_sheet_retained_under_selected_base_override(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            db = folder / "gamedb.slt"
+            self._make_db(
+                db,
+                [(1397, "KOE_Agera_11", 1)],
+                [
+                    (1397, 1, 0x616264, 1, "nodamage_darkgrey.tga"),
+                    (1397, 7, 0xD8D8D8, 0, "nodamage.tga"),
+                ],
+            )
+            plain = folder / "nodamage.xds"
+            dark_grey = folder / "nodamage_darkGrey.xds"
+            plain.write_bytes(b"plain-sheet")
+            dark_grey.write_bytes(b"darkgrey-sheet")
+
+            # Cache-only port_car binds nodamage.xds -> loose nodamage_darkGrey.xds in context;
+            # canonical plain nodamage.xds sitting at the car root must still be discovered!
+            with fm.base_textures(folder, {"nodamage.xds": dark_grey}):
+                sheets = fm.available_base_sheets(folder)
+                self.assertEqual(sheets, {"nodamage_darkgrey.xds": dark_grey, "nodamage.xds": plain})
+                self.assertTrue(fm.has_factory_livery(db, "KOE_Agera_11", folder=folder))
+                picked = paint.pick_colours(paint.forza_colours(db, "KOE_Agera_11", folder))
+                self.assertEqual([c.base_index for c in picked], [0, 1])
+                self.assertEqual([paint.shade(c)["g_vec3TintColour3"][3] for c in picked], [1.0, 2.0])
+                self.assertEqual(paint.active_base_textures(picked), ["nodamage_darkgrey.tga", "nodamage.tga"])
+                self.assertEqual(
+                    fm.resolve_base_paths(folder, paint.active_base_textures(picked), lod0=False),
+                    [dark_grey, plain],
+                )
+
 
 class MultiBaseDecalsAndCockpitTests(unittest.TestCase):
     @staticmethod
@@ -542,6 +574,64 @@ class MultiBaseDecalsAndCockpitTests(unittest.TestCase):
                     break
         _miss, bad = upvh._check_decal_maco(None, 0, "FORZA_Decal_body", broken_mixed, all_gpch, all_gpch)
         self.assertTrue(any("missing passes or inconsistent textures" in msg for msg in bad))
+
+    def test_upvh_check_decal_maco_rejects_bad_marp_type_and_marh_count(self):
+        sheet0, sheet1 = b"\x01" * 8, b"\x02" * 8
+        all_gpch = set(fx.UIDS.values()) | set(fx.TRIM_UIDS.values()) | set(fx.MULTI_BASE_UIDS.values())
+        spec = decals.Spec(
+            mode=(1.0, 0.0, 0.0, 0.0), gloss=(0.2, 20.0, 0.1, 1.65), tint=(1.0, 1.0, 1.0, 1.0), clip=-1.0
+        )
+
+        # Case 1: wrong MARP type (3 instead of 9) on g_texBase1 -> rejected.
+        broken_type = decals._maco(None, _template(), b"\xaa" * 8, "FORZA_Decal_body", [sheet0, sheet1], spec, False)
+        for marc in broken_type.children:
+            if (
+                marc.tag == "MARC"
+                and struct.unpack_from("<I", leaf_bytes(None, child(marc, "MARH")), 0)[0] in ls.COLOUR_PASSES
+            ):
+                for p in marc.children:
+                    if p.tag == "MARP" and leaf_bytes(None, p).startswith(b"g_texBase1\0"):
+                        raw = bytearray(leaf_bytes(None, p))
+                        struct.pack_into("<I", raw, 48, 3)
+                        p.payload = bytes(raw)
+                        break
+                break
+        _miss, bad = upvh._check_decal_maco(None, 0, "FORZA_Decal_body", broken_type, all_gpch, all_gpch)
+        self.assertTrue(any("decal program, parameters or states" in msg for msg in bad))
+
+        # Case 2: truncated MARH +0x20 declared parameter count (1 instead of full MARP count) -> rejected.
+        broken_count = decals._maco(None, _template(), b"\xaa" * 8, "FORZA_Decal_body", [sheet0, sheet1], spec, False)
+        for marc in broken_count.children:
+            if marc.tag == "MARC":
+                marh = child(marc, "MARH")
+                mh = bytearray(leaf_bytes(None, marh))
+                if struct.unpack_from("<I", mh, 0)[0] in ls.COLOUR_PASSES:
+                    struct.pack_into("<I", mh, 0x20, 1)
+                    marh.payload = bytes(mh)
+                    break
+        _miss, bad = upvh._check_decal_maco(None, 0, "FORZA_Decal_body", broken_count, all_gpch, all_gpch)
+        self.assertTrue(any("decal program, parameters or states" in msg for msg in bad))
+
+        # Case 3: truncated MARH +0x20 declared count on a clipped multi-base depth pass -> rejected.
+        clip_spec = decals.Spec(
+            mode=(1.0, 0.0, 0.0, 0.0), gloss=(0.2, 20.0, 0.1, 1.65), tint=(1.0, 1.0, 1.0, 1.0), clip=0.5
+        )
+        broken_depth = decals._maco(
+            None, _template(), b"\xaa" * 8, "FORZA_Decal_badge", [sheet0, sheet1], clip_spec, False
+        )
+        self.assertEqual(
+            upvh._check_decal_maco(None, 0, "FORZA_Decal_badge", broken_depth, all_gpch, all_gpch), ([], [])
+        )
+        for marc in broken_depth.children:
+            if marc.tag == "MARC":
+                marh = child(marc, "MARH")
+                mh = bytearray(leaf_bytes(None, marh))
+                if struct.unpack_from("<I", mh, 0)[0] == fx.CLEAN_DEPTH:
+                    struct.pack_into("<I", mh, 0x20, 2)
+                    marh.payload = bytes(mh)
+                    break
+        _miss, bad = upvh._check_decal_maco(None, 0, "FORZA_Decal_badge", broken_depth, all_gpch, all_gpch)
+        self.assertTrue(any("decal program, parameters or states" in msg for msg in bad))
 
 
 if __name__ == "__main__":

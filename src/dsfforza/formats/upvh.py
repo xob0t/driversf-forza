@@ -1288,14 +1288,19 @@ def _leaf_view_fallback(stream, entry: Entry):
     return raw, 0, len(raw)
 
 
-def _decal_marc_params(marc, view) -> dict[str, bytes]:
+def _decal_marc_params(marc, view) -> tuple[dict[str, bytes], dict[str, int], int]:
+    unpack_u32 = struct.Struct("<I").unpack_from
     params: dict[str, bytes] = {}
+    types: dict[str, int] = {}
+    count = 0
     for e in marc.children:
         if e.tag == "MARP":
-            pbuf, poff, _ = view(e)
+            count += 1
+            pbuf, poff, plen = view(e)
             pname = bytes(pbuf[poff : poff + 32]).split(b"\0", 1)[0].decode("latin-1", "replace")
             params[pname] = bytes(pbuf[poff + 32 : poff + 48])
-    return params
+            types[pname] = unpack_u32(pbuf, poff + 48)[0] if plen >= 52 else -1
+    return params, types, count
 
 
 def _decal_rs_bad(params: dict[str, bytes], *, blended_grille: bool, is_colour: bool, want_grille_rs: dict) -> bool:
@@ -1304,6 +1309,13 @@ def _decal_rs_bad(params: dict[str, bytes], *, blended_grille: bool, is_colour: 
         got_rs = {k: unpack_2u32(v)[1] for k, v in params.items() if k.startswith("rs_") or k == "SortMode"}
         return got_rs != want_grille_rs
     return any(k.startswith("rs_") for k in params)
+
+
+def _decal_tex_types_bad(types: dict[str, int], tex_names: tuple[str, ...], *, is_trim_colour: bool) -> bool:
+    # MARP type 9 = texture UID (lamp_shaders.marp_tex, Driver.exe 0xBBA48E-4C6).
+    if any(types.get(t) != 9 for t in tex_names):
+        return True
+    return is_trim_colour and types.get("g_texWeaveMap") != 9
 
 
 def _check_decal_maco(stream, kind, name, maco, gpch_uids, mdid_uids, get_view=None):
@@ -1353,14 +1365,15 @@ def _check_decal_maco(stream, kind, name, maco, gpch_uids, mdid_uids, get_view=N
     for marc in maco.children:
         if marc.tag != "MARC":
             continue
-        hbuf, hoff, _ = view(child(marc, "MARH"))
+        hbuf, hoff, hlen = view(child(marc, "MARH"))
         pass_id = unpack_u32(hbuf, hoff)[0]
         if pass_id not in expected:
             continue
         uid = bytes(hbuf[hoff + 16 : hoff + 24])
         if uid not in gpch_uids or uid not in mdid_uids:
             missing.append(f"{name} -> {uid.hex()}")
-        params = _decal_marc_params(marc, view)
+        params, types, marp_count = _decal_marc_params(marc, view)
+        declared_count = unpack_u32(hbuf, hoff + 0x20)[0] if hlen >= 0x24 else -1
         single_uid, multi_uid = expected.pop(pass_id)
         is_multi = uid == multi_uid
         multi_modes.add(is_multi)
@@ -1375,12 +1388,19 @@ def _check_decal_maco(stream, kind, name, maco, gpch_uids, mdid_uids, get_view=N
         rs_bad = _decal_rs_bad(
             params, blended_grille=blended_grille, is_colour=is_colour, want_grille_rs=want_grille_rs
         )
+        tex_bad = _decal_tex_types_bad(
+            types,
+            fx.BASE_TEXTURES if is_multi else ("g_texDiffuseMap",),
+            is_trim_colour=is_colour and tech in trims.TECHNIQUES,
+        )
         if (
             uid not in (single_uid, multi_uid)
+            or declared_count != marp_count
             or params.get("g_fAlphaClip", b"")[:4] != struct.pack("<f", want_clip)
             or params.get("g_fDamageEnabled", b"")[:4] != struct.pack("<f", float(damage))
             or (is_colour and not required <= params.keys())
             or (is_multi and not set(fx.BASE_TEXTURES) <= params.keys())
+            or tex_bad
             or rs_bad
         ):
             bad.append(f"kind {kind} {name} pass {pass_id:#x}: decal program, parameters or states")

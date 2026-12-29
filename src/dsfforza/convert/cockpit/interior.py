@@ -1423,6 +1423,7 @@ def _probe_tex_mat_specs(
             n_tex += 1
         if decal_mat_count > 0:
             lt_maco = lights_template[0]
+            # Multi-base MACOs add 6 g_texBase1..6 MARPs per pass (~13.4 KiB max vs 12 KiB single-base).
             m_sz = max(entry_size(lt_maco), 16384)
             specs.extend([(lt_maco.align_log2, len(lt_maco.name_raw), m_sz)] * decal_mat_count)
             n_mat += decal_mat_count

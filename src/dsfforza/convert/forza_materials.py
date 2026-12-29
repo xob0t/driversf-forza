@@ -908,8 +908,9 @@ def available_base_sheets(folder: Path) -> dict[str, Path] | None:
     for key in _BASE_PAIR:
         selected = selected_base(folder, key)
         if selected is not None and selected.is_file():
-            sheets[selected.name.lower()] = selected
-        elif key in files:
+            sel_name = selected.name.lower()
+            sheets[bound.get(sel_name, sel_name) if sel_name in _BASE_PAIR else sel_name] = selected
+        if key in files:
             sheets.setdefault(bound.get(key, key), files[key])
     return sheets
 
