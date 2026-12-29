@@ -1898,17 +1898,34 @@ present for `bone` preserves the exact `x = 0` symmetry-plane guard with zero
 thresholds or per-car exceptions while restoring `swinging_doors`,
 `active_door_hinge`, and `cabin_door_glass` on all `4` sedans.
 
+To prevent those coarse-LOD bilateral `DoorSection`s from leaking opposite-side
+triangles onto a single rear door in `VEHC` `kind 0` (`mask=4/8/16`),
+`fh4_doors.split_rear_side_tris` splits any rear `DoorSection` whose vertices
+touch or cross onto the opposite side of `x = 0`:
+
+* `DamagePlan._assign_fh4_body_doors` (`convert/damage/assignment.py`) assigns
+  triangles strictly on `bone`'s side (`tri_x * sign > 0`) to `active_doors[bone]`
+  and triangles strictly on the opposite side (`tri_x * -sign > 0`) to
+  `active_doors[partner_bone]` when active (feeding only matching-side centroids
+  into `by_pair` / `door_spans`), or falls back to chassis/nearest when the
+  partner rear door is inactive — never binding opposite-side triangles to
+  `active_doors[bone]`.
+* `fh4_doors.assign_interior_doors` applies the same per-side split defensively
+  on `interior` sections, and `fh4_doors.majority_door_subs` omits bilateral
+  rear subsections so `plan.py`'s per-triangle `within_span` assigns each side
+  to its own door.
+
 Two consistency fixes in `fh4_doors.py` from PR `#1396` review:
 
-* `_donor_upvh_rear_info` prefers unpatched `damage.upvh` (falling back to
-  `raw` only when absent) so `hierarchy_patch._patch_hinge` (which runs after
-  `patch_hubs` overwrites wheel Zs in `raw`) evaluates the exact same donor
-  rear axle as `swinging_doors` and `finalize_host_free_upvh`.
+* `_donor_upvh_rear_info` prefers non-empty unpatched `damage.upvh` (falling
+  back to `raw` when absent or empty `b""`) so `hierarchy_patch._patch_hinge`
+  (which runs after `patch_hubs` overwrites wheel Zs in `raw`) evaluates the
+  exact same donor rear axle as `swinging_doors` and `finalize_host_free_upvh`.
 * `active_door_hinge` checks `len(panels_with((record.role,))) == 1` and
   `panels[0].pair == pair` (matching `swinging_doors`) so duplicate role
   records (such as unusable bus host `167`) stay consistent.
 
-### Full 759-car replay and paired builds (`ocean`, against `6f8df4cc`)
+### Full 759-car replay and paired builds (`ocean`, against `6f8df4cc` / `7c1230d1`)
 
 * **Host-free 759-car replay:** inward rear-door glass bindings rise from
   `164 / 176` (`6` `other_unbound`, `6` `no_role`) to **`170 / 176`** (`0`
@@ -1926,16 +1943,29 @@ Two consistency fixes in `fh4_doors.py` from PR `#1396` review:
   `--legacy-host --host 266`), `FOR_Transit_65`, `HOT_2JetZ_18`,
   `VW_Type2_63`, `AUS_FX4_64` (`--host-free`, `--legacy-host --host 259`,
   `--legacy-host --host 198`), and `JAG_IPACE_18` are unchanged.
-* **Paired builds (`dsfcar.validate == []` on all 12 packages):**
+* **Paired builds (`dsfcar.validate == []` on all packages):**
   * `MIN_Traveller_65 --legacy-host --host 266`, `AUS_FX4_64 --legacy-host --host 259`,
     and `AUS_FX4_64 --legacy-host --host 198` have byte-identical `car.sp`
     payloads.
+  * Packed `VEHC` `kind 0` (`mask=4/8/16`, both `part=0` and detached rear doors
+    `part=21/23`) and `kind 2` (`mask=2`) have **`0` opposite-side triangles**
+    on roles `54`/`55` across all `4` sedans, with exact LR/RR symmetry:
+    * `ALF_Giulia_16` & `ALF_Giulia_HE_16`: `mask=4/8/16` `LR=166/59/15`,
+      `RR=166/59/15` (`0` leaks; `14` LOD 4 right-side tris moved to RR, `6`
+      LOD 5 left-side tris moved to LR).
+    * `BMW_M5_09`: `mask=4/8/16` `LR=242/150/10`, `RR=242/150/10` (`0` leaks;
+      `82` LOD 3 right-side door-handle tris moved cleanly onto RR `(19, 22)`
+      while `165` left-side tris stay on LR `(21, 24)`).
+    * `dod_chargersrthellcat_15`: `mask=4/8/16` `LR=167/69/29`, `RR=167/69/29`
+      (`0` leaks; `5/5/2` LOD 3/4/5 right-side quarter-glass tris moved cleanly
+      onto RR `(19, 22)`).
   * Packed `kind 1` (`mask=64`, `0012cc8576953429`) inward rear glass moves
-    from chassis `(0, 0)` onto its rear door pair (`ALF_Giulia_16`: `111` LR
-    `(21, 24)` + `111` RR `(19, 22)`, `s9=(0,0) 700 -> 478`; `BMW_M5_09`: `145`
-    LR `(21, 24)`, `s9=(0,0) 1097 -> 952`; `dod_chargersrthellcat_15`: `78` LR
-    `(21, 24)`, `s9=(0,0) 78 -> 0`), restoring symmetric FH4 3D rear hinges and
-    reducing `55°` open-door glass-to-door separation from `923.5 / 1002.5 / 901.8 mm`
-    to `0.0 mm`. No in-game VM run.
+    from chassis `(0, 0)` onto its rear door pair (`ALF_Giulia_16` &
+    `ALF_Giulia_HE_16`: `111` LR `(21, 24)` + `111` RR `(19, 22)`, `s9=(0,0) 700 -> 478`;
+    `BMW_M5_09`: `145` LR `(21, 24)`, `s9=(0,0) 1097 -> 952`;
+    `dod_chargersrthellcat_15`: `78` LR `(21, 24)`, `s9=(0,0) 78 -> 0`),
+    restoring symmetric FH4 3D rear hinges and reducing `55°` open-door
+    glass-to-door separation from `923.5 / 1002.5 / 901.8 mm` to `0.0 mm`. No
+    in-game VM run.
 
 

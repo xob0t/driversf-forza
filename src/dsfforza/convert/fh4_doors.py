@@ -29,6 +29,7 @@ DOOR_PARTS = (("LF", "doorlf"), ("RF", "doorrf"), ("LR", "doorlr"), ("RR", "door
 # Symmetry-plane x signs for side rear doors: Forza model space uses -x left / +x right,
 # while DSF car space uses +x left / -x right (research/hosts.md, #1394).
 _REAR_FORZA_SIGN = {"boneDoorLR": -1.0, "boneDoorRR": 1.0}
+_REAR_PARTNER = {"boneDoorLR": "boneDoorRR", "boneDoorRR": "boneDoorLR"}
 _REAR_DSF_SIGN = {54: 1.0, 55: -1.0}
 _REAR_ROLE_BONE = {role: bone for bone, role in REAR_DOOR_ROLES}
 
@@ -317,10 +318,10 @@ def door_hinges(archive, door_bones):
 
 def _donor_upvh_rear_info(damage, *, raw=None, hierarchy=None):
     donor = getattr(damage, "upvh", None)
-    if isinstance(donor, (bytes, bytearray)):
+    if donor and isinstance(donor, (bytes, bytearray)):
         buf = donor
         h = hierarchy if raw is donor else None
-    elif isinstance(raw, (bytes, bytearray)):
+    elif raw and isinstance(raw, (bytes, bytearray)):
         buf = raw
         h = hierarchy
     else:
@@ -486,6 +487,59 @@ def span_from_centroids(chunks):
     )
 
 
+def split_rear_side_tris(
+    bone: str, tri_x: np.ndarray, active_doors: dict, *, dsf_space: bool = False
+) -> tuple[np.ndarray, np.ndarray, tuple | None] | None:
+    """Return ``(own_mask, opp_mask, partner_pair)`` when a rear DoorSection crosses onto
+    the opposite side of ``x = 0``, or ``None`` when all vertices stay strictly on ``bone``'s
+    side.
+
+    At coarse LODs (>= 2), FH4 merges opposite-side handles or quarter glass onto a single
+    rear door bone with 0 triangles crossing ``x = 0`` (ALF_Giulia_16, ALF_Giulia_HE_16,
+    BMW_M5_09, dod_chargersrthellcat_15; research/fh4-glass.md #937).
+    """
+    sign = _REAR_FORZA_SIGN.get(bone)
+    if sign is None or not len(tri_x):
+        return None
+    if dsf_space:
+        sign = -sign
+    signed = tri_x * sign
+    if float(signed.min()) > 0.0:
+        return None
+    own_mask = (signed > 0.0).all(axis=1)
+    opp_mask = (signed < 0.0).all(axis=1)
+    partner_pair = active_doors.get(_REAR_PARTNER[bone])
+    return own_mask, opp_mask, partner_pair
+
+
+def _assign_interior_sub(section, sub, pair, active_doors, out) -> bool:
+    from dsfforza.formats import carbin
+
+    t_arr = sub.tri_array()
+    n_t = len(t_arr)
+    if not n_t:
+        return False
+    bone = sub.origin.bone
+    split = None
+    if bone in _REAR_FORZA_SIGN:
+        tri_x = carbin.pool_arrays(section.vertices_for(sub))[0][t_arr, 0]
+        split = split_rear_side_tris(bone, tri_x, active_doors)
+    if split is None:
+        out.set_sub_uniform(id(sub), pair, n_t)
+        return True
+    own_mask, opp_mask, partner_pair = split
+    sid = id(sub)
+    moved = False
+    for k in np.flatnonzero(own_mask).tolist():
+        out[(sid, k)] = pair
+        moved = True
+    if partner_pair is not None:
+        for k in np.flatnonzero(opp_mask).tolist():
+            out[(sid, k)] = partner_pair
+            moved = True
+    return moved
+
+
 def assign_interior_doors(sections, lod, active_doors, out, per_section):
     """Assign proved interior DoorSection draws directly to their swinging doors."""
     for section in sections:
@@ -498,9 +552,7 @@ def assign_interior_doors(sections, lod, active_doors, out, per_section):
             pair = active_doors.get(sub.origin.bone)
             if pair is None:
                 continue
-            n_t = len(sub.tri_array())
-            if n_t:
-                out.set_sub_uniform(id(sub), pair, n_t)
+            if _assign_interior_sub(section, sub, pair, active_doors, out):
                 moved = True
         if moved:
             counts = Counter()
@@ -518,14 +570,24 @@ def assign_interior_doors(sections, lod, active_doors, out, per_section):
 def majority_door_subs(sections, lod, active_doors):
     """Map every proved majority-section DoorSection subsection id to its door pair."""
     from dsfforza.convert.damage.host import section_rule
+    from dsfforza.formats import carbin
 
     owners = {}
     for section in sections:
         if section_rule(section.name)[0] != "majority":
             continue
         for sub in section.subsections:
-            if sub.lod == lod and isinstance(sub, fh4_glass.DoorSection):
-                pair = active_doors.get(sub.origin.bone)
-                if pair is not None:
-                    owners[id(sub)] = pair
+            if sub.lod != lod or not isinstance(sub, fh4_glass.DoorSection):
+                continue
+            bone = sub.origin.bone
+            pair = active_doors.get(bone)
+            if pair is None:
+                continue
+            if bone in _REAR_FORZA_SIGN:
+                t_arr = sub.tri_array()
+                if len(t_arr):
+                    tri_x = carbin.pool_arrays(section.vertices_for(sub))[0][t_arr, 0]
+                    if split_rear_side_tris(bone, tri_x, active_doors) is not None:
+                        continue
+            owners[id(sub)] = pair
     return owners
