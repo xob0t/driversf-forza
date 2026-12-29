@@ -1156,7 +1156,8 @@ class CockpitDecalPlan:
     textures: dict[str, bytes] = field(default_factory=dict)
     min_bytes: dict[str, int] = field(default_factory=dict)
     layouts: dict[str, CockpitAtlasLayout] = field(default_factory=dict)
-    materials: dict[str, tuple[str, Spec]] = field(default_factory=dict)
+    materials: dict[str, tuple[str, Spec | fx.EmbossSpec]] = field(default_factory=dict)
+    emboss_normals: dict[str, str] = field(default_factory=dict)  # emboss mat_name -> normal texture family
     triangles: dict[str, int] = field(default_factory=dict)
 
     def layout_for(self, info: tuple[str, str]) -> CockpitAtlasLayout:
@@ -1269,6 +1270,8 @@ def _cockpit_mat_name(tech: str, family: str, *, is_out: bool) -> str:
 
 
 def _cockpit_family_image(atlases, images: dict, family: str):
+    if family.startswith("emboss_"):
+        return None
     cached = images.get(family)
     if cached is not None:
         return cached
@@ -1377,6 +1380,7 @@ def plan_cockpit(
         result.routes[sid] = Route(mat_name, uv, keep, lod=sub.lod)
         result.sub_info[sid] = (mat_name, family)
         result.triangles[mat_name] = result.triangles.get(mat_name, 0) + int(keep.sum())
+    _collect_cockpit_emboss(result, sections)
     if encode:
         for family, chunks in fam_uvs.items():
             img, summed_128, alpha_128 = images[family]
@@ -1393,6 +1397,44 @@ def plan_cockpit(
             result.min_bytes[family] = min_sz
             result.layouts[family] = atlas_layout
     return result
+
+
+def _collect_cockpit_emboss(result: CockpitDecalPlan, sections) -> None:
+    """Register FH4 Category 1 embossed subsections on pre-packed sRGB diffuse + DXT5_NM sheets."""
+    seen: set[int] = set()
+    spec_names: dict[fx.EmbossSpec, str] = {}
+    for section in sections:
+        if getattr(section, "flat", False):
+            continue
+        for sub in section.subsections:
+            sid = id(sub)
+            if sub.lod != 0 or sid in seen:
+                continue
+            emb = getattr(sub, "emboss", None)
+            if emb is None or not len(carbin.sub_tri_array(sub)):
+                continue
+            seen.add(sid)
+            uv = source_uv(section, sub)
+            if not np.isfinite(uv).all():
+                continue
+            result.routed_keys.add((section.name, sub.material.lower()))
+            diff_fam, nrm_fam = "emboss_diff", "emboss_nrm"
+            if diff_fam not in result.textures:
+                result.textures[diff_fam] = emb.plan.diff_dds
+                result.textures[nrm_fam] = emb.plan.nrm_dds
+                _, result.min_bytes[diff_fam] = _dds_sizes(*emb.plan.size, opaque=False)
+                _, result.min_bytes[nrm_fam] = _dds_sizes(*emb.plan.size, opaque=False)
+                result.layouts[diff_fam] = CockpitAtlasLayout(emb.plan.size, emb.plan.size, None)
+            mat_name = spec_names.get(emb.spec)
+            if mat_name is None:
+                mat_name = f"emboss_{len(spec_names)}"
+                spec_names[emb.spec] = mat_name
+                result.materials[mat_name] = (diff_fam, emb.spec)
+                result.emboss_normals[mat_name] = nrm_fam
+            keep = np.ones(len(uv), dtype=bool)
+            result.routes[sid] = Route(mat_name, uv, keep, lod=0)
+            result.sub_info[sid] = (mat_name, diff_fam)
+            result.triangles[mat_name] = result.triangles.get(mat_name, 0) + len(uv)
 
 
 def install_cockpit(
@@ -1423,7 +1465,19 @@ def install_cockpit(
     mat_layout: dict[bytes, tuple[int, int]] = {}
     for i, (name, (family, s)) in enumerate(data.materials.items()):
         m_uid = mat_uids[name] = uid(0x75, i)
-        maco = _maco(stream, template, m_uid, name, tex_uids[family], s, True)
+        if isinstance(s, fx.EmbossSpec):
+            nrm_uid = tex_uids[data.emboss_normals[name]]
+            maco = ls.build_optics_maco(
+                stream,
+                template,
+                m_uid,
+                PREFIX + name,
+                fx.EMBOSS_UIDS[fx.EMBOSS_LOD1],
+                fx.make_emboss_marps(s, tex_uids[family], nrm_uid),
+                opaque=True,
+            )
+        else:
+            maco = _maco(stream, template, m_uid, name, tex_uids[family], s, True)
         dm._upsert_drsp_entry(drsp, stream, "MACO", "MAHE", m_uid, maco)
         mat_layout[m_uid] = (32, 5)
     return mat_uids, tex_uids, mat_layout

@@ -728,6 +728,41 @@ def _store_angles(raw, angles):
     return data
 
 
+def _emboss_tangents(sub, pool, indices):
+    """Transform Forza-carbin-space `(T_c.xyz, h_dsf)` in `pool.quaternions` into DSF space."""
+    import numpy as np
+
+    if getattr(sub, "emboss", None) is None:
+        return None
+    quats = getattr(pool, "quaternions", None)
+    if quats is None:
+        return None
+    arr = np.asarray(quats[indices], dtype=np.float32).copy()
+    # Placement M_2 = diag(-1, +1, -1) (det = +1); handedness h_dsf stays unchanged.
+    arr[:, 0] = -arr[:, 0]
+    arr[:, 2] = -arr[:, 2]
+    return arr
+
+
+def _append_emboss_tangents(tangents, stride: int, sub, pool, indices) -> None:
+    if stride == 32 and (tan := _emboss_tangents(sub, pool, indices)) is not None:
+        tangents.append(tan)
+
+
+def _store_tangents(raw, tangents):
+    """Pack DSF-space `(T_dsf.xyz, h_dsf)` into stride-32 `s12` (TEXCOORD4, bytes 24..32)."""
+    import numpy as np
+
+    if not tangents:
+        return raw
+    data = bytearray(raw)
+    merged = tangents[0] if len(tangents) == 1 else np.concatenate(tangents, axis=0)
+    if len(merged) != len(data) // 32:
+        raise ValueError(f"emboss tangent count {len(merged)} != vertex count {len(data) // 32}")
+    np.ndarray((len(data) // 32, 4), "<f2", data, 24, strides=(32, 2))[:] = merged
+    return bytes(data)
+
+
 def _compute_tyre_uvs_fast(p_pos, tris_idx, wheel_fit, tyre_map):
     import numpy as np
 
@@ -879,7 +914,7 @@ def _encode_sub_fused(
 
         if sub.material.lower() in trims.CARBON:
             ang_arg = trims.angles(pool, new_i)
-    return _accel.encode_sub_vertices(
+    enc = _accel.encode_sub_vertices(
         stride,
         p_pos,
         p_nrm,
@@ -908,6 +943,9 @@ def _encode_sub_fused(
         sky_floor=SKY_FLOOR,
         sky_range=SKY_RANGE,
     )
+    if enc is not None and stride == 32 and (tan := _emboss_tangents(sub, pool, new_i)) is not None:
+        return _store_tangents(enc, [tan])
+    return enc
 
 
 def _prepare_fast_items(
@@ -1035,6 +1073,7 @@ def _try_add_material_fast(
     batch_remap: dict[tuple, np.ndarray] = {}
     cur_verts = 0
     tangent_angles = []
+    emboss_tangents = []
     max_verts = (0xFFFF - 3) if merge else -1
 
     for section, sub, tris_idx, k_arr, pool, role, grey_uv, shown, route, sub_key in item_meta:
@@ -1126,6 +1165,7 @@ def _try_add_material_fast(
             if len(new_i):
                 cur_verts += len(new_i)
                 _append_angles(tangent_angles, sub, pool, new_i, routes)
+                _append_emboss_tangents(emboss_tangents, stride, sub, pool, new_i)
                 _append_sub_attrs(
                     chunks,
                     pool,
@@ -1160,8 +1200,13 @@ def _try_add_material_fast(
     if not chunks[6]:
         return []
     merged = [c[0] if len(c) == 1 else np.concatenate(c, axis=0) for c in chunks]
-    raw = encode_vertices_batch(stride, merged[0], merged[1], merged[2], merged[3], merged[4], merged[5])
-    raw = _store_angles(raw, tangent_angles)
+    raw = _store_tangents(
+        _store_angles(
+            encode_vertices_batch(stride, merged[0], merged[1], merged[2], merged[3], merged[4], merged[5]),
+            tangent_angles,
+        ),
+        emboss_tangents,
+    )
     return [builder.add_flat(material, raw, merged[6].tolist())]
 
 
@@ -1412,6 +1457,7 @@ def add_geometry(
             v_s9: list[bytes] = []
             v_sky: list[float] = []
             v_angles = []
+            v_tangents = []
             remap: dict = {}
             tris_flat: list[int] = []
             window = None
@@ -1426,6 +1472,11 @@ def add_geometry(
                     if v_angles:  # noqa: B023
                         raw = _store_angles(raw, [v_angles])  # noqa: B023
                         v_angles.clear()  # noqa: B023
+                    if v_tangents:  # noqa: B023
+                        import numpy as np
+
+                        raw = _store_tangents(raw, [np.asarray(v_tangents, dtype=np.float32)])  # noqa: B023
+                        v_tangents.clear()  # noqa: B023
                     added.append(builder.add_flat(material, raw, tris_flat))  # noqa: B023
                 v_pos.clear()  # noqa: B023
                 v_uv0.clear()  # noqa: B023
@@ -1469,6 +1520,7 @@ def add_geometry(
                     from dsfforza.convert import trims
 
                     angles = trims.angles(pool, slice(None))
+                sub_tangents = _emboss_tangents(sub, pool, slice(None)) if stride == 32 else None
                 x_off, x_scale, y_off, y_scale = sub.uv_transform[:4]
                 role = wheel_role(sub.material) if wheel else None
                 # Shared chrome: its grey's texel (bare metal's own, chrome_uv); in the vertex
@@ -1592,6 +1644,8 @@ def add_geometry(
                             sky = _lookup_fast_sky(i, normal, pool_id, sky_disc, skies, sky_pool_l, ao_l)
                             if angles is not None:
                                 v_angles.append(angles[i])
+                            if sub_tangents is not None:
+                                v_tangents.append(sub_tangents[i])
                             v_pos.append(pos)
                             v_uv0.append(uv0)
                             v_uv1.append(uv1)
