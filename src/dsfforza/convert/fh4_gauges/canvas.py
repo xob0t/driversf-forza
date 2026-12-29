@@ -339,6 +339,8 @@ def _text_node_params(node: ET.Element, px: float, py: float, st: _GearEvalState
         or sy <= 0
     ):
         return None
+    if (sy != 1.0 or skew_x != 0.0) and ("LineHeight" in node.attrib or "LineHeight" in st_props):
+        return None
     if height is None and (sy != 1 or skew_x != 0):
         font = st.fonts.get(ff or "")
         if font is not None and font.auto_height_em is not None:
@@ -481,6 +483,8 @@ def _text_node_bounds(
     min_top_em, max_bot_em = _font_y_bounds_em(font, text)
     g_top, g_max = sz * min_top_em, sz * max_bot_em
     h_max = max(h_decl or 0.0, g_max)
+    if h_decl is None and (sy != 1.0 or skew_x != 0.0):
+        h_max = max(h_max, sz * _DG_MAX_BOT_EM)
     if sy != 1.0:
         rto_pt = _parse_rto_str(rto)
         if rto_pt is None or not (0.0 <= rto_pt[1] <= 1.0):

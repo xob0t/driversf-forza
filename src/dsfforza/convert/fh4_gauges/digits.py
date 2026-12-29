@@ -1932,6 +1932,20 @@ def _eval_wrapped_oob_composite(
     return crop_s, p_src, p_box_n, st, primary_rgb, full_rgb, diff_box, tach_layers, tst
 
 
+def _oob_needles_in_page(
+    needle_specs: tuple[tuple[_NeedlePlan, tuple[float, float], float, tuple, np.ndarray], ...], scale: float
+) -> bool:
+    """Require every needle swept disk + 1-px bilinear margin on an OOB island to stay inside `[0, _PAGE]`."""
+    margin = 1.0 / scale
+    return all(
+        piv[0] - (radius + margin) >= 0.0
+        and piv[0] + (radius + margin) <= _PAGE[0]
+        and piv[1] - (radius + margin) >= 0.0
+        and piv[1] + (radius + margin) <= _PAGE[1]
+        for _, piv, radius, _, _ in needle_specs
+    )
+
+
 def _probe_composite_at_scale(
     root: ET.Element,
     page_ctx: tuple,
@@ -2017,6 +2031,8 @@ def _probe_composite_at_scale(
     if ext_n is None:
         return None
     needle_specs, hit_map = ext_n
+    if oob and not _oob_needles_in_page(needle_specs, scale):
+        return None
     if not (gear_blocks or diff_box is not None or speed_blocks or needle_specs or tach_layers):
         return None
     cutouts = _build_composite_cutouts(

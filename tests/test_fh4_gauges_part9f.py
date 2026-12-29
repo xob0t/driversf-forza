@@ -248,6 +248,69 @@ class AnimatedNestedCanvasTests(unittest.TestCase):
         page_clip = self._gaccel_page(v_kfs=v_ok, h_kfs=h_ok, extra_v_attrs='ClipToBounds="True"')
         self.assertIsNone(fixtures._find(page_clip, sub, uv, ix, fonts=self.fonts, images={"marker": self.marker}))
 
+    def test_animated_canvas_auto_height_text_bounds_and_line_height_rejected(self):
+        # 1. Auto-height FastTextBlock (DG4 has auto_height_em=None) with sy != 1.0 / skew_x != 0
+        # inside an animated <Canvas> must floor h_max at sz * _DG_MAX_BOT_EM so its swept
+        # envelope cannot under-bound vertical pivot shift or horizontal skew shear into the crop.
+        dg4 = _font_with_metrics("DG4_PF_Ronda_Seven", 1375, 253, 1000, ascent_f=1.375)
+        fonts = {**self.fonts, "DG4_PF_Ronda_Seven": dg4}
+        _, sub, uv, ix = t_9e._island_mesh(480.0, 280.0, 600.0, 400.0)
+        # Child text at Canvas.Left=100 + tx=250 -> left=350, w=80 (bx1=430), sz=40, sy=1.5, AngleX=45.
+        # Floor h_max = 1.63 * 40 = 65.2 -> vert_extent = 1.5 * 65.2 = 97.8 -> skew shear pushes x1 > 520 > 480!
+        sb = (
+            '<Storyboard x:Key="Move">'
+            f'<DoubleAnimationUsingKeyFrames Storyboard.TargetName="Mover" Storyboard.TargetProperty="{_TX}">'
+            '<EasingDoubleKeyFrame KeyTime="0" Value="0"/><EasingDoubleKeyFrame KeyTime="0:0:1" Value="250"/>'
+            "</DoubleAnimationUsingKeyFrames></Storyboard>"
+        )
+        text_skew = (
+            '<f:FastTextBlock Text="1" FontFamily="DG4_PF_Ronda_Seven" Foreground="White" '
+            'TextAlignment="Right" RenderTransformOrigin="0.5,0.5" '
+            'Canvas.Left="0" Canvas.Top="0" Width="80" FontSize="40">'
+            "<f:FastTextBlock.RenderTransform><TransformGroup>"
+            '<ScaleTransform ScaleX="1" ScaleY="1.5"/><SkewTransform AngleX="45"/>'
+            "</TransformGroup></f:FastTextBlock.RenderTransform></f:FastTextBlock>"
+        )
+        body_skew = (
+            '<f:StoryboardController SeekPct="{Binding GAccelX}" Target="{StaticResource Move}"/>'
+            '<Canvas x:Name="Mover" Canvas.Left="100" Canvas.Top="300" Width="80" Height="40">'
+            "<Canvas.RenderTransform><TransformGroup>"
+            "<ScaleTransform/><SkewTransform/><RotateTransform/><TranslateTransform/>"
+            "</TransformGroup></Canvas.RenderTransform>"
+            f"{text_skew}</Canvas>"
+            '<f:FastTextBlock Text="{Binding Gear}" FontFamily="Horizon_A" Foreground="White" '
+            'TextAlignment="Center" Canvas.Left="500" Canvas.Top="300" Width="80" FontSize="56"/>'
+        )
+        self.assertIsNone(fixtures._find(fixtures._page(body_skew, resources=sb), sub, uv, ix, fonts=fonts))
+
+        # 2. Off-crop FastTextBlock with LineHeight and sy != 1.0 or skew_x != 0 must fail closed
+        # in both _text_node_outside_crop and _text_node_bounds (even when placed far from crop).
+        st = canvas._make_eval_state(
+            (480, 280, 600, 400),
+            (480, 280, 600, 400),
+            1.0,
+            fonts,
+            fonts,
+            storyboards._page_context(ET.Element("Page")),
+            None,
+        )
+        for tf in (
+            '<ScaleTransform ScaleX="1" ScaleY="1.2"/>',
+            '<SkewTransform AngleX="15"/>',
+        ):
+            with self.subTest(tf=tf):
+                node = ET.fromstring(
+                    '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" '
+                    'xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
+                    'Text="1" FontFamily="Horizon_A" Foreground="White" TextAlignment="Right" '
+                    'RenderTransformOrigin="0.5,0.5" Canvas.Left="10" Canvas.Top="10" Width="60" '
+                    'FontSize="32" LineHeight="24">'
+                    f"<f:FastTextBlock.RenderTransform><TransformGroup>{tf}</TransformGroup>"
+                    "</f:FastTextBlock.RenderTransform></f:FastTextBlock>"
+                )
+                self.assertIsNone(canvas._text_node_bounds(node, 0.0, 0.0, st))
+                self.assertFalse(canvas._text_node_outside_crop(node, 0.0, 0.0, st))
+
 
 class ScaleYOffCropTextHalfPlaneTests(unittest.TestCase):
     def setUp(self):
@@ -523,6 +586,47 @@ class WrapAwareOOBTests(unittest.TestCase):
         for tb, tw in zip(panel_base.gears[0].tiles, panel_both.gears[0].tiles, strict=True):
             np.testing.assert_array_equal(tb, tw)
         atlas._assert_zero_atlas_overlap(self, panel_both)
+
+    def test_oob_needle_swept_disk_crossing_page_boundary_rejected(self):
+        # OOB island spans x in [-60, 400], y in [200, 420].
+        # A live AnalogSpeed needle pivoted at (20, 300) with swept radius ~50 crosses x = 0
+        # into the wrapped strip [-40, 0), where a post-needle static Rectangle wraps from [1240, 1280).
+        # Because the swept disk + 1/scale margin leaves [0, 1280] x [0, 720], it must fail closed!
+        _, sub, uv, ix = t_9e._island_mesh(-60.0, 200.0, 400.0, 420.0)
+        needle_img = np.full((100, 12, 4), (255, 255, 255, 255), dtype=np.uint8)
+        sb = (
+            '<Storyboard x:Key="Speedo Analog">'
+            f'<DoubleAnimationUsingKeyFrames Storyboard.TargetName="Speedo_Needle" Storyboard.TargetProperty="{_ROT}">'
+            '<EasingDoubleKeyFrame KeyTime="0" Value="0"/><EasingDoubleKeyFrame KeyTime="0:0:1" Value="240"/>'
+            "</DoubleAnimationUsingKeyFrames></Storyboard>"
+        )
+        # Pivot at (20, 300): Canvas.Left=14, Canvas.Top=250, Width=12, Height=100, rto=(0.5, 0.5) => r ~ 50.36.
+        # Post-needle static rectangle at x=[1240, 1280] wraps into x=[-40, 0) inside the needle's swept disk.
+        body = (
+            '<f:StoryboardController SeekPct="{Binding AnalogSpeed}" Target="{StaticResource Speedo Analog}"/>'
+            '<Image x:Name="Speedo_Needle" Canvas.Left="14" Canvas.Top="250" Width="12" Height="100" '
+            'RenderTransformOrigin="0.5,0.5" Source="game:/media/cars/TEST/UI/needle.png" Stretch="Fill">'
+            "<Image.RenderTransform><TransformGroup>"
+            "<ScaleTransform/><SkewTransform/><RotateTransform/><TranslateTransform/>"
+            "</TransformGroup></Image.RenderTransform></Image>"
+            '<Rectangle Fill="#FF333333" Canvas.Left="1240" Canvas.Top="240" Width="40" Height="120"/>'
+        )
+        page = fixtures._page(body, resources=sb, max_speed=80.0)
+        self.assertIsNone(fixtures._find(page, sub, uv, ix, fonts=self.fonts, images={"needle": needle_img}))
+
+        # Control: moving the same needle inward to pivot (100, 300) keeps swept disk strictly in [0, 1280] -> accepted.
+        body_ok = body.replace('Canvas.Left="14"', 'Canvas.Left="94"')
+        panel_ok = fixtures._find(
+            fixtures._page(body_ok, resources=sb, max_speed=80.0),
+            sub,
+            uv,
+            ix,
+            fonts=self.fonts,
+            images={"needle": needle_img},
+        )
+        self.assertIsNotNone(panel_ok)
+        self.assertIsNotNone(panel_ok.speed_needle)
+        atlas._assert_zero_atlas_overlap(self, panel_ok)
 
 
 if __name__ == "__main__":
