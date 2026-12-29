@@ -792,3 +792,111 @@ files, plugin and configuration matched the backup. The installed Lua
 tables passed the registration test and car_manager verify returned ok.
 This checks the data offline.
 The host game was not launched.
+
+## Pipe-joined exterior panel meshes (#1318, confirmed-static)
+
+When FH4's asset compiler merges DCC sub-objects sharing a material, LOD
+mask and bone inside one `.modelbin`, it joins their names with `|` in
+ASCII order. Because uppercase ASCII (`A`–`Z`, 0x41–0x5A) sorts before
+`_` (0x5F), any camelCase accessory or housing prefix (`hoodVent_a`,
+`hoodCustom_a`, `hoodBadge_a`, `trunkCustom_a`, `trunkVent_a`,
+`mirrorBaseL_a`, `headlightLBulbs_a`, ...) precedes the canonical bare
+panel (`hood_a`, `trunk_a`, `wingMirrorL_a`, `headlightL_a`).
+`selected_meshes` takes `part` from the first token before `_`, so
+`section_name(kind, part)` missed `PANELS` and fell through to `body`
+outside `BumperF`/`BumperR`/`SecondaryLights` (which already had `kind`
+fallbacks). On `BMW_2002Turbo_73`, `hood_a.modelbin`'s
+`hoodVent_a_LODS0|hood_a_LODS0` (7,891 painted tris at LODS0) leaked into
+`body`, leaving `hooda` (role 4) with 0 painted triangles.
+
+Auditing all 759 stock player scenes (against `2156d031` on `ocean`)
+found 19 `(kind, modelbin stem, trailing PANELS token)` classes where
+the first token missed `PANELS` outside `BumperF`/`BumperR`:
+
+- **Matched by modelbin stem (`PIPE_PANEL_PARTS`):** `hood` (50 cars,
+  149 emitted draws, 24 LOD1 painted cars / 25 painted across all LODs —
+  22 previously with 0 painted bonnet tris at LOD1, including
+  `BMW_2002Turbo_73`, `MER_C63AMG_12`, `FOR_RS500_87`,
+  `TOY_CelicaST205_94`, `SUB_Impreza22b_98`), `trunk` (92 cars, 190
+  draws, 13 LOD1 painted cars — 11 previously with 0 painted boot tris
+  at LOD1, including `LOT_Esprit_02`, `HEN_VenomGT_12`,
+  `LOT_EliseGT1_97`, `MAZ_MX5_16`), `wingmirrorl` / `wingmirrorr`
+  (17 / 11 cars, 58 / 40 draws — e.g. `INF_Q60_16`, `LOT_Elise_99`,
+  `MCL_MP412C_11`, `MAS_8CTF_39`, `ALF_33Stradale_68`), and
+  `headlightl` / `headlightr` (5 cars before `section_for_mesh`'s
+  `articulated` check, 4 after: `AST_DB5Vantage_64`, `LAM_LP6704SV_10`,
+  `MER_AMGGT_15`, `VAU_CorsaVXR_09`; `AST_DB5Bond_64`'s fixed bezels
+  stay on `body` because `articulated=True`).
+- **Excluded by articulated-strut / multi-bone collapse guards (#1148):**
+  - `hoodliner` (0 pipe-joined cars) and `trunkliner` (2 cars, 9 draws)
+    are omitted from `PIPE_PANEL_PARTS` because FH4 places articulated
+    gas struts (#1148) in liner `.modelbin`s and collapses chassis-anchored
+    lower strut mounts or split-tailgate bones onto `root` in pipe-joined
+    draws (`TAL_SunbeamLotus_79` `trunkliner_a.modelbin`, 6 draws across
+    LOD0–3 merging `strutLowerL/R` on stationary `root_boneTrunk` with
+    `trunkLiner_a`; `HOL_SandmanHQ_74` `trunkliner_b.modelbin`, 3 draws
+    across LOD2–4 merging lower tailgate `boneTrunk_b` + `Bone_StrutLower*`
+    with upper liftgate `boneTrunk_a`). Standalone unmerged liners still
+    route through `PANELS`.
+  - `_collapsed_lid_pipe` in `mesh.section_for_mesh` rejects a pipe-joined
+    `hooda`/`trunk` draw whose `mesh.bone_index` collapsed to `root`/`<root>`
+    inside a `.modelbin` that binds sibling non-shadow draws to a
+    `boneHood*`/`boneTrunk*` bone: when Forza's LOD baker merges parts
+    from different bones into one unskinned draw it drops `bone_index` to
+    `root` (`AST_DBR1_58` `bodyGascap_a_LOD2..4|trunk_a_LOD2..4`, 3 draws
+    merging 171°-hinged `boneTrunk_latch` with `boneTrunk`; `for_f100_56`
+    `trunkArm_a_LOD4|trunk_a_LOD4`, 1 draw merging translating tailgate
+    support arms `boneTrunkArm1/2` with `boneTrunk`), whereas unrigged
+    lid `.modelbin`s (`BMW_2002Turbo_73`, `NIS_SilviaSpecR_00`) have no
+    lid bone in `model.meshes` and single-bone rigged merges keep
+    `boneHood`/`boneTrunk` (240/240 pure lid draws across all 759 cars).
+- **Excluded by stem agreement and dedicated routes:**
+  `trunkBay_a|trunkLiner_a` inside `trunkbay_a.modelbin` (3 cars:
+  `CHE_NovaSS_69`, `CHE_NovaSS_HE_69`, `MAZ_Miata_94`, stationary trunk
+  bay); `glassL_label|glassR_label` inside `glasslhl_a.modelbin` on
+  `LEG_F40_19` (`glassr` collides with rear windscreen `PANELS["glassr"]`);
+  `Windows`/`InteriorWindows` `glassLFSmall|glassLF` / `glassRFSmall|glassRF`
+  (97 / 95 cars, kept on `body` for `fh4_glass`/`fh4_doors`);
+  `Chassis` `exhaustC|exhaustL|exhaustR` on `FUN_F9_18` (kept on `body`
+  for `ExhaustDraw`); and `Dash` `paddleShifter*|steeringWheel` /
+  `nav|steeringWheel` (8 cars on `boneSteeringWheelSpindle`, tracked in
+  #1332).
+
+Rule (`materials.section_name` via `mesh.section_for_mesh`): when `part`
+misses `PANELS` on a pipe-joined mesh (`"|" in mesh_name`), resolve
+`PANELS[stem_part]` only when the attachment `.modelbin`'s leading stem
+token `stem_part` is in `PIPE_PANEL_PARTS`, appears verbatim among the
+pipe-joined mesh tokens, and (for `hooda`/`trunk`) has not collapsed to
+`root`/`<root>` inside a lid-rigged `.modelbin`. Keep `part` itself
+unchanged so `role()`, `sidemarker_cover()`, `fh4_glass` and `fh4_doors`
+retain their exact token semantics, and keep `"light_cover"` in
+`selection.driver_binding` for `detail_glass_fh4` / emitting lenses on
+`mirrorL`/`mirrorR` so cockpit `glass_link` never links mirror
+side-marker lenses to the windscreen (`FOR_RangerRaptor_19`,
+`MAS_LevanteS_17`, `REN_MeganeRS_18`).
+
+Across all 759 stock player scenes, 143 cars (457 draws) change emitted
+panel sections (616 unchanged): `hooda` +199,993 LOD1 tris (+123,149
+painted, 50 cars), `trunk` +278,182 (+76,832 painted, 92 cars),
+`mirrorL` +12,177 (17 cars), `mirrorR` +9,954 (11 cars), `headlightL`
++3,054 (4 cars), `headlightR` +1,591 (4 cars), with 0 cockpit glass
+section changes.
+
+Paired host-free builds (all passing `dsfcar.validate` with 0 errors and
+byte-identical garage cards; `TAL_SunbeamLotus_79`, `HOL_SandmanHQ_74`,
+`for_f100_56` verified against `2156d031`, others against `37afadd6` +
+`BMW_2002Turbo_73` re-verified against `2156d031`):
+
+| FH4 car | Target role | Clean mask 2 (paint) | Full mask 4 (paint) | Detached part (m4) | Intact max RGB diff |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `BMW_2002Turbo_73` | 4 (bonnet) | 2,659 → 10,902 (0 → 7,891) | 199 → 852 (0 → 651) | 199 → 852 | 1 |
+| `MER_C63AMG_12` | 4 (bonnet, +role 4) | 0 → 6,358 (0 → 5,284) | 0 → 5,143 (0 → 150) | 0 → 5,143 | 1 |
+| `LOT_Esprit_02` | 5 (boot) | 0 → 10,264 (0 → 10,034) | 40 → 165 (0 → 125) | 40 → 165 | 1 |
+| `INF_Q60_16` | 40 / 41 (mirrors) | 51 → 2,949 each | 3 → 103 each | 3 → 103 each | 1 |
+| `FOR_RangerRaptor_19` | 40 / 41 (mirrors) | 2,088/2,000 → 2,710/2,622 | 63 → 63 (`k1` SAME) | 63 → 63 | 1 |
+| `TAL_SunbeamLotus_79` (control) | — (`trunkliner_a`, #1148) | byte-identical (`role 5 = 6,568`, struts `s9=(0,0)`) | byte-identical | — | 0 |
+| `HOL_SandmanHQ_74` (control) | — (`trunkliner_b`, #1148) | byte-identical | byte-identical | — | 0 |
+| `for_f100_56` (control) | — (`trunkArm_a\|trunk_a`) | byte-identical | byte-identical | — | 0 |
+| `MAZ_RX7_97` (control) | — | byte-identical | byte-identical | — | 0 |
+| `CHE_NovaSS_69` (control) | — (`trunkbay_a`) | byte-identical | byte-identical | — | 0 |
+| `LEG_F40_19` (control) | — (`glasslhl_a`) | byte-identical | byte-identical | — | 0 |

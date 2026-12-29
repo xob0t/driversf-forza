@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import PureWindowsPath
+
 import numpy as np
 from PIL import Image
 
@@ -66,12 +68,53 @@ def part_type(name):
     return PART_TYPES.get(name.casefold().replace("_", ""), name)
 
 
-def section_name(kind, part):
+# Exterior panel parts whose canonical token can trail an ASCII-earlier
+# accessory/base prefix in Forza's pipe-joined mesh names (e.g.
+# hoodVent_a_LODS0|hood_a_LODS0, trunkCustom_a_LODS0|trunk_a_LODS0,
+# mirrorBaseL_a_LODS0|wingMirrorL_a_LODS0, headlightLBulbs_a_LODS0|headlightL_a_LODS0).
+# Requiring the matched token to agree with the modelbin's own attachment stem
+# excludes stationary bays (trunkBay|trunkLiner in trunkbay_a.modelbin) and
+# cross-kind collisions (glassL_label|glassR_label in glasslhl_a.modelbin).
+# Liner stems (hoodliner, trunkliner) are excluded because FH4 places
+# articulated lid struts (#1148) in liner modelbins and collapses lower
+# chassis-anchored struts or split-tailgate bones onto root in pipe-joined
+# draws (TAL_SunbeamLotus_79, HOL_SandmanHQ_74); standalone unmerged liners
+# still route through PANELS. Windows/InteriorWindows stay on their dedicated
+# pane_position/fh4_glass routes and Chassis exhaust stays on ExhaustDraw.
+# See research/fh4-import.md (#1318).
+PIPE_PANEL_PARTS = frozenset(
+    {
+        "hood",
+        "trunk",
+        "wingmirrorl",
+        "wingmirrorr",
+        "headlightl",
+        "headlightr",
+        "glasslhl",
+        "glassrhl",
+    }
+)
+
+
+def _pipe_panel(mesh_name: str | None, attachment_path: str | None) -> str | None:
+    if not mesh_name or "|" not in mesh_name or not attachment_path:
+        return None
+    stem_part = PureWindowsPath(attachment_path).stem.lower().split("_")[0]
+    if stem_part not in PIPE_PANEL_PARTS:
+        return None
+    if any(seg.split("_")[0].strip().lower() == stem_part for seg in mesh_name.split("|")):
+        return PANELS[stem_part]
+    return None
+
+
+def section_name(kind, part, *, mesh_name=None, attachment_path=None):
     kind = part_type(kind)
     if kind in ("Wheels", "TireCompound", "Brakes"):
         return "wheel"
     if part in PANELS:
         return PANELS[part]
+    if panel := _pipe_panel(mesh_name, attachment_path):
+        return panel
     if kind in CABIN or part.startswith("doorcard"):
         return "interior"
     if kind == "BumperF":

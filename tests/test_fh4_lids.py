@@ -839,3 +839,246 @@ class RootVoronoiLids(unittest.TestCase):
             bound = list(fh4.lid_accessories(body, body, lod))
             self.assertEqual(len(bound), 1, lod)
             self.assertEqual(bound[0][1], 4)
+
+
+class PipePanelRouting(unittest.TestCase):
+    """Pipe-joined exterior panel meshes match their modelbin stem (#1318)."""
+
+    def test_pipe_joined_exterior_panels_route_to_their_panel_section(self):
+        cases = (
+            ("Hood", "hoodvent", "hoodVent_a_LODS0|hood_a_LODS0", "scene/Exterior/Hood/hood_a.modelbin", "hooda"),
+            (
+                "Hood",
+                "hoodcustom",
+                "hoodCustom_a_LODS0|hoodVent_a_LODS0|hood_a_LODS0",
+                "scene/Exterior/Hood/hood_a.modelbin",
+                "hooda",
+            ),
+            ("hood", "hoodcustom", "hoodCustom_a_LODS0|hood_a_LODS0", "scene/Exterior/Hood/hood_a.modelbin", "hooda"),
+            (
+                "Trunk",
+                "trunkcustom",
+                "trunkCustom_a_LODS0|trunk_a_LODS0",
+                "scene/Exterior/Trunk/trunk_a.modelbin",
+                "trunk",
+            ),
+            (
+                "trunk",
+                "trunkemblem",
+                "trunkEmblem_002_a_LODS0|trunk_a_LODS0",
+                "scene/Exterior/Trunk/trunk_a.modelbin",
+                "trunk",
+            ),
+            (
+                "Doors",
+                "mirrorbasel",
+                "mirrorBaseL_a_LODS0|wingMirrorL_a_LODS0",
+                "scene/Exterior/Doors/wingmirrorl_a.modelbin",
+                "mirrorL",
+            ),
+            (
+                "Doors",
+                "glasswingmirrorsidemarkerr",
+                "glasswingMirrorSideMarkerR_a_LODS0|wingMirrorR_a_LODS0",
+                "scene/Exterior/Doors/wingmirrorr_a.modelbin",
+                "mirrorR",
+            ),
+            (
+                "Hood",
+                "mirrorbasel",
+                "mirrorBaseL_a_LOD2|wingMirrorL_a_LOD2",
+                "scene/Exterior/Hood/wingmirrorl_a.modelbin",
+                "mirrorL",
+            ),
+            (
+                "PrimaryLights",
+                "headlightlbulbs",
+                "headlightLBulbs_a_LODS0|headlightL_a_LODS0",
+                "scene/Exterior/Lights/headlightl_a.modelbin",
+                "headlightL",
+            ),
+            (
+                "PrimaryLights",
+                "headlightbaser",
+                "headlightBaseR_a_LODS0|headlightR_a_LODS0",
+                "scene/Exterior/Lights/headlightr_a.modelbin",
+                "headlightR",
+            ),
+        )
+        for kind, part, mesh_name, path, expected in cases:
+            with self.subTest(kind=kind, mesh=mesh_name):
+                self.assertEqual(fh4.section_name(kind, part, mesh_name=mesh_name, attachment_path=path), expected)
+                model = SimpleNamespace(
+                    attachment=(0, path),
+                    skeleton=SimpleNamespace(bones=[SimpleNamespace(name="root")]),
+                )
+                mesh = SimpleNamespace(name=mesh_name, bone_index=0)
+                self.assertEqual(fh4.section_for_mesh(kind, part, model, mesh, {}, articulated=False), expected)
+
+    def test_stationary_bays_cross_kind_collisions_and_dedicated_routes_stay_unchanged(self):
+        cases = (
+            # Articulated-strut and split-tailgate liner merges (#1148):
+            # TAL_SunbeamLotus_79 and HOL_SandmanHQ_74 stay on body, while
+            # standalone unmerged liners still route via PANELS.
+            (
+                "Trunk",
+                "strutlowerl",
+                "strutLowerL_001_LOD0|strutLowerR_001_LOD0|strutUpperL_001_LOD0|strutUpperR_001_LOD0|trunkLiner_a_LOD0",
+                "scene/Exterior/Trunk/trunkliner_a.modelbin",
+                "body",
+            ),
+            (
+                "Trunk",
+                "trunklinercustom",
+                "trunkLinerCustom_b_LOD2|trunkLiner_b_LOD2",
+                "scene/Exterior/Trunk/trunkliner_b.modelbin",
+                "body",
+            ),
+            (
+                "Trunk",
+                "trunkliner",
+                "trunkLiner_a_LOD0",
+                "scene/Exterior/Trunk/trunkliner_a.modelbin",
+                "trunk",
+            ),
+            # Stationary trunk bay merged with liner (CHE_NovaSS_69, MAZ_Miata_94).
+            (
+                "Trunk",
+                "trunkbay",
+                "trunkBay_a_LODS0|trunkLiner_a_LODS0",
+                "scene/Exterior/Trunk/trunkbay_a.modelbin",
+                "body",
+            ),
+            # LEGO F40 headlight glass labels must never collide with PANELS["glassr"].
+            (
+                "PrimaryLights",
+                "glassl",
+                "glassL_label_a_LODS0|glassR_label_a_LODS0",
+                "scene/Exterior/Lights/glasslhl_a.modelbin",
+                "body",
+            ),
+            # Side-door window aliases stay on body for fh4_glass / fh4_doors.
+            (
+                "Windows",
+                "glasslfsmall",
+                "glassLFSmall_a_LODS0|glassLF_a_LODS0",
+                "scene/Exterior/Windows/glasslf_a.modelbin",
+                "body",
+            ),
+            # Chassis exhaust pipe merges stay on body for ExhaustDraw (FUN_F9_18).
+            (
+                "Chassis",
+                "exhaustc",
+                "exhaustC_a_LODS0|exhaustL_a_LODS0|exhaustR_a_LODS0",
+                "scene/Exterior/Chassis/exhaust_a.modelbin",
+                "body",
+            ),
+            # Non-panel pipe merge inside hood_a without bare hood token.
+            (
+                "Hood",
+                "grille",
+                "grille_a_LODS0|hoodHoneycomb_a_LODS0",
+                "scene/Exterior/Hood/hood_a.modelbin",
+                "body",
+            ),
+            # Standalone non-pipe accessories stay on body for #1161 / #1272.
+            ("Hood", "hoodbadge", "hoodBadge_a_LODS0", "scene/Exterior/Hood/hood_a.modelbin", "body"),
+            ("Hood", "hoodvent", "hoodVent_a_LODS0", "scene/Exterior/Hood/hood_a.modelbin", "body"),
+        )
+        for kind, part, mesh_name, path, expected in cases:
+            with self.subTest(kind=kind, mesh=mesh_name):
+                self.assertEqual(fh4.section_name(kind, part, mesh_name=mesh_name, attachment_path=path), expected)
+
+    def test_articulated_headlights_and_mirror_cockpit_lens_binding(self):
+        # Fixed headlight bezel on an articulated car (AST_DB5Bond_64) stays on body.
+        model = SimpleNamespace(
+            attachment=(0, "scene/Exterior/Lights/headlightl_a.modelbin"),
+            skeleton=SimpleNamespace(bones=[SimpleNamespace(name="root")]),
+        )
+        mesh = SimpleNamespace(name="headlightLBulbs_a_LODS0|headlightL_a_LODS0", bone_index=0)
+        self.assertEqual(
+            fh4.section_for_mesh("PrimaryLights", "headlightlbulbs", model, mesh, {}, articulated=True),
+            "body",
+        )
+        # Missing attachment/name on lightweight test doubles falls back cleanly.
+        bare_model = SimpleNamespace(skeleton=SimpleNamespace(bones=[SimpleNamespace(name="root")]))
+        self.assertEqual(
+            fh4.section_for_mesh("Hood", "hoodvent", bare_model, SimpleNamespace(bone_index=0), {}, articulated=False),
+            "body",
+        )
+        # Mirror side-marker glass keeps light_cover in cockpit so glass_link ignores it.
+        for mirror_sec in ("mirrorL", "mirrorR"):
+            self.assertEqual(
+                fh4.driver_binding("Doors", "glasswingmirrorsidemarkerl", None, mirror_sec, "detail_glass_fh4"),
+                ("light_cover", "glass"),
+            )
+
+    def test_collapsed_multi_bone_lid_pipe_stays_on_body_while_single_bone_and_unrigged_promote(self):
+        # AST_DBR1_58: boneTrunk + boneTrunk_latch collapse onto root at LOD2-4 -> stay on body.
+        dbr1_bones = [
+            SimpleNamespace(name="root"),
+            SimpleNamespace(name="boneTrunk"),
+            SimpleNamespace(name="boneTrunk_latch"),
+        ]
+        dbr1_lod2 = SimpleNamespace(name="bodyGascap_a_LOD2|trunk_a_LOD2", bone_index=0, render_pass=0x11)
+        dbr1_model = SimpleNamespace(
+            attachment=(0, "scene/Exterior/Trunk/trunk_a.modelbin"),
+            skeleton=SimpleNamespace(bones=dbr1_bones),
+            meshes=[
+                SimpleNamespace(name="trunk_a_LODS0", bone_index=1, render_pass=0x11),
+                SimpleNamespace(name="bodyGascap_a_LODS0", bone_index=2, render_pass=0x11),
+                dbr1_lod2,
+            ],
+        )
+        self.assertEqual(
+            fh4.section_for_mesh("Trunk", "bodygascap", dbr1_model, dbr1_lod2, {}, articulated=False),
+            "body",
+        )
+
+        # for_f100_56: boneTrunk + boneTrunkArm1 collapse onto root at LOD4 -> stay on body.
+        f100_bones = [
+            SimpleNamespace(name="root"),
+            SimpleNamespace(name="boneTrunk"),
+            SimpleNamespace(name="boneTrunkArm1"),
+        ]
+        f100_lod4 = SimpleNamespace(name="trunkArm_a_LOD4|trunk_a_LOD4", bone_index=0, render_pass=0x11)
+        f100_model = SimpleNamespace(
+            attachment=(0, "scene/Exterior/Trunk/trunk_a.modelbin"),
+            skeleton=SimpleNamespace(bones=f100_bones),
+            meshes=[
+                SimpleNamespace(name="trunk_a_LODS0", bone_index=1, render_pass=0x11),
+                SimpleNamespace(name="trunkArm1_a_LODS0", bone_index=2, render_pass=0x11),
+                f100_lod4,
+            ],
+        )
+        self.assertEqual(
+            fh4.section_for_mesh("Trunk", "trunkarm", f100_model, f100_lod4, {}, articulated=False),
+            "body",
+        )
+
+        # Single-bone rigged lid merge (boneTrunk) still promotes to trunk.
+        rigged_draw = SimpleNamespace(name="trunkEmblem_a_LODS0|trunk_a_LODS0", bone_index=1, render_pass=0x11)
+        rigged_model = SimpleNamespace(
+            attachment=(0, "scene/Exterior/Trunk/trunk_a.modelbin"),
+            skeleton=SimpleNamespace(bones=[SimpleNamespace(name="root"), SimpleNamespace(name="boneTrunk")]),
+            meshes=[rigged_draw],
+        )
+        self.assertEqual(
+            fh4.section_for_mesh("Trunk", "trunkemblem", rigged_model, rigged_draw, {}, articulated=False),
+            "trunk",
+        )
+
+        # Unrigged lid modelbin with an unrelated wiper bone (NIS_SilviaSpecR_00) still promotes.
+        wiper_draw = SimpleNamespace(name="trunkBadge_a_LODS0|trunk_a_LODS0", bone_index=0, render_pass=0x11)
+        wiper_model = SimpleNamespace(
+            attachment=(0, "scene/Exterior/Trunk/trunk_a.modelbin"),
+            skeleton=SimpleNamespace(bones=[SimpleNamespace(name="root"), SimpleNamespace(name="bonewiperRear")]),
+            meshes=[
+                wiper_draw,
+                SimpleNamespace(name="wiperRear_a_LODS0", bone_index=1, render_pass=0x11),
+            ],
+        )
+        self.assertEqual(
+            fh4.section_for_mesh("Trunk", "trunkbadge", wiper_model, wiper_draw, {}, articulated=False),
+            "trunk",
+        )
