@@ -33,14 +33,14 @@ vanilla vehicle fleet (`research/host-free-mesh.md`, Parts B and C):
     median `61.2 mm`, bonnet `28.7 mm`).
   - `DEFAULT_CRUSH_PARAMS` is fitted roster-wide (`fit_crush_params`) with zero
     per-car exceptions and validated strictly held-out (`run_loo()`):
-    - 146 non-266 crushable vanilla cars (strict LOO): `90.1 / 114.4 mm`
+    - 146 non-266 crushable vanilla cars (strict LOO): `85.8 / 95.7 mm`
       median/mean 3D RMSE vs `114.7 / 142.4 mm` for Desanne `266` role-NN
-      (`-21.4%` median, beats `266` on `114 / 146` cars) and `165.0 / 167.6 mm`
-      for zero crush.
-    - 48 vanilla/Forza pairs (strict LOO): `79.8 / 89.7 mm` vs `108.9 / 110.8 mm`
-      for Desanne `266` (`-26.7%` median, beats `266` on `40 / 48` pairs) and
+      (`-25.2%` median, `-32.8%` mean, beats `266` on `111 / 146` cars) and
+      `165.0 / 167.6 mm` for zero crush.
+    - 48 vanilla/Forza pairs (strict LOO): `78.5 / 89.8 mm` vs `108.9 / 110.8 mm`
+      for Desanne `266` (`-27.9%` median, beats `266` on `37 / 48` pairs) and
       `168.3 / 169.4 mm` for zero crush; strict family-disjoint 48-pair holdout
-      (fitted only on the 89 non-pair-family vanilla cars): `79.4 / 89.9 mm`.
+      (fitted only on the 89 non-pair-family vanilla cars): `79.3 / 90.3 mm`.
 
 Run strict held-out LOO verification directly:
 
@@ -123,6 +123,11 @@ DECAL_ROLE_TILES: dict[int, tuple[tuple[float, float], tuple[float, float], tupl
 # Side-profile roles whose vertical projection clamps at the car's beltline (WAIST_Y_REL),
 # preventing upper window frames on doors from compressing the painted lower panel onto the strip.
 SIDE_STRIP_ROLES = frozenset({33, 31, 54, 52, 34, 32, 55, 53})
+# Door roles whose upper window frames (centroid y_rel > WAIST_Y_REL) route to DECAL_CLEAN_UV1
+# in triangle-aware UV1 synthesis (matching vanilla's 60-68% clean-corner share on doors).
+DOOR_STRIP_ROLES = frozenset({31, 32, 54, 55, 52, 53})
+# Front-door roles used to bound cab-over front overhang when a vehicle has no bonnet (role 4).
+FRONT_DOOR_ROLES = (31, 32)
 
 # Waist-gated chassis (role 38) side-profile projection (Part C.3 & C.4):
 # roof & upper pillars (y_rel > 0.65) and horizontal/inward faces (|nx| <= 0.4) stay clean;
@@ -132,6 +137,14 @@ CHASSIS_SIDE_V_LEFT = (0.807, 0.955)
 CHASSIS_SIDE_V_RIGHT = (0.461, 0.614)
 WAIST_Y_REL = 0.65
 SIDE_NORMAL_X_MIN = 0.4
+
+# Disjoint UV1 chart identifiers used by `synthesize_decal_uv1_triangles` to split seam
+# vertices so no triangle stretches across atlas regions (matching vanilla's 0.36% fleet rate).
+CHART_CLEAN = 0
+CHART_ROLE_TILE = 1
+CHART_CHASSIS_LEFT = 2
+CHART_CHASSIS_RIGHT = 3
+CHART_LIT_BASE = 4  # 4..7 = corner lamp quadrants (x >= mid_x) * 2 + (z >= mid_z)
 
 # Non-crushable vanilla trailers (zero body crush in out/vanilla/Install/dngvehicles.sp)
 # and the legacy single-template donor Desanne 266 used as the LOO comparison baseline.
@@ -145,62 +158,63 @@ DESANNE_SPOOL_ID = 266
 class CrushParams:
     """Roster-wide dimension-normalized crush coefficients (authored domain).
 
-    All 11 coefficients are fitted strictly by per-car median OLS (`fit_crush_params`)
-    across crushable vanilla vehicles, with zero per-car exceptions. Validation
-    (`research/host-free-mesh.md`, Part B.5; `run_loo()`):
-    - Strict LOO across 146 non-266 crushable vanilla cars: 90.1 / 114.4 mm median/mean
-      3D RMSE vs 114.7 / 142.4 mm for Desanne 266 role-NN (-21.4% median, beats 266 on
-      114/146 cars) and 165.0 / 167.6 mm for zero crush.
-    - Strict LOO across 48 vanilla/Forza pairs: 79.8 / 89.7 mm vs 108.9 / 110.8 mm for
-      Desanne 266 (-26.7% median, beats 266 on 40/48 pairs); strict family-disjoint
-      48-pair holdout (trained only on the 89 non-pair-family vanilla cars): 79.4 / 89.9 mm.
-    - Strict leave-one-model-family-out (excluding cop/civ/taxi variants): 90.1 / 114.4 mm
-      (146 cars) and 79.8 / 89.8 mm (48 pairs).
+    All 10 coefficients are fitted strictly by per-car median OLS (`fit_crush_params`)
+    across crushable vanilla vehicles, with zero per-car exceptions. Front crumple
+    terms (`front_z`, `front_struct_z`, `bonnet_y`, `bonnet_z`, `wing_z`) scale by
+    panel / front-crumple depth rather than total vehicle length `L` or height `H`,
+    and `front_struct_z` applies uniformly to both `role 37` and front-zone `role 38`
+    (under-hood engine bay) below bonnet height (`research/damage.md`, #1316; `run_loo()`).
     """
 
-    front_z: float  # roles 35, 50, 51, 14: dz / L
-    front_struct_z: float  # role 37: dz / L at front ramp
-    bonnet_y: float  # role 4: peak arch dy / H * sin(pi * zf)
-    bonnet_z: float  # role 4: nose lip dz / L * zf^1.5
-    wing_z: float  # roles 33, 34: nose lip dz / L * zf^1.5
+    front_z: float  # roles 35, 50, 51, 14: dz / front_depth
+    front_struct_z: float  # roles 37 & front-zone 38: dz / front_depth * wf^1.5 * wy
+    bonnet_y: float  # role 4: peak arch dy / bonnet_len * sin(pi * zf)
+    bonnet_z: float  # role 4: nose lip dz / bonnet_len * zf^1.5
+    wing_z: float  # roles 33, 34: nose lip dz / wing_len * zf^1.5
     wing_x: float  # roles 33, 34: outward flare dx / W * sin(pi * zf)
     rear_z: float  # roles 36, 15, 136: dz / L
     boot_y: float  # roles 5, 124: rear lip dy / H * zf^1.2
     boot_z: float  # roles 5, 124: rear lip dz / L * zf^1.5
-    chassis_front_z: float  # role 38: lower front ramp dz / L
     chassis_rear_z: float  # role 38: lower rear ramp dz / L
 
 
 # Exact output of `fit_crush_params` on all 147 crushable vanilla vehicles in
-# out/vanilla/Install/dngvehicles.sp (research/host-free-mesh.md, Part B.5).
-# All 10 active coefficients vary by < 2% across all 146 strict LOO folds
-# (near-zero chassis_front_z varies by 22.4% relative, <= 0.0007 absolute):
-# front_z [-0.06051..-0.06043], front_struct_z [-0.07101..-0.07053],
-# bonnet_y [+0.15150..+0.15372], bonnet_z [-0.07263..-0.07236],
-# wing_z [-0.06101..-0.05985], wing_x [+0.01920..+0.01990],
+# out/vanilla/Install/dngvehicles.sp (research/damage.md, #1316).
+# All 10 coefficients stay within <= 1.81% of the full-fleet fit across all 146
+# strict LOO folds (max min-to-max spread 3.58% on wing_x):
+# front_z [-0.22503..-0.22441], front_struct_z [-0.34854..-0.34760],
+# bonnet_y [+0.18942..+0.19283], bonnet_z [-0.30943..-0.30557],
+# wing_z [-0.22698..-0.22563], wing_x [+0.01920..+0.01990],
 # rear_z [+0.02129..+0.02179], boot_y [+0.04351..+0.04426],
-# boot_z [+0.02776..+0.02859], chassis_front_z [-0.00369..-0.00285],
-# chassis_rear_z [+0.04307..+0.04323].
+# boot_z [+0.02776..+0.02859], chassis_rear_z [+0.04307..+0.04323].
+# Strict LOO across 146 non-266 crushable vanilla cars: 85.8 / 95.7 mm median/mean
+# 3D RMSE (vs 90.1 / 114.4 mm length/height-scaled baseline and 114.7 / 142.4 mm
+# Desanne 266 role-NN; -25.2% median, -32.8% mean vs 266).
+# Strict LMFO: 85.9 / 95.7 mm (146 cars) | 78.5 / 89.8 mm (48 pairs).
+# Strict family-disjoint 48-pair holdout: 79.3 / 90.3 mm (48-pair LOO: 78.5 / 89.8 mm).
 DEFAULT_CRUSH_PARAMS = CrushParams(
-    front_z=-0.06046,
-    front_struct_z=-0.07082,
-    bonnet_y=0.15261,
-    bonnet_z=-0.07249,
-    wing_z=-0.06043,
+    front_z=-0.22452,
+    front_struct_z=-0.34854,
+    bonnet_y=0.19157,
+    bonnet_z=-0.30817,
+    wing_z=-0.22630,
     wing_x=0.01955,
     rear_z=0.02154,
     boot_y=0.04413,
     boot_z=0.02827,
-    chassis_front_z=-0.00301,
     chassis_rear_z=0.04311,
 )
 
-# Parametric ramp knots for body crush basis functions (normalized body coordinates pn in [-1, 1]^3,
-# derived from the 150-car vanilla longitudinal profiles in research/host-free-mesh.md, Part B.4).
-_FRONT_STRUCT_Z0 = 0.35
-_CHASSIS_FRONT_Z0 = 0.55
+# Parametric ramp knots and vanilla fleet fallback geometry medians
+# (measured across 140 bonnett-ed vanilla vehicles in out/vanilla/Install/dngvehicles.sp).
+# `_FRONT_STRUCT_Z_EXP = 1.5` reuses the existing longitudinal crumple exponent from
+# `_BONNET_Z_EXP` / `_WING_Z_EXP` / `_CHASSIS_Z_EXP` (research/host-free-mesh.md, Part B.4),
+# matching vanilla role-37's bonnet-local zf quintile profile (`research/damage.md`, #1316).
+_VANILLA_FRONT_DEPTH_FRAC = 0.3131  # median (hi.z - bonnet.lo.z) / L across 140 vanilla bonnets
+_VANILLA_BONNET_Y_REL = 0.653  # median (bonnet.hi.y - lo.y) / H across 140 vanilla bonnets
 _CHASSIS_REAR_Z0 = 0.60
 _CHASSIS_LOWER_Y0 = 0.35
+_FRONT_STRUCT_Z_EXP = 1.5
 _BONNET_Z_EXP = 1.5
 _WING_Z_EXP = 1.5
 _BOOT_Y_EXP = 1.2
@@ -252,6 +266,87 @@ def _axis_frac(values: np.ndarray, lo: float, hi: float, sign: int) -> np.ndarra
     return np.clip((hi - values) / span, 0.0, 1.0)
 
 
+def _windscreen_front_z(
+    positions: np.ndarray,
+    roles: np.ndarray,
+    panel_boxes: Mapping[int, Box] | None,
+) -> float | None:
+    """Front-most `z` coordinate of the rigid windscreen (`GLASS_ROLE = 8`), or `None`."""
+    if panel_boxes and GLASS_ROLE in panel_boxes:
+        return float(panel_boxes[GLASS_ROLE].hi[2])
+    m8 = roles == GLASS_ROLE
+    if m8.any():
+        return float(positions[m8, 2].max())
+    return None
+
+
+def _front_door_max_z(
+    positions: np.ndarray,
+    roles: np.ndarray,
+    panel_boxes: Mapping[int, Box] | None,
+) -> float | None:
+    """Front-most `z` coordinate of front doors (`31`/`32`), or `None`."""
+    if panel_boxes:
+        door_boxes = [panel_boxes[r] for r in FRONT_DOOR_ROLES if r in panel_boxes]
+        if door_boxes:
+            return max(float(b.hi[2]) for b in door_boxes)
+    m_door = np.isin(roles, FRONT_DOOR_ROLES)
+    if m_door.any():
+        return float(positions[m_door, 2].max())
+    return None
+
+
+def _front_crumple_zone(
+    positions: np.ndarray,
+    roles: np.ndarray,
+    lo: np.ndarray,
+    hi: np.ndarray,
+    panel_boxes: Mapping[int, Box] | None,
+) -> tuple[float, float, float, float]:
+    """Derive front crumple zone `(z_min, y_max, front_depth, cabin_z)` bounded ahead of cabin.
+
+    Every front crumple zone is clamped at or forward of `cabin_z = max(mid_z, windscreen.hi.z)`
+    so neither rear-mounted `role 4` engine lids (vanilla VW Camper 259), extended/clamshell
+    bonnet boxes (POR_997GT3RS_07, ACU_66_ARX02a_09, POR_550ASpyder_56), nor mid-body bus
+    doors (BUS_TOUR_12) can pull the crumple zone behind the rigid windscreen (#1316).
+    """
+    height = max(float(hi[1] - lo[1]), _MIN_BOX_SPAN)
+    length = max(float(hi[2] - lo[2]), _MIN_BOX_SPAN)
+    mid_z = 0.5 * float(lo[2] + hi[2])
+    z_ws_hi = _windscreen_front_z(positions, roles, panel_boxes)
+    has_front_ws = z_ws_hi is not None and z_ws_hi > mid_z
+    cabin_z = max(mid_z, z_ws_hi) if has_front_ws and z_ws_hi is not None else mid_z
+    default_y_max = float(lo[1]) + _VANILLA_BONNET_Y_REL * height
+
+    bonnet_bounds: tuple[float, float, float] | None = None
+    if panel_boxes and BONNET_ROLE in panel_boxes:
+        b = panel_boxes[BONNET_ROLE]
+        bonnet_bounds = (float(b.lo[2]), float(b.hi[2]), float(b.hi[1]))
+    else:
+        m4 = roles == BONNET_ROLE
+        if m4.any():
+            bonnet_bounds = (
+                float(positions[m4, 2].min()),
+                float(positions[m4, 2].max()),
+                float(positions[m4, 1].max()),
+            )
+
+    if bonnet_bounds is not None and bonnet_bounds[1] > cabin_z + _MIN_BOX_SPAN:
+        z_min = max(bonnet_bounds[0], cabin_z)
+        return z_min, bonnet_bounds[2], max(float(hi[2]) - z_min, 0.0), cabin_z
+
+    z_door_hi = _front_door_max_z(positions, roles, panel_boxes)
+    has_front_door = z_door_hi is not None and z_door_hi > mid_z
+    if has_front_ws and z_ws_hi is not None:
+        z_min = max(z_ws_hi, z_door_hi) if (has_front_door and z_door_hi is not None) else z_ws_hi
+        return z_min, default_y_max, max(float(hi[2]) - z_min, 0.0), cabin_z
+    if has_front_door and z_door_hi is not None:
+        return z_door_hi, default_y_max, max(float(hi[2]) - z_door_hi, 0.0), cabin_z
+
+    front_depth = _VANILLA_FRONT_DEPTH_FRAC * length
+    return float(hi[2]) - front_depth, default_y_max, front_depth, cabin_z
+
+
 def _crush_basis(
     positions: np.ndarray,
     roles: np.ndarray,
@@ -264,32 +359,41 @@ def _crush_basis(
     width, height, length = float(size[0]), float(size[1]), float(size[2])
     centre = 0.5 * (lo + hi)
     pn = (positions - centre) / (0.5 * size)
+    z_fmin, y_fmax, front_depth, cabin_z = _front_crumple_zone(positions, roles, lo, hi, panel_boxes)
     basis: dict[str, tuple[np.ndarray, np.ndarray]] = {}
 
     m_front = np.isin(roles, FRONT_CRUSH_ROLES)
     if m_front.any():
-        basis["front_z"] = (m_front, np.full(int(m_front.sum()), length, dtype=np.float64))
+        basis["front_z"] = (m_front, np.full(int(m_front.sum()), front_depth, dtype=np.float64))
 
     m_37 = roles == FRONT_STRUCT_ROLE
-    if m_37.any():
-        w37 = np.clip((pn[m_37, 2] - _FRONT_STRUCT_Z0) / (1.0 - _FRONT_STRUCT_Z0), 0.0, 1.0)
-        basis["front_struct_z"] = (m_37, length * w37)
+    m_38 = roles == CHASSIS_ROLE
+    m_fstruct = m_37 | m_38
+    if m_fstruct.any() and front_depth > _MIN_BOX_SPAN:
+        pf = positions[m_fstruct]
+        wf = np.power(np.clip((pf[:, 2] - z_fmin) / front_depth, 0.0, 1.0), _FRONT_STRUCT_Z_EXP)
+        wy_front = np.clip((float(hi[1]) - pf[:, 1]) / max(float(hi[1]) - y_fmax, _MIN_BOX_SPAN), 0.0, 1.0)
+        basis["front_struct_z"] = (m_fstruct, front_depth * wf * wy_front)
 
     m_4 = roles == BONNET_ROLE
     if m_4.any():
         z4 = positions[m_4, 2]
         z_min, z_max = _panel_z_range(z4, (BONNET_ROLE,), panel_boxes)
-        zf = np.clip((z4 - z_min) / max(z_max - z_min, _MIN_BOX_SPAN), 0.0, 1.0)
-        basis["bonnet_y"] = (m_4, height * np.sin(math.pi * zf))
-        basis["bonnet_z"] = (m_4, length * np.power(zf, _BONNET_Z_EXP))
+        if z_max > cabin_z + _MIN_BOX_SPAN:
+            z_eff_min = max(z_min, cabin_z)
+            bonnet_len = max(z_max - z_eff_min, _MIN_BOX_SPAN)
+            zf = np.clip((z4 - z_eff_min) / bonnet_len, 0.0, 1.0)
+            basis["bonnet_y"] = (m_4, bonnet_len * np.sin(math.pi * zf))
+            basis["bonnet_z"] = (m_4, bonnet_len * np.power(zf, _BONNET_Z_EXP))
 
     m_wing = np.isin(roles, WING_ROLES)
     if m_wing.any():
         zw = positions[m_wing, 2]
         z_min, z_max = _panel_z_range(zw, WING_ROLES, panel_boxes)
-        zf = np.clip((zw - z_min) / max(z_max - z_min, _MIN_BOX_SPAN), 0.0, 1.0)
+        wing_len = max(z_max - z_min, _MIN_BOX_SPAN)
+        zf = np.clip((zw - z_min) / wing_len, 0.0, 1.0)
         sx = np.where(roles[m_wing] == 33, 1.0, -1.0)
-        basis["wing_z"] = (m_wing, length * np.power(zf, _WING_Z_EXP))
+        basis["wing_z"] = (m_wing, wing_len * np.power(zf, _WING_Z_EXP))
         basis["wing_x"] = (m_wing, sx * width * np.sin(math.pi * zf))
 
     m_rear = np.isin(roles, REAR_CRUSH_ROLES)
@@ -304,12 +408,9 @@ def _crush_basis(
         basis["boot_y"] = (m_boot, height * np.power(zf, _BOOT_Y_EXP))
         basis["boot_z"] = (m_boot, length * np.power(zf, _BOOT_Z_EXP))
 
-    m_38 = roles == CHASSIS_ROLE
     if m_38.any():
         wy = np.clip((_CHASSIS_LOWER_Y0 - pn[m_38, 1]) / (1.0 - _CHASSIS_LOWER_Y0), 0.0, 1.0)
-        wf = np.power(np.clip((pn[m_38, 2] - _CHASSIS_FRONT_Z0) / (1.0 - _CHASSIS_FRONT_Z0), 0.0, 1.0), _CHASSIS_Z_EXP)
         wr = np.power(np.clip((-pn[m_38, 2] - _CHASSIS_REAR_Z0) / (1.0 - _CHASSIS_REAR_Z0), 0.0, 1.0), _CHASSIS_Z_EXP)
-        basis["chassis_front_z"] = (m_38, length * wf * wy)
         basis["chassis_rear_z"] = (m_38, length * wr * wy)
 
     return basis
@@ -326,7 +427,6 @@ _CRUSH_TERM_AXIS: tuple[tuple[str, int], ...] = (
     ("rear_z", 2),
     ("boot_y", 1),
     ("boot_z", 2),
-    ("chassis_front_z", 2),
     ("chassis_rear_z", 2),
 )
 
@@ -541,6 +641,229 @@ def synthesize_decal_uv1(
         _project_lit_lamps(pos, uv, eligible_lit, mid_x, mid_z)
 
     return np.clip(uv, 0.0, 1.0)
+
+
+@dataclass(frozen=True)
+class DecalUv1Mesh:
+    """Triangle-aware host-free decal `UV1` result with seam-split vertex records.
+
+    - `uv1`: `(N, 2)` float64 `UV1` for the original `N` vertices in their primary chart.
+    - `split_src`: `(K,)` int64 indices into `0..N-1` of seam vertices to duplicate.
+    - `split_uv1`: `(K, 2)` float64 `UV1` for each duplicated vertex (`N..N+K-1`).
+    - `tris`: `(T, 3)` int64 updated triangle indices into `0..N+K-1` where every triangle's
+      three corners lie strictly inside the same `UV1` chart.
+    """
+
+    uv1: np.ndarray
+    split_src: np.ndarray
+    split_uv1: np.ndarray
+    tris: np.ndarray
+
+
+def _classify_tri_charts(
+    pos: np.ndarray,
+    nrm: np.ndarray,
+    rol: np.ndarray,
+    tri: np.ndarray,
+    lo: np.ndarray,
+    hi: np.ndarray,
+    size: np.ndarray,
+    eligible_lit: np.ndarray,
+    plate_mask: np.ndarray,
+) -> np.ndarray:
+    """Assign each triangle `(T, 3)` to one disjoint UV1 chart (`CHART_*`)."""
+    t_count = len(tri)
+    tri_chart = np.full(t_count, CHART_CLEAN, dtype=np.int32)
+    if t_count == 0:
+        return tri_chart
+
+    p = pos[tri]  # (T, 3, 3)
+    fn = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
+    fn_len = np.linalg.norm(fn, axis=1)
+    degen = fn_len <= 1e-12
+    fn_unit = np.divide(fn, np.where(degen, 1.0, fn_len)[:, None])
+    if degen.any():
+        avg_n = nrm[tri[degen]].mean(axis=1)
+        avg_l = np.linalg.norm(avg_n, axis=1)
+        fn_unit[degen] = np.divide(avg_n, np.where(avg_l > 1e-12, avg_l, 1.0)[:, None])
+
+    cent_y_rel = (p[:, :, 1].mean(axis=1) - float(lo[1])) / float(size[1])
+    tri_plate = plate_mask[tri].any(axis=1)
+    # Only all-lit triangles enter the shatter tile so non-lit vertices never leak (#916).
+    tri_lit = eligible_lit[tri].all(axis=1) & (~tri_plate)
+    unlit = (~tri_plate) & (~tri_lit)
+
+    if tri_lit.any():
+        mid_x = 0.5 * float(lo[0] + hi[0])
+        mid_z = 0.5 * float(lo[2] + hi[2])
+        cent = p[tri_lit].mean(axis=1)
+        quad = (cent[:, 0] >= mid_x).astype(np.int32) * 2 + (cent[:, 2] >= mid_z).astype(np.int32)
+        tri_chart[tri_lit] = CHART_LIT_BASE + quad
+
+    tri_role = rol[tri[:, 0]]
+    is_tile_role = unlit & np.isin(tri_role, tuple(DECAL_ROLE_TILES))
+    if is_tile_role.any():
+        is_door = np.isin(tri_role, tuple(DOOR_STRIP_ROLES))
+        keep_tile = is_tile_role & ((~is_door) | (cent_y_rel <= WAIST_Y_REL))
+        tri_chart[keep_tile] = CHART_ROLE_TILE
+
+    is_r38 = unlit & (tri_role == CHASSIS_ROLE) & (cent_y_rel <= WAIST_Y_REL)
+    if is_r38.any():
+        tri_chart[is_r38 & (fn_unit[:, 0] > SIDE_NORMAL_X_MIN)] = CHART_CHASSIS_LEFT
+        tri_chart[is_r38 & (fn_unit[:, 0] < -SIDE_NORMAL_X_MIN)] = CHART_CHASSIS_RIGHT
+
+    return tri_chart
+
+
+def _project_chart_vertices(
+    pos: np.ndarray,
+    rol: np.ndarray,
+    v_idx: np.ndarray,
+    chart_ids: np.ndarray,
+    lo: np.ndarray,
+    hi: np.ndarray,
+    size: np.ndarray,
+    panel_boxes: Mapping[int, Box] | None,
+) -> np.ndarray:
+    """Evaluate planar decal `UV1` for `(v_idx, chart_ids)` pairs of length `M`."""
+    m_count = len(v_idx)
+    out = np.empty((m_count, 2), dtype=np.float64)
+    out[:, 0] = DECAL_CLEAN_UV1[0]
+    out[:, 1] = DECAL_CLEAN_UV1[1]
+    waist_y = float(lo[1]) + WAIST_Y_REL * float(size[1])
+
+    m_tile = chart_ids == CHART_ROLE_TILE
+    if m_tile.any():
+        tile_pos = pos[v_idx[m_tile]]
+        tile_roles = rol[v_idx[m_tile]]
+        tile_uv = np.empty((int(m_tile.sum()), 2), dtype=np.float64)
+        tile_uv[:, 0] = DECAL_CLEAN_UV1[0]
+        tile_uv[:, 1] = DECAL_CLEAN_UV1[1]
+        for role in DECAL_ROLE_TILES:
+            rm = tile_roles == role
+            if rm.any():
+                # Use full role vertex bounds (or panel_boxes) for consistent tile scale.
+                role_box = panel_boxes
+                if role_box is None or role not in role_box:
+                    all_r = pos[rol == role]
+                    if len(all_r):
+                        role_box = {role: Box(tuple(all_r.min(axis=0).tolist()), tuple(all_r.max(axis=0).tolist()))}
+                _project_role_tile(tile_pos, tile_uv, rm, role, float(lo[1]), waist_y, role_box)
+        out[m_tile] = tile_uv
+
+    for chart_id, v_bounds, invert_y in (
+        (CHART_CHASSIS_LEFT, CHASSIS_SIDE_V_LEFT, True),
+        (CHART_CHASSIS_RIGHT, CHASSIS_SIDE_V_RIGHT, False),
+    ):
+        mc = chart_ids == chart_id
+        if mc.any():
+            p = pos[v_idx[mc]]
+            zr = np.clip((float(hi[2]) - p[:, 2]) / float(size[2]), 0.0, 1.0)
+            yr = np.clip(((p[:, 1] - float(lo[1])) / float(size[1])) / WAIST_Y_REL, 0.0, 1.0)
+            out[mc, 0] = CHASSIS_SIDE_U[0] + zr * (CHASSIS_SIDE_U[1] - CHASSIS_SIDE_U[0])
+            frac_y = (1.0 - yr) if invert_y else yr
+            out[mc, 1] = v_bounds[0] + frac_y * (v_bounds[1] - v_bounds[0])
+
+    for q in range(4):
+        mq = chart_ids == (CHART_LIT_BASE + q)
+        if mq.any():
+            p = pos[v_idx[mq]]
+            fu = _axis_frac(p[:, 0], float(p[:, 0].min()), float(p[:, 0].max()), +1)
+            fv = _axis_frac(p[:, 1], float(p[:, 1].min()), float(p[:, 1].max()), -1)
+            out[mq, 0] = LAMP_SHATTER_UV_U[0] + fu * (LAMP_SHATTER_UV_U[1] - LAMP_SHATTER_UV_U[0])
+            out[mq, 1] = LAMP_SHATTER_UV_V[0] + fv * (LAMP_SHATTER_UV_V[1] - LAMP_SHATTER_UV_V[0])
+
+    return np.clip(out, 0.0, 1.0)
+
+
+def synthesize_decal_uv1_triangles(
+    positions: np.ndarray,
+    normals: np.ndarray | None,
+    roles: np.ndarray,
+    tris: np.ndarray,
+    body_box: Box | tuple[Sequence[float], Sequence[float]] | np.ndarray | None = None,
+    *,
+    is_lit_lamp: np.ndarray | None = None,
+    is_plate: np.ndarray | None = None,
+    panel_boxes: Mapping[int, Box] | None = None,
+) -> DecalUv1Mesh:
+    """Synthesize seam-free per-triangle host-free `UV1` coordinates and vertex splits (#1317).
+
+    Classifies each triangle into one disjoint `UV1` chart by geometric face normal and
+    centroid `y_rel`, matching vanilla DSF's split-seam UV islands (`0.36%` fleet `span > 0.20`).
+    Vertices shared across different charts are duplicated so no triangle stretches between
+    the side strips and `DECAL_CLEAN_UV1`. Non-lit vertices never enter the shatter tile (#916).
+    """
+    pos = np.asarray(positions, dtype=np.float64)
+    if pos.ndim != 2 or pos.shape[1] != 3:
+        raise ValueError(f"positions must have shape (N, 3), got {pos.shape}")
+    n = len(pos)
+    rol = np.asarray(roles, dtype=np.int32).reshape(-1)
+    if len(rol) != n:
+        raise ValueError(f"roles length {len(rol)} does not match positions length {n}")
+    nrm = np.zeros((n, 3), dtype=np.float64) if normals is None else np.asarray(normals, dtype=np.float64)
+    if nrm.shape != (n, 3):
+        raise ValueError(f"normals must have shape ({n}, 3), got {nrm.shape}")
+    tri = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
+    if len(tri) and (int(tri.min()) < 0 or int(tri.max()) >= n):
+        raise ValueError(f"tris indices out of range [0, {n})")
+
+    plate_mask = np.zeros(n, dtype=bool) if is_plate is None else np.asarray(is_plate, dtype=bool).reshape(-1)
+    lit_mask = np.zeros(n, dtype=bool) if is_lit_lamp is None else np.asarray(is_lit_lamp, dtype=bool).reshape(-1)
+    if len(plate_mask) != n or len(lit_mask) != n:
+        raise ValueError("is_plate and is_lit_lamp masks must match positions length")
+
+    empty_src = np.empty(0, dtype=np.int64)
+    empty_uv = np.empty((0, 2), dtype=np.float64)
+    if n == 0 or len(tri) == 0:
+        uv0 = synthesize_decal_uv1(
+            pos, nrm, rol, body_box, is_lit_lamp=lit_mask, is_plate=plate_mask, panel_boxes=panel_boxes
+        )
+        return DecalUv1Mesh(uv0, empty_src, empty_uv, tri.copy())
+
+    eligible_lit = lit_mask & (~plate_mask) & (rol != GLASS_ROLE)
+    lo, hi = _box_bounds(body_box, pos)
+    size = np.maximum(hi - lo, _MIN_BOX_SPAN)
+    tri_chart = _classify_tri_charts(pos, nrm, rol, tri, lo, hi, size, eligible_lit, plate_mask)
+
+    # Deduplicate (vertex, chart) pairs; majority chart stays on the original vertex, secondary
+    # charts receive duplicated vertices appended after N.
+    flat_v = tri.ravel()
+    flat_c = np.repeat(tri_chart, 3)
+    keys = (flat_v << np.int64(3)) | flat_c.astype(np.int64)
+    uniq_keys, inv, counts = np.unique(keys, return_inverse=True, return_counts=True)
+    uk_v = uniq_keys >> np.int64(3)
+    uk_c = (uniq_keys & np.int64(7)).astype(np.int32)
+
+    # Since uniq_keys is sorted by (v, chart), each vertex's entries form a contiguous run.
+    run_starts = np.flatnonzero(np.concatenate([[True], uk_v[1:] != uk_v[:-1]]))
+    run_ends = np.concatenate([run_starts[1:], [len(uk_v)]])
+    is_primary = np.zeros(len(uk_v), dtype=bool)
+    for rs, re in zip(run_starts.tolist(), run_ends.tolist(), strict=True):
+        if re - rs == 1:
+            is_primary[rs] = True
+        else:
+            best = rs + int(np.argmax(counts[rs:re]))
+            is_primary[best] = True
+
+    pair_uv = _project_chart_vertices(pos, rol, uk_v, uk_c, lo, hi, size, panel_boxes)
+
+    # Initialize base_uv with fallback for any unreferenced vertices, then fill primary charts.
+    base_uv = np.empty((n, 2), dtype=np.float64)
+    base_uv[:, 0] = DECAL_CLEAN_UV1[0]
+    base_uv[:, 1] = DECAL_CLEAN_UV1[1]
+    prim_idx = np.flatnonzero(is_primary)
+    base_uv[uk_v[prim_idx]] = pair_uv[prim_idx]
+
+    sec_idx = np.flatnonzero(~is_primary)
+    if not len(sec_idx):
+        return DecalUv1Mesh(base_uv, empty_src, empty_uv, tri.copy())
+
+    slot_of_uniq = np.empty(len(uk_v), dtype=np.int64)
+    slot_of_uniq[prim_idx] = uk_v[prim_idx]
+    slot_of_uniq[sec_idx] = n + np.arange(len(sec_idx), dtype=np.int64)
+    new_tris = slot_of_uniq[inv].reshape(-1, 3)
+    return DecalUv1Mesh(base_uv, uk_v[sec_idx].copy(), pair_uv[sec_idx].copy(), new_tris)
 
 
 # --- Fitting & strict held-out LOO validation ---------------------------------------

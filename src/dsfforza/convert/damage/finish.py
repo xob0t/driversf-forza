@@ -120,6 +120,33 @@ class _FinishMixin:
                 panel_hits[(si, v, ch_i)] = ((uv_list[ui][0], uv_list[ui][1]), ch_list[ui]) if val_list[ui] else None
         return sub_seams, panel_hits
 
+    def _apply_host_free_uv1_splits(self, builder, sub, v_arr: np.ndarray, mesh_uv) -> None:
+        """Duplicate vertices across host-free decal UV1 chart boundaries (#1317)."""
+        if mesh_uv is None or not len(mesh_uv.split_src):
+            return
+        buf = builder.buffers[sub.stride]
+        stride = sub.stride
+        new_global = np.empty(len(mesh_uv.split_src), dtype=np.int64)
+        any_copied = False
+        for k, (loc_i, uv_row) in enumerate(zip(mesh_uv.split_src.tolist(), mesh_uv.split_uv1.tolist(), strict=True)):
+            v = int(v_arr[loc_i])
+            new = len(buf) // stride
+            if new - sub.base_vertex > 0xFFFF:
+                stats = self.report.setdefault("seam_skipped", {})
+                stats["16-bit range"] = stats.get("16-bit range", 0) + 1
+                new_global[k] = v
+                continue
+            buf += buf[v * stride : (v + 1) * stride]
+            struct.pack_into("<2e", buf, new * stride + 12, uv_row[0], uv_row[1])
+            new_global[k] = new
+            any_copied = True
+            self.report["seam_vertices"] = self.report.get("seam_vertices", 0) + 1
+        if not any_copied:
+            return
+        full_map = np.concatenate([v_arr, new_global])
+        updated = (full_map[mesh_uv.tris.ravel()] - sub.base_vertex).tolist()
+        builder.indices[sub.first_index : sub.first_index + len(updated)] = updated
+
     def _apply_split_seams_arr(
         self,
         builder,
@@ -337,7 +364,9 @@ class _FinishMixin:
                 points.extend(zip(pos_v[:, 0].tolist(), pos_v[:, 1].tolist(), pos_v[:, 2].tolist(), strict=True))
             if len(idx) >= 3:
                 _write_normal_deltas(buf, stride, o5, sub.base_vertex, idx, v_arr, pos_v, dmg_arr)
-            if has_charts and si in sub_seams:
+            if self._host_free_mesh and uv_res is not None and uv_res[1] is not None:
+                self._apply_host_free_uv1_splits(builder, sub, v_arr, uv_res[1])
+            elif has_charts and si in sub_seams:
                 self._apply_split_seams_arr(builder, sub, si, sub_seams[si], panel_seam_hits)
         return points
 
