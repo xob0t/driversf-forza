@@ -197,8 +197,6 @@ def bind_panes(plan, sections, lod, pool_cache, out, per_section, *, finest=None
     if not assemblies and not any(len(per_section.get(s.name, {})) > 1 for s in windows):
         return
     boxes = _door_boxes(plan, sections, finest or lod, pool_cache, assigned)
-    if not plan._host_free_mesh and not boxes:
-        return
     sizes, supported, pending = {}, Counter(), []
     carried = {pair: (box.lo[2], box.hi[2]) for pair, box in boxes.items()}
     for section in windows:
@@ -219,7 +217,7 @@ def bind_panes(plan, sections, lod, pool_cache, out, per_section, *, finest=None
                         carried[door] = (min(lo, whole[:, :, 2].min()), max(hi, whole[:, :, 2].max()))
             # Coarse body components can lose a shut line or shrink to
             # one triangle. Even unanimous span votes then fail (#1327).
-            if assemblies:
+            if assemblies and (plan._host_free_mesh or boxes):
                 owner = _projected_owner(tris, openings if has_clear else assemblies)
                 if owner == plan.chassis or owner in boxes:
                     _bind(out, refs, sizes, owner, per_section[section.name])
@@ -232,6 +230,10 @@ def bind_panes(plan, sections, lod, pool_cache, out, per_section, *, finest=None
     # a split insert crossing beyond that door and its supported glazing
     # assembly fixed (#1323, #1330).
     for name, pair, tris, labels, refs, area in pending:
+        # A donor can have a slot and win a shut line without a hinge
+        # (281 rear doors). Never extend such a vote across a split pane.
+        if not plan._host_free_mesh and pair in plan.swinging and pair not in boxes:
+            pair = plan.chassis
         if pair in boxes and plan.chassis in labels and supported[pair] > area and not _inside_z(tris, *carried[pair]):
             pair = plan.chassis
         _bind(out, refs, sizes, pair, per_section[name])

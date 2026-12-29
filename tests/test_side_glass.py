@@ -499,30 +499,43 @@ def test_donor_skin_needs_a_swinging_visible_hinged_door():
 def test_donor_panes_follow_finest_shut_line_and_leave_hinge_votes_intact():
     plan = _lid_glass_plan({BODY: 38, DOOR: 54}, host_free=False)
     plan.panels[DOOR].records = [_donor_record()]
-    plan.swinging = {DOOR}
-    skin = _quad(-0.5)
-    skin[:, :, 2] = (skin[:, :, 2] + 0.5) * 5 - 0.5
+    # The two door faces span [-1, 0] but their centroids only span
+    # [-2/3, -1/3]. One main-pane triangle misses the padded span.
+    skin = _quad(0) * [1, 1, 5] - [0, 0.7, 0.5]
     body = _section_from_tris("body", [("body", skin)])
-    panes = np.vstack((_quad(-0.5), _quad(-1.1)))
+    panes = np.vstack((_quad(-0.7), _quad(-1.1)))
     glass = _section_from_tris("glassLR", [("window", panes), ("window", panes)])
     fine, coarse = glass.subsections
     coarse.lod = 3
     sections = [body, glass]
-    assigned = _AssignMap()
-    assigned.set_sub_uniform(id(body.subsections[0]), DOOR, 2)
-    for k, pair in enumerate((BODY, DOOR, DOOR, BODY)):
-        assigned[id(fine), k] = pair
-    counts = {glass.name: Counter({DOOR: 2, BODY: 2})}
-    bind_panes(plan, sections, 1, {}, assigned, counts, finest=1)
+    plan.car = SimpleNamespace(body=sections, scene=None)
+    plan._nearest_pairs = lambda points, *_args: [DOOR if y < 0 else BODY for _, y, _ in points]
+    # Requesting the coarse LOD first must still resolve the finest skin.
+    coarse_map = plan.assignment(sections, 3)
+    assigned = plan.assignment(sections, 1)
+    assert plan.swinging == {DOOR}
     assert [assigned[id(fine), k] for k in range(4)] == [DOOR, DOOR, BODY, BODY]
-    assert assigned.box_votes[id(fine)][DOOR].tolist() == [1, 2]
-    plan._assign[id(sections), 1] = assigned
-    coarse_map = _AssignMap()
-    coarse_map.set_sub_uniform(id(coarse), BODY, 4)
-    counts = {glass.name: Counter({BODY: 4})}
-    bind_panes(plan, sections, 3, {}, coarse_map, counts, finest=1)
+    assert assigned.box_votes[id(fine)][DOOR].tolist() == [1]
     assert [coarse_map[id(coarse), k] for k in range(4)] == [DOOR, DOOR, BODY, BODY]
     assert coarse_map.box_votes[id(coarse)][BODY].tolist() == [0, 1, 2, 3]
+
+
+def test_hingeless_donor_slot_cannot_take_a_split_pane():
+    # Vandura 200 has a side-door slot but no hinge. A donor patch can
+    # still win a Forza shut line and supply trim votes for that slot.
+    held = (9, 10)
+    plan = _lid_glass_plan({BODY: 38, DOOR: 53, held: 32}, host_free=False)
+    plan.panels[DOOR].records = [_donor_record(hinge=-1)]
+    plan.swinging = {DOOR}
+    glass = _section_from_tris("glassRF", [("window", _quad(-0.5) * [-1, 1, 1])])
+    sid = id(glass.subsections[0])
+    for other in (BODY, held):
+        assigned = _AssignMap()
+        assigned[sid, 0], assigned[sid, 1] = DOOR, other
+        counts = {glass.name: Counter([DOOR, other])}
+        bind_panes(plan, [glass], 1, {}, assigned, counts, finest=1)
+        assert counts[glass.name] == {BODY: 2}
+        assert assigned.box_votes[sid][DOOR].tolist() == [0]
 
 
 def test_lid_embedded_glass_t_binds_to_hood_and_trunk_while_shared_and_roof_stay_chassis():
