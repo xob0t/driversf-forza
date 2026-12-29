@@ -7,7 +7,7 @@ import numpy as np
 
 from dsfforza.convert.damage.assign_map import _AssignMap
 from dsfforza.convert.damage.core import Box
-from dsfforza.convert.damage.side_glass import _owner, _panes, bind_panes
+from dsfforza.convert.damage.side_glass import _owner, _panes, _projected_owner, bind_panes
 
 BODY = (0, 0)
 DOOR = (15, 18)
@@ -81,6 +81,52 @@ def test_coarse_mesh_can_lose_all_front_door_votes_even_with_a_front_shut_line()
     assert _owner(_quad(-0.7), [BODY, rear], boxes, BODY) == DOOR
     assert _owner(_quad(-0.7), [BODY, BODY], boxes, BODY) == BODY
     assert _owner(_quad(-0.7) * [-1, 1, 1], [BODY, rear], boxes, BODY) == BODY
+
+
+def test_projected_glass_needs_one_owner_on_this_side():
+    main, quarter = _quad(-0.5), _quad(-0.8)
+    opposite = main * [-1, 1, 1]
+    # Opposite winding and a change in depth do not move the opening.
+    fine = [(main[:, ::-1] + [0.02, 0, 0], DOOR), (quarter, BODY), (opposite, BODY)]
+    assert _projected_owner(main, fine) == DOOR
+    assert _projected_owner(quarter, fine) == BODY
+    assert _projected_owner(main, [(opposite, BODY)]) is None
+    assert _projected_owner(main + [0, 0.4, 0], fine) is None
+    assert _projected_owner(np.vstack((main, quarter)), fine) is None
+    assert _projected_owner(main, [*fine, (main, BODY)]) is None
+    assert _projected_owner(main[:, [0, 0, 1]], fine) is None
+
+
+def test_coarse_unanimous_panes_follow_finest_glass_across_sections():
+    # Like the ix20, both lights start entirely on the front door. The main
+    # pane and its frit belong to the rear door, the quarter to the chassis.
+    front = (9, 10)
+    plan = _lid_glass_plan({BODY: 38, DOOR: 54, front: 31})
+    plan._hf_panel_boxes = {54: BOX}
+    plan.swinging = {DOOR}
+    main, quarter = _quad(-0.5), _quad(-1.2)
+    fine = _section_from_tris("glassLM", [("window", np.vstack((quarter, main)))])
+    coarse = _section_from_tris(
+        "glassLR", [("window", np.vstack((main, quarter))), ("black_glass", np.vstack((_quad(-0.3), _quad(0.4))))]
+    )
+    for sub in coarse.subsections:
+        sub.lod = 5
+    sections = [fine, coarse]
+    base = _AssignMap()
+    for i, pair in enumerate([BODY, BODY, DOOR, DOOR]):
+        base[id(fine.subsections[0]), i] = pair
+    plan._assign[id(sections), 1] = base
+    glass, frit = map(id, coarse.subsections)
+    assigned = _AssignMap()
+    for sid in (glass, frit):
+        assigned.set_sub_uniform(sid, front, 4)
+    counts = {coarse.name: Counter({front: 8})}
+    bind_panes(plan, sections, 5, {}, assigned, counts, finest=1)
+    assert [assigned[glass, k] for k in range(4)] == [DOOR, DOOR, BODY, BODY]
+    assert [assigned[frit, k] for k in range(4)] == [DOOR, DOOR, front, front]
+    assert counts[coarse.name] == {DOOR: 4, BODY: 2, front: 2}
+    for sid in (glass, frit):
+        assert assigned.box_votes[sid][front].tolist() == [0, 1, 2, 3]
 
 
 def _resolve(draws):
