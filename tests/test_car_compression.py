@@ -1161,6 +1161,113 @@ class TestDsfzV2Codec(unittest.TestCase):
                 z.writestr(dsfcar.CAR, comp_v2)
             self.assertIn(car_compression.CAPABILITY_V2, dsfcar.requires_of(tampered))
 
+    def test_all_header_version_codec_combinations_capability_gating(self):
+        """Legacy v1-only plugins require format_version == 1 && codec == 1.
+        All other 5 accepted (format_version in {1, 2}, codec in {1, 2, 3}) combinations
+        must require archive.compressed_packages_v2 across CarSpSummary, shader_requirements,
+        _shader_problems, requires_of, and Manager.install()."""
+        import os
+        import zipfile
+
+        from tests.test_car_manager import archive as make_archive
+        from tests.test_car_manager import plugin as make_plugin
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plain = _make_rich_car_sp(root, with_names=True)
+            plain_summary = dsfcar.inspect_car_sp(plain)
+            base_by_codec = {
+                car_compression.CODEC_DEFLATE: car_compression.compress_car_sp(plain, "deflate"),
+                car_compression.CODEC_ZSTD: car_compression.compress_car_sp(plain, "zstd"),
+                car_compression.CODEC_ZSTD_F1: car_compression.compress_car_sp(plain, "zstd-f1"),
+            }
+
+            game = root / "game"
+            make_archive(game / "Install" / "dngvehicles.sp", [1, 2])
+            make_plugin(
+                game,
+                f"archive.packages archive.ids lua.packages {car_compression.CAPABILITY}",
+            )
+            env_patch = mock.patch.dict(
+                os.environ, {car_manager.ARCHIVE_UID_CACHE_ENV: str(root / "archive-uids.json")}
+            )
+
+            with env_patch:
+                for fmt_ver in (car_compression.FORMAT_VERSION, car_compression.FORMAT_VERSION_V2):
+                    for codec in car_compression.SUPPORTED_CODECS:
+                        with self.subTest(format_version=fmt_ver, codec=codec):
+                            is_v1_only = fmt_ver == 1 and codec == car_compression.CODEC_DEFLATE
+                            want_cap = car_compression.CAPABILITY if is_v1_only else car_compression.CAPABILITY_V2
+                            other_cap = car_compression.CAPABILITY_V2 if is_v1_only else car_compression.CAPABILITY
+
+                            sp_buf = bytearray(base_by_codec[codec])
+                            struct.pack_into("<I", sp_buf, 4, fmt_ver)
+                            sp = bytes(sp_buf)
+
+                            self.assertEqual(car_compression.capability_for_codec(codec, fmt_ver), want_cap)
+                            info = car_compression.parse_dsfz(sp)
+                            self.assertEqual((info.format_version, info.codec), (fmt_ver, codec))
+                            self.assertEqual(car_compression.decompress_car_sp(sp), plain)
+
+                            summary = dsfcar.inspect_car_sp(sp)
+                            self.assertEqual(summary.compression_capability, want_cap)
+                            from_plain = dsfcar.compressed_summary_from_plain(plain_summary, sp)
+                            self.assertEqual(from_plain.compression_capability, want_cap)
+
+                            reqs = dsfcar.shader_requirements(sp, summary=summary)
+                            self.assertIn(want_cap, reqs)
+                            self.assertNotIn(other_cap, reqs)
+                            self.assertTrue(dsfcar._shader_problems(sp, [*dsfcar.PIPELINE_REQUIRES, other_cap]))
+                            self.assertEqual(dsfcar._shader_problems(sp, [*dsfcar.PIPELINE_REQUIRES, want_cap]), [])
+
+                            manifest = {
+                                "format": dsfcar.FORMAT,
+                                "format_version": dsfcar.FORMAT_VERSION,
+                                "key": f"forza.fh1.TEST_V{fmt_ver}_C{codec}",
+                                "version": 1,
+                                "car": {"file": dsfcar.CAR, "sha256": dsfcar.sha256(sp), "model_id": 1, "host": 205},
+                                "names": {
+                                    "display": "Test Car",
+                                    "make": "Test",
+                                    "model": "Car",
+                                    "family": None,
+                                    "year": 2010,
+                                    "maker_group": "Test",
+                                },
+                                "garage": {"speed": 0.5, "strength": 0.5, "drift": 0.5},
+                                "images": {},
+                                "requires": [*dsfcar.PIPELINE_REQUIRES, other_cap],
+                            }
+                            with self.assertRaises(ValueError):
+                                dsfcar.write(root / f"bad-v{fmt_ver}-c{codec}.dsfcar", manifest, sp, {})
+
+                            manifest["requires"] = [*dsfcar.PIPELINE_REQUIRES, want_cap]
+                            pkg_path = dsfcar.write(root / f"good-v{fmt_ver}-c{codec}.dsfcar", manifest, sp, {})
+                            self.assertEqual(dsfcar.validate(pkg_path), [])
+                            pkg_reqs = dsfcar.requires_of(pkg_path)
+                            self.assertIn(want_cap, pkg_reqs)
+                            self.assertNotIn(other_cap, pkg_reqs)
+
+                            # Tampered car.json claiming only v1 must still emit v2 via requires_of for all 5 v2 combos.
+                            if not is_v1_only:
+                                forged = root / f"forged-v{fmt_ver}-c{codec}.dsfcar"
+                                with zipfile.ZipFile(forged, "w", zipfile.ZIP_STORED) as z:
+                                    z.writestr(
+                                        dsfcar.MANIFEST,
+                                        json.dumps({**manifest, "requires": [*dsfcar.PIPELINE_REQUIRES, other_cap]}),
+                                    )
+                                    z.writestr(dsfcar.CAR, sp)
+                                self.assertIn(car_compression.CAPABILITY_V2, dsfcar.requires_of(forged))
+
+                            # v1-only plugin in Manager.install() accepts only (1, 1) and rejects all 5 v2 combos.
+                            mgr = car_manager.Manager(game, log=lambda *_: None)
+                            if is_v1_only:
+                                installed_key = mgr.install(pkg_path)
+                                self.assertEqual(installed_key, manifest["key"])
+                            else:
+                                with self.assertRaisesRegex(SystemExit, car_compression.CAPABILITY_V2):
+                                    mgr.install(pkg_path)
+
     def test_stdlib_compression_zstd_backend_path(self):
         """Verify the Python 3.14+ PEP 784 compression.zstd code path via a shim over zstandard."""
         import types

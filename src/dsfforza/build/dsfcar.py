@@ -472,7 +472,7 @@ def _inspect_dsfz(
     digest = sha256(car_sp) if car_sha256 is None else car_sha256
     try:
         info = car_compression.parse_dsfz(car_sp)
-        comp_cap = car_compression.capability_for_codec(info.codec)
+        comp_cap = car_compression.capability_for_codec(info.codec, info.format_version)
         payloads = [car_compression.inflate_entry(car_sp, entry) for entry in info.entries]
     except ValueError as error:
         return CarSpSummary(
@@ -609,7 +609,7 @@ def compressed_summary_from_plain(
         version_error=None,
         vehc_children=tuple(rebased_children),
         compressed=True,
-        compression_capability=car_compression.capability_for_codec(info.codec),
+        compression_capability=car_compression.capability_for_codec(info.codec, info.format_version),
         car_sp_sha256=digest,
     )
 
@@ -1150,8 +1150,11 @@ def requires_of(path: Path) -> set[str]:
             except (KeyError, OSError, zipfile.BadZipFile):
                 hdr = b""
             if len(hdr) == 12 and hdr[:4] == car_compression.MAGIC_DSFZ:
-                codec = struct.unpack_from("<I", hdr, 8)[0]
-                if codec in (car_compression.CODEC_ZSTD, car_compression.CODEC_ZSTD_F1):
+                fmt_ver, codec = struct.unpack_from("<II", hdr, 4)
+                if fmt_ver == car_compression.FORMAT_VERSION_V2 or codec in (
+                    car_compression.CODEC_ZSTD,
+                    car_compression.CODEC_ZSTD_F1,
+                ):
                     out.add(car_compression.CAPABILITY_V2)
     except (OSError, KeyError, ValueError, AttributeError, zipfile.BadZipFile):
         return set()

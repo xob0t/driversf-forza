@@ -146,12 +146,14 @@ def codec_for_mode(mode: str | None) -> int | None:
     return _MODE_TO_CODEC.get(resolved)
 
 
-def capability_for_codec(codec: int) -> str:
-    if codec == CODEC_DEFLATE:
+def capability_for_codec(codec: int, format_version: int = FORMAT_VERSION) -> str:
+    if format_version not in SUPPORTED_FORMAT_VERSIONS:
+        raise ValueError(f"unsupported DSFZ format_version {format_version}")
+    if codec not in SUPPORTED_CODECS:
+        raise ValueError(f"unsupported DSFZ codec {codec}")
+    if format_version == FORMAT_VERSION and codec == CODEC_DEFLATE:
         return CAPABILITY
-    if codec in (CODEC_ZSTD, CODEC_ZSTD_F1):
-        return CAPABILITY_V2
-    raise ValueError(f"unsupported DSFZ codec {codec}")
+    return CAPABILITY_V2
 
 
 def default_level(mode: str) -> int:
