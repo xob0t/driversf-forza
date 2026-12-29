@@ -1,7 +1,9 @@
 """Garage title marks from prepared Xbox artwork and FH4's UI archive (#1321)."""
 
 import io
+import shutil
 import struct
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -9,7 +11,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from PIL import Image
+from web import worker_py
 
+from dsfforza import REPO
 from dsfforza.build import dsfcar, fh4, forza_roster
 from dsfforza.formats import xds, xiso
 from dsfforza.game import game_data
@@ -61,12 +65,16 @@ class GameEmblems(unittest.TestCase):
 
         with patch.object(xiso, "XIso", side_effect=AssertionError("unexpected disc read")):
             done = game_data.prepare(self.root, [], log=Mock(), force=True)
+            worker = worker_py._RenderAssetsCache()
             for game, data in marks.items():
                 path = done[f"emblem {game}"]
                 self.assertEqual(path.read_bytes(), data)
                 tile = card.emblem_texture([], self.gui, game)
                 self.assertEqual(dsfcar.emblem_problems(tile), [])
                 self.assertEqual(len(tile), card.EMBLEM_TILE_DXT5_SIZE)
+                web_tile = worker.get_emblem(card.ForzaUI(), (), None, None, game=game)
+                self.assertEqual(dsfcar.dds_info(web_tile), (412, 292, b"DXT5", 0))
+                self.assertEqual(web_tile, tile)
                 self.assertEqual(card.forza_emblem_logo(card.ForzaUI(), game).px[0], data[xds.HEADER_SIZE + 1])
                 # Replacing or removing the XDS must invalidate even a warm DDS cache.
                 replacement = path.with_suffix(".tmp")
@@ -95,6 +103,50 @@ class GameEmblems(unittest.TestCase):
             patch.object(fh4, "template", return_value=None),
         ):
             tile = fh4.emblem(self.root / "cars")
+            web_tile = worker_py._RenderAssetsCache().get_fh4_emblem(self.root / "cars", None, None)
+        self.assertEqual(dsfcar.dds_info(web_tile), (412, 292, b"DXT5", 0))
+        self.assertEqual(web_tile, tile)
         self.assertEqual(dsfcar.emblem_problems(tile), [])
         self.assertEqual(len(tile), card.EMBLEM_TILE_DXT5_SIZE)
         self.assertEqual(tile, card.picture_dds(card.forza_emblem_tile(card.Image(*logo.size, logo.tobytes()))))
+
+    @unittest.skipUnless(shutil.which("powershell.exe"), "requires Windows PowerShell")
+    def test_worktree_seeds_missing_emblems_before_prepare(self):
+        main = self.root / "main/out/db"
+        local = self.root / "worker/out/db"
+        tools = self.root / "worker/tools"
+        main.mkdir(parents=True)
+        tools.mkdir(parents=True)
+        shutil.copy(REPO / "tools/worktree-setup.ps1", tools)
+        (main / "unrelated.xds").write_bytes(b"other")
+        (main / "fm4_emblem.xds").write_bytes(solid_xds(100))
+
+        def setup():
+            # Run the complete script against a synthetic worktree list, without discs or uv.
+            result = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    r'function git { "worktree $PWD\main" }; $env:PATH = ""; & .\worker\tools\worktree-setup.ps1',
+                ],
+                cwd=self.root,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("uv not found", result.stdout)
+
+        setup()
+        self.assertEqual(list(local.iterdir()), [local / "fm4_emblem.xds"])
+        self.assertEqual((local / "fm4_emblem.xds").read_bytes(), solid_xds(100))
+        (local / "fm4_emblem.xds").write_bytes(solid_xds(150))
+        (main / "fh1_emblem.xds").write_bytes(solid_xds(200))
+        setup()
+        self.assertEqual((main / "fm4_emblem.xds").read_bytes(), solid_xds(100))
+        self.assertEqual((local / "fm4_emblem.xds").read_bytes(), solid_xds(150))
+        self.assertEqual((local / "fh1_emblem.xds").read_bytes(), solid_xds(200))

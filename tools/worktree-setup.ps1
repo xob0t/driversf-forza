@@ -10,7 +10,8 @@ in a new worktree:
 
     .\tools\worktree-setup.ps1
 
-Junctions, so nothing is copied; the main checkout stays the only real copy.
+The shared inputs use junctions. For cache-only builds, setup first copies
+missing FM4 and FH1 emblem XDS files from the main checkout's out\db.
 out\lua-src and out\db are not linked: prepare writes them, so each worktree
 gets its own (a few MB) and a `prepare --force` in one worktree can't change
 another's files while it builds. port_batch runs prepare too, so this step only
@@ -128,6 +129,18 @@ foreach ($rel in $links) {
     "linked $rel -> $source"
 }
 if ($Unlink) { return }
+
+# Without discs, game_data prepare cannot extract these marks from the car cache.
+# Seed only missing files before checking for uv. Keep each worktree's copies independent.
+foreach ($name in 'fm4_emblem.xds', 'fh1_emblem.xds') {
+    $rel = "out\db\$name"
+    $source = Join-Path $main $rel
+    $target = Join-Path $here $rel
+    if ((Test-Path -LiteralPath $target) -or -not (Test-Path -LiteralPath $source -PathType Leaf)) { continue }
+    New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
+    Copy-Item -LiteralPath $source -Destination $target
+    "copied $rel from $main"
+}
 
 # Copy out\accel\dsff_accel.dll (never junction out\accel: a worktree rebuilding it must not
 # write into the main checkout) only when main has a verified, matching dsff_accel.build.json.
