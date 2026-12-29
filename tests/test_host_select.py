@@ -92,6 +92,139 @@ def test_door_count_from_carbin_parts():
     assert hs.door_count(*fiesta, 2.50, "hatch") == 2  # vent pane ahead of the door glass
 
 
+def test_door_count_c_pillar_handles_and_controls():
+    # Vertical hidden C-pillar rear door handles on 5-door hatchbacks (issue #1363),
+    # measured at LOD 1 (z from wheelbase midpoint backwards): panes, panels, horizontal
+    # handles, vertical C-pillar trim handles, side-glass vertical band glass_y.
+    ds4 = (
+        [(-0.797, -0.559), (-0.590, 0.234), (0.294, 1.069)],
+        [(0.122, 1.034, 0.245, 0.822)],
+        [(-0.011, 0.642)],
+    )
+    # DS4's upper C-pillar handle sweeps +0.115 m aft of the lower door skin's wheel-arch cutout.
+    assert hs.door_count(*ds4, 2.611, "hatch", pillar_handles=[(1.149, 0.983)], glass_y=(0.782, 1.185)) == 4
+    assert hs.door_count(*ds4, 2.611, "hatch") is None  # without pillar handle evidence
+    # A pillar handle outside the side-window vertical band (e.g. lower wheel-arch trim) does not match.
+    assert hs.door_count(*ds4, 2.611, "hatch", pillar_handles=[(1.000, 0.450)], glass_y=(0.782, 1.185)) is None
+
+    spark = (
+        [(-0.700, -0.522), (-0.532, 0.266), (0.386, 0.940)],
+        [(0.239, 1.198, 0.125, 1.270)],
+        [(0.063, 0.664)],
+    )
+    assert hs.door_count(*spark, 2.375, "hatch", pillar_handles=[(1.035, 1.056)], glass_y=(0.757, 1.226)) == 4
+
+    leon_10 = (
+        [(-0.974, 0.212), (0.314, 1.257)],
+        [(0.206, 1.167, 0.114, 0.880)],
+        [(0.083, 0.694)],
+    )
+    assert hs.door_count(*leon_10, 2.578, "hatch", pillar_handles=[(1.151, 1.006)], glass_y=(0.761, 1.177)) == 4
+
+    # FH4 2015 Honda Civic Type R (5-door hatch, vertical C-pillar handle, single left glassLF pane).
+    civic_15 = (
+        [(-0.700, 0.279)],
+        [(0.223, 1.202, 0.109, 0.895)],
+        [],
+    )
+    assert hs.door_count(*civic_15, 2.594, "hatch", pillar_handles=[(1.095, 0.975)], glass_y=(0.744, 1.160)) == 4
+
+    # 3-door controls: VW Golf GTI VR6 (split quarter at wheel arch, no C-pillar handle) and
+    # Hyundai Veloster (asymmetric 3-door, 1 long left door, front glass past 0.175 * wheelbase).
+    gti_vr6 = ([(-0.589, 0.370), (0.492, 1.285)], [(0.399, 1.235, 0.422, 0.819)], [(0.264, 0.651)])
+    assert hs.door_count(*gti_vr6, 2.474, "hatch", pillar_handles=[], glass_y=(0.743, 1.163)) is None
+    veloster = ([(-0.553, 0.485), (0.589, 1.103)], [(-0.250, 1.759, 0.126, 1.186)], [(0.328, 0.633)])
+    assert hs.door_count(*veloster, 2.651, "hatch", pillar_handles=[(1.10, 0.95)], glass_y=(0.789, 1.109)) == 2
+
+
+def test_welded_side_handles_reassembles_crease_split_chrome_bar():
+    """Sharp-edged chrome bar handles split along 90-degree creases into < 12-triangle faces
+    (FOR_CountrySquire_66) weld by position within one material, while trim above the beltline
+    (cab-roof moulding on FOR_SVTRaptor_12) is rejected."""
+    import numpy as np
+
+    # Build a 16-triangle rectangular chrome bar at z=[1.00, 1.19], y=[0.66, 0.71], x=[0.95, 1.00],
+    # with 8 disconnected 2-triangle faces sharing 3D positions but distinct vertex indices.
+    pos_list = []
+    tri_list = []
+    zs = np.linspace(1.00, 1.19, 5)
+    for k in range(4):
+        z0, z1 = float(zs[k]), float(zs[k + 1])
+        # Front face (2 tris, fresh vertex indices)
+        base = len(pos_list)
+        pos_list.extend([(0.98, 0.66, z0), (0.98, 0.66, z1), (0.98, 0.71, z1), (0.98, 0.71, z0)])
+        tri_list.extend([(base, base + 1, base + 2), (base, base + 2, base + 3)])
+        # Top face (2 tris, fresh vertex indices sharing the top edge in 3D)
+        base = len(pos_list)
+        pos_list.extend([(0.95, 0.71, z0), (0.95, 0.71, z1), (0.98, 0.71, z1), (0.98, 0.71, z0)])
+        tri_list.extend([(base, base + 1, base + 2), (base, base + 2, base + 3)])
+
+    all_pos = np.asarray(pos_list, dtype=np.float64)
+    all_tri_v = np.asarray(tri_list, dtype=np.int32)
+    n_tris = len(all_tri_v)
+    all_non_handle = np.zeros(n_tris, dtype=bool)
+    all_mat = np.zeros(n_tris, dtype=np.int32)
+    # Each 2-tri face is its own index-connected component (count = 2 < 12).
+    tri_comp = np.repeat(np.arange(n_tris // 2, dtype=np.int32), 2)
+    comp_counts = np.full(n_tris // 2, 2, dtype=np.int32)
+
+    # Below window sill glass_y=(0.752, 1.117): detected as a single horizontal handle.
+    found = hs._welded_side_handles(
+        all_pos, all_tri_v, all_non_handle, all_mat, tri_comp, comp_counts, 0.0, 1.0, (0.752, 1.117)
+    )
+    assert len(found) == 1
+    assert abs(found[0][0] - 1.095) < 1e-3 and abs(found[0][1] - 0.685) < 1e-3
+
+    # Same geometry sitting above the window sill (cab-roof trim): rejected by beltline cap.
+    above_sill = hs._welded_side_handles(
+        all_pos, all_tri_v, all_non_handle, all_mat, tri_comp, comp_counts, 0.0, 1.0, (0.50, 0.65)
+    )
+    assert above_sill == []
+
+    # Paint/glass triangles (all_non_handle=True) are ignored.
+    painted = hs._welded_side_handles(
+        all_pos, all_tri_v, np.ones(n_tris, dtype=bool), all_mat, tri_comp, comp_counts, 0.0, 1.0, (0.752, 1.117)
+    )
+    assert painted == []
+
+    # Mirrored left/right parity: flipping X and sign=-1.0 produces the exact same handle,
+    # and a strip crossing 0.5 m (0.45..0.55 m) is rejected symmetrically for both signs.
+    mirrored_pos = all_pos.copy()
+    mirrored_pos[:, 0] *= -1.0
+    found_neg = hs._welded_side_handles(
+        mirrored_pos, all_tri_v, all_non_handle, all_mat, tri_comp, comp_counts, 0.0, -1.0, (0.752, 1.117)
+    )
+    assert found_neg == found
+
+    straddle_pos = all_pos.copy()
+    straddle_pos[:, 0] = np.where(straddle_pos[:, 0] > 0.96, 0.55, 0.45)
+    straddle_neg = straddle_pos.copy()
+    straddle_neg[:, 0] *= -1.0
+    assert (
+        hs._welded_side_handles(
+            straddle_pos, all_tri_v, all_non_handle, all_mat, tri_comp, comp_counts, 0.0, 1.0, (0.752, 1.117)
+        )
+        == []
+    )
+    assert (
+        hs._welded_side_handles(
+            straddle_neg, all_tri_v, all_non_handle, all_mat, tri_comp, comp_counts, 0.0, -1.0, (0.752, 1.117)
+        )
+        == []
+    )
+
+    # Exact-position welding: two disconnected 8-triangle halves separated by 0.2 mm stay separate
+    # (each < 12 tris, so neither merges into a handle).
+    gap_pos = all_pos.copy()
+    gap_pos[len(gap_pos) // 2 :, 2] += 0.0002
+    assert (
+        hs._welded_side_handles(
+            gap_pos, all_tri_v, all_non_handle, all_mat, tri_comp, comp_counts, 0.0, 1.0, (0.752, 1.117)
+        )
+        == []
+    )
+
+
 def _gamedb(path: Path, media: str) -> Path:
     """A gamedb.slt with one car: a 2008 V8 RWD saloon (FamilyBodyID 7) of an unknown make."""
     con = sqlite3.connect(path)

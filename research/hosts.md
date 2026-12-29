@@ -220,8 +220,33 @@ coupes 2; hatch, pickup, van not scored).
 
 A handle distinguishes a rear door from a rear quarter panel split at the
 wheel arch. The Golf GTI VR6 and Civic Mugen have no handle on that panel.
-The Spark and 2010 Leon Cupra R hide the rear handles in the C-pillar, so
-the geometry test gives no answer for them.
+Vertical hidden C-pillar handles (`CIT_DS4_11`, `CHE_Spark_11`,
+`SEA_LeonCupraR_10`, `ALF_Giulietta_11`, and FH4 `HON_CivicTypeR_15`) are
+detected as compact non-paint, non-glass trim pieces (0.04 to 0.30 m long,
+0.15 to 0.30 m tall, 12 triangles or more, excluding `black_glass_breakable`
+window frit) sitting inside the side-glass vertical band `[glass_y0, glass_y1]`
+and behind the rear door's front half, up to `p[1] + 0.15` m (reusing the
+existing 0.15 m handle margin; DS4 sweeps `+0.115` m aft of the lower painted
+panel's wheel-arch cutout) capped at `rear_axle + 0.08` m.
+Sharp-edged bar handles whose faces split into `< 12`-triangle index components
+along hard creases (`FOR_CountrySquire_66`, 52-triangle chrome handle split
+into 2–5 triangle faces) are reassembled by exact-position same-material
+welding on left-side non-paint/non-glass small pieces at or below the window
+sill (`glass_y0 + 0.05` m, above the `+0.0244` m maximum measured across all
+105 conventional waist-line Xbox 4-door handles, rejecting cab-roof mouldings
+such as `FOR_SVTRaptor_12` at `y = 1.411` above `glass_y1 = 1.362`).
+
+Full before/after replay across all 721 Xbox cars (`FH1` + `FM4` + DLC) and
+all 759 FH4 player cars (#1363):
+
+- Xbox (4 / 721 changed, 0 false positives): `FM4/CIT_DS4_11`,
+  `FM4/CHE_Spark_11`, `FM4/SEA_LeonCupraR_10`, and `FM4/FOR_CountrySquire_66`
+  move from `door_count() = None` (`doors = 2` host-free fallback) to `4`
+  (legacy host for `SEA_LeonCupraR_10` also moves from 2-door `274` Scirocco
+  to 4-door `127` Giulietta). `VW_GTIVR6_98`, `HYU_Veloster_12`, and all
+  other 2/3-door hatches and extended-cab pickups are unchanged.
+- FH4 (1 / 759 changed, 0 false positives): `FH4/HON_CivicTypeR_15` (5-door
+  FK2 Civic Type R with C-pillar handles) moves from `None` to `4`.
 
 The first rule (2026-10-28) merged panes that touch from the front into the
 front door glass and said 2 doors past 0.4 m, 4 by 0.2 m. Over the whole

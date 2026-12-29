@@ -985,6 +985,18 @@ FRONT_GLASS_2DOOR = 0.4  # m behind the wheelbase midpoint: the front door glass
 FRONT_GLASS_4DOOR = 0.175  # x wheelbase: on 4-doors it ends before it (Rapide 0.167, the 3-doors from 0.185)
 REAR_DOOR_START = (-0.2, 0.12)  # m from the front door glass's end: where the rear door's (or quarter's) skin starts
 REAR_DOOR_END = 0.08  # m behind the rear axle: a rear door ends ahead of it, a rear quarter past it
+# Vertical hidden C-pillar rear door handles (5-door hatchbacks: CIT_DS4_11, CHE_Spark_11,
+# SEA_LeonCupraR_10, ALF_Giulietta_11, FH4 HON_CivicTypeR_15; research/hosts.md): compact
+# non-paint, non-glass trim pieces inside the side-window vertical band, behind the rear
+# door's front half and up to 0.15 m past the lower door skin's rear wheel-arch cutout.
+PILLAR_HANDLE_Z = (0.04, 0.30)  # m: z extent (DS4 0.05..0.15, Spark 0.13..0.19, Leon 0.08..0.28, Civic 0.21)
+PILLAR_HANDLE_Y = (0.15, 0.30)  # m: y extent above horizontal-handle cap (GTIVR6 C-pillar frit is 0.332)
+PILLAR_HANDLE_AFT = (
+    0.15  # m: upper C-pillar sweep behind lower door skin p[1] (matches 0.15 m handle margin; DS4 +0.115)
+)
+BELTLINE_HANDLE_MARGIN = (
+    0.05  # m: crease-welded waist-line handles sit at/below window sill (+0.0244 m max across 105 Xbox 4-doors)
+)
 
 
 DOORS_MEMO = REPO / "out" / "cache" / "carbin-doors.json"
@@ -1116,7 +1128,7 @@ def _carbin_doors_from_sections(sections, wheelbase: float, mid_z: float, body: 
     from dsfforza.formats.carbin import pool_arrays, sub_tri_array
 
     sign = 0.0
-    panes = []
+    panes_zy = []
     for s in sections:
         if not _RE_GLASS_LEFT.fullmatch(glass_name(s.name)):  # lexanLF..: race cars' (#439)
             continue
@@ -1124,8 +1136,8 @@ def _carbin_doors_from_sections(sections, wheelbase: float, mid_z: float, body: 
         if not subs:
             continue
         lod = min(sub.lod for sub in subs)
-        z_lo = float("inf")
-        z_hi = float("-inf")
+        z_lo = y_lo = float("inf")
+        z_hi = y_hi = float("-inf")
         any_pts = False
         for sub in subs:
             if sub.lod != lod:
@@ -1135,17 +1147,24 @@ def _carbin_doors_from_sections(sections, wheelbase: float, mid_z: float, body: 
                 continue
             pts = pool_arrays(s.vertices_for(sub))[0][t_arr.ravel()]
             any_pts = True
-            z0, z1 = float(pts[:, 2].min()), float(pts[:, 2].max())
-            z_lo = min(z_lo, z0)
-            z_hi = max(z_hi, z1)
+            z_lo = min(z_lo, float(pts[:, 2].min()))
+            z_hi = max(z_hi, float(pts[:, 2].max()))
+            y_lo = min(y_lo, float(pts[:, 1].min()))
+            y_hi = max(y_hi, float(pts[:, 1].max()))
             sign += float(pts[:, 0].sum())
         if any_pts:
             # Forza's front is -z; measure backwards from the wheelbase midpoint.
-            panes.append((z_lo - mid_z, z_hi - mid_z))
-    if not panes:
+            panes_zy.append((z_lo - mid_z, z_hi - mid_z, y_lo, y_hi))
+    if not panes_zy:
         return None
-    panels, handles = _side_parts_sections(sections, mid_z, 1.0 if sign >= 0 else -1.0)
-    return door_count(panes, panels, handles, wheelbase, body)
+    panes_zy.sort()
+    i = 0
+    while i + 1 < len(panes_zy) and panes_zy[i][1] < VENT_PANE[0] and panes_zy[i][1] - panes_zy[i][0] < VENT_PANE[1]:
+        i += 1
+    glass_y = (min(p[2] for p in panes_zy[i:]), max(p[3] for p in panes_zy[i:]))
+    panes = [(p[0], p[1]) for p in panes_zy]
+    panels, handles, pillar_handles = _side_parts_sections(sections, mid_z, 1.0 if sign >= 0 else -1.0, glass_y=glass_y)
+    return door_count(panes, panels, handles, wheelbase, body, pillar_handles=pillar_handles, glass_y=glass_y)
 
 
 def _carbin_doors_from_car(car, body: str | None = None, *, dims=None) -> int | None:
@@ -1167,10 +1186,35 @@ def _carbin_doors_from_car(car, body: str | None = None, *, dims=None) -> int | 
     return result
 
 
-def door_count(panes: list, panels: list, handles: list, wheelbase: float, body: str | None) -> int | None:
+def _rear_panel_has_handle(
+    panel: tuple[float, float, float, float],
+    handles: list,
+    pillar_handles: list,
+    glass_y: tuple[float, float] | None,
+    rear_axle: float,
+) -> bool:
+    if any(panel[0] + 0.25 <= hz <= panel[1] and panel[2] <= hy <= panel[3] + 0.15 for hz, hy in handles):
+        return True
+    if not pillar_handles or glass_y is None:
+        return False
+    z_hi = min(panel[1] + PILLAR_HANDLE_AFT, rear_axle + REAR_DOOR_END)
+    return any(panel[0] + 0.25 <= hz <= z_hi and glass_y[0] <= hy <= glass_y[1] for hz, hy in pillar_handles)
+
+
+def door_count(
+    panes: list,
+    panels: list,
+    handles: list,
+    wheelbase: float,
+    body: str | None,
+    *,
+    pillar_handles: list = (),
+    glass_y: tuple[float, float] | None = None,
+) -> int | None:
     """_carbin_doors' rule on measured parts (z in m from the wheelbase midpoint
     backwards): left side panes (z0, z1), body panels (z0, z1, y0, y1), door handle
-    centres (z, y)."""
+    centres (z, y), optional vertical C-pillar trim handle centres (z, y) and side-glass
+    vertical band (y0, y1)."""
     panes = sorted(panes)
     i = 0
     while i + 1 < len(panes) and panes[i][1] < VENT_PANE[0] and panes[i][1] - panes[i][0] < VENT_PANE[1]:
@@ -1186,8 +1230,7 @@ def door_count(panes: list, panels: list, handles: list, wheelbase: float, body:
     rear = [
         p
         for p in near
-        if p[1] <= rear_axle + REAR_DOOR_END
-        and any(p[0] + 0.25 <= hz <= p[1] and p[2] <= hy <= p[3] + 0.15 for hz, hy in handles)
+        if p[1] <= rear_axle + REAR_DOOR_END and _rear_panel_has_handle(p, handles, pillar_handles, glass_y, rear_axle)
     ]
     quarter = [p for p in near if p[1] > rear_axle + REAR_DOOR_END]
     long_front = end > FRONT_GLASS_4DOOR * wheelbase
@@ -1236,6 +1279,9 @@ def _side_parts_collect(body, lod: int):
     pos_chunks: list[np.ndarray] = []
     tri_chunks: list[np.ndarray] = []
     paint_chunks: list[np.ndarray] = []
+    non_handle_chunks: list[np.ndarray] = []
+    mat_chunks: list[np.ndarray] = []
+    mat_to_id: dict[str, int] = {}
     n_verts = 0
     for sub in body.subsections:
         if sub.lod != lod:
@@ -1253,13 +1299,22 @@ def _side_parts_collect(body, lod: int):
             pos_chunks.append(pos)
             n_verts += len(pos)
         tri_chunks.append(t_arr.astype(np.int32, copy=False) + base)
-        paint_chunks.append(np.full(len(t_arr), fm.classify(sub.material)[0] == fm.PAINT, dtype=bool))
+        mname = sub.material or ""
+        role = fm.classify(mname)[0]
+        paint_chunks.append(np.full(len(t_arr), role == fm.PAINT, dtype=bool))
+        # Paint skins, window glass, and breakable window frit are not C-pillar or bar handles.
+        is_non_handle = role in (fm.PAINT, fm.GLASS) or mname == "black_glass_breakable"
+        non_handle_chunks.append(np.full(len(t_arr), is_non_handle, dtype=bool))
+        mid = mat_to_id.setdefault(mname, len(mat_to_id))
+        mat_chunks.append(np.full(len(t_arr), mid, dtype=np.int32))
     if not tri_chunks:
         return None
     return (
         np.concatenate(pos_chunks, axis=0).astype(np.float64, copy=False),
         np.concatenate(tri_chunks, axis=0),
         np.concatenate(paint_chunks, axis=0),
+        np.concatenate(non_handle_chunks, axis=0),
+        np.concatenate(mat_chunks, axis=0),
         n_verts,
     )
 
@@ -1286,22 +1341,93 @@ def _side_parts_paint_areas(all_pos, all_tri_v, all_paint, tri_comp, n_comps: in
     )
 
 
-def _side_parts_sections(sections, mid_z: float, sign: float) -> tuple[list, list]:
+def _welded_side_handles(
+    all_pos,
+    all_tri_v,
+    all_non_handle,
+    all_mat,
+    tri_comp,
+    comp_counts,
+    mid_z: float,
+    sign: float,
+    glass_y: tuple[float, float] | None,
+) -> list[tuple[float, float]]:
+    """Reassemble sharp-edged bar handles (e.g. 1966 chrome handles on FOR_CountrySquire_66)
+    whose faces are split into < 12-triangle pieces by hard-edge vertex-normal duplication,
+    welding exact coincident vertex positions within the same material."""
+    import numpy as np
+
+    signed_x = all_pos[:, 0] * sign
+    tri_min_x = np.minimum(
+        np.minimum(signed_x[all_tri_v[:, 0]], signed_x[all_tri_v[:, 1]]),
+        signed_x[all_tri_v[:, 2]],
+    )
+    mask = (~all_non_handle) & (comp_counts[tri_comp] < 12) & (tri_min_x >= 0.5)
+    if not np.any(mask):
+        return []
+    stv = all_tri_v[mask]
+    flat_v = stv.ravel()
+    flat_m = np.repeat(all_mat[mask], 3)
+    wpos = all_pos[flat_v] + 0.0  # normalize -0.0 -> +0.0 for exact coordinate equality
+    key_dt = np.dtype([("x", "<f8"), ("y", "<f8"), ("z", "<f8"), ("m", "<i4")])
+    keys = np.empty(len(flat_v), dtype=key_dt)
+    keys["x"] = wpos[:, 0]
+    keys["y"] = wpos[:, 1]
+    keys["z"] = wpos[:, 2]
+    keys["m"] = flat_m
+    _, inv = np.unique(keys, return_inverse=True)
+    n_q = int(inv.max()) + 1
+    wtri = inv.reshape(-1, 3)
+    wroots = np.asarray(
+        _vertex_roots(wtri[:, 0].tolist(), wtri[:, 1].tolist(), wtri[:, 2].tolist(), n_q),
+        dtype=np.int32,
+    )
+    wt_roots = wroots[wtri[:, 0]]
+    wu, wf = np.unique(wt_roots, return_index=True)
+    wo = wu[np.argsort(wf)]
+    nw = len(wo)
+    wr2c = np.full(n_q, -1, dtype=np.int32)
+    wr2c[wo] = np.arange(nw, dtype=np.int32)
+    wt_comp = wr2c[wt_roots]
+    wcounts = np.bincount(wt_comp, minlength=nw)
+    wf_comp = np.repeat(wt_comp, 3)
+    wminz, wmaxz = np.full(nw, np.inf), np.full(nw, -np.inf)
+    wminy, wmaxy = np.full(nw, np.inf), np.full(nw, -np.inf)
+    np.minimum.at(wminz, wf_comp, wpos[:, 2] - mid_z)
+    np.maximum.at(wmaxz, wf_comp, wpos[:, 2] - mid_z)
+    np.minimum.at(wminy, wf_comp, wpos[:, 1])
+    np.maximum.at(wmaxy, wf_comp, wpos[:, 1])
+    y_cap = glass_y[0] + BELTLINE_HANDLE_MARGIN if glass_y is not None else float("inf")
+    out = []
+    for c in range(nw):
+        z0, z1 = float(wminz[c]), float(wmaxz[c])
+        y0, y1 = float(wminy[c]), float(wmaxy[c])
+        hy = (y0 + y1) / 2
+        if wcounts[c] >= 12 and 0.08 <= z1 - z0 <= 0.4 and y1 - y0 <= 0.15 and hy <= y_cap:
+            out.append(((z0 + z1) / 2, hy))
+    return out
+
+
+def _side_parts_sections(
+    sections, mid_z: float, sign: float, *, glass_y: tuple[float, float] | None = None
+) -> tuple[list, list, list]:
     """The `body` section's pieces on the carbin's left side (finest LOD past 0), as
     triangles joined through shared vertices (damage.part_components): panels, side-facing
-    paint skins of at least 0.12 m2, as (z0, z1, y0, y1); and door handles, small pieces
-    (0.08 to 0.4 m long, at most 0.15 m tall, 12 triangles or more) at the side, as their
-    centre (z, y). z from the wheelbase midpoint backwards."""
+    paint skins of at least 0.12 m2, as (z0, z1, y0, y1); horizontal door handles, small
+    pieces (0.08 to 0.4 m long, at most 0.15 m tall, 12 triangles or more, plus same-material
+    crease-welded bar handles at/below the beltline) at the side, as their centre (z, y); and
+    vertical C-pillar trim handles (non-paint, non-glass, 0.04 to 0.30 m long, 0.15 to 0.30 m
+    tall, 12 triangles or more) as (z, y). z from the wheelbase midpoint backwards."""
     import numpy as np
 
     body = next((s for s in sections if s.name == "body"), None)
     lods = [sub.lod for sub in body.subsections if sub.lod > 0] if body is not None else []
     if not lods:
-        return [], []
+        return [], [], []
     collected = _side_parts_collect(body, min(lods))
     if collected is None:
-        return [], []
-    all_pos, all_tri_v, all_paint, n_verts = collected
+        return [], [], []
+    all_pos, all_tri_v, all_paint, all_non_handle, all_mat, n_verts = collected
 
     roots = np.asarray(
         _vertex_roots(all_tri_v[:, 0].tolist(), all_tri_v[:, 1].tolist(), all_tri_v[:, 2].tolist(), n_verts),
@@ -1329,17 +1455,32 @@ def _side_parts_sections(sections, mid_z: float, sign: float) -> tuple[list, lis
     np.minimum.at(min_ys, v_comp, ys)
     np.maximum.at(max_ys, v_comp, ys)
     comp_total, comp_side = _side_parts_paint_areas(all_pos, all_tri_v, all_paint, tri_comp, n_comps, sign)
+    comp_non_handle = np.zeros(n_comps, dtype=bool)
+    np.logical_or.at(comp_non_handle, tri_comp, all_non_handle)
 
-    panels, handles = [], []
+    panels, handles, pillar_handles = [], [], []
     for c in range(n_comps):
         z0, z1 = float(min_zs[c]), float(max_zs[c])
         y0, y1 = float(min_ys[c]), float(max_ys[c])
-        if min_xs[c] >= 0.5 and comp_counts[c] >= 12 and 0.08 <= z1 - z0 <= 0.4 and y1 - y0 <= 0.15:
+        sz, sy = z1 - z0, y1 - y0
+        if min_xs[c] >= 0.5 and comp_counts[c] >= 12 and 0.08 <= sz <= 0.4 and sy <= 0.15:
             handles.append(((z0 + z1) / 2, (y0 + y1) / 2))
             continue
         if comp_side[c] >= 0.12 and comp_side[c] >= 0.5 * comp_total[c]:
             panels.append((z0, z1, y0, y1))
-    return sorted(panels), handles
+            continue
+        if (
+            min_xs[c] >= 0.5
+            and comp_counts[c] >= 12
+            and not comp_non_handle[c]
+            and PILLAR_HANDLE_Z[0] <= sz <= PILLAR_HANDLE_Z[1]
+            and PILLAR_HANDLE_Y[0] < sy <= PILLAR_HANDLE_Y[1]
+        ):
+            pillar_handles.append(((z0 + z1) / 2, (y0 + y1) / 2))
+    handles.extend(
+        _welded_side_handles(all_pos, all_tri_v, all_non_handle, all_mat, tri_comp, comp_counts, mid_z, sign, glass_y)
+    )
+    return sorted(panels), handles, pillar_handles
 
 
 # --- scoring ------------------------------------------------------------------------
