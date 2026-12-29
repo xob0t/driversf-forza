@@ -692,7 +692,7 @@ def _collect_body_mesh(car, place) -> tuple[np.ndarray, np.ndarray, np.ndarray, 
     all ``body`` sections."""
     from dsfforza.convert import fh4_doors, fh4_glass
 
-    door_bone_role = dict(fh4_doors.DOOR_ROLES)
+    door_bone_role = dict(fh4_doors.ALL_DOOR_ROLES)
     dy, dz = place.dy, place.dz
     pool_off: dict[int, int] = {}
     pts_chunks: list[np.ndarray] = []
@@ -749,7 +749,7 @@ def _body_shutline_components(car, place) -> tuple[list[_BodyComponent], list[in
     (shared vertex indices within each vertex pool, matching ``damage/parts.py``).
 
     Returns ``(components, all_tri_comp_ids)`` with per-triangle paint flags, painted area,
-    proved FH4 ``fh4_glass.DoorSection`` roles (``31``/``32``), and internal-material flags.
+    proved FH4 ``fh4_glass.DoorSection`` roles (``31``/``32``/``54``/``55``), and internal-material flags.
     """
     all_pts, all_tris, all_paint, all_door, all_internal, nv = _collect_body_mesh(car, place)
     if not len(all_tris):
@@ -999,7 +999,7 @@ def _claim_proved_door(
     role: int,
     used: set[int],
 ) -> tuple[np.ndarray, np.ndarray, Box] | None:
-    """Claim all proved FH4 ``DoorSection`` components belonging to front-door ``role`` (31/32)."""
+    """Claim all proved FH4 ``DoorSection`` components belonging to door ``role`` (31/32/54/55)."""
     hits = [(idx, comp) for idx, comp in enumerate(components) if idx not in used and comp.door_role == role]
     if not hits:
         return None
@@ -1160,7 +1160,8 @@ def _detect_doors_and_wings(
     wb = max(front_z - rear_z, 1.0)
     mid_z = 0.5 * (front_z + rear_z)
     half_w = max(abs(body_box.lo[0]), abs(body_box.hi[0]))
-    has_body_paint = any(c.paint_area > 0.0 for c in comps)
+    claimed_door_roles = ({31, 32} if doors >= 2 else set()) | ({54, 55} if doors >= 4 else set())
+    has_body_paint = any(c.paint_area > 0.0 for c in comps if c.area >= 0.05 or c.door_role in claimed_door_roles)
     # Partition door and front-wing z-zones before selecting unproved doors so front fenders
     # centered in the front-wing zone [fw_z_lo, fw_z_hi] are never claimed as doors on
     # doorless cars (proved FH4 DoorSection bones bypass via claim_proved=True).
@@ -1226,6 +1227,7 @@ def _detect_doors_and_wings(
             z_bounds=(rear_z - rear_rad, front_z),
             require_paint=has_body_paint,
             cand_ok=_not_low_sill,
+            claim_proved=True,
             align_pair=True,
         )
 
@@ -1272,7 +1274,9 @@ def _detect_doors_and_wings(
         rank_by_area=True,
     )
 
-    rem = [comp for idx, comp in enumerate(comps) if idx not in used]
+    # Drop unclaimed <0.05 m^2 proved-door pieces (e.g. rear-door bones on doors<4 cars)
+    # that were only retained in `comps` for `_claim_proved_door`.
+    rem = [comp for idx, comp in enumerate(comps) if idx not in used and comp.area >= 0.05]
     chassis_pts = np.concatenate([c.pts for c in rem], axis=0) if rem else np.zeros((0, 3), dtype=np.float64)
     if panel_tris_paint is not None and rem:
         panel_tris_paint[38] = rem[0].tri_paint if len(rem) == 1 else np.concatenate([c.tri_paint for c in rem], axis=0)

@@ -1391,6 +1391,193 @@ class SyntheticHierarchyGen(unittest.TestCase):
 
         self.assertNotIn(rj_gen.role_to_pair[32], dmg_rj.swinging)
 
+    def test_proved_fh4_rear_doors_claimed_and_unpainted_wood_door_swings(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+
+        from dsfforza.convert.damage import plan as plan_mod
+        from dsfforza.convert.damage.host import host_panels
+        from dsfforza.convert.damage.plan_fields import _build_host_free_field
+
+        # for_superdeluxewoody_46 + JAG_IPACE_18 pattern:
+        # - Painted full-length side sill extending forward to z=+0.90 (previously won
+        #   geometry-only rear-door selection over smaller painted rear window frames).
+        # - Proved boneDoorLR / boneDoorRR doors carrying a small painted window frame
+        #   (< PART_MIN_AREA = 0.15 m^2), a large unpainted wood skin, and a < 0.05 m^2 handle.
+        place = SimpleNamespace(dy=0.0, dz=0.0)
+        body_box = Box((-0.95, -0.45, -2.20), (0.95, 0.90, 2.25))
+        car = self._build_door_test_body(
+            [
+                # Proved front doors
+                ("body_fh4", 0.85, -0.30, 0.65, -0.20, 0.75, 1.0, "boneDoorLF"),
+                ("body_fh4", -0.85, -0.30, 0.65, -0.20, 0.75, -1.0, "boneDoorRF"),
+                # Full-length painted non-door sills (1.80 m long, large painted area)
+                ("body_fh4", 0.82, -0.42, -0.10, -1.10, 0.90, 1.0, None),
+                ("body_fh4", -0.82, -0.42, -0.10, -1.10, 0.90, -1.0, None),
+                # Proved boneDoorLR (+x, role 54): small painted frame (0.10 m^2) + wood skin (0.56 m^2) + tiny handle (0.01 m^2)
+                ("body_fh4", 0.84, 0.55, 0.68, -1.05, -0.25, 1.0, "boneDoorLR"),
+                ("dsf_trim_art", 0.84, -0.30, 0.40, -1.05, -0.25, 1.0, "boneDoorLR"),
+                ("dsf_trim_art", 0.86, 0.25, 0.30, -0.90, -0.70, 1.0, "boneDoorLR"),
+                # Proved boneDoorRR (-x, role 55): matching wood rear door
+                ("body_fh4", -0.84, 0.55, 0.68, -1.05, -0.25, -1.0, "boneDoorRR"),
+                ("dsf_trim_art", -0.84, -0.30, 0.40, -1.05, -0.25, -1.0, "boneDoorRR"),
+                ("dsf_trim_art", -0.86, 0.25, 0.30, -0.90, -0.70, -1.0, "boneDoorRR"),
+            ]
+        )
+        car.name = "SYN_Woody4D"
+        car.scene = SimpleNamespace(
+            door_bones=("boneDoorLF", "boneDoorRF", "boneDoorLR", "boneDoorRR"),
+            panel_groups=None,
+        )
+        dw_paint: dict[int, np.ndarray] = {}
+        dw_panels, dw_pts, chassis_pts = hg._detect_doors_and_wings(
+            car,
+            place,
+            body_box,
+            1.38,
+            -1.32,
+            doors=4,
+            front_rad=0.33,
+            rear_rad=0.33,
+            panel_tris_paint=dw_paint,
+            cabin_z=(0.02, 0.45),
+            steer_y=0.20,
+        )
+        # Proved rear doors claim painted frame + wood skin + <0.05 m^2 handle (6 tris = 18 pts each),
+        # while the full-length painted sills remain on chassis (38).
+        self.assertIn(54, dw_pts)
+        self.assertIn(55, dw_pts)
+        self.assertEqual(len(dw_pts[54]), 18)
+        self.assertEqual(len(dw_pts[55]), 18)
+        self.assertEqual(dw_paint[54].tolist(), [True, True, False, False, False, False])
+        self.assertEqual(dw_paint[55].tolist(), [True, True, False, False, False, False])
+        self.assertAlmostEqual(dw_panels[54].hi[0], 0.86, places=4)
+        self.assertAlmostEqual(dw_panels[54].hi[2], -0.25, places=4)
+        self.assertAlmostEqual(dw_panels[55].lo[0], -0.86, places=4)
+        self.assertAlmostEqual(dw_panels[55].hi[2], -0.25, places=4)
+        # Sills stay in chassis_pts (4 tris = 12 pts)
+        self.assertEqual(len(chassis_pts), 12)
+        self.assertEqual(dw_paint[38].tolist(), [True, True, True, True])
+
+        base = _synthetic_layout(doors=4)
+        panels_map = dict(base.panels)
+        panels_map.update(dw_panels)
+        panels_map[38] = body_box
+        panel_tris = {r: pts.reshape(-1, 3, 3) for r, pts in dw_pts.items() if len(pts)}
+        panel_tris[38] = chassis_pts.reshape(-1, 3, 3)
+        layout = replace(base, body_box=body_box, panels=panels_map, panel_tris=panel_tris, panel_tris_paint=dw_paint)
+        gen = hg.generate_hierarchy(layout, spool_id=304, uid_prefix=b"wdy4")
+        fm = hg.build_modl_skeleton(gen, kind=0)
+        im = hg.build_modl_skeleton(gen, kind=1)
+        em = hg.build_modl_skeleton(gen, kind=2)
+        self.assertEqual(
+            hg.validate_invariants(gen.upvh, full_modl=fm, int_modl=im, ext_modl=em, strict_modl=True),
+            [],
+        )
+        panels = host_panels(gen.upvh, fm)
+        field = _build_host_free_field(panels, layout, gen.upvh, norm_box=body_box)
+        dmg = object.__new__(plan_mod.DamagePlan)
+        dmg._host_free_mesh = True
+        dmg.car = car
+        dmg.place = place
+        dmg.upvh = gen.upvh
+        dmg.panels = panels
+        dmg.full_field = dmg.ext_field = field
+        dmg.forza_box = body_box
+        dmg.chassis = (0, 0)
+        dmg._host_cache = None
+        dmg._assign = {}
+        dmg._members = {}
+        dmg._grids = {}
+        dmg.swinging = set()
+        dmg.report = {"panels": {}}
+        dmg.independent = None
+        dmg.log = lambda *_a: None
+        dmg.assignment(car.body, 1)
+
+        self.assertIn(gen.role_to_pair[54], dmg.swinging)
+        self.assertIn(gen.role_to_pair[55], dmg.swinging)
+
+    def test_unclaimed_small_proved_rear_door_pieces_do_not_leak_on_two_door_or_van(self):
+        from types import SimpleNamespace
+
+        # FOR_Transit_65 / MIN_Traveller_65 / HYU_VelosterN_19 pattern:
+        # doors=2 (including has_side_doors=True vans) carrying proved boneDoorLR/boneDoorRR
+        # components with < 0.05 m^2 handles/hinges must NOT leak those small unclaimed pieces
+        # into chassis_pts, pollute has_body_paint, or disturb 52/53 van side doors.
+        place = SimpleNamespace(dy=0.0, dz=0.0)
+        van_box = Box((-1.02, -0.46, -2.83), (1.02, 1.31, 2.80))
+        car_van = self._build_door_test_body(
+            [
+                # Front cab doors (unpainted to also test has_body_paint isolation)
+                ("dsf_trim_art", 0.98, -0.25, 0.35, 0.42, 1.46, 1.0, None),
+                ("dsf_trim_art", -0.98, -0.25, 0.35, 0.42, 1.46, -1.0, None),
+                # Right side cargo door (unpainted, should still be claimed as 53)
+                ("dsf_trim_art", -0.99, -0.24, 0.35, -0.40, 0.41, -1.0, None),
+                # Rear tailgate doors on boneDoorLR/boneDoorRR: one >=0.05 m^2 leaf + tiny <0.05 m^2 painted handle
+                ("dsf_trim_art", 0.90, -0.20, 0.80, -2.75, -2.10, 1.0, "boneDoorLR"),
+                ("body_fh4", 0.92, 0.15, 0.20, -2.60, -2.45, 1.0, "boneDoorLR"),  # 0.0075 m^2 painted!
+                ("dsf_trim_art", -0.90, -0.20, 0.80, -2.75, -2.10, -1.0, "boneDoorRR"),
+                ("body_fh4", -0.92, 0.15, 0.20, -2.60, -2.45, -1.0, "boneDoorRR"),  # 0.0075 m^2 painted!
+            ]
+        )
+        dw_paint: dict[int, np.ndarray] = {}
+        panels, pts, chassis_pts = hg._detect_doors_and_wings(
+            car_van,
+            place,
+            van_box,
+            1.83,
+            -1.60,
+            doors=2,
+            has_side_doors=True,
+            front_rad=0.37,
+            rear_rad=0.37,
+            panel_tris_paint=dw_paint,
+            cabin_z=(0.65, 1.08),
+        )
+        self.assertNotIn(54, panels)
+        self.assertNotIn(55, panels)
+        self.assertIn(31, pts)
+        self.assertIn(32, pts)
+        self.assertIn(53, pts)
+        # Only the two >=0.05 m^2 rear tailgate leaves remain in chassis_pts (4 tris = 12 pts);
+        # the two 0.0075 m^2 painted handles did NOT leak into chassis_pts or flip has_body_paint.
+        self.assertEqual(len(chassis_pts), 12)
+        self.assertFalse(dw_paint[38].any())
+
+    def test_single_proved_fh4_rear_door_aligns_or_omits_partner(self):
+        from types import SimpleNamespace
+
+        place = SimpleNamespace(dy=0.0, dz=0.0)
+        body_box = Box((-0.95, -0.40, -2.20), (0.95, 0.70, 2.20))
+
+        # 1. Proved boneDoorLR (+x) with disjoint forward -x panel -> 54 claimed, 55 omitted.
+        car_disjoint = self._build_door_test_body(
+            [
+                ("body_fh4", 0.90, -0.15, 0.45, -1.15, -0.25, 1.0, "boneDoorLR"),
+                ("body_fh4", -0.90, -0.15, 0.45, -0.20, 0.30, -1.0, None),
+            ]
+        )
+        p_disj, pts_disj, _ = hg._detect_doors_and_wings(
+            car_disjoint, place, body_box, 1.30, -1.30, doors=4, front_rad=0.33, rear_rad=0.33
+        )
+        self.assertIn(54, pts_disj)
+        self.assertNotIn(55, pts_disj)
+        self.assertNotIn(55, p_disj)
+
+        # 2. Proved boneDoorLR (+x) with aligned unproved -x rear door -> both 54 and 55 claimed.
+        car_match = self._build_door_test_body(
+            [
+                ("body_fh4", 0.90, -0.15, 0.45, -1.15, -0.25, 1.0, "boneDoorLR"),
+                ("body_fh4", -0.90, -0.15, 0.45, -1.10, -0.25, -1.0, None),
+            ]
+        )
+        _, pts_match, _ = hg._detect_doors_and_wings(
+            car_match, place, body_box, 1.30, -1.30, doors=4, front_rad=0.33, rear_rad=0.33
+        )
+        self.assertIn(54, pts_match)
+        self.assertIn(55, pts_match)
+
 
 class VanillaAndCacheValidation(unittest.TestCase):
     def test_role_templates_266_match_live_vanilla_desanne(self):
