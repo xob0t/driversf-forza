@@ -954,6 +954,443 @@ class SyntheticHierarchyGen(unittest.TestCase):
         self.assertIn(gen.role_to_pair[31], dmg.swinging)
         self.assertNotIn(gen.role_to_pair[32], dmg.swinging)
 
+    @staticmethod
+    def _build_door_test_body(pieces):
+        from types import SimpleNamespace
+
+        from dsfforza.convert import fh4_glass
+        from dsfforza.formats import carbin
+
+        verts, subs = [], []
+        for mat, x, y0, y1, z0, z1, sign, bone in pieces:
+            base = len(verts)
+            if sign > 0:
+                pts = [(-x, y0, -z1), (-x, y0, -z0), (-x, y1, -z0), (-x, y1, -z1)]
+            else:
+                pts = [(-x, y0, -z0), (-x, y0, -z1), (-x, y1, -z1), (-x, y1, -z0)]
+            verts.extend(carbin.Vertex(p, (0.0, 0.0), (0.0, 0.0), (1.0, 0.0, 0.0)) for p in pts)
+            idxs = [base + i for i in (0, 1, 2, 0, 2, 3)]
+            if bone is not None:
+                origin = fh4_glass.DoorDraw(0, "p", 0, "Doors", "door", "carpaint_standard", bone, ())
+                subs.append(fh4_glass.DoorSection(mat, 1, 4, (0.0, 1.0, 0.0, 1.0) * 2, idxs, origin))
+            else:
+                subs.append(carbin.SubSection(mat, 1, 4, (0.0, 1.0, 0.0, 1.0) * 2, idxs))
+        return SimpleNamespace(body=[carbin.Section("body", (0, 0, 0), (0, 0, 0), (0, 0, 0), verts, [], subs)])
+
+    def test_front_door_pair_alignment_and_cabin_anchor(self):
+        from types import SimpleNamespace
+
+        place = SimpleNamespace(dy=0.0, dz=0.0)
+        body_box = Box((-0.92, -0.33, -1.93), (0.92, 0.98, 2.35))
+        front_z, rear_z = 1.42, -1.19
+
+        # 1. CIT_DS4_11 pattern: right rear painted skin slightly larger than right front skin,
+        #    while cabin_z sits inside the front door span -> both 31 and 32 select front doors.
+        car_ds4 = self._build_door_test_body(
+            [
+                ("body", 0.90, -0.24, 0.37, -0.02, 1.03, 1.0, None),  # +x front (0.64 m^2)
+                ("body", 0.90, -0.07, 0.51, -0.92, -0.01, 1.0, None),  # +x rear  (0.53 m^2)
+                ("body", -0.90, -0.18, 0.37, -0.02, 1.03, -1.0, None),  # -x front (0.58 m^2)
+                ("body", -0.90, -0.16, 0.51, -0.92, -0.01, -1.0, None),  # -x rear  (0.61 m^2 > -x front)
+            ]
+        )
+        p_ds4, pts_ds4, _ = hg._detect_doors_and_wings(
+            car_ds4, place, body_box, front_z, rear_z, doors=2, front_rad=0.33, cabin_z=(0.09, 0.52)
+        )
+        self.assertIn(31, pts_ds4)
+        self.assertIn(32, pts_ds4)
+        self.assertAlmostEqual(p_ds4[31].lo[2], -0.02, places=4)
+        self.assertAlmostEqual(p_ds4[32].lo[2], -0.02, places=4)
+        self.assertAlmostEqual(p_ds4[31].hi[2], 1.03, places=4)
+        self.assertAlmostEqual(p_ds4[32].hi[2], 1.03, places=4)
+
+        # 2. CHE_Express2500Cargo_05 / GMC_Vandura_83 van pattern: has_side_doors=True,
+        #    asymmetric upper left blind-window recess larger than left front cab door,
+        #    and right lower cargo door at door height -> 31/32 pick front cab doors,
+        #    upper blind-window recesses (above front door Y) are rejected for 52/53,
+        #    while the lower right cargo door is claimed for 53.
+        van_box = Box((-1.02, -0.46, -2.83), (1.02, 1.31, 2.80))
+        car_van = self._build_door_test_body(
+            [
+                ("body", 0.98, -0.25, 0.21, 0.42, 1.46, 1.0, None),  # +x front cab door
+                ("body", -0.98, -0.25, 0.21, 0.42, 1.46, -1.0, None),  # -x front cab door
+                ("body", 0.95, 0.57, 1.16, -0.95, 0.31, 1.0, None),  # +x upper blind window recess
+                ("body", -0.95, 0.57, 1.15, -0.36, 0.31, -1.0, None),  # -x upper blind window recess
+                ("body", -0.99, -0.24, 0.21, -0.40, 0.41, -1.0, None),  # -x lower right cargo door
+            ]
+        )
+        p_van, pts_van, _ = hg._detect_doors_and_wings(
+            car_van,
+            place,
+            van_box,
+            1.83,
+            -1.60,
+            doors=2,
+            has_side_doors=True,
+            front_rad=0.37,
+            rear_rad=0.37,
+            cabin_z=(0.65, 1.08),
+        )
+        self.assertIn(31, pts_van)
+        self.assertIn(32, pts_van)
+        self.assertAlmostEqual(p_van[31].lo[2], 0.42, places=4)
+        self.assertAlmostEqual(p_van[32].lo[2], 0.42, places=4)
+        self.assertNotIn(52, pts_van)
+        self.assertIn(53, pts_van)
+        self.assertAlmostEqual(p_van[53].lo[2], -0.40, places=4)
+        self.assertAlmostEqual(p_van[53].hi[2], 0.41, places=4)
+
+        # 3. HYU_Veloster_12 genuinely asymmetric 3-door pattern: longer left door and shorter
+        #    right front door both overlap cabin_z and share front shut line -> both preserved.
+        car_vel = self._build_door_test_body(
+            [
+                ("body", 0.90, -0.13, 0.36, -0.36, 0.97, 1.0, None),  # +x long driver door
+                ("body", -0.90, -0.13, 0.35, -0.12, 0.97, -1.0, None),  # -x shorter front door
+                ("body", -0.90, -0.09, 0.40, -0.94, -0.12, -1.0, None),  # -x rear door
+            ]
+        )
+        p_vel, pts_vel, _ = hg._detect_doors_and_wings(
+            car_vel, place, body_box, 1.44, -1.21, doors=2, front_rad=0.33, cabin_z=(0.06, 0.49)
+        )
+        self.assertIn(31, pts_vel)
+        self.assertIn(32, pts_vel)
+        self.assertAlmostEqual(p_vel[31].lo[2], -0.36, places=4)
+        self.assertAlmostEqual(p_vel[32].lo[2], -0.12, places=4)
+
+    def test_front_door_sill_bus_and_single_proved_partner(self):
+        from types import SimpleNamespace
+
+        place = SimpleNamespace(dy=0.0, dz=0.0)
+        body_box = Box((-0.92, -0.33, -1.93), (0.92, 0.98, 2.35))
+
+        # 4. EAE_Speedster_12 sill-vs-door pattern: a larger low sill overlaps cabin_z on -x,
+        #    while the real right door aligns in Z and Y with the left door -> real door wins.
+        car_eae = self._build_door_test_body(
+            [
+                ("body", 0.82, 0.13, 0.47, -0.59, 0.24, 1.0, None),  # +x door
+                ("body", -0.82, 0.13, 0.39, -0.58, 0.24, -1.0, None),  # -x door (split, smaller)
+                ("body", -0.80, -0.11, 0.13, -0.73, 0.94, -1.0, None),  # -x low sill (larger!)
+            ]
+        )
+        p_eae, pts_eae, _ = hg._detect_doors_and_wings(
+            car_eae, place, body_box, 1.34, -1.10, doors=2, front_rad=0.33, cabin_z=(-0.53, -0.10)
+        )
+        self.assertIn(31, pts_eae)
+        self.assertIn(32, pts_eae)
+        self.assertAlmostEqual(p_eae[31].hi[2], 0.24, places=4)
+        self.assertAlmostEqual(p_eae[32].hi[2], 0.24, places=4)
+
+        # 5. BUS_TOUR_12 cab-over pattern: cabin_z lies ahead of front_z while asymmetric
+        #    under-floor luggage bays sit between axles -> neither 31 nor 32 claims bays.
+        bus_box = Box((-1.28, -0.29, -6.80), (1.28, 3.26, 7.07))
+        car_bus = self._build_door_test_body(
+            [
+                ("body", 1.26, -0.25, 1.41, -3.20, -1.39, 1.0, None),
+                ("body", -1.26, -0.25, 1.41, -1.38, 0.69, -1.0, None),
+            ]
+        )
+        _, pts_bus, _ = hg._detect_doors_and_wings(
+            car_bus, place, bus_box, 4.27, -4.04, doors=2, front_rad=0.52, cabin_z=(6.05, 6.48)
+        )
+        self.assertNotIn(31, pts_bus)
+        self.assertNotIn(32, pts_bus)
+
+        # 6. Single proved FH4 door (LOT_Eleven_56 / MER_300slr_55 pattern): cabin_z spans
+        #    up to +0.05 so the disjoint louver passes the cabin filter and genuinely
+        #    exercises _pick_aligned_partner (which rejects it for zero Z overlap with 31),
+        #    while an aligned partner is still claimed.
+        car_one_disjoint = self._build_door_test_body(
+            [
+                ("body_fh4", 0.82, 0.12, 0.36, -0.69, -0.13, 1.0, "boneDoorLF"),
+                ("body_fh4", -0.82, -0.20, 0.28, -0.01, 0.56, -1.0, None),  # disjoint louver
+            ]
+        )
+        p_1d, pts_1d, _ = hg._detect_doors_and_wings(
+            car_one_disjoint, place, body_box, 1.30, -1.07, doors=2, front_rad=0.33, cabin_z=(-0.65, 0.05)
+        )
+        self.assertIn(31, pts_1d)
+        self.assertNotIn(32, pts_1d)
+        self.assertNotIn(32, p_1d)
+
+        car_one_match = self._build_door_test_body(
+            [
+                ("body_fh4", 0.82, 0.12, 0.36, -0.69, -0.13, 1.0, "boneDoorLF"),
+                ("body_fh4", -0.82, 0.10, 0.34, -0.67, -0.13, -1.0, None),  # aligned partner
+            ]
+        )
+        _, pts_1m, _ = hg._detect_doors_and_wings(
+            car_one_match, place, body_box, 1.30, -1.07, doors=2, front_rad=0.33, cabin_z=(-0.65, 0.05)
+        )
+        self.assertIn(31, pts_1m)
+        self.assertIn(32, pts_1m)
+
+    def test_side_sills_lose_to_vertical_doors_by_outward_yz_area(self):
+        from types import SimpleNamespace
+
+        from dsfforza.formats import carbin
+
+        # DOD_2_ViperCC_08 pattern: matching low sills carry more 3D painted area (horizontal
+        # top/bottom faces + short vertical face = 0.55 m^2) than the left door (0.47 m^2),
+        # but far less outward lateral YZ area (0.22 m^2 vs 0.44/0.47 m^2).
+        verts, subs = [], []
+
+        def _add_quad(pts, mat="body"):
+            base = len(verts)
+            verts.extend(carbin.Vertex((-p[0], p[1], -p[2]), (0.0, 0.0), (0.0, 0.0), (1.0, 0.0, 0.0)) for p in pts)
+            subs.append(carbin.SubSection(mat, 1, 4, (0.0, 1.0, 0.0, 1.0) * 2, [base + i for i in (0, 1, 2, 0, 2, 3)]))
+
+        def _add_sill(sign):
+            # Connected box-like sill: short vertical side (0.20 * 1.11 = 0.22 m^2 YZ)
+            # welded to a wide horizontal top step (0.30 * 1.11 = 0.33 m^2 Y) -> 0.55 m^2 3D!
+            x_out, x_in = 0.91 * sign, 0.61 * sign
+            y_lo, y_hi = -0.16, 0.04
+            z_lo, z_hi = -0.68, 0.43
+            base = len(verts)
+            raw = [
+                (x_out, y_lo, z_hi),
+                (x_out, y_lo, z_lo),
+                (x_out, y_hi, z_lo),
+                (x_out, y_hi, z_hi),
+                (x_in, y_hi, z_lo),
+                (x_in, y_hi, z_hi),
+            ]
+            verts.extend(carbin.Vertex((-p[0], p[1], -p[2]), (0.0, 0.0), (0.0, 0.0), (1.0, 0.0, 0.0)) for p in raw)
+            if sign > 0:
+                idxs = [base + i for i in (0, 1, 2, 0, 2, 3, 3, 2, 4, 3, 4, 5)]
+            else:
+                idxs = [base + i for i in (1, 0, 3, 1, 3, 2, 2, 3, 5, 2, 5, 4)]
+            subs.append(carbin.SubSection("body", 1, 4, (0.0, 1.0, 0.0, 1.0) * 2, idxs))
+
+        # Left (+x) door: 0.40 * 1.19 = 0.476 m^2 (all lateral YZ)
+        _add_quad([(0.95, 0.05, 0.44), (0.95, 0.05, -0.75), (0.95, 0.45, -0.75), (0.95, 0.45, 0.44)])
+        # Right (-x) door: 0.50 * 1.20 = 0.600 m^2 (all lateral YZ)
+        _add_quad([(-0.95, 0.05, -0.76), (-0.95, 0.05, 0.44), (-0.95, 0.55, 0.44), (-0.95, 0.55, -0.76)])
+        # Matching left & right horizontal-heavy sills: 0.555 m^2 3D each, 0.222 m^2 YZ each
+        _add_sill(1.0)
+        _add_sill(-1.0)
+
+        car = SimpleNamespace(body=[carbin.Section("body", (0, 0, 0), (0, 0, 0), (0, 0, 0), verts, [], subs)])
+        place = SimpleNamespace(dy=0.0, dz=0.0)
+        body_box = Box((-1.0, -0.18, -2.33), (1.0, 0.94, 2.31))
+        panels, pts, _ = hg._detect_doors_and_wings(
+            car, place, body_box, 1.25, -1.25, doors=2, front_rad=0.33, cabin_z=(-0.47, -0.04), steer_y=0.49
+        )
+        self.assertIn(31, pts)
+        self.assertIn(32, pts)
+        self.assertGreater(panels[31].hi[1], 0.40)
+        self.assertGreater(panels[32].hi[1], 0.50)
+
+    def test_sloped_canopy_doors_above_steer_y_beat_lower_sidepods(self):
+        from types import SimpleNamespace
+
+        from dsfforza.formats import carbin
+
+        # MAZ_55_787B_91 / MAZ_Furai_08 pattern: real curved canopy doors carry more
+        # horizontal XZ area than outward YZ area (yz_out <= xz_abs), but wrap at or above
+        # steer_y -> kept over lower vertical sidepods/skirts (which sit below steer_y).
+        verts, subs = [], []
+
+        def _add_quad(pts, mat="body"):
+            base = len(verts)
+            verts.extend(carbin.Vertex((-p[0], p[1], -p[2]), (0.0, 0.0), (0.0, 0.0), (1.0, 0.0, 0.0)) for p in pts)
+            subs.append(carbin.SubSection(mat, 1, 4, (0.0, 1.0, 0.0, 1.0) * 2, [base + i for i in (0, 1, 2, 0, 2, 3)]))
+
+        # Sloped upper canopy doors (+x and -x): y=[0.46, 0.63] (>= steer_y=0.42),
+        # dx=0.48, dy=0.17 -> xz_abs (~0.38 m^2) > yz_out (~0.13 m^2), paint ~0.40 m^2.
+        _add_quad([(0.94, 0.46, 0.83), (0.94, 0.46, 0.04), (0.46, 0.63, 0.04), (0.46, 0.63, 0.83)])
+        _add_quad([(-0.94, 0.46, 0.04), (-0.94, 0.46, 0.83), (-0.46, 0.63, 0.83), (-0.46, 0.63, 0.04)])
+        # Lower vertical sidepods (+x and -x): y=[-0.09, 0.18], pure vertical YZ (~0.24 m^2).
+        _add_quad([(0.90, -0.09, 0.99), (0.90, -0.09, 0.09), (0.90, 0.18, 0.09), (0.90, 0.18, 0.99)])
+        _add_quad([(-0.90, -0.09, 0.40), (-0.90, -0.09, 0.99), (-0.90, 0.18, 0.99), (-0.90, 0.18, 0.40)])
+
+        car = SimpleNamespace(body=[carbin.Section("body", (0, 0, 0), (0, 0, 0), (0, 0, 0), verts, [], subs)])
+        place = SimpleNamespace(dy=0.0, dz=0.0)
+        body_box = Box((-0.96, -0.10, -2.20), (0.96, 0.90, 2.20))
+        panels, pts, _ = hg._detect_doors_and_wings(
+            car, place, body_box, 1.35, -1.35, doors=2, front_rad=0.33, cabin_z=(0.25, 0.68), steer_y=0.42
+        )
+        self.assertIn(31, pts)
+        self.assertIn(32, pts)
+        self.assertAlmostEqual(panels[31].lo[1], 0.46, places=4)
+        self.assertAlmostEqual(panels[32].lo[1], 0.46, places=4)
+        self.assertAlmostEqual(panels[31].lo[2], 0.04, places=4)
+        self.assertAlmostEqual(panels[32].lo[2], 0.04, places=4)
+
+    def test_single_unproved_door_omits_synthetic_partner_and_keeps_swinging(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+
+        from dsfforza.convert.damage import plan as plan_mod
+        from dsfforza.convert.damage.host import host_panels
+        from dsfforza.convert.damage.plan_fields import _build_host_free_field
+
+        # MER_300SLR_55 pattern: real unproved left door (+x, overlapping cabin_z) and a
+        # forward right louver (-x, ahead of cabin_z). The absent right door must be omitted
+        # from panels (no synthetic fallback partner), so DamagePlan.assignment() keeps the
+        # single left door swinging instead of suppressing it via _partner().
+        car = self._build_door_test_body(
+            [
+                ("body", 0.78, 0.15, 0.45, -0.85, -0.02, 1.0, None),  # +x real door (~0.25 m^2)
+                ("body", -0.78, -0.20, 0.28, -0.01, 0.56, -1.0, None),  # -x forward louver (outside cabin_z)
+            ]
+        )
+        car.name = "SYN_SingleUnproved"
+        car.scene = None
+        place = SimpleNamespace(dy=0.0, dz=0.0)
+        base = _synthetic_layout(doors=2)
+        dw_paint: dict[int, np.ndarray] = {}
+        dw_panels, dw_pts, chassis_pts = hg._detect_doors_and_wings(
+            car,
+            place,
+            base.body_box,
+            1.30,
+            -1.07,
+            doors=2,
+            front_rad=0.33,
+            panel_tris_paint=dw_paint,
+            cabin_z=(-0.65, -0.22),
+            steer_y=0.42,
+        )
+        self.assertIn(31, dw_pts)
+        self.assertIn(31, dw_panels)
+        self.assertNotIn(32, dw_pts)
+        self.assertNotIn(32, dw_panels)
+
+        panels_map = {r: b for r, b in base.panels.items() if r not in (31, 32)}
+        panels_map.update(dw_panels)
+        panel_tris = {r: pts.reshape(-1, 3, 3) for r, pts in dw_pts.items() if len(pts)}
+        if len(chassis_pts):
+            panel_tris[38] = chassis_pts.reshape(-1, 3, 3)
+        layout = replace(base, panels=panels_map, panel_tris=panel_tris, panel_tris_paint=dw_paint)
+        gen = hg.generate_hierarchy(layout, spool_id=304, uid_prefix=b"slr1")
+        self.assertIn(31, gen.role_to_pair)
+        self.assertNotIn(32, gen.role_to_pair)
+        modl = hg.build_modl_skeleton(gen, kind=0)
+        panels = host_panels(gen.upvh, modl)
+        field = _build_host_free_field(panels, layout, gen.upvh, norm_box=layout.body_box)
+
+        dmg = object.__new__(plan_mod.DamagePlan)
+        dmg._host_free_mesh = True
+        dmg.car = car
+        dmg.place = place
+        dmg.upvh = gen.upvh
+        dmg.panels = panels
+        dmg.full_field = dmg.ext_field = field
+        dmg.forza_box = layout.body_box
+        dmg.chassis = (0, 0)
+        dmg._host_cache = None
+        dmg._assign = {}
+        dmg._members = {}
+        dmg._grids = {}
+        dmg.swinging = set()
+        dmg.report = {"panels": {}}
+        dmg.independent = None
+        dmg.log = lambda *_a: None
+        dmg.assignment(car.body, 1)
+
+        self.assertIn(gen.role_to_pair[31], dmg.swinging)
+
+        # LOT_Eleven_56 pattern: cockpit-aligned side panels [-0.69, -0.13] overlap cabin_z
+        # while larger front footwell panels [-0.13, +0.44] lie ahead of cabin_z -> both 31
+        # and 32 select the cockpit panels rather than opposite ends of the vehicle.
+        car_lot = self._build_door_test_body(
+            [
+                ("body", 0.70, 0.12, 0.36, -0.69, -0.14, 1.0, None),  # +x cockpit door
+                ("body", -0.70, 0.10, 0.34, -0.67, -0.13, -1.0, None),  # -x cockpit door (boneDoorRF)
+                ("body", 0.70, 0.11, 0.34, -0.13, 0.42, 1.0, None),  # +x front footwell
+                ("body", -0.70, 0.10, 0.34, -0.13, 0.44, -1.0, None),  # -x front footwell (larger!)
+            ]
+        )
+        p_lot, pts_lot, _ = hg._detect_doors_and_wings(
+            car_lot,
+            place,
+            Box((-0.80, -0.19, -1.70), (0.80, 0.68, 1.82)),
+            1.20,
+            -0.97,
+            doors=2,
+            front_rad=0.31,
+            cabin_z=(-0.62, -0.19),
+            steer_y=0.30,
+        )
+        self.assertIn(31, pts_lot)
+        self.assertIn(32, pts_lot)
+        self.assertAlmostEqual(p_lot[31].lo[2], -0.69, places=4)
+        self.assertAlmostEqual(p_lot[32].lo[2], -0.67, places=4)
+
+    def test_doorless_fh4_one_sided_panel_keeps_fallback_and_does_not_swing(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+
+        from dsfforza.convert.damage import plan as plan_mod
+        from dsfforza.convert.damage.host import host_panels
+        from dsfforza.convert.damage.plan_fields import _build_host_free_field
+
+        # RJ_37_Pro2Truck_16 pattern (FH4 doorless car with scene != None and empty door_bones):
+        # +x side shell is welded full-length (rejected by length/z bounds), while -x has an
+        # unproved fiberglass side panel overlapping cabin_z. Because FH4 authors door_bones on
+        # real single-door cars, the missing +x partner keeps its synthetic fallback box so
+        # DamagePlan.assignment() does NOT activate a bogus swinging door 32.
+        place = SimpleNamespace(dy=0.0, dz=0.0)
+        base = _synthetic_layout(doors=2)
+        car_rj = self._build_door_test_body(
+            [
+                ("body_fh4", 1.00, -0.35, 1.00, -2.46, 1.21, 1.0, None),  # +x full-length welded side
+                ("body_fh4", -1.00, -0.35, 1.00, -0.61, 1.21, -1.0, None),  # -x split side shell
+            ]
+        )
+        car_rj.name = "SYN_DoorlessFH4"
+        car_rj.scene = SimpleNamespace(door_bones=(), panel_groups=None)
+        rj_box = Box((-1.17, -0.36, -2.50), (1.17, 1.02, 2.50))
+        rj_paint: dict[int, np.ndarray] = {}
+        rj_panels, rj_pts, rj_chassis = hg._detect_doors_and_wings(
+            car_rj,
+            place,
+            rj_box,
+            1.60,
+            -1.37,
+            doors=4,
+            front_rad=0.45,
+            panel_tris_paint=rj_paint,
+            cabin_z=(-0.04, 0.39),
+            steer_y=0.43,
+        )
+        self.assertNotIn(31, rj_pts)
+        self.assertIn(31, rj_panels)  # synthetic fallback partner retained
+        self.assertIn(32, rj_pts)
+
+        rj_map = {r: b for r, b in base.panels.items() if r not in (31, 32, 54, 55)}
+        rj_map.update(rj_panels)
+        rj_map[38] = rj_box
+        rj_tris = {r: pts.reshape(-1, 3, 3) for r, pts in rj_pts.items() if len(pts)}
+        if len(rj_chassis):
+            rj_tris[38] = rj_chassis.reshape(-1, 3, 3)
+        rj_layout = replace(base, body_box=rj_box, panels=rj_map, panel_tris=rj_tris, panel_tris_paint=rj_paint)
+        rj_gen = hg.generate_hierarchy(rj_layout, spool_id=304, uid_prefix=b"rj37")
+        rj_modl = hg.build_modl_skeleton(rj_gen, kind=0)
+        rj_hp = host_panels(rj_gen.upvh, rj_modl)
+        rj_field = _build_host_free_field(rj_hp, rj_layout, rj_gen.upvh, norm_box=rj_box)
+
+        dmg_rj = object.__new__(plan_mod.DamagePlan)
+        dmg_rj._host_free_mesh = True
+        dmg_rj.car = car_rj
+        dmg_rj.place = place
+        dmg_rj.upvh = rj_gen.upvh
+        dmg_rj.panels = rj_hp
+        dmg_rj.full_field = dmg_rj.ext_field = rj_field
+        dmg_rj.forza_box = rj_box
+        dmg_rj.chassis = (0, 0)
+        dmg_rj._host_cache = None
+        dmg_rj._assign = {}
+        dmg_rj._members = {}
+        dmg_rj._grids = {}
+        dmg_rj.swinging = set()
+        dmg_rj.report = {"panels": {}}
+        dmg_rj.independent = None
+        dmg_rj.log = lambda *_a: None
+        dmg_rj.assignment(car_rj.body, 1)
+
+        self.assertNotIn(rj_gen.role_to_pair[32], dmg_rj.swinging)
+
 
 class VanillaAndCacheValidation(unittest.TestCase):
     def test_role_templates_266_match_live_vanilla_desanne(self):
@@ -1077,6 +1514,36 @@ class VanillaAndCacheValidation(unittest.TestCase):
             self.assertFalse(lay_rs3.split_rear_wheel)
             self.assertEqual(lay_rs3.rear_tyre, lay_rs3.front_tyre)
             self.assertAlmostEqual(lay_rs3.wheel_hubs[27][1], lay_rs3.wheel_hubs[29][1], places=6)
+
+        # #1354: front doors align longitudinally on DS4 & Express, preserve asymmetric Veloster,
+        # and do not claim mismatched under-floor luggage bays on BUS_TOUR_12.
+        lay_ds4 = _layout("fm4", "CIT_DS4_11")
+        if lay_ds4 is not None:
+            self.assertIn(31, lay_ds4.panel_points)
+            self.assertIn(32, lay_ds4.panel_points)
+            self.assertAlmostEqual(lay_ds4.panels[31].lo[2], lay_ds4.panels[32].lo[2], places=2)
+            self.assertAlmostEqual(lay_ds4.panels[31].hi[2], lay_ds4.panels[32].hi[2], places=2)
+            self.assertGreater(lay_ds4.panels[32].centre[2], 0.0)
+
+        lay_exp = _layout("fh1", "CHE_Express2500Cargo_05")
+        if lay_exp is not None:
+            self.assertIn(31, lay_exp.panel_points)
+            self.assertIn(32, lay_exp.panel_points)
+            self.assertAlmostEqual(lay_exp.panels[31].lo[2], lay_exp.panels[32].lo[2], places=2)
+            self.assertAlmostEqual(lay_exp.panels[31].hi[2], lay_exp.panels[32].hi[2], places=2)
+            self.assertGreater(lay_exp.panels[31].centre[2], 0.5)
+
+        lay_bus = _layout("fh1", "BUS_TOUR_12")
+        if lay_bus is not None:
+            self.assertNotIn(31, lay_bus.panel_points)
+            self.assertNotIn(32, lay_bus.panel_points)
+
+        lay_vel = _layout("fm4", "HYU_Veloster_12")
+        if lay_vel is not None:
+            self.assertIn(31, lay_vel.panel_points)
+            self.assertIn(32, lay_vel.panel_points)
+            self.assertAlmostEqual(lay_vel.panels[31].hi[2], lay_vel.panels[32].hi[2], places=2)
+            self.assertLess(lay_vel.panels[31].lo[2], lay_vel.panels[32].lo[2] - 0.15)
 
     def test_install_host_free_hierarchy_builds_clean_skeleton_and_role_124_field(self):
         vanilla = REPO / "out" / "vanilla" / "Install" / "dngvehicles.sp"
