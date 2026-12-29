@@ -2572,3 +2572,117 @@ static literal strings + `ScaleY`/`SkewX` pending `FastTextBlock::MeasureOverrid
 `ActualHeight` RE) and **Rank 3** (`AnalogGear` `ScaleX/Y` + `Canvas.Top`,
 `Tach` `IsEnabled` no-op, border-clamped OOB UV `Tach` shift strips, composite
 `v3` rectangular wipes).
+
+## Single-line FastTextBlock layout (Part 9D, #935, confirmed-static)
+
+The [Rank 2 capture study](https://github.com/xob0t/driversf-forza/issues/935#issuecomment-8184679919)
+distinguished the vertical pivot from the baseline. These are shipped-image
+checks. The AVUI virtual functions have not been identified as Measure or
+Arrange by disassembly.
+
+For font size S, the local baseline is S times the little-endian float at
+.vfont offset +144. When a transform needs the missing height, the single-line
+height is S times the sum of the signed integers at +152 and +156 divided by
+the integer at +188. Descent is positive. Leave out the +160 gap and keep both
+height and baseline fractional. Use the declared height when present. Pure
+translation and horizontal scaling need no height. Reject LineHeight overrides
+even with a declared height. Only DG2_LCD, DG5_QuartzMS and Moire have the
+automatic-height proof below.
+
+For Left, Center and Right the initial pen is respectively zero, round of half
+the spare width, or round of the spare width. The spare width is the block
+width minus S times the sum of advances. Add fractional prefix advances from
+there. For each glyph vertex and origin P = RenderTransformOrigin * (W, H),
+
+    u = pen + prefixAdvance + S * (abs(glyphX) - 0.5)
+    v = baseline - S * glyphY
+    dy = sy * (v - Py)
+    x = Left + tx + Px + sx * (u - Px) + tan(AngleX) * dy
+    y = Top  + ty + Py + dy
+
+Convert the XAML angle from degrees to radians, then apply the parent canvas
+matrix to (x, y). The same vertices drive the canvas, static tach operations,
+gear crop and fit checks. Speed stays right-aligned and requires horizontal
+rows. For the existing contour coordinate s = x + slope * y, the new slope is
+(sx * slant_em - sy * tan(AngleX)) / sy. Substituting x and y above cancels
+the shear and leaves the font's original projected contour scaled by sx.
+Translate the baseline and scale the ink height by sy for slot packing. No
+change to the shader or the DSF digit step.
+
+### Capture checks
+
+Read the red plane specifically from Textures/Gauges/digitalGaugeCapture.swatchbin
+at 640 x 360. The Durango also has a different 1280 x 720 file at archive root.
+Resolve the actual style and ancestor offsets. Evaluate _vfont_coverage at
+scale 0.5 and composite the XAML foreground over the surrounding red level in
+the capture's raw or studio range. Count every positive-coverage sample,
+including antialiased edges. All 2,358 automatic-height samples were within
+one red byte. The earlier study found 560, 152 and 205 misses respectively
+on the first three rows when substituting S for height.
+
+| Source and run | Transform | Red background / ink | Within one byte |
+| --- | --- | --- | ---: |
+| MAZ_Twerkstallion_92, 12.94 | DG2 (851+51)/1000, sy 1.5 | 133 / 51 | 961/961 |
+| POR_MacanTurbo_19, 0 | DG5 (1900+283)/2048, sy 1.1 | 16 / 234 | 392/392 |
+| OPE_Kadett_63, 0 | DG5, sx 0.9, -10 degrees | 70 / 0 | 608/608 |
+| DOD_Durango_18, 0 | Moire (1966+512)/2048, sx 1.2, -10 degrees | 16 / 234 | 397/397 |
+| HEN_VenomGT_12, 169 | DG4, Left, sx 0.95 | 0 / 120 | 648/648 |
+| VAU_MonaroVXR_05, 1 | Moire, translation (1,1) | 51-52 / 16 | 47/47 |
+| VW_GolfR32_03, 1 | DG4, translation (1,1) | 252 / 0 | 32/32 |
+
+The Rank 2 study also reports 136/392 misses on POR_CaymanGTS_15. No
+correction was inferred from that capture.
+
+### Roster and packed verification
+
+On ocean at nice 19, scan 784 archives and replay the finder on 485 single-XAML
+pages, 470 with driver-visible Gauges or fixed Dash candidates. Compare the
+same decoded UV0 meshes and component indices at 257651be and Part 9D. The
+2,513 blocks include 13 without width, all Time bindings. None are rendered.
+All 562 multi-character literals have all their glyphs. Reject 188 targeted
+runs and both MIN_JCWBuggy_18 -1.0 runs with a kerning pair. A missing glyph
+rejects the whole run. No fallback shaping is assumed.
+
+146 to 156 selected live panels before 3D binding. All 146 retained their
+features. 136 had identical serialized panel hashes. No 4 x 4 BC3 tile or
+strip overlaps and no layer conflicts with alpha track storage. Count a
+shared tach composite base once. The track alpha can share RGB-only blocks.
+
+| Change | Cars |
+| --- | --- |
+| New translated gear | BMW_E46M3_05, BMW_M3GTR_05, VW_GolfR32_03 |
+| New scaled gear | REN_Clio200Cup_10, REN_Clio200Cup_HE_10, VOL_IronKnight_16 |
+| New skewed speed or gear | POR_Hoonigan_91, TVR_Cerbera_98 |
+| New literal and transformed panels | REN_ClioRS16_16, TG_TrackTor_18 |
+| Add speed with declared height | AST_DBS_09, AST_One77_10, AST_Vanquish_13 |
+| Upgrade with automatic height | HON_CivicTypeR_07, DOD_Durango_18, FOR_14_FiestaGRC_17, FOR_HooniganF150_77 |
+| Add separate DG5 gear, retaining both needles, existing gear and 24 tach islands / 50 layers | FOR_FocusRSRX_16, FOR_FocusRSRXG10_16, FOR_FocusRSRXWP_16 |
+
+Run folder out/rank2 holds before.json, verified.json, delta.log, capture.log,
+audit.log and the paired images. Generate specifications with fh4 stock
+--host-free and use that same file with fh4 fleet --manifest --jobs 2 on both
+sides. All 14 packages passed dsfcar.validate. The controls matched in all
+six members and all three VEHC kinds. Only ZIP timestamps differed. All five
+changed cars changed only kind 1. The merge-plan render_compare diff (IDs
+304-310) found the same five changed and two unchanged by visual digest.
+Its region renderer requires batch reports and a Forza reference cache
+unavailable for this FH4 fleet. Instead load each packed interior chunk with
+car_render.load_scene, physical=True, and compare DAY images at the same
+report eye and camera, 1280 x 720, before JPEG encoding.
+
+| Car | Kind 1 bytes added | Changed DriverEye pixels | Region |
+| --- | ---: | ---: | --- |
+| FOR_FocusRSRX_16 | 0 | 2,465 | steering gear display |
+| BMW_E46M3_05 | 1,052,672 | 1,062 | gear display and rim |
+| REN_Clio200Cup_10 | 1,056,768 | 0 | opaque cluster cover, #1373 |
+| POR_Hoonigan_91 | 315,392 | 4,797 | speed and surrounding tach face |
+| TG_TrackTor_18 | 1,052,672 | 960 | speed display |
+| MAZ_MX5_16, BMW_M3GTS_10 | 0 | 0 | controls |
+
+The Clio close-up is taken inside the cover. Its 74 opaque glass triangles
+also hide the gauges in the baseline. This is offline verification only.
+
+Still open in #935 are LineHeight overrides (AUD_RS3_11, AUD_RS4Avant_13,
+AUD_RS4_06), automatic Horizon_A height (AUD_RS6_09, HOL_HSVGTS_11,
+INF_Q60_16), kerning, automatic width and Rank 3 (constant gear position
+tracks, paint-inert IsEnabled, out-of-bounds sampling and composite wipes).

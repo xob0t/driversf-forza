@@ -16,6 +16,8 @@ from dsfforza.convert.fh4_gauges.canvas import (
     _make_eval_state,
     _needle_swept_annulus,
     _pad_box_bc3,
+    _speed_geometry,
+    _SpeedBlock,
     _text_clear_of_needle,
     _text_node_outside_box,
 )
@@ -63,6 +65,7 @@ from dsfforza.convert.fh4_gauges.resources import (
     _speed_font_metrics,
     _speed_max_ink_px,
     _SpeedFontMetrics,
+    _transform_xy,
     _vfont_coverage,
     _vfont_glyph_xy,
 )
@@ -405,6 +408,7 @@ def _speed_slot_glyphs_fit(
     s_slope: float,
     s_lo: float,
     s_hi: float,
+    transform: np.ndarray | None = None,
 ) -> bool:
     x0, y0, x1, y1 = crop_s
     centre = width / 2.0
@@ -417,8 +421,8 @@ def _speed_slot_glyphs_fit(
         if contour is None:
             return False
         gx, gy = contour
-        sx_pts = (left + centre + scale_x * (pen - centre + size * gx)) * scale
-        sy_pts = (baseline - size * gy) * scale
+        cx, cy = _transform_xy(left + centre + scale_x * (pen - centre + size * gx), baseline - size * gy, transform)
+        sx_pts, sy_pts = cx * scale, cy * scale
         if sx_pts.min() < x0 or sx_pts.max() > x1 or sy_pts.min() < y0 or sy_pts.max() > y1:
             return False
         cov = _vfont_coverage(
@@ -434,6 +438,7 @@ def _speed_slot_glyphs_fit(
             opacity=1.0,
             scale=scale,
             pen=pen,
+            transform=transform,
         )
         lit = cov > 0.5
         if not lit.any():
@@ -563,7 +568,7 @@ def _render_speed_slot_column(
     fonts: dict[str, _Font],
     all_fonts: dict[str, _Font],
     pts_2d: np.ndarray,
-    block: tuple[_Font, float, float, float, float, float],
+    block: _SpeedBlock,
     slot_idx: int,
     *,
     digit_scale: float,
@@ -578,7 +583,7 @@ def _render_speed_slot_column(
     atlas_w: int = _SIZE,
     atlas_h: int = _SIZE,
 ) -> _SpeedSlotColumn | None:
-    font, left, top, w, sz, sx = block
+    font, left, top, w, sz, sx, transform = block
     x_corners = [s_lo - s_slope * y_top, s_hi - s_slope * y_top, s_lo - s_slope * y_bot, s_hi - s_slope * y_bot]
     xmin_s, xmax_s = min(x_corners) * digit_scale, max(x_corners) * digit_scale
     ymin_s, ymax_s = y_top * digit_scale, y_bot * digit_scale
@@ -614,6 +619,7 @@ def _render_speed_slot_column(
         size=sz,
         scale_x=sx,
         pen=pen,
+        transform=transform,
         scale=digit_scale,
         y_top=y_top,
         y_bot=y_bot,
@@ -714,7 +720,7 @@ def _try_speed_digit_scale(
     fonts: dict[str, _Font],
     all_fonts: dict[str, _Font],
     pts: np.ndarray,
-    block: tuple[_Font, float, float, float, float, float],
+    block: _SpeedBlock,
     metrics: _SpeedFontMetrics,
     *,
     digit_scale: float,
@@ -727,19 +733,9 @@ def _try_speed_digit_scale(
 ) -> (
     tuple[float, float, float, tuple[float, float, float, float], tuple[_SpeedSlotColumn, ...], tuple[int, int]] | None
 ):
-    font, left, top, w, sz, sx = block
-    baseline = top + sz * font.ascent
-    s_slope = sx * metrics.slant_em
-    step_local = sz * metrics.advance
-    pen_0 = round(w - step_local)
-    centre = w / 2.0
-    s_orig_0 = left + centre + sx * (pen_0 - centre) + s_slope * baseline
-    s_slot_w = sx * step_local
-    s_0_lo = s_orig_0 + sx * sz * (metrics.u_min - metrics.gap_em / 2.0)
-    s_0_hi = s_orig_0 + sx * sz * (metrics.u_max + metrics.gap_em / 2.0)
-    s_edges = (s_0_lo - 2.0 * s_slot_w, s_0_lo - s_slot_w, s_0_lo, s_0_hi)
-    y_top = (baseline - sz * metrics.y_max) - 1.0 / digit_scale
-    y_bot = (baseline - sz * metrics.y_min) + 1.0 / digit_scale
+    ink_top, ink_bot, s_slope, s_edges = _speed_geometry(block, metrics)
+    y_top = ink_top - 1.0 / digit_scale
+    y_bot = ink_bot + 1.0 / digit_scale
     if not _slots_covered_by_triangles(pts, y_top, y_bot, s_slope, s_edges):
         return None
     slot_bounds = [(s_edges[2], s_edges[3]), (s_edges[1], s_edges[2]), (s_edges[0], s_edges[1])]
@@ -820,11 +816,12 @@ def _speed_island_inner(
         if not _eval_node(root, root, 0.0, 0.0, probe) or probe.rgb is None or len(probe.speed_blocks) != 1:
             continue
         block = probe.speed_blocks[0]
-        font, _, _, _, sz, _ = block
+        font = block[0]
         metrics = _speed_font_metrics(font)
         if metrics is None:
             continue
-        h_ink_nat = sz * (metrics.y_max - metrics.y_min)
+        ink_top, ink_bot, _, _ = _speed_geometry(block, metrics)
+        h_ink_nat = ink_bot - ink_top
         cand_scales = [1.0, 0.5]
         if h_ink_nat * 0.5 > max_ink:
             cand_scales.append(max_ink / h_ink_nat)
@@ -1236,7 +1233,7 @@ def _render_speed_cutout(
     fonts: dict[str, _Font],
     all_fonts: dict[str, _Font],
     pts: np.ndarray,
-    block: tuple[_Font, float, float, float, float, float],
+    block: _SpeedBlock,
     *,
     use_mph: bool,
     needle_targets: frozenset[str] = frozenset(),
@@ -1245,28 +1242,19 @@ def _render_speed_cutout(
     atlas_w: int = _SIZE,
     atlas_h: int = _SIZE,
 ) -> _SpeedCutout | None:
-    font, left, top, w, sz, sx = block
+    font = block[0]
     metrics = _speed_font_metrics(font)
     if metrics is None:
         return None
-    baseline = top + sz * font.ascent
-    s_slope = sx * metrics.slant_em
-    step_local = sz * metrics.advance
-    pen_0 = round(w - step_local)
-    centre = w / 2.0
-    s_orig_0 = left + centre + sx * (pen_0 - centre) + s_slope * baseline
-    s_slot_w = sx * step_local
-    s_0_lo = s_orig_0 + sx * sz * (metrics.u_min - metrics.gap_em / 2.0)
-    s_0_hi = s_orig_0 + sx * sz * (metrics.u_max + metrics.gap_em / 2.0)
-    s_edges = (s_0_lo - 2.0 * s_slot_w, s_0_lo - s_slot_w, s_0_lo, s_0_hi)
-    h_ink_nat = sz * (metrics.y_max - metrics.y_min)
+    ink_top, ink_bot, s_slope, s_edges = _speed_geometry(block, metrics)
+    h_ink_nat = ink_bot - ink_top
     max_ink = _speed_max_ink_px(atlas_h)
     cand_scales = [1.0, 0.5]
     if h_ink_nat * 0.5 > max_ink:
         cand_scales.append(max_ink / h_ink_nat)
     for digit_scale in cand_scales:
-        y_top = (baseline - sz * metrics.y_max) - 1.0 / digit_scale
-        y_bot = (baseline - sz * metrics.y_min) + 1.0 / digit_scale
+        y_top = ink_top - 1.0 / digit_scale
+        y_bot = ink_bot + 1.0 / digit_scale
         if not _slots_covered_by_triangles(pts, y_top, y_bot, s_slope, s_edges):
             continue
         slot_bounds = [(s_edges[2], s_edges[3]), (s_edges[1], s_edges[2]), (s_edges[0], s_edges[1])]
