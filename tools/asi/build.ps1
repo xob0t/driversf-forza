@@ -3,7 +3,7 @@
 Builds out\asi\dsfcars.asi (x86, MSVC 2022) and copies dsfcars.ini next to it.
 
 .DESCRIPTION
-Compiles every tools\asi\src\*.cpp into one DLL named dsfcars.asi. Static CRT
+Compiles every tools\asi\src\*.cpp and *.c into one DLL named dsfcars.asi. Static CRT
 (/MT), so the guest needs no VC++ redistributable. /Brepro and sorted inputs
 make the output byte-identical for identical sources and compiler version.
 Runs the compiler at Idle priority (out\gentle policy).
@@ -42,12 +42,19 @@ if (-not (Test-Path -LiteralPath $VcVars)) {
 }
 New-Item -ItemType Directory -Force -Path $out, $obj | Out-Null
 
-$sources = Get-ChildItem -LiteralPath $src -Filter *.cpp | Sort-Object Name | ForEach-Object { '"' + $_.FullName + '"' }
+$cppSources = @(Get-ChildItem -LiteralPath $src -Filter *.cpp | Sort-Object Name)
+$cSources = @(Get-ChildItem -LiteralPath $src -Filter *.c | Sort-Object Name)
+$allSources = @($cppSources + $cSources | Sort-Object Name)
 $opt = if ($DebugBuild) { '/Od /Zi' } else { '/O2 /Oy-' }
-$cl = "cl /nologo /c /std:c++17 /EHsc- /GR- /GS- /MT /W3 /Brepro $opt /DWIN32 /D_WINDOWS /DNDEBUG /Fo`"$obj\\`" " + ($sources -join ' ')
-$objs = Get-ChildItem -LiteralPath $src -Filter *.cpp | Sort-Object Name | ForEach-Object { '"' + (Join-Path $obj ($_.BaseName + '.obj')) + '"' }
+$clCpp = "cl /nologo /c /std:c++17 /EHsc- /GR- /GS- /MT /W3 /Brepro $opt /DWIN32 /D_WINDOWS /DNDEBUG /Fo`"$obj\\`" " + (($cppSources | ForEach-Object { '"' + $_.FullName + '"' }) -join ' ')
+$clSteps = @($clCpp)
+if ($cSources.Count -gt 0) {
+    $clC = "cl /nologo /c /Gy /GS- /MT /W3 /Brepro $opt /DWIN32 /D_WINDOWS /DNDEBUG /Fo`"$obj\\`" " + (($cSources | ForEach-Object { '"' + $_.FullName + '"' }) -join ' ')
+    $clSteps += $clC
+}
+$objs = $allSources | ForEach-Object { '"' + (Join-Path $obj ($_.BaseName + '.obj')) + '"' }
 $link = "link /nologo /DLL /Brepro /MACHINE:X86 /SAFESEH:NO /DYNAMICBASE:NO /INCREMENTAL:NO /OUT:`"$out\dsfcars.asi`" /DEBUG:NONE " + ($objs -join ' ') + ' kernel32.lib user32.lib'
-$cmd = "`"$VcVars`" >nul 2>nul && $cl && $link"
+$cmd = "`"$VcVars`" >nul 2>nul && " + ($clSteps -join ' && ') + " && $link"
 
 $self = [Diagnostics.Process]::GetCurrentProcess()
 $saved = $self.PriorityClass
@@ -63,11 +70,17 @@ if ($Test) {
     $tobj = Join-Path $out 'testobj'
     New-Item -ItemType Directory -Force -Path $tobj | Out-Null
     Get-ChildItem -LiteralPath $tobj -Filter *.obj | Remove-Item -Force
-    $tsrc = @(Get-ChildItem -LiteralPath $src -Filter *.cpp | Where-Object Name -ne 'main.cpp' | Sort-Object Name) +
+    $tcpp = @(Get-ChildItem -LiteralPath $src -Filter *.cpp | Where-Object Name -ne 'main.cpp' | Sort-Object Name) +
         @(Get-Item -LiteralPath (Join-Path $PSScriptRoot 'test\offline.cpp'))
-    $tcl = "cl /nologo /c /std:c++17 /EHsc- /GR- /GS- /MT /W3 /O2 /Oy- /DWIN32 /DNDEBUG /DDSF_OFFLINE_TEST /Fo`"$tobj\\`" " + (($tsrc | ForEach-Object { '"' + $_.FullName + '"' }) -join ' ')
-    $tlink = "link /nologo /MACHINE:X86 /SAFESEH:NO /BASE:0x20000000 /DYNAMICBASE:NO /INCREMENTAL:NO /OUT:`"$out\offline.exe`" " + (($tsrc | ForEach-Object { '"' + (Join-Path $tobj ($_.BaseName + '.obj')) + '"' }) -join ' ') + ' kernel32.lib user32.lib'
-    cmd /c "`"$VcVars`" >nul 2>nul && $tcl && $tlink"
+    $tall = @($tcpp + $cSources | Sort-Object Name)
+    $tclSteps = @(
+        "cl /nologo /c /std:c++17 /EHsc- /GR- /GS- /MT /W3 /O2 /Oy- /DWIN32 /DNDEBUG /DDSF_OFFLINE_TEST /Fo`"$tobj\\`" " + (($tcpp | ForEach-Object { '"' + $_.FullName + '"' }) -join ' ')
+    )
+    if ($cSources.Count -gt 0) {
+        $tclSteps += "cl /nologo /c /Gy /GS- /MT /W3 /O2 /Oy- /DWIN32 /DNDEBUG /Fo`"$tobj\\`" " + (($cSources | ForEach-Object { '"' + $_.FullName + '"' }) -join ' ')
+    }
+    $tlink = "link /nologo /MACHINE:X86 /SAFESEH:NO /BASE:0x20000000 /DYNAMICBASE:NO /INCREMENTAL:NO /OUT:`"$out\offline.exe`" " + (($tall | ForEach-Object { '"' + (Join-Path $tobj ($_.BaseName + '.obj')) + '"' }) -join ' ') + ' kernel32.lib user32.lib'
+    cmd /c ("`"$VcVars`" >nul 2>nul && " + ($tclSteps -join ' && ') + " && $tlink")
     if ($LASTEXITCODE -ne 0) { throw "test build failed ($LASTEXITCODE)" }
 }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dsfcars.ini') -Destination (Join-Path $out 'dsfcars.ini') -Force

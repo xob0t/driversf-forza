@@ -39,6 +39,7 @@
 #include "patch.h"
 #include "shared.h"
 #include "ssic_optics.h"
+#include "zstd_unfilter.h"
 
 static const char* redirect_of(const char* name);
 
@@ -328,7 +329,8 @@ struct Pkg {
     uint16_t id;
     bool listed;      // its SSLP records are in (no ID clash, NONR fits)
     bool ids_logged;  // pkg_set_ids has logged this package's fields once
-    bool compressed;  // DSFZ v1 container with raw-DEFLATE VEHC payloads
+    bool compressed;     // DSFZ v1/v2 container with compressed VEHC payloads
+    uint8_t dsfz_codec;  // 0: plain CHNK, 1: DEFLATE, 2: Zstd, 3: Zstd + F1
     Entry e[3];       // offsets relative to the package file (plain) or original CHNK (DSFZ)
     uint32_t nonr[3];  // NONR size of each VEHC (the slot's buffer must hold it)
     uint32_t stored_offset[3];
@@ -429,9 +431,12 @@ const uint32_t kFNTD = 0x44544E46;
 constexpr uint32_t kStockRead = 0x280000;  // 008FC92B
 constexpr uint32_t kSector = 0x800;        // 00857665
 constexpr uint32_t kVehicleRoot = 4;
-constexpr uint32_t kDSFZ = 0x5A465344;     // "DSFZ": compressed car.sp container
-constexpr uint32_t kDsfzVersion = 1;
-constexpr uint32_t kDsfzCodecDeflate = 1;  // raw DEFLATE (RFC 1951)
+constexpr uint32_t kDSFZ = 0x5A465344;      // "DSFZ": compressed car.sp container
+constexpr uint32_t kDsfzVersion1 = 1;       // DSFZ v1 (raw DEFLATE)
+constexpr uint32_t kDsfzVersion2 = 2;       // DSFZ v2 (raw DEFLATE, Zstd, or Zstd + F1)
+constexpr uint32_t kDsfzCodecDeflate = 1;   // raw DEFLATE (RFC 1951)
+constexpr uint32_t kDsfzCodecZstd = 2;      // raw Zstandard frame
+constexpr uint32_t kDsfzCodecZstdF1 = 3;    // Zstandard frame + reversible in-place F1 CHNK unfilter
 
 #pragma pack(push, 1)
 struct DsfzHeader {
@@ -570,18 +575,24 @@ Pkg* pkg_of(Reader* r, uint32_t i, uint32_t* kind)
 }
 
 // Reads one package and checks it: either a plain CHNK (version 3 or 4, not
-// compressed) of four root entries (three VEHC + VSCT), or a DSFZ v1 container
-// holding the same three raw-DEFLATE VEHC payloads, uncompressed VSCT and
-// uncompressed entry names. The VSCT is required: FUN_0086C5B0 looks a model
-// ID up in it, and two of its callers (0x0080942B, 0x00890949) use the result
-// without a NULL check, so a car without records would crash there.
+// compressed) of four root entries (three VEHC + VSCT), or a DSFZ v1/v2 container
+// holding the same three compressed VEHC payloads (codec 1: raw DEFLATE, codec 2:
+// raw Zstd, codec 3: Zstd + F1 unfilter), uncompressed VSCT and uncompressed entry
+// names. The VSCT is required: FUN_0086C5B0 looks a model ID up in it, and two of
+// its callers (0x0080942B, 0x00890949) use the result without a NULL check, so a
+// car without records would crash there.
 // Logs why a package is refused.
 bool pkg_open_dsfz(Pkg* p, uint64_t file_size)
 {
     DsfzHeader dh = {};
     uint32_t got = 0;
-    if (!pread(p->file, 0, &dh, sizeof dh, &got) || got != sizeof dh || dh.magic != kDSFZ ||
-        dh.format_version != kDsfzVersion || dh.codec != kDsfzCodecDeflate || dh.entry_count != 3 ||
+    bool ver_ok_hdr = false;
+    bool codec_ok = false;
+    if (pread(p->file, 0, &dh, sizeof dh, &got) && got == sizeof dh) {
+        ver_ok_hdr = (dh.format_version == kDsfzVersion1 || dh.format_version == kDsfzVersion2);
+        codec_ok = (dh.codec == kDsfzCodecDeflate || dh.codec == kDsfzCodecZstd || dh.codec == kDsfzCodecZstdF1);
+    }
+    if (got != sizeof dh || dh.magic != kDSFZ || !ver_ok_hdr || !codec_ok || dh.entry_count != 3 ||
         dh.flags != 0 || (dh.root_version != 3 && dh.root_version != kVehicleRoot)) {
         dsf_log("packages: %s: unsupported DSFZ header (ver %u codec %u entries %u root v%u flags %#x); left out",
                 p->path, dh.format_version, dh.codec, dh.entry_count, dh.root_version, dh.flags);
@@ -637,12 +648,14 @@ bool pkg_open_dsfz(Pkg* p, uint64_t file_size)
         return false;
     }
     p->compressed = true;
+    p->dsfz_codec = (uint8_t)dh.codec;
     return true;
 }
 
 bool pkg_open(Pkg* p)
 {
     p->compressed = false;
+    p->dsfz_codec = 0;
     p->file = CreateFileA(p->path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
                           nullptr);
     if (p->file == INVALID_HANDLE_VALUE) {
@@ -674,7 +687,7 @@ bool pkg_open(Pkg* p)
         return true;
     }
     if (hdr[0] != kCHNK || hdr[2] != 4 || (hdr[3] != 3 && hdr[3] != kVehicleRoot)) {
-        dsf_log("packages: %s: not an uncompressed CHNK of four entries (version 3 or 4) or DSFZ v1; left out",
+        dsf_log("packages: %s: not an uncompressed CHNK of four entries (version 3 or 4) or DSFZ v1/v2; left out",
                 p->path);
         return false;
     }
@@ -832,10 +845,23 @@ bool pread_raw(HANDLE h, uint32_t pos, void* buf, uint32_t n, uint32_t* got)
     return ok;
 }
 
-// Reusable compressed-input staging buffer for DSFZ reads.
+// Reusable compressed-input / F1-unfilter staging buffer and Zstd decompression
+// context (~96 KiB) for DSFZ v1/v2 reads, serialized by g_comp_lock.
 uint8_t* g_comp_buf = nullptr;
 uint32_t g_comp_cap = 0;
+ZSTD_DCtx* g_zstd_dctx = nullptr;
 SRWLOCK g_comp_lock = SRWLOCK_INIT;
+
+uint8_t* ensure_comp_buf(void*, size_t need)
+{
+    if (need > 0xFFFFFFFFu) return nullptr;
+    if (g_comp_cap < need) {
+        if (g_comp_buf) VirtualFree(g_comp_buf, 0, MEM_RELEASE);
+        g_comp_buf = (uint8_t*)VirtualAlloc(nullptr, need, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        g_comp_cap = g_comp_buf ? (uint32_t)need : 0;
+    }
+    return g_comp_buf;
+}
 
 bool pkg_read_dsfz(Pkg* p, uint32_t kind, void* buf, uint32_t size, uint32_t* out_got)
 {
@@ -850,24 +876,40 @@ bool pkg_read_dsfz(Pkg* p, uint32_t kind, void* buf, uint32_t size, uint32_t* ou
         return false;
     }
     AcquireSRWLockExclusive(&g_comp_lock);
-    if (g_comp_cap < src_len) {
-        if (g_comp_buf) VirtualFree(g_comp_buf, 0, MEM_RELEASE);
-        g_comp_buf = (uint8_t*)VirtualAlloc(nullptr, src_len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        g_comp_cap = g_comp_buf ? src_len : 0;
-    }
+    uint8_t* comp = ensure_comp_buf(nullptr, src_len);
     uint32_t raw_got = 0;
     bool read_ok = false;
-    if (g_comp_buf) {
-        read_ok = p->raw && pread_raw(p->raw, src_off, g_comp_buf, src_len, &raw_got);
-        if (!read_ok) read_ok = pread(p->file, src_off, g_comp_buf, src_len, &raw_got);
+    if (comp) {
+        read_ok = p->raw && pread_raw(p->raw, src_off, comp, src_len, &raw_got);
+        if (!read_ok) read_ok = pread(p->file, src_off, comp, src_len, &raw_got);
     }
     size_t decoded = 0;
-    bool ok = read_ok && raw_got == src_len && inflate_raw(g_comp_buf, src_len, (uint8_t*)buf, want, &decoded) &&
-              decoded == want;
+    bool ok = false;
+    bool unfilter_ok = true;
+    if (read_ok && raw_got == src_len) {
+        if (p->dsfz_codec == kDsfzCodecDeflate) {
+            ok = inflate_raw(comp, src_len, (uint8_t*)buf, want, &decoded) && decoded == want;
+        } else if (p->dsfz_codec == kDsfzCodecZstd || p->dsfz_codec == kDsfzCodecZstdF1) {
+            if (!g_zstd_dctx) g_zstd_dctx = ZSTD_createDCtx();
+            if (g_zstd_dctx) {
+                size_t rc = ZSTD_decompressDCtx(g_zstd_dctx, buf, want, comp, src_len);
+                if (!ZSTD_isError(rc)) {
+                    decoded = rc;
+                    ok = (decoded == want);
+                }
+            }
+            if (ok && p->dsfz_codec == kDsfzCodecZstdF1) {
+                // Compressed bytes are consumed; reuse g_comp_buf as F1 leaf scratch (zero extra peak RAM).
+                F1Scratch scratch = {ensure_comp_buf, nullptr};
+                unfilter_ok = zstd_unfilter_f1((uint8_t*)buf, want, &scratch);
+                ok = unfilter_ok;
+            }
+        }
+    }
     ReleaseSRWLockExclusive(&g_comp_lock);
     if (!ok) {
-        dsf_log("packages: %u: DSFZ VEHC %u read/inflate failed (read %u/%u, decoded %u/%u)", p->id, kind, raw_got,
-                src_len, (unsigned)decoded, want);
+        dsf_log("packages: %u: DSFZ VEHC %u read/decode failed (codec %u, read %u/%u, decoded %u/%u%s)", p->id, kind,
+                p->dsfz_codec, raw_got, src_len, (unsigned)decoded, want, unfilter_ok ? "" : ", f1 unfilter");
         memset(buf, 0, size);
         return false;
     }
@@ -4610,7 +4652,7 @@ void st_dsfz()
     uint8_t file_buf[512] = {};
     DsfzHeader dh = {};
     dh.magic = kDSFZ;
-    dh.format_version = kDsfzVersion;
+    dh.format_version = kDsfzVersion1;
     dh.codec = kDsfzCodecDeflate;
     dh.root_version = 3;
     dh.entry_count = 3;
@@ -4721,7 +4763,7 @@ void st_dsfz()
             GetTempPathA(sizeof p2, p2);
             strcat_s(p2, fname);
             uint8_t fb[512] = {};
-            DsfzHeader h2 = {kDSFZ, kDsfzVersion, kDsfzCodecDeflate, 3, 3, 0,
+            DsfzHeader h2 = {kDSFZ, kDsfzVersion1, kDsfzCodecDeflate, 3, 3, 0,
                              sizeof(DsfzHeader) + 3 * sizeof(DsfzEntry), 3 * 28};
             memcpy(fb, &h2, sizeof h2);
             uint32_t coff = h2.vsct_offset + h2.vsct_size;
@@ -4753,6 +4795,244 @@ void st_dsfz()
         };
         check_dsfz_lamp("dsfforza-st-dsfz-van.sp", kVehcVanillaComp, sizeof kVehcVanillaComp, 0xDE25BE0Cu, false);
         check_dsfz_lamp("dsfforza-st-dsfz-cus.sp", kVehcCustomComp, sizeof kVehcCustomComp, 0x3924DF0Bu, true);
+    }
+
+    // 5b. DSFZ v2 (codec 2 raw Zstd & codec 3 Zstd + F1): open, read, uncached, h_name,
+    // corrupt/oversized/wrong-CRC/unknown-codec/unknown-version rejection, and lamp check.
+    {
+        static const uint8_t vehc_zstd[] = {
+            0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x90, 0xFD, 0x00, 0x00, 0x98, 0x43, 0x48, 0x4E, 0x4B, 0x80, 0x00,
+            0x03, 0x00, 0xBE, 0xBA, 0xFE, 0xCA, 0x00, 0x33, 0x44, 0x53, 0x46, 0x30, 0x00, 0x05, 0x10, 0x00,
+            0x86, 0x52, 0x62, 0xE1, 0xF3, 0x6D, 0x80, 0x03,
+        };
+        static const uint8_t f1_zstd[] = {
+            0x28, 0xB5, 0x2F, 0xFD, 0x60, 0x60, 0x02, 0x05, 0x0B, 0x00, 0xC4, 0x0F, 0x43, 0x48, 0x4E, 0x4B,
+            0x60, 0x03, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x4D, 0x44, 0x58, 0x4E,
+            0x20, 0x00, 0x04, 0x00, 0x40, 0x03, 0x00, 0x00, 0x43, 0x48, 0x4E, 0x4B, 0x40, 0x44, 0x52, 0x53,
+            0x50, 0x20, 0x04, 0x54, 0x45, 0x58, 0x43, 0x50, 0xC0, 0x10, 0x01, 0xD0, 0x00, 0x00, 0x00, 0x56,
+            0x58, 0x43, 0x4B, 0xE0, 0x49, 0x58, 0x43, 0x4B, 0xB0, 0x02, 0x70, 0x00, 0xC0, 0x00, 0x58, 0x54,
+            0x43, 0xA0, 0x44, 0x53, 0x20, 0x00, 0x44, 0x58, 0x54, 0x31, 0x00, 0x0B, 0x30, 0x55, 0x7A, 0x33,
+            0x58, 0x7D, 0xA2, 0x5B, 0x80, 0xA5, 0xCA, 0x83, 0xA8, 0xCD, 0xF2, 0x9F, 0xC4, 0xE9, 0x0E, 0xC7,
+            0xEC, 0x11, 0x36, 0xEF, 0x14, 0x39, 0x5E, 0x17, 0x3C, 0x61, 0x86, 0xD0, 0xB0, 0x35, 0x07, 0x3C,
+            0x57, 0x8C, 0xA7, 0xDC, 0x71, 0xA6, 0xDB, 0x10, 0x45, 0x7A, 0xC1, 0xF6, 0x2B, 0x60, 0x95, 0xCA,
+            0x11, 0x46, 0x7B, 0xB0, 0xE5, 0x1A, 0xAF, 0xE4, 0x19, 0x4E, 0xFF, 0x34, 0x69, 0x9E, 0x4F, 0x84,
+            0xB9, 0xEE, 0x83, 0xB8, 0xED, 0x22, 0xD3, 0x08, 0x3D, 0x72, 0x23, 0x58, 0x8D, 0xC2, 0x02, 0x56,
+            0x58, 0x48, 0x44, 0x30, 0x10, 0x44, 0x54, 0x40, 0x8C, 0x00, 0x00, 0x00, 0x88, 0x77, 0x66, 0x55,
+            0x44, 0x33, 0x22, 0x11, 0x05, 0x00, 0x00, 0x00, 0x1C, 0x2C, 0x2C, 0x2C, 0x2C, 0x20, 0x3D, 0x5A,
+            0x77, 0x94, 0xB1, 0xCE, 0xEB, 0x08, 0x25, 0x42, 0x5F, 0x7C, 0x99, 0xB6, 0xD3, 0xF0, 0x0D, 0x2A,
+            0x47, 0x64, 0x81, 0x9E, 0xBB, 0xD8, 0xF5, 0x12, 0x00, 0x70, 0x49, 0x18, 0x44, 0x54, 0x50, 0x14,
+            0x00, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x0A, 0x02, 0x02, 0x05, 0x02,
+            0xFF, 0x01, 0x35, 0x01, 0x04, 0xFF, 0x00, 0xFF, 0x3F, 0xA8, 0x31, 0xA8, 0x44, 0x53, 0x4A, 0x0B,
+            0x0A, 0x2A, 0x95, 0x65, 0x0C, 0x60, 0x83, 0xC4, 0x69, 0x31, 0x11, 0x20, 0x12, 0xB2, 0x28, 0x59,
+            0x52, 0x52, 0x4E, 0xFD, 0xB3, 0xCE, 0x01, 0xA5, 0x03, 0xE3, 0xDB, 0x93, 0x31, 0x70, 0x33, 0xE5,
+            0x67, 0xAC, 0x33, 0x95, 0x1F, 0x13, 0x8D, 0x6A, 0x80, 0x49, 0x09, 0xA4, 0xF1, 0x09, 0x15, 0xBD,
+            0x24, 0x65, 0x73, 0x1E, 0x42, 0x02, 0x98, 0x8A, 0x53, 0xB7, 0xBA, 0x11, 0x0C, 0x79, 0x65, 0xA8,
+            0xC3, 0xCC, 0xF9, 0x5C, 0x56, 0xCF, 0x04, 0xFD, 0xC4, 0x64, 0xE9, 0x0E, 0x02, 0x53, 0x56, 0x34,
+            0xDA, 0x3E, 0xC2, 0x3F, 0xC2, 0x1C, 0xF9, 0x90, 0xF0, 0x07,
+        };
+        static const uint8_t kVanZstd[] = {
+            0x28, 0xB5, 0x2F, 0xFD, 0x20, 0xD0, 0xDD, 0x02, 0x00, 0xC4, 0x03, 0x43, 0x48, 0x4E, 0x4B, 0xD0,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x4D, 0x44, 0x58, 0x4E, 0x20,
+            0x00, 0x04, 0x00, 0xB0, 0x00, 0x00, 0x00, 0x43, 0x48, 0x4E, 0x4B, 0xB0, 0x44, 0x52, 0x53, 0x50,
+            0x90, 0x90, 0x4D, 0x41, 0x43, 0x4F, 0x70, 0x70, 0x52, 0x43, 0x50, 0x50, 0x48, 0x28, 0x88, 0x77,
+            0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00, 0x0F, 0x20, 0xB0, 0xC3, 0x62, 0x03, 0x50, 0x1F, 0xCD,
+            0x61, 0xF3, 0x11, 0xAC, 0x14, 0x77, 0x5F, 0x3C, 0x6C, 0x16, 0x84, 0xCC, 0xCD, 0x4C, 0x48, 0x1E,
+            0xE6, 0x05, 0xB3, 0x09,
+        };
+        static const uint8_t kCusZstd[] = {
+            0x28, 0xB5, 0x2F, 0xFD, 0x20, 0xD0, 0xC5, 0x02, 0x00, 0x94, 0x03, 0x43, 0x48, 0x4E, 0x4B, 0xD0,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x4D, 0x44, 0x58, 0x4E, 0x20,
+            0x00, 0x04, 0x00, 0xB0, 0x00, 0x00, 0x00, 0x43, 0x48, 0x4E, 0x4B, 0xB0, 0x44, 0x52, 0x53, 0x50,
+            0x90, 0x90, 0x4D, 0x41, 0x43, 0x4F, 0x70, 0x70, 0x52, 0x43, 0x50, 0x50, 0x48, 0x28, 0x34, 0xA0,
+            0x24, 0xF0, 0x64, 0x00, 0x0F, 0x20, 0xB0, 0xC3, 0x62, 0x03, 0x60, 0x17, 0xCD, 0x61, 0xF3, 0x11,
+            0xAC, 0x14, 0x77, 0x5F, 0x3C, 0x6C, 0x16, 0x84, 0xCC, 0xCD, 0x4C, 0x48, 0x1E, 0xE6, 0x05, 0xB3,
+            0x09,
+        };
+
+        auto write_dsfz = [](const char* fname, uint32_t ver, uint32_t codec, uint32_t vehc_sz, uint32_t unpacked,
+                             uint8_t nlen, const char* nm, const uint8_t* comp, uint32_t clen, uint32_t crc,
+                             char* out_path, size_t out_path_sz) -> bool {
+            GetTempPathA((DWORD)out_path_sz, out_path);
+            strcat_s(out_path, out_path_sz, fname);
+            uint8_t fb[1024] = {};
+            DsfzHeader h = {kDSFZ, ver, codec, 3, 3, 0, sizeof(DsfzHeader) + 3 * sizeof(DsfzEntry), 3 * 28};
+            memcpy(fb, &h, sizeof h);
+            uint32_t cur = h.vsct_offset + h.vsct_size;
+            uint32_t noff = 0;
+            if (nlen) {
+                noff = cur;
+                memcpy(fb + cur, nm, nlen);
+                cur += nlen;
+            }
+            uint32_t coff = cur;
+            if (coff + clen > sizeof fb) return false;
+            memcpy(fb + coff, comp, clen);
+            DsfzEntry d[3] = {};
+            for (int k = 0; k < 3; k++) {
+                d[k].chnk.offset = 0x1000 + k * 0x1000;
+                d[k].chnk.size = vehc_sz;
+                d[k].chnk.tag = kVEHC;
+                d[k].chnk.name_len = nlen;
+                d[k].chnk.align_log2 = 4;
+                d[k].nonr_size = 0x20;
+                d[k].stored_offset = coff;
+                d[k].stored_size = clen;
+                d[k].unpacked_size = unpacked;
+                d[k].name_offset = noff;
+                d[k].crc32 = crc;
+            }
+            memcpy(fb + sizeof h, d, sizeof d);
+            for (int k = 0; k < 3; k++) *(uint16_t*)(fb + h.vsct_offset + k * 28) = 207;
+            HANDLE fh = CreateFileA(out_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+            if (fh == INVALID_HANDLE_VALUE) return false;
+            DWORD nw = 0;
+            bool ok = WriteFile(fh, fb, coff + clen, &nw, nullptr) && nw == coff + clen;
+            CloseHandle(fh);
+            return ok;
+        };
+
+        char p2[MAX_PATH] = {};
+        // Codec 2 (raw Zstd) with both format_version = 2 and format_version = 1.
+        static const uint32_t kTestVers[] = {kDsfzVersion2, kDsfzVersion1};
+        for (uint32_t ver : kTestVers) {
+            ST_CHECK(write_dsfz("dsfforza-st-dsfz-v2-c2.sp", ver, kDsfzCodecZstd, 0x80, 0x90, 4, "DSF0", vehc_zstd,
+                                sizeof vehc_zstd, 0xC53701EDu, p2, sizeof p2));
+            Pkg pz = {};
+            pz.id = 710;
+            strcpy_s(pz.path, p2);
+            ST_CHECK(pkg_open(&pz) && pz.compressed && pz.dsfz_codec == kDsfzCodecZstd &&
+                     *(uint16_t*)pz.vsct[0] == 207);
+            memset(rbuf, 0xAA, sizeof rbuf);
+            uint32_t g2 = pkg_read(&pz, 0, &pz.e[0], rbuf, 0x800);
+            ST_CHECK(g2 == 0x90 && *(uint32_t*)rbuf == kCHNK && *(uint32_t*)(rbuf + 0x20) == 0xCAFEBABEu &&
+                     memcmp(rbuf + 0x80, "DSF0", 4) == 0 && rbuf[0x90] == 0 && rbuf[0x7FF] == 0);
+            // Wrong CRC must fail and zero destination.
+            pz.crc32[0] ^= 0x80u;
+            memset(rbuf, 0xBB, sizeof rbuf);
+            ST_CHECK(pkg_read(&pz, 0, &pz.e[0], rbuf, 0x800) == 0 && *(uint32_t*)rbuf == 0 && rbuf[0x7FF] == 0);
+            CloseHandle(pz.file);
+            DeleteFileA(p2);
+        }
+
+        // Corrupt Zstd frame (bit flip, truncated, trailing garbage) and oversized output rejected cleanly.
+        {
+            uint8_t bad_flip[sizeof vehc_zstd];
+            memcpy(bad_flip, vehc_zstd, sizeof vehc_zstd);
+            bad_flip[sizeof bad_flip - 2] ^= 0x55;
+            ST_CHECK(write_dsfz("dsfforza-st-dsfz-bad1.sp", kDsfzVersion2, kDsfzCodecZstd, 0x80, 0x90, 4, "DSF0",
+                                bad_flip, sizeof bad_flip, 0xC53701EDu, p2, sizeof p2));
+            Pkg pb = {};
+            pb.id = 711;
+            strcpy_s(pb.path, p2);
+            ST_CHECK(pkg_open(&pb));
+            memset(rbuf, 0xCC, sizeof rbuf);
+            ST_CHECK(pkg_read(&pb, 0, &pb.e[0], rbuf, 0x800) == 0 && *(uint32_t*)rbuf == 0 && rbuf[0x7FF] == 0);
+            CloseHandle(pb.file);
+            DeleteFileA(p2);
+
+            ST_CHECK(write_dsfz("dsfforza-st-dsfz-bad2.sp", kDsfzVersion2, kDsfzCodecZstd, 0x80, 0x90, 4, "DSF0",
+                                vehc_zstd, sizeof vehc_zstd - 5, 0xC53701EDu, p2, sizeof p2));
+            pb = Pkg{};
+            pb.id = 711;
+            strcpy_s(pb.path, p2);
+            ST_CHECK(pkg_open(&pb));
+            memset(rbuf, 0xCC, sizeof rbuf);
+            ST_CHECK(pkg_read(&pb, 0, &pb.e[0], rbuf, 0x800) == 0 && *(uint32_t*)rbuf == 0);
+            CloseHandle(pb.file);
+            DeleteFileA(p2);
+
+            uint8_t bad_trail[sizeof vehc_zstd + 4];
+            memcpy(bad_trail, vehc_zstd, sizeof vehc_zstd);
+            memset(bad_trail + sizeof vehc_zstd, 0xEE, 4);
+            ST_CHECK(write_dsfz("dsfforza-st-dsfz-bad3.sp", kDsfzVersion2, kDsfzCodecZstd, 0x80, 0x90, 4, "DSF0",
+                                bad_trail, sizeof bad_trail, 0xC53701EDu, p2, sizeof p2));
+            pb = Pkg{};
+            pb.id = 711;
+            strcpy_s(pb.path, p2);
+            ST_CHECK(pkg_open(&pb));
+            memset(rbuf, 0xCC, sizeof rbuf);
+            ST_CHECK(pkg_read(&pb, 0, &pb.e[0], rbuf, 0x800) == 0 && *(uint32_t*)rbuf == 0);
+            CloseHandle(pb.file);
+            DeleteFileA(p2);
+
+            // Oversized decompressed payload (entry declares 0x70 bytes, frame decompresses to 0x90).
+            ST_CHECK(write_dsfz("dsfforza-st-dsfz-bad4.sp", kDsfzVersion2, kDsfzCodecZstd, 0x60, 0x70, 4, "DSF0",
+                                vehc_zstd, sizeof vehc_zstd, 0xC53701EDu, p2, sizeof p2));
+            pb = Pkg{};
+            pb.id = 711;
+            strcpy_s(pb.path, p2);
+            ST_CHECK(pkg_open(&pb));
+            memset(rbuf, 0xCC, sizeof rbuf);
+            ST_CHECK(pkg_read(&pb, 0, &pb.e[0], rbuf, 0x800) == 0 && *(uint32_t*)rbuf == 0);
+            CloseHandle(pb.file);
+            DeleteFileA(p2);
+        }
+
+        // Codec 3 (Zstd + F1 unfilter): full nested VEHC with DXTC (DXT1+DXT5), VXCK (stride 28), IXCK (u16).
+        {
+            ST_CHECK(write_dsfz("dsfforza-st-dsfz-v2-c3.sp", kDsfzVersion2, kDsfzCodecZstdF1, 864, 864, 0, "", f1_zstd,
+                                sizeof f1_zstd, 0x3EF9CB94u, p2, sizeof p2));
+            Pkg pf = {};
+            pf.id = 712;
+            strcpy_s(pf.path, p2);
+            ST_CHECK(pkg_open(&pf) && pf.compressed && pf.dsfz_codec == kDsfzCodecZstdF1);
+            memset(rbuf, 0xDD, sizeof rbuf);
+            uint32_t g3 = pkg_read(&pf, 0, &pf.e[0], rbuf, 0x800);
+            ST_CHECK(g3 == 864 && *(uint32_t*)rbuf == kCHNK && crc32_ieee(rbuf, 864) == 0x3EF9CB94u &&
+                     rbuf[864] == 0 && rbuf[0x7FF] == 0);
+            // Wrong CRC on codec 3 fails and zeroes buffer.
+            pf.crc32[0] ^= 1;
+            memset(rbuf, 0xDD, sizeof rbuf);
+            ST_CHECK(pkg_read(&pf, 0, &pf.e[0], rbuf, 0x800) == 0 && *(uint32_t*)rbuf == 0 && rbuf[0x7FF] == 0);
+            CloseHandle(pf.file);
+            DeleteFileA(p2);
+        }
+
+        // Unknown codecs and unsupported format versions must be rejected at pkg_open.
+        static const uint32_t kBadCodecs[] = {0u, 4u, 99u};
+        for (uint32_t bad_codec : kBadCodecs) {
+            ST_CHECK(write_dsfz("dsfforza-st-dsfz-badc.sp", kDsfzVersion2, bad_codec, 0x80, 0x90, 4, "DSF0", vehc_zstd,
+                                sizeof vehc_zstd, 0xC53701EDu, p2, sizeof p2));
+            Pkg pb = {};
+            pb.id = 713;
+            strcpy_s(pb.path, p2);
+            ST_CHECK(!pkg_open(&pb));
+            if (pb.file && pb.file != INVALID_HANDLE_VALUE) CloseHandle(pb.file);
+            DeleteFileA(p2);
+        }
+        static const uint32_t kBadVers[] = {0u, 3u};
+        for (uint32_t bad_ver : kBadVers) {
+            ST_CHECK(write_dsfz("dsfforza-st-dsfz-badv.sp", bad_ver, kDsfzCodecZstd, 0x80, 0x90, 4, "DSF0", vehc_zstd,
+                                sizeof vehc_zstd, 0xC53701EDu, p2, sizeof p2));
+            Pkg pb = {};
+            pb.id = 713;
+            strcpy_s(pb.path, p2);
+            ST_CHECK(!pkg_open(&pb));
+            if (pb.file && pb.file != INVALID_HANDLE_VALUE) CloseHandle(pb.file);
+            DeleteFileA(p2);
+        }
+
+        // Lamp shader inspection works seamlessly on DSFZ v2 (codec 2 and codec 3).
+        static const uint32_t kV2Codecs[] = {kDsfzCodecZstd, kDsfzCodecZstdF1};
+        for (uint32_t codec : kV2Codecs) {
+            ST_CHECK(write_dsfz("dsfforza-st-dsfz-v2-van.sp", kDsfzVersion2, codec, 208, 208, 0, "", kVanZstd,
+                                sizeof kVanZstd, 0xDE25BE0Cu, p2, sizeof p2));
+            Pkg pv = {};
+            pv.id = 714;
+            strcpy_s(pv.path, p2);
+            ST_CHECK(pkg_open(&pv) && !pkg_uses_lamp_shaders(&pv));
+            CloseHandle(pv.file);
+            DeleteFileA(p2);
+
+            ST_CHECK(write_dsfz("dsfforza-st-dsfz-v2-cus.sp", kDsfzVersion2, codec, 208, 208, 0, "", kCusZstd,
+                                sizeof kCusZstd, 0x3924DF0Bu, p2, sizeof p2));
+            Pkg pc = {};
+            pc.id = 715;
+            strcpy_s(pc.path, p2);
+            ST_CHECK(pkg_open(&pc) && pkg_uses_lamp_shaders(&pc));
+            CloseHandle(pc.file);
+            DeleteFileA(p2);
+        }
     }
 
     // 6. h_set_data and h_load_mem on borrowed (flag == 1) slots (#1081): reusing a Reader
@@ -5195,5 +5475,98 @@ int mod_archive_pkg_selftest(const char* dir)
     g_redirect_count = 0;
     printf("archive packages selftest: %d failures\n", g_st_fail);
     return g_st_fail + slot_failures;
+}
+
+// Offline cross-verification helper: opens a DSFZ v1/v2 car.sp and its plain CHNK
+// counterpart through the production pkg_open / pkg_read_dsfz path, verifies 100%
+// bit-exact VEHC equality for all 3 kinds, and reports median x86-32 decode time.
+int mod_archive_dsfz_check_file(const char* dsfz_path, const char* plain_path)
+{
+    QueryPerformanceFrequency(&g_qpf);
+    Pkg dsfz = {}, plain = {};
+    dsfz.id = 900;
+    plain.id = 900;
+    strcpy_s(dsfz.path, dsfz_path);
+    strcpy_s(plain.path, plain_path);
+    if (!pkg_open(&dsfz) || !dsfz.compressed) {
+        printf("FAIL dsfz_check: pkg_open failed for DSFZ %s\n", dsfz_path);
+        if (dsfz.file && dsfz.file != INVALID_HANDLE_VALUE) CloseHandle(dsfz.file);
+        return 1;
+    }
+    if (!pkg_open(&plain) || plain.compressed) {
+        printf("FAIL dsfz_check: pkg_open failed for plain %s\n", plain_path);
+        CloseHandle(dsfz.file);
+        if (plain.file && plain.file != INVALID_HANDLE_VALUE) CloseHandle(plain.file);
+        return 1;
+    }
+    int err = 0;
+    if (memcmp(dsfz.vsct, plain.vsct, sizeof dsfz.vsct) != 0) {
+        printf("FAIL dsfz_check: VSCT mismatch for %s\n", dsfz_path);
+        err = 1;
+    }
+    for (uint32_t k = 0; k < 3 && !err; k++) {
+        uint32_t span = entry_span(&plain.e[k]);
+        if (dsfz.unpacked_size[k] != span || dsfz.e[k].size != plain.e[k].size || dsfz.nonr[k] != plain.nonr[k]) {
+            printf("FAIL dsfz_check: kind %u header mismatch (span %u vs %u, size %u vs %u, nonr %u vs %u)\n", k,
+                   dsfz.unpacked_size[k], span, dsfz.e[k].size, plain.e[k].size, dsfz.nonr[k], plain.nonr[k]);
+            err = 1;
+            break;
+        }
+        uint8_t* ref = (uint8_t*)VirtualAlloc(nullptr, span, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!ref) {
+            printf("FAIL dsfz_check: OOM allocating %u bytes\n", span);
+            err = 1;
+            break;
+        }
+        uint32_t pgot = 0;
+        if (!pread(plain.file, plain.e[k].offset, ref, span, &pgot) || pgot < span) {
+            printf("FAIL dsfz_check: plain pread short (%u/%u)\n", pgot, span);
+            VirtualFree(ref, 0, MEM_RELEASE);
+            err = 1;
+            break;
+        }
+        // Warmup + bit-exact check
+        uint32_t dgot = 0;
+        if (!pkg_read_dsfz(&dsfz, k, g_vehicle_buffer, sizeof g_vehicle_buffer, &dgot) || dgot != span) {
+            printf("FAIL dsfz_check: pkg_read_dsfz failed for kind %u (codec %u, got %u/%u)\n", k, dsfz.dsfz_codec,
+                   dgot, span);
+            VirtualFree(ref, 0, MEM_RELEASE);
+            err = 1;
+            break;
+        }
+        if (memcmp(g_vehicle_buffer, ref, span) != 0) {
+            size_t diff_at = 0;
+            while (diff_at < span && g_vehicle_buffer[diff_at] == ref[diff_at]) diff_at++;
+            printf("FAIL dsfz_check: bit mismatch kind %u at byte %u (got %02x != ref %02x)\n", k, (unsigned)diff_at,
+                   g_vehicle_buffer[diff_at], ref[diff_at]);
+            VirtualFree(ref, 0, MEM_RELEASE);
+            err = 1;
+            break;
+        }
+        // 5 timed runs -> median
+        uint32_t times[5] = {};
+        for (int run = 0; run < 5; run++) {
+            LARGE_INTEGER t0, t1;
+            QueryPerformanceCounter(&t0);
+            uint32_t g = 0;
+            pkg_read_dsfz(&dsfz, k, g_vehicle_buffer, sizeof g_vehicle_buffer, &g);
+            QueryPerformanceCounter(&t1);
+            times[run] = qpc_us(t0, t1);
+        }
+        for (int a = 0; a < 5; a++)
+            for (int b = a + 1; b < 5; b++)
+                if (times[b] < times[a]) {
+                    uint32_t t = times[a];
+                    times[a] = times[b];
+                    times[b] = t;
+                }
+        uint32_t crc = crc32_ieee(g_vehicle_buffer, span);
+        printf("DSFZ_OK codec=%u kind=%u stored=%u unpacked=%u crc=%08X median_ms=%u.%03u\n", dsfz.dsfz_codec, k,
+               dsfz.stored_size[k], span, crc, times[2] / 1000, times[2] % 1000);
+        VirtualFree(ref, 0, MEM_RELEASE);
+    }
+    CloseHandle(dsfz.file);
+    CloseHandle(plain.file);
+    return err;
 }
 #endif  // DSF_OFFLINE_TEST
