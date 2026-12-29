@@ -81,7 +81,7 @@ class TestManifestAndBytecode(unittest.TestCase):
         )
 
     def test_all_fxb_blobs_exist_and_have_fx_2_0_magic(self) -> None:
-        self.assertEqual(len(ls.SHADER_UIDS), 26)
+        self.assertEqual(len(ls.SHADER_UIDS), 27)
         for name in ls.SHADER_UIDS:
             blob = ls.load_gpus(name)
             self.assertGreater(len(blob), 256, name)
@@ -271,7 +271,7 @@ class TestGpchAndSsicInjection(unittest.TestCase):
     def test_build_gpch_entries_structure(self) -> None:
         entries = ls.build_gpch_entries()
         self.assertEqual(set(entries), set(ls.SHADER_UIDS))
-        self.assertEqual(len(entries), 26)
+        self.assertEqual(len(entries), 27)
         for name, (uid, gpch) in entries.items():
             self.assertEqual(len(uid), 8)
             self.assertEqual(gpch.tag, "GPCH")
@@ -281,27 +281,32 @@ class TestGpchAndSsicInjection(unittest.TestCase):
             self.assertEqual(struct.unpack_from("<I", gpch.children[4].payload, 0)[0], 0xFEFF0901)
 
     def test_inject_ssic_gpchs_is_idempotent_and_upgrades_v1_v2_archive(self) -> None:
-        from dsfforza.convert import dash_shader
+        from dsfforza.convert import dash_shader, decal_shaders
 
         stream, ssic = _synthetic_ssic()
         added1 = ls.inject_ssic_gpchs(stream, ssic)
-        self.assertEqual(added1, 26)
+        self.assertEqual(added1, 27)
         drsp0 = ssic.children[0].children[0]
         drsp4 = ssic.children[0].children[4]
         mdid = drsp4.children[0].payload
-        self.assertEqual(len(drsp0.children), 26)
-        self.assertEqual(len(mdid), 27 * 8)  # 1 original + 26 active custom GPCHs
+        self.assertEqual(len(drsp0.children), 27)
+        self.assertEqual(len(mdid), 28 * 8)  # 1 original + 27 active custom GPCHs
         uids = {mdid[i : i + 8] for i in range(0, len(mdid), 8)}
         self.assertTrue(uids >= ls.ALL_GPCH_UIDS)
 
         added2 = ls.inject_ssic_gpchs(stream, ssic)
         self.assertEqual(added2, 0)
-        self.assertEqual(len(drsp0.children), 26)
-        self.assertEqual(len(drsp4.children[0].payload), 27 * 8)
+        self.assertEqual(len(drsp0.children), 27)
+        self.assertEqual(len(drsp4.children[0].payload), 28 * 8)
 
         # Upgrading a pre-v3 archive that already contains v1/v2 (all 20 prior GPCHs)
-        # appends the two wipe shaders and four FH4 programs without duplicating existing entries.
-        missing_uids = {dash_shader.WIPE_UID, dash_shader.WIPE_HD_UID, *ls.FH4_GPCH_UIDS}
+        # appends the wipe, FH4, and cockpit-emboss programs without duplicating existing entries.
+        missing_uids = {
+            dash_shader.WIPE_UID,
+            dash_shader.WIPE_HD_UID,
+            *ls.FH4_GPCH_UIDS,
+            *decal_shaders.EMBOSS_UIDS.values(),
+        }
         drsp0.children = [e for e in drsp0.children if e.children[0].payload[:8] not in missing_uids]
         kept_mdid = b"".join(mdid[i : i + 8] for i in range(0, len(mdid), 8) if mdid[i : i + 8] not in missing_uids)
         drsp4.children[0].payload = kept_mdid
@@ -309,9 +314,9 @@ class TestGpchAndSsicInjection(unittest.TestCase):
         self.assertEqual(len(drsp4.children[0].payload), 21 * 8)
 
         added_upgrade = ls.inject_ssic_gpchs(stream, ssic)
-        self.assertEqual(added_upgrade, 6)
-        self.assertEqual(len(drsp0.children), 26)
-        self.assertEqual(len(drsp4.children[0].payload), 27 * 8)
+        self.assertEqual(added_upgrade, 7)
+        self.assertEqual(len(drsp0.children), 27)
+        self.assertEqual(len(drsp4.children[0].payload), 28 * 8)
         upgraded_uids = {drsp4.children[0].payload[i : i + 8] for i in range(0, len(drsp4.children[0].payload), 8)}
         self.assertTrue(missing_uids <= upgraded_uids)
 
@@ -936,6 +941,12 @@ class TestLampOpticsReflAndDamage(unittest.TestCase):
                 self.assertIn("g_fDigiData", names)
                 self.assertEqual(struct.unpack_from("<I", gpch.children[1].payload)[0], 2)
                 continue
+            if name.startswith("FORZA_CockpitEmboss"):
+                self.assertIn("g_fNormalScale", names)
+                self.assertIn("g_texNormalMap", names)
+                self.assertIn("g_PanelTransforms", names)
+                self.assertEqual(gpch.children[1].payload, ls.GPVD_STANDARD)
+                continue
             self.assertIn("g_v4PerPanelData", names, name)
             if name.startswith(("FORZA_Decal", "FORZA_Trim", "FORZA_Wheel")):
                 continue
@@ -1221,7 +1232,7 @@ class TestLampOpticsReflAndDamage(unittest.TestCase):
         mdid.payload = mdid.payload + b"".join(sorted(retired))
 
         added = ls.inject_ssic_gpchs(stream, ssic)
-        self.assertEqual(added, 26)
+        self.assertEqual(added, 27)
         gpci_all = {c.children[0].payload for c in drsp0.children if c.tag == "GPCH"}
         self.assertTrue(v4_uids.issubset(gpci_all))
         self.assertEqual(ls.inject_ssic_gpchs(stream, ssic), 0)
@@ -1845,9 +1856,12 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
         self.assertIn("archive.lamp_shaders_v5", patch_h)
         self.assertIn("archive.lamp_shaders_v5", dsfcar.CAPABILITIES)
         asi_hdr = (REPO / "tools/asi/src/lamp_shaders_data.h").read_text(encoding="utf-8")
-        self.assertIn("kLampGpchCount = 26", asi_hdr)
+        self.assertIn("kLampGpchCount = 27", asi_hdr)
         self.assertIn("archive.dash_shaders_v3", patch_h)
         self.assertIn("archive.dash_shaders_v3", dsfcar.CAPABILITIES)
+        self.assertIn("archive.cockpit_emboss_v1", patch_h)
+        self.assertIn("archive.cockpit_emboss_v1", dsfcar.CAPABILITIES)
+        self.assertIn("0x00000064F024A081ULL", asi_hdr)
         self.assertIn("0x00000064F024A062ULL", asi_hdr)
         self.assertIn("0x00000064F024A063ULL", asi_hdr)
         self.assertNotIn("0x00000064F024A024ULL", asi_hdr)

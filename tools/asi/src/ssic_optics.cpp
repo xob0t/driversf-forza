@@ -589,7 +589,7 @@ bool ssic_optics_pkg_uses_lamp_shaders(HANDLE file, const uint32_t vehc_off[3], 
     Source src = {file, nullptr, 0};
     return vehc_uses_lamp_shaders(src, vehc_off[0], vehc_size[0]) ||
            vehc_uses_lamp_shaders(src, vehc_off[2], vehc_size[2]) ||
-           vehc_uses_lamp_shaders(src, vehc_off[1], vehc_size[1]);  // dashboard colour passes
+           vehc_uses_lamp_shaders(src, vehc_off[1], vehc_size[1]);  // dashboard & cockpit emboss colour passes
 }
 
 bool ssic_optics_vehc_mem_uses_lamp_shaders(const uint8_t* vehc, uint32_t vehc_size)
@@ -671,7 +671,7 @@ int ssic_optics_selftest()
     memcpy(orig + ssic_e[0].offset, mdxn_buf, mdxn_sz);
 
     // 1. Happy path: missing custom GPCHs -> kNeedsInject
-    SO_CHECK(kLampGpchCount == 26);  // Includes the four FH4 lamp programs.
+    SO_CHECK(kLampGpchCount == 27);  // Includes FH4 lamp programs + FORZA_CockpitEmboss_LOD1.
     Source src = {nullptr, orig, ssic_sz};
     SsicOpticsPlan plan = {};
     SO_CHECK(plan_from_source(src, 0, ssic_sz, &plan) == SsicOpticsStatus::kNeedsInject);
@@ -816,30 +816,37 @@ int ssic_optics_selftest()
         memcpy(out_buf + mdxn_en.offset, mdxn_b, mdxn_s);
         return true;
     };
-    uint8_t v_custom[0x400] = {}, v_retired_v3[0x400] = {}, v_v4[0x400] = {}, v_vanilla[0x400] = {};
-    uint32_t vc_sz = 0, v3_sz = 0, v4_sz = 0, vv_sz = 0;
+    uint8_t v_custom[0x400] = {}, v_retired_v3[0x400] = {}, v_v4[0x400] = {}, v_emboss[0x400] = {},
+            v_vanilla[0x400] = {};
+    uint32_t vc_sz = 0, v3_sz = 0, v4_sz = 0, ve_sz = 0, vv_sz = 0;
     const uint64_t retired_v3_cover_uid = 0x00000064F024A024ULL;
     const uint64_t v4_cover_uid = 0x00000064F024A034ULL;
     const uint64_t v4_backing_uid = 0x00000064F024A036ULL;
     const uint64_t v4_glass_uid = 0x00000064F024A038ULL;
+    const uint64_t emboss_uid = 0x00000064F024A081ULL;
     SO_CHECK(lamp_index_of_uid(retired_v3_cover_uid) < 0);
     SO_CHECK(lamp_index_of_uid(v4_cover_uid) >= 0);
     SO_CHECK(lamp_index_of_uid(v4_backing_uid) >= 0);
     SO_CHECK(lamp_index_of_uid(v4_glass_uid) >= 0);
+    SO_CHECK(lamp_index_of_uid(emboss_uid) >= 0);
     SO_CHECK(make_vehc(kLampGpchs[0].uid, v_custom, &vc_sz));
     SO_CHECK(make_vehc(retired_v3_cover_uid, v_retired_v3, &v3_sz));
     SO_CHECK(make_vehc(v4_cover_uid, v_v4, &v4_sz));
+    SO_CHECK(make_vehc(emboss_uid, v_emboss, &ve_sz));
     SO_CHECK(make_vehc(vanilla_uid, v_vanilla, &vv_sz));
     Source sc = {nullptr, v_custom, vc_sz};
     Source s3 = {nullptr, v_retired_v3, v3_sz};
     Source s4 = {nullptr, v_v4, v4_sz};
+    Source se = {nullptr, v_emboss, ve_sz};
     Source sv = {nullptr, v_vanilla, vv_sz};
     SO_CHECK(vehc_uses_lamp_shaders(sc, 0, vc_sz));
     SO_CHECK(!vehc_uses_lamp_shaders(s3, 0, v3_sz));
     SO_CHECK(vehc_uses_lamp_shaders(s4, 0, v4_sz));
+    SO_CHECK(vehc_uses_lamp_shaders(se, 0, ve_sz));
     SO_CHECK(!vehc_uses_lamp_shaders(sv, 0, vv_sz));
     SO_CHECK(vehc_uses_lamp_shaders(junk_src, 0, sizeof junk));  // fail-closed
     SO_CHECK(ssic_optics_vehc_mem_uses_lamp_shaders(v_custom, vc_sz));
+    SO_CHECK(ssic_optics_vehc_mem_uses_lamp_shaders(v_emboss, ve_sz));
     SO_CHECK(!ssic_optics_vehc_mem_uses_lamp_shaders(v_vanilla, vv_sz));
     SO_CHECK(ssic_optics_vehc_mem_uses_lamp_shaders(nullptr, 0));
 

@@ -7,13 +7,19 @@ programs into the same SSIC payload for archive and package installations.
 from __future__ import annotations
 
 import struct
+from dataclasses import dataclass
 
 CAPABILITY = "archive.decal_shaders_v1"
 TRIM_CAPABILITY = "archive.trim_shaders_v1"
+EMBOSS_CAPABILITY = "archive.cockpit_emboss_v1"
 TRIM_FULL, TRIM_EXTERIOR = "FORZA_Trim_Full", "FORZA_Trim_LOD1"
 TRIM_UIDS = {
     TRIM_FULL: struct.pack("<II", 0xF024A050, 100),
     TRIM_EXTERIOR: struct.pack("<II", 0xF024A051, 100),
+}
+EMBOSS_LOD1 = "FORZA_CockpitEmboss_LOD1"
+EMBOSS_UIDS = {
+    EMBOSS_LOD1: struct.pack("<II", 0xF024A081, 100),
 }
 FULL = "FORZA_Decal_Full"
 EXTERIOR = "FORZA_Decal_LOD1"
@@ -24,6 +30,32 @@ UIDS = {
 }
 DAMAGED_DEPTH = 0xC41D2DA4
 CLEAN_DEPTH = 0x55B3FEFD
+
+
+@dataclass(frozen=True)
+class EmbossSpec:
+    """Material parameters for FORZA_CockpitEmboss_LOD1 (kind 1 tangent-space emboss)."""
+
+    clip: float = -1.0  # -1.0 opaque, 0.5 cutout
+    normal_scale: float = 1.0  # signed FH4 4005214566 scale (-8..+8)
+    gloss: tuple[float, float, float, float] = (0.03, 24.0, 0.04, 0.0)  # (spec, power, F0, FresnelScalar)
+    tint: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 0.0)  # (linear RGB scale, 0)
+
+
+def make_emboss_marps(spec: EmbossSpec, diffuse_uid: bytes, normal_uid: bytes) -> list[bytes]:
+    """Build colour-pass MARPs for a FORZA_CockpitEmboss_LOD1 material."""
+    from dsfforza.convert import lamp_shaders as ls
+
+    return [
+        ls.marp_tex("g_texDiffuseMap", diffuse_uid),
+        ls.marp_tex("g_texNormalMap", normal_uid),
+        ls.marp_float("g_fAlphaClip", spec.clip),
+        ls.marp_float("g_fNormalScale", spec.normal_scale),
+        ls.marp_vec4("g_v4EmbossGloss", spec.gloss),
+        ls.marp_vec4("g_v4EmbossTint", spec.tint),
+        ls.marp_sortmode(0),
+    ]
+
 
 # GPCH 48/53, 14/26 and 17/29. The same transform must reach the
 # shadow map as reaches the eye. Undamaged passes never morph s12.
@@ -344,8 +376,133 @@ float4 mainPS(Pixel i) : COLOR0 {
 """
 
 
+# Kind-1 tangent-space normal-mapped emboss shader (research/fh4-badges.md, #1313 Cat 1).
+# Reuses GPVD_STANDARD stride 32: kind 1 never runs crush morphing (g_fDamageEnabled = 0),
+# so s12.xyzw (TEXCOORD4) carries the DSF-space unit tangent T.xyz and handedness (+/-1).
+# Applies g_PanelTransforms to pos, N, and T (rotating with steering wheel) and evaluates
+# exact FH4 PSO (int_ch1_normdiffuseopacityCarLightScenario.pc.pso L135-153) N_bump across
+# all four DSF GPCH 169 / FORZA_Decal_LOD1 lighting terms.
+_EMBOSS_LOD1 = (
+    """
+float4 g_PanelTransforms[96];
+float4x4 g_ObjectToWorld, g_mtxWorldRotationToScreen, g_WorldToCam;
+float g_fDamageEnabled, g_fAlphaClip, g_fNormalScale;
+float3 s_CamPos;
+float4 g_vLightMapOffsetScale, s_FogParams, s_FogColour, g_vec4FinalTintColour;
+float4 g_LightAmbVariationDirection, g_LightAmbVariationColBoundUpper, g_LightAmbVariationColBoundLower;
+float4 s_LightDirectionalColour, s_LightDirectionalDirection, s_LightSpecularColour, s_LightSpecularDirection;
+float4 g_vecShadowModifier, g_vec4ViewportBoundaries;
+float g_hCubemapLuminanceBoost;
+float4 g_v4EmbossGloss, g_v4EmbossTint;
+texture g_texDiffuseMap, g_texNormalMap, g_texLightMap, g_texSphericalEnvMap;
+sampler2D g_samDiffuseMap = sampler_state { Texture = <g_texDiffuseMap>; };
+sampler2D g_samNormalMap = sampler_state { Texture = <g_texNormalMap>; };
+sampler2D g_samLightMap = sampler_state { Texture = <g_texLightMap>; };
+sampler2D g_samSphericalEnvMap = sampler_state { Texture = <g_texSphericalEnvMap>; };
+"""
+    + _PSSM
+    + """
+struct EmbossVertex {
+    float4 pos     : POSITION;
+    float4 uv      : TEXCOORD0;
+    float4 panel   : TEXCOORD1;
+    float4 normal  : NORMAL;
+    float4 tangent : TEXCOORD4;
+};
+
+struct EmbossPixel {
+    float4 pos     : POSITION;
+    float4 uv      : TEXCOORD0;
+    float4 normal  : TEXCOORD1;
+    float4 eye     : TEXCOORD2;
+    float3 world   : TEXCOORD3;
+    float4 tangent : TEXCOORD4;
+    float2 zw      : TEXCOORD5;
+    float2 lmUV    : TEXCOORD6;
+    float4 vCam    : TEXCOORD7;
+};
+
+EmbossPixel mainVS(EmbossVertex v) {
+    EmbossPixel o;
+    float4 local = float4(v.pos.xyz * 0.000244140625, 1.0);
+    float2 a = v.normal.xy * 6.28318548 - 3.14159274;
+    float sT, cT, sP, cP;
+    sincos(a.y, sT, cT);
+    sincos(a.x, sP, cP);
+    float3 nObj = float3(sT * sP, cP, cT * sP);
+    int j = (int)v.panel.x * 3;
+    float4 tx = g_PanelTransforms[j], ty = g_PanelTransforms[j + 1], tz = g_PanelTransforms[j + 2];
+    float3 p  = float3(dot(tx, local), dot(ty, local), dot(tz, local));
+    float3 wn = float3(dot(tx.xyz, nObj), dot(ty.xyz, nObj), dot(tz.xyz, nObj));
+    float3 wt = float3(dot(tx.xyz, v.tangent.xyz), dot(ty.xyz, v.tangent.xyz), dot(tz.xyz, v.tangent.xyz));
+    o.world = p + g_ObjectToWorld[3].xyz;
+    o.pos = mul(float4(p, 1.0), g_mtxWorldRotationToScreen);
+    o.zw = o.pos.zw;
+    float3 vv = s_CamPos - o.world;
+    float fog = saturate(saturate(o.pos.w * s_FogParams.x - s_FogParams.y) * s_FogParams.z);
+    o.eye = float4(vv, fog);
+    o.normal = float4(wn, v.pos.w * 0.000244140625);
+    o.tangent = float4(wt, v.tangent.w);
+    o.uv = v.uv;
+    o.lmUV = o.world.xz * g_vLightMapOffsetScale.xy + g_vLightMapOffsetScale.zw;
+    o.vCam = float4(mul(vv, (float3x3)g_WorldToCam), saturate(g_WorldToCam[1].z) * 0.5);
+    return o;
+}
+
+float4 mainPS(EmbossPixel i) : COLOR0 {
+    float4 t = tex2D(g_samDiffuseMap, i.uv.xy);
+    clip(t.a - g_fAlphaClip);
+    float4 nrm = tex2D(g_samNormalMap, i.uv.xy);
+    float nx = 2.0 * nrm.a - 1.0;
+    float ny = 2.0 * nrm.g - 1.0;
+    float nz = sqrt(saturate(1.0 - nx * nx - ny * ny));
+    float3 N = normalize(i.normal.xyz);
+    float tLenSq = dot(i.tangent.xyz, i.tangent.xyz);
+    float3 T = (tLenSq > 1e-12) ? (i.tangent.xyz * rsqrt(tLenSq)) : float3(0.0, 0.0, 0.0);
+    float handedness = (i.tangent.w >= 0.0) ? 1.0 : -1.0;
+    float3 bRaw = cross(N, T) * handedness;
+    float bLenSq = dot(bRaw, bRaw);
+    float3 B = (bLenSq > 1e-12) ? (bRaw * rsqrt(bLenSq)) : float3(0.0, 0.0, 0.0);
+    float3 rawBump = nz * N + (g_fNormalScale * nx) * T + (g_fNormalScale * -ny) * B;
+    float rawLenSq = dot(rawBump, rawBump);
+    float3 N_bump = (rawLenSq > 1e-12) ? (rawBump * rsqrt(rawLenSq)) : N;
+    float3 E = normalize(i.eye.xyz);
+    float2 lm = tex2D(g_samLightMap, i.lmUV).xy;
+    float ao = i.normal.w;
+    float amb = (lm.x * 0.4 + 0.6) * ao;
+    // Match vanilla GPCH 169 (_Interior, PS 92496A8B L346): multiply directional/specular directly by ao.
+    float dir = sunlight(i.world, saturate(2.0 * lm.y)) * ao;
+    float3 ambient = amb * (g_LightAmbVariationColBoundUpper.rgb
+                     + dot(N_bump, -g_LightAmbVariationDirection.xyz) * g_LightAmbVariationColBoundLower.rgb);
+    float3 direct = dir * max(0.0, dot(N_bump, -s_LightDirectionalDirection.xyz)) * s_LightDirectionalColour.rgb;
+    float s = max(0.0001, dot(E, reflect(s_LightSpecularDirection.xyz, N_bump)));
+    float3 spec = dir * s_LightSpecularColour.rgb * g_v4EmbossGloss.x * pow(s, g_v4EmbossGloss.y);
+    float3 nc = normalize(mul(N_bump, (float3x3)g_WorldToCam));
+    float3 vc = normalize(i.vCam.xyz);
+    float3 rc = reflect(-vc, nc);
+    float2 euv = rc.xy * 0.5 + 0.5;
+    euv.y = (1.0 - euv.y) - i.vCam.w;
+    euv = euv * g_vec4ViewportBoundaries.zw + g_vec4ViewportBoundaries.xy;
+    float3 env = tex2D(g_samSphericalEnvMap, euv).rgb * g_hCubemapLuminanceBoost;
+    float shadow = dot(g_vecShadowModifier.xyz, float3(dir, amb, 1.0));
+    float3 reflected = saturate(env) * shadow;
+    float3 A = t.rgb * g_v4EmbossTint.rgb;
+    float edge = 1.0 - saturate(dot(N_bump, E));
+    float e2 = edge * edge;
+    float F = saturate(g_v4EmbossGloss.w * lerp(g_v4EmbossGloss.z, 1.0, e2 * e2 * edge));
+    float3 lit = A * (ambient + direct) + spec;
+    float3 rgb = lerp(lit, reflected, F);
+    rgb = lerp(rgb, s_FogColour.rgb, i.eye.w);
+    rgb = lerp(rgb, g_vec4FinalTintColour.rgb, g_vec4FinalTintColour.a);
+    return float4(clamp(rgb, 0.0, 6.0), 1.0 - i.zw.x / i.zw.y);
+}
+"""
+    + _TECH
+)
+
+
 def sources(env_snippets):
-    result = {DEPTH: _DEPTH}
+    result = {DEPTH: _DEPTH, EMBOSS_LOD1: _EMBOSS_LOD1}
     for name in (FULL, EXTERIOR, TRIM_FULL, TRIM_EXTERIOR):
         lod1 = name in (EXTERIOR, TRIM_EXTERIOR)
         decl, fields, vertex, sample = env_snippets(lod1=lod1)
@@ -369,6 +526,81 @@ def sources(env_snippets):
             + _TECH
         )
     return result
+
+
+def _emboss_parameters():
+    from dsfforza.convert import lamp_shaders as ls
+
+    rec = ls._gppm_rec
+    params = [
+        rec("g_PanelTransforms", 6, vals_u=(0, 96, 0, 0)),
+        rec("g_ObjectToWorld", 3),
+        rec("g_mtxWorldRotationToScreen", 3),
+        rec("g_WorldToCam", 3),
+        rec("g_fDamageEnabled", 1),
+        rec("g_fAlphaClip", 1, (-1.0, 0.0, 0.0, 0.0)),
+        rec("g_fNormalScale", 1, (1.0, 0.0, 0.0, 0.0)),
+        rec("g_hCubemapLuminanceBoost", 1, (1.0, 0.0, 0.0, 0.0)),
+        rec("g_shadowReceiveOffset", 1, (-0.002, 0.0, 0.0, 0.0)),
+        rec("g_shadowDepthOffset", 1),
+        *(
+            rec(n, 2)
+            for n in (
+                "s_CamPos",
+                "s_FogColour",
+                "s_FogParams",
+                "g_vLightMapOffsetScale",
+                "s_LightDirectionalColour",
+                "s_LightDirectionalDirection",
+                "s_LightSpecularColour",
+                "s_LightSpecularDirection",
+                "g_vecShadowModifier",
+            )
+        ),
+        rec("g_v4EmbossGloss", 2, (0.03, 24.0, 0.04, 0.0)),
+        rec("g_v4EmbossTint", 2, (1.0, 1.0, 1.0, 0.0)),
+        rec("g_LightAmbVariationColBoundLower", 2, (0.31, 0.32, 0.38, 1.0)),
+        rec("g_LightAmbVariationColBoundUpper", 2, (0.48, 0.56, 0.62, 1.0)),
+        rec("g_LightAmbVariationDirection", 2, (-0.25, -0.76, -0.6, 1.0)),
+        rec("g_vec4FinalTintColour", 2, (1.0, 1.0, 1.0, 0.0)),
+        rec("g_vec4ViewportBoundaries", 2, (0.0, 0.0, 1.0, 1.0)),
+        rec("g_vBlendParams", 2, (25.0, 15.0, 40.0, 0.0)),
+        rec("g_vDepthBounds_01", 2, (0.0, 1.0, 0.0, 1.0)),
+        rec("g_vPSSMSize", 2, (512.0, 512.0, 0.0, 0.0)),
+    ]
+    columns = ("g_WorldToView", "g_mtxWorldToTexture_0", "g_mtxWorldToLightView_0")
+    params.extend(rec(f"{m}_Column{i}", 2) for m in columns for i in range(4))
+    textures = {
+        "DiffuseMap": "samDiffuseMap",
+        "NormalMap": "samNormalMap",
+        "LightMap": "samLightMap",
+        "SphericalEnvMap": "samSphericalEnvMap",
+        "PSSM": "sPSSM",
+    }
+    for tex, sampler in textures.items():
+        t, s = "g_tex" + tex, "g_" + sampler
+        params.extend([rec(s, 8), rec(t, 12, vals_u=(ls.dsf_crc32(s), 0, 0, 0))])
+        if tex == "PSSM":
+            params.extend(
+                rec(key, 10, vals_u=(index, ls.dsf_crc32(t), value, 0))
+                for key, index, value in (
+                    ("ss_minfilter", 6, 0),
+                    ("ss_magfilter", 5, 0),
+                    ("ss_mipfilter", 7, 0),
+                    ("ss_addressu", 0, 1),
+                    ("ss_addressv", 1, 1),
+                )
+            )
+        else:
+            params.extend(
+                ls._ss_recs(
+                    t,
+                    address_clamp=tex == "SphericalEnvMap",
+                    is_cube=False,
+                    mip_linear=tex != "SphericalEnvMap",
+                )
+            )
+    return ls._build_gppm(params)
 
 
 def _parameters(name):
@@ -493,10 +725,10 @@ def gpchs(shaders_dir):
             ls._build_gpch_entry(
                 uid,
                 ls.GPVD_STANDARD,
-                _parameters(name),
+                _emboss_parameters() if name in EMBOSS_UIDS else _parameters(name),
                 ls.load_gpus(name, shaders_dir),
                 struct.unpack_from("<I", uid)[0],
             ),
         )
-        for name, uid in (UIDS | TRIM_UIDS).items()
+        for name, uid in (UIDS | TRIM_UIDS | EMBOSS_UIDS).items()
     }

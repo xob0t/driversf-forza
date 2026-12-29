@@ -416,10 +416,15 @@ def _build_scene(
     materials: list[Material] = []
     mat_index: dict = {}
 
-    def weave_texture(info):
-        normal_uid = info["tex_uids"]["g_texWeaveMap"]
+    def weave_texture(info, param_name="g_texWeaveMap"):
+        normal_uid = info.get("tex_uids", {}).get(param_name)
+        if normal_uid is None:
+            return None
+        te = _texc_entry(normal_uid)
+        if te is None:
+            return None
         if normal_uid not in textures:
-            textures[normal_uid] = _decode_texture(stream, _texc_entry(normal_uid))
+            textures[normal_uid] = _decode_texture(stream, te)
         return textures[normal_uid]
 
     def _classify_material(
@@ -485,12 +490,15 @@ def _build_scene(
             _configure_vehicle_material(m, uid, info, name, texture_of, car_paint, physical=physical)
             if m.trim and m.trim.mode[3]:
                 m.weave = weave_texture(info)
+            if m.emboss is not None:
+                m.normal_map = weave_texture(info, "g_texNormalMap")
             materials.append(m)
         return mat_index[key]
 
     parts_pos, parts_nrm, parts_uv, parts_ao, parts_mat, parts_in, parts_lamp = [], [], [], [], [], [], []
     parts_wheel, parts_torder = [], []
     fibres = {}
+    tangents = {}
     lamps: list[LampInfo] = []
     lamp_index: dict[int, int] = {}
 
@@ -565,8 +573,14 @@ def _build_scene(
                     continue  # the speed-blur disc: drawn only as the wheel spins (#221)
                 m = material(sub.material, kind == 1, wheel)
                 fibre = [] if materials[m].weave is not None else None
+                tangent = [] if (materials[m].emboss is not None and not wheel) else None
                 pos, nrm, uvs, ao = _submodel_triangles(
-                    mesh, sub, cache, fibre=fibre, upright_offsets=upright_offsets if not wheel and kind != 1 else None
+                    mesh,
+                    sub,
+                    cache,
+                    fibre=fibre,
+                    tangent=tangent,
+                    upright_offsets=upright_offsets if not wheel and kind != 1 else None,
                 )
                 s9 = _submodel_s9(mesh, sub, cache) if (physical or hidden_models) else None
                 # Driver.exe 008A456B / 008A3D6E zeroes g_PanelTransforms[slot] for every
@@ -584,8 +598,12 @@ def _build_scene(
                         s9 = s9[keep]
                         if fibre:
                             fibre[0] = fibre[0][keep]
+                        if tangent:
+                            tangent[0] = tangent[0][keep]
                 if fibre:
                     fibres[len(parts_pos)] = fibre[0]
+                if tangent:
+                    tangents[len(parts_pos)] = tangent[0]
                 if not physical:
                     s9 = None
                 if wheel:
@@ -627,5 +645,10 @@ def _build_scene(
         np.concatenate(parts_torder),
         np.concatenate([fibres[i] if i in fibres else np.zeros_like(p) for i, p in enumerate(parts_pos)])
         if fibres
+        else None,
+        np.concatenate(
+            [tangents[i] if i in tangents else np.zeros((*p.shape[:2], 4), np.float32) for i, p in enumerate(parts_pos)]
+        )
+        if tangents
         else None,
     )

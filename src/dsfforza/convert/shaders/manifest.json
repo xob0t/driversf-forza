@@ -154,5 +154,11 @@
     "fxb_sha256": "0db85f6dd82be6a80f9718187d5eb764b2cf0466dfb9d848644c282af2795cd3",
     "hlsl_sha256": "17fbc74229dffb57b2bde7b656a050e8a7db0a96e85957841ea2163b19c0fa6b",
     "uid": "3da024f064000000"
+  },
+  "FORZA_CockpitEmboss_LOD1": {
+    "uid": "81a024f064000000",
+    "bytes": 14800,
+    "hlsl_sha256": "0790c3f6492402bec446e7b1a49c2f9135c48bf419785982c09c552944566ed0",
+    "fxb_sha256": "08bb16a2da33131e78e3bad4bac90c8673abd9b61087b35193800b951ef07f97"
   }
 }

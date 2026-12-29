@@ -102,8 +102,20 @@ class Material:
     uid: bytes = b""  # the DSF material's UID
     trim: object | None = None  # trims.Surface, from the MACO or source settings
     weave: np.ndarray | None = None
+    emboss: Emboss | None = None  # FORZA_CockpitEmboss_LOD1 normal-mapped emboss
+    normal_map: np.ndarray | None = None  # linear DXT5_NM (A = nx, G = ny)
     cull_backfaces: bool = False  # verified opaque DSF colour passes in physical renders
     glass_texkill: bool = False  # GLOBAL_Glass* pixel shader texkill (linear tex.b < 0.01)
+
+
+@dataclass(frozen=True)
+class Emboss:
+    """Parameters for FORZA_CockpitEmboss_LOD1 (kind 1 tangent-space normal map)."""
+
+    clip: float = -1.0
+    normal_scale: float = 1.0
+    gloss: tuple[float, float, float, float] = (0.03, 24.0, 0.04, 0.0)
+    tint: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 0.0)
 
 
 @dataclass(frozen=True)
@@ -218,6 +230,7 @@ class Scene:
     trans_order: np.ndarray | None = None  # (T,) int32: MODL extra=0x7 draw order (0..T-1), -1 none
 
     fibre: np.ndarray | None = None  # (T,3,3), oT5 at each carbon corner
+    tangent: np.ndarray | None = None  # (T,3,4), DSF-space tangent (T.xyz, handedness) from s12
 
     def bounds(self) -> tuple[np.ndarray, np.ndarray]:
         """Cached (lo, hi) corners of self.pos, invalidated if self.pos is rebound."""
@@ -268,6 +281,7 @@ class Scene:
             self.info,
             cut(self.trans_order),
             cut(self.fibre),
+            cut(self.tangent),
         )
 
     @staticmethod
@@ -306,6 +320,11 @@ class Scene:
             np.concatenate(cols[8]) if has_order else None,
             np.concatenate([s.fibre if s.fibre is not None else np.zeros_like(s.pos) for s in scenes])
             if any(s.fibre is not None for s in scenes)
+            else None,
+            np.concatenate(
+                [s.tangent if s.tangent is not None else np.zeros((*s.pos.shape[:2], 4), np.float32) for s in scenes]
+            )
+            if any(s.tangent is not None for s in scenes)
             else None,
         )
 

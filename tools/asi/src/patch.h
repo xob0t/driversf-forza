@@ -152,6 +152,7 @@ void* alloc_exec(size_t n);
 // archive.dash_shaders_v2: FORZA_Dashboard2K with 2048-square control and artwork addressing
 // archive.dash_shaders_v1: FORZA_Dashboard GPCH and live digital gauge inputs
 // archive.wheel_shaders_v1: FORZA_WheelRim / FORZA_WheelBlur GPCHs (0xF024A070..0xF024A073)
+// archive.cockpit_emboss_v1: FORZA_CockpitEmboss_LOD1 (0xF024A081) kind-1 tangent-space normal-mapped emboss
 #define DSF_CAPABILITIES_MARKER "DSFCARS-CAPABILITIES: "
-#define DSF_CAPABILITIES "archive.packages archive.ids archive.redirect_chain lua.packages archive.slots lua.bootstrap archive.gui_pictures locale.strings hud.fonts hud.multi_emblem hud.hires_emblem archive.lamp_shaders_v4 archive.lamp_shaders_v5 archive.decal_shaders_v1 archive.rear_hubs_v1 archive.trim_shaders_v1 archive.wheel_shaders_v1 archive.vehicle_buffer_v1 archive.dash_shaders_v1 archive.vehicle_buffer_v2 archive.dash_shaders_v2 archive.dash_shaders_v3 archive.compressed_packages archive.compressed_packages_v2 archive.roster_2k"
+#define DSF_CAPABILITIES "archive.packages archive.ids archive.redirect_chain lua.packages archive.slots lua.bootstrap archive.gui_pictures locale.strings hud.fonts hud.multi_emblem hud.hires_emblem archive.lamp_shaders_v4 archive.lamp_shaders_v5 archive.decal_shaders_v1 archive.rear_hubs_v1 archive.trim_shaders_v1 archive.wheel_shaders_v1 archive.cockpit_emboss_v1 archive.vehicle_buffer_v1 archive.dash_shaders_v1 archive.vehicle_buffer_v2 archive.dash_shaders_v2 archive.dash_shaders_v3 archive.compressed_packages archive.compressed_packages_v2 archive.roster_2k"
 extern const char dsf_capabilities[];
