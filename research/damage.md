@@ -1547,12 +1547,14 @@ LODs `2–5` suffered three systemic failure modes:
 
 Zero fitted constants and zero per-car exceptions:
 
-- **`parts.part_spans(items, parts, *, ref=None)` & `DamagePlan._resolve_part_spans`:**
-  Measure each `rem_swing` panel's physical bounding span once at `lod == finest`
-  and cache it by `(_field_token(self.full_field), id(sections))` (and in
-  `_host_cache` when shared across `DamagePlan` instances, plus copying on the
-  fixed-section subset shortcut). At every coarser LOD (`lod != finest`), every
-  `rem_swing` panel present in `items` inherits its finest-LOD physical span
+- **`parts.part_spans(items, parts, *, ref=None)`, `DamagePlan._resolve_part_spans`,
+  and `assignment._assign_cache_{get,put}`:**
+  Measure each `rem_swing` panel's physical bounding span once at `lod == finest`,
+  keyed by `(_field_token(self.full_field), tuple(id(s) for s in sections))`,
+  persist it alongside the `dmg_assign` entry in `_host_cache` (inheriting its
+  `geo_sig` invalidation and syncing `_finest_spans` on cache hits), and copy it
+  across the fixed-section subset shortcut. At every coarser LOD (`lod != finest`),
+  every `rem_swing` panel present in `items` inherits its finest-LOD physical span
   (`ref[lab]`) instead of recomputing from a decimated coarse component.
 - **`plan.py` majority side-glass overlap tie-break:** When a side-glass
   triangle lies within `PART_MARGIN` of two adjacent doors at the B-pillar

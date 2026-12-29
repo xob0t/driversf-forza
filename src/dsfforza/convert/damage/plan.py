@@ -378,9 +378,9 @@ class DamagePlan(
                 self._assign[key] = out
                 self._members[key] = members
                 fspans = self.__dict__.setdefault("_finest_spans", {})
-                body_span = fspans.get((_field_token(self.full_field), id(self.car.body)))
+                body_span = fspans.get(self._span_key(self.car.body))
                 if body_span is not None:
-                    fspans[(_field_token(self.full_field), id(sections))] = body_span
+                    fspans[self._span_key(sections)] = body_span
                 return out
         f = self.full_field
         finest = min(sub.lod for s in sections for sub in s.subsections if sub.lod > 0)
@@ -738,24 +738,19 @@ class DamagePlan(
         self._assign_cache_put(sections, lod, out, members, sec_rep)
         return out
 
+    def _span_key(self, sections) -> tuple:
+        return (_field_token(self.full_field), tuple(id(s) for s in sections))
+
     def _resolve_part_spans(self, sections, lod: int, finest: int, pending: list, relabelled: list, rem_swing: set):
         """Measure part_spans at the finest LOD and reuse those physical spans at coarser LODs (#1389)."""
         items = [(t, a, c, lab) for (_, t, a, c, _), lab in zip(pending, relabelled)]
-        ftok = _field_token(self.full_field)
         fspans = self.__dict__.setdefault("_finest_spans", {})
-        skey = (ftok, id(sections))
-        hc = self.__dict__.get("_host_cache")
-        ckey = ("dmg_finest_spans", ftok, tuple(id(s) for s in sections)) if hc is not None else None
+        skey = self._span_key(sections)
         if lod == finest:
             span = part_spans(items, rem_swing)
             fspans[skey] = dict(span)
-            if ckey is not None:
-                hc[ckey] = dict(span)
             return span
-        ref = fspans.get(skey)
-        if ref is None and ckey is not None:
-            ref = hc.get(ckey)
-        return part_spans(items, rem_swing, ref=ref)
+        return part_spans(items, rem_swing, ref=fspans.get(skey))
 
     def label(self, pair) -> str:
         p = self.panels.get(pair)

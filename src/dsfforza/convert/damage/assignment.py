@@ -194,12 +194,16 @@ class _AssignmentMixin:
         hit = hc.get(self._assign_cache_key(sections, lod))
         if hit is None:
             return None
-        out, members, swinging, shut_line, tears, islands, sec_rep = hit
+        out, members, swinging, shut_line, tears, islands, sec_rep, finest_span = hit
         key = (id(sections), lod)
         self._assign[key] = out
         self._members[key] = members
         if swinging is not None:
             self.swinging = set(swinging)
+        if finest_span is not None:
+            self.__dict__.setdefault("_finest_spans", {})[
+                (_field_token(self.full_field), tuple(id(s) for s in sections))
+            ] = dict(finest_span)
         if shut_line is not None and "shut_line_parts" not in self.report:
             self.report["shut_line_parts"] = shut_line
         if tears is not None:
@@ -257,6 +261,9 @@ class _AssignmentMixin:
         hc = self._host_cache
         if hc is None:
             return
+        fspan = self.__dict__.get("_finest_spans", {}).get(
+            (_field_token(self.full_field), tuple(id(s) for s in sections))
+        )
         hc[self._assign_cache_key(sections, lod)] = (
             out,
             members,
@@ -265,6 +272,7 @@ class _AssignmentMixin:
             self.report.get("door_tears_m", {}).get(str(lod)),
             self.report.get("islands_merged", {}).get(str(lod)),
             sec_rep,
+            dict(fspan) if fspan is not None else None,
         )
 
     def _mixed_lamps(self):

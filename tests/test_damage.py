@@ -2025,17 +2025,14 @@ class CoarsePartSpans(unittest.TestCase):
             idx.extend([a, b, c, a, c, d])
         return carbin.SubSection(mat, lod, 4, (0.0, 1.0, 0.0, 1.0), idx)
 
-    def test_coarse_lod_assignment_inherits_finest_spans_and_cache(self):
-        # HOL_CommodoreVK_85 pattern: LOD 1 painted wings on +x/-x (33/34) span z in [0.8, 2.05].
-        # At LOD 2 each wing splits into two smaller painted pieces (0.28 + 0.15 m2) while a
-        # 0.45 m2 root-owned dsf_trim_art inner door-backing quad sits at z in [0.15, 0.65].
+    def _coarse_wing_fixture(self):
+        """HOL_CommodoreVK_85 pattern: intact L1 wings, split L2 paint + oversized backing quads."""
         wing_l, wing_r, chassis = (14, 16), (13, 15), (0, 0)
         verts: list[carbin.Vertex] = []
         subs = [
             self._connected_strip_sub(verts, "body_fh4", 1, 0.80, -0.20, 0.25, 0.80, 2.05),
             self._connected_strip_sub(verts, "body_fh4", 1, -0.80, -0.20, 0.25, 0.80, 2.05),
         ]
-        # Add LOD 2 vertices and subsections: 2 split paint pieces + 1 oversized backing quad per side.
         l2_quads = [
             ("dsf_trim_art", self._side_quad(0.72, -0.45, 0.45, 0.15, 0.65)),  # +x backing (0.45 m2)
             ("dsf_trim_art", self._side_quad(-0.72, -0.45, 0.45, 0.15, 0.65)),  # -x backing (0.45 m2)
@@ -2054,28 +2051,49 @@ class CoarsePartSpans(unittest.TestCase):
             subs.append(sub)
             l2_subs.append(sub)
         body = carbin.Section("body", (0, 0, 0), (0, 0, 0), (1, 1, 1), verts, [], subs)
+        base_plan = _plan(
+            {chassis: [(0.0, 0.0, -1.0)], wing_l: [(0.8, 0.0, 1.4)], wing_r: [(-0.8, 0.0, 1.4)]},
+            {chassis: 38, wing_l: 33, wing_r: 34},
+        )
+        shared_field, shared_panels = base_plan.full_field, base_plan.panels
 
-        def _make_plan(host_cache):
-            plan = _plan(
-                {chassis: [(0.0, 0.0, -1.0)], wing_l: [(0.8, 0.0, 1.4)], wing_r: [(-0.8, 0.0, 1.4)]},
-                {chassis: 38, wing_l: 33, wing_r: 34},
-            )
+        def make_plan(host_cache, body_sections, vote_counts: list[int]):
+            plan = object.__new__(damage.DamagePlan)
+            plan.panels = shared_panels
+            plan.chassis = chassis
+            plan.swinging = set()
+            plan.drawn = set()
+            plan.full_field = plan.ext_field = shared_field
+            plan.forza_box = shared_field.box
+            plan.opts = damage.DamageOptions()
             plan._assign, plan._members, plan._finest_spans, plan.report = {}, {}, {}, {}
             plan._host_cache = host_cache
             plan.independent = None
             plan.place = SimpleNamespace(dy=0.0, dz=0.0)
-            plan.car = SimpleNamespace(body=[body], scene=None)
-            plan._nearest_pairs = lambda pts, allowed, *_: [
-                (wing_l if pt[0] > 0 else wing_r) if (wing_l in allowed or wing_r in allowed) else chassis for pt in pts
-            ]
+            plan.car = SimpleNamespace(body=body_sections, scene=None)
+
+            def _vote(pts, allowed, *_):
+                vote_counts.append(len(pts))
+                return [
+                    (wing_l if pt[0] > 0 else wing_r) if (wing_l in allowed or wing_r in allowed) else chassis
+                    for pt in pts
+                ]
+
+            plan._nearest_pairs = _vote
             return plan
 
+        return body, l2_subs, make_plan, wing_l, wing_r, chassis
+
+    def test_coarse_lod_assignment_inherits_finest_spans_and_cache(self):
+        body, l2_subs, make_plan, wing_l, wing_r, chassis = self._coarse_wing_fixture()
         shared_cache: dict = {}
-        plan1 = _make_plan(shared_cache)
+        calls1: list[int] = []
+        plan1 = make_plan(shared_cache, [body], calls1)
         a1 = plan1.assignment([body], 1)
         self.assertEqual(plan1.swinging, {wing_l, wing_r})
         self.assertEqual(a1[id(body.subsections[0]), 0], wing_l)
         a2 = plan1.assignment([body], 2)
+        self.assertEqual(calls1, [12, 12])  # LOD 1 (12 tris) + LOD 2 (12 tris)
         # Backing quads trimmed to chassis; all 4 painted wing pieces stay on 33/34.
         self.assertEqual([a2[id(l2_subs[0]), k] for k in range(2)], [chassis, chassis])
         self.assertEqual([a2[id(l2_subs[1]), k] for k in range(2)], [chassis, chassis])
@@ -2084,16 +2102,46 @@ class CoarsePartSpans(unittest.TestCase):
         self.assertEqual([a2[id(l2_subs[4]), k] for k in range(2)], [wing_r, wing_r])
         self.assertEqual([a2[id(l2_subs[5]), k] for k in range(2)], [wing_r, wing_r])
 
-        # Second DamagePlan reusing shared_cache where only LOD 1 is cached still inherits
-        # the cached finest spans on LOD 2.
+        # Second DamagePlan reusing shared_field and shared_cache where only LOD 1 is cached
+        # hits _assign_cache_get on LOD 1 (zero LOD-1 recomputation) and inherits the cached
+        # finest spans on LOD 2, even with a fresh list container `[body]`.
         l2_keys = [k for k in list(shared_cache) if isinstance(k, tuple) and k[0] == "dmg_assign" and k[3] == 2]
-        for k in l2_keys:
-            del shared_cache[k]
-        plan2 = _make_plan(shared_cache)
+        self.assertEqual(len(l2_keys), 1)
+        del shared_cache[l2_keys[0]]
+        calls2: list[int] = []
+        plan2 = make_plan(shared_cache, [body], calls2)
         a2_cached = plan2.assignment([body], 2)
+        self.assertEqual(calls2, [12])  # LOD 1 served from cache; only LOD 2 voted
         self.assertEqual([a2_cached[id(l2_subs[0]), k] for k in range(2)], [chassis, chassis])
         self.assertEqual([a2_cached[id(l2_subs[2]), k] for k in range(2)], [wing_l, wing_l])
         self.assertEqual([a2_cached[id(l2_subs[5]), k] for k in range(2)], [wing_r, wing_r])
+
+    def test_budget_retry_subset_inherits_cached_finest_spans(self):
+        # Retry plan hits _assign_cache_get on `car.body` LOD 1, then calls
+        # `assignment(outside, 2)` via the fixed-section subset shortcut at LOD 1 and must
+        # still inherit `car.body`'s cached finest spans at LOD 2.
+        body, l2_subs, make_plan, wing_l, wing_r, chassis = self._coarse_wing_fixture()
+        interior = _quad_section("interior", [("black", self._side_quad(0.40, -0.10, 0.20, -0.30, 0.30))])
+        full_body = [body, interior]
+        outside = [body]
+        retry_cache: dict = {}
+        calls_r1: list[int] = []
+        r1 = make_plan(retry_cache, full_body, calls_r1)
+        r1.assignment(full_body, 1)
+        self.assertEqual(calls_r1, [12])
+
+        calls_r2: list[int] = []
+        r2 = make_plan(retry_cache, full_body, calls_r2)
+        r2.assignment(full_body, 1)  # cache hit on full_body LOD 1
+        self.assertEqual(calls_r2, [])
+        a2_sub = r2.assignment(outside, 2)  # LOD 1 via subset shortcut, LOD 2 computed
+        self.assertEqual(calls_r2, [12])
+        self.assertEqual([a2_sub[id(l2_subs[0]), k] for k in range(2)], [chassis, chassis])
+        self.assertEqual([a2_sub[id(l2_subs[1]), k] for k in range(2)], [chassis, chassis])
+        self.assertEqual([a2_sub[id(l2_subs[2]), k] for k in range(2)], [wing_l, wing_l])
+        self.assertEqual([a2_sub[id(l2_subs[3]), k] for k in range(2)], [wing_l, wing_l])
+        self.assertEqual([a2_sub[id(l2_subs[4]), k] for k in range(2)], [wing_r, wing_r])
+        self.assertEqual([a2_sub[id(l2_subs[5]), k] for k in range(2)], [wing_r, wing_r])
 
     def test_single_proved_fh4_rear_door_stays_swinging_without_partner(self):
         from dsfforza.convert import fh4_glass
