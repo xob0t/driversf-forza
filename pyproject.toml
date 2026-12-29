@@ -12,6 +12,7 @@ dependencies = [
     "rich>=15.0.0",
     "threadpoolctl>=3.7.0",
     "truststore>=0.10",  # thirdparty.py downloads: the OS certificate check (a fresh Windows lacks roots Python needs)
+    "zstandard>=0.23,!=0.26.0",
 ]
 
 [project.scripts]

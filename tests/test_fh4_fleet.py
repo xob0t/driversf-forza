@@ -148,9 +148,11 @@ class FleetTests(unittest.TestCase):
         for base in (build_base, fleet_base):
             self.assertEqual(p.parse_args(base).car_compression, car_compression.DEFAULT)
             self.assertEqual(p.parse_args([*base, "--car-compression", "deflate"]).car_compression, "deflate")
+            self.assertEqual(p.parse_args([*base, "--car-compression", "zstd"]).car_compression, "zstd")
+            self.assertEqual(p.parse_args([*base, "--car-compression", "zstd-f1"]).car_compression, "zstd-f1")
             self.assertEqual(p.parse_args([*base, "--car-compression", "off"]).car_compression, "off")
             with self.assertRaises(SystemExit):
-                p.parse_args([*base, "--car-compression", "zstd"])
+                p.parse_args([*base, "--car-compression", "lz4"])
 
         with (
             patch.object(fh4, "specification", return_value=SPEC),

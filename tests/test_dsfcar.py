@@ -847,6 +847,38 @@ class PackNoPackReusePicturesTest(PackBuilderVersionTest):
         self.assertEqual(leased_dup, [])  # 1 unique car -> no outer pool lease
         self.assertEqual(seen_dup, [(True, 2)])
 
+    def test_pack_dsfz_v2_zstd_and_zstd_f1_capabilities(self):
+        """dsfcar.pack with zstd / zstd-f1 emits archive.compressed_packages_v2 (not v1)
+        and passes validate, requires_of, read, and read_for_install."""
+        from dsfforza.build import car_compression
+
+        with mock.patch.object(dsfcar, "_gui", return_value=self.fake_gui()):
+            [pkg_plain] = dsfcar.pack(
+                self.build, ["TEST_Car_10"], self.tmp / "v2-off", compression="off", log=lambda *_: None
+            )
+            _, plain_sp, _ = dsfcar.read(pkg_plain)
+            for mode, expected_codec in (
+                ("zstd", car_compression.CODEC_ZSTD),
+                ("zstd-f1", car_compression.CODEC_ZSTD_F1),
+            ):
+                [pkg] = dsfcar.pack(
+                    self.build,
+                    ["TEST_Car_10"],
+                    self.tmp / f"v2-{mode}",
+                    compression=mode,
+                    log=lambda *_: None,
+                )
+                self.assertEqual(dsfcar.validate(pkg), [])
+                reqs = dsfcar.requires_of(pkg)
+                self.assertIn(car_compression.CAPABILITY_V2, reqs)
+                self.assertNotIn(car_compression.CAPABILITY, reqs)
+                m, sp, _, _, _ = dsfcar.read_for_install(pkg)
+                info = car_compression.parse_dsfz(sp)
+                self.assertEqual((info.format_version, info.codec), (2, expected_codec))
+                self.assertIn(car_compression.CAPABILITY_V2, m["requires"])
+                self.assertNotIn(car_compression.CAPABILITY, m["requires"])
+                self.assertEqual(car_compression.decompress_car_sp(sp), plain_sp)
+
 
 if __name__ == "__main__":
     unittest.main()
