@@ -2827,3 +2827,165 @@ Still open in #935: wrap-aware OOB UV sampling (`FER_812Superfast_18`),
 automatic `Horizon_A` height (`AUD_RS6_09`, `HOL_HSVGTS_11`, `INF_Q60_16`,
 `MIN_JCWBuggy_18`), kerning, automatic width, and non-DSF telemetry channels
 (fuel, temperature, odometer, trip, clock).
+
+## Animated nested `<Canvas>` envelopes, `sy != 1` half-plane text bounds, `Horizon_A` auto-height, and wrap-aware OOB UV sampling (Part 9F / Rank 4A + 4B + 4C, #935, confirmed-static)
+
+`convert.fh4_gauges` implements the three confirmed-static Rank 4 layers from
+the #935 RE census (`#issuecomment-8191645137`) across `storyboards.py`,
+`geometry.py`, `resources.py`, `canvas.py`, `tach.py`, and `digits.py` with
+zero fitted constants, zero HLSL ABI changes, zero per-car exceptions, and
+zero BC3 4 × 4 atlas block overlaps, advancing live FH4 digital dash coverage
+across all 485 single-XAML player pages from **161 -> 177** selected in
+`find()` (**+14** new 3D-bound, **+2** upgraded 3D-bound, **+2** `find()`-only
+rejected cleanly at non-planar 3D `_needle_plane()`, **`159 / 161`** existing
+panels byte-identical, **`0`** lost, **`0`** regressed).
+
+### Confirmed-static rules (zero fitting)
+
+1. **Rank 4A-1 — Animated nested `<Canvas>` movement envelope
+   (`storyboards.py`, `geometry.py`, `canvas.py`, `tach.py`; `+6` selected /
+   `+5` 3D-bound)**:
+   - Tightens `_track_values` to explicitly require `DoubleAnimation` or
+     `DoubleAnimationUsingKeyFrames` with bounded keyframe tags only
+     (`LinearDoubleKeyFrame`, `EasingDoubleKeyFrame`, `DiscreteDoubleKeyFrame`,
+     zero children, no `KeySpline`, no `EasingFunction`, no `By`/`IsAdditive`/
+     `IsCumulative`), failing closed on any easing overshoot (`BackEase`,
+     `ElasticEase`, non-monotonic `SplineDoubleKeyFrame`) or unknown track.
+   - Recursively bounds all drawable descendants of an animated `<Canvas>`
+     (including nested `Vertical -> Horizontal -> Image` G-accel markers and
+     `Tach_Slider_Body` tach sliders) into a conservative parent-space AABB
+     (`_subtree_local_aabb`, `_animated_canvas_local_aabb`), sweeping that
+     local AABB through `_animated_box_aabb` over all `(w, h, sx, sy)` endpoint
+     combinations, continuous `_swept_bounds` rotation arc, and `[tx, ty]`
+     intervals, and skips the subtree in `_subtree_outside_crop` / `_eval_canvas`
+     / `_eval_tach_canvas` strictly when disjoint from `st.box_n`.
+   - Unlocks **5** new 3D-bound cars (`POR_911GT3RS_18`, `POR_Cayenne_18`,
+     `RIM_Concept2_19`, `HYU_VelosterN_19`, `KTM_Xbow_13`) plus `FER_GTC4Lusso_17`
+     (`find()`-only, cleanly rejected at 3D `_needle_plane()` because its
+     2-triangle quad exceeds `_PLANAR_MAX_DEV_M`).
+2. **Rank 4A-2 — Half-plane `Right`/`Left` check for `sy != 1.0` off-crop text
+   (`canvas.py`: `_text_node_outside_box`; `+3` new 3D-bound)**:
+   - Restores `_text_outside_crop(..., check_y=False)` inside the `sy != 1.0`
+     branch before falling through to `_bounded_text_outside_crop`. Vertical
+     scaling leaves horizontal half-plane placement independent of string
+     length (`Right` cannot grow past `bx1 + pad_x`, `Left` cannot grow left
+     of `bx0 - pad_x`), while `skew_x != 0` still expands `pad_x` by
+     `|tan(skew_x)| * sy * vert_extent` (using conservative `max(h_max, sz *
+     _DG_MAX_BOT_EM)` when `Height` is omitted).
+   - Unlocks **3** new 3D-bound cars (`VW_34_BeetleGRC_17`,
+     `VW_GlobalRallyCross_Bug_15`, `min_xraidcountryman_13`) blocked only by
+     off-crop `sy != 1` unbounded `*LapTime` fields.
+3. **Rank 4B — Capture-proven `Horizon_A` (`DG1_Arial`) `auto_height_em`
+   (`resources.py`: `_auto_height_em`; `+3` new 3D-bound, `+1` upgraded
+   3D-bound)**:
+   - Closes the Part 9D holdout: `Horizon_A.vfont` (`i32[+152]=1799`,
+     `i32[+156]=463`, `i32[+160]=94`, `i32[+188]=2048`) yields
+     `Hauto = (1799 + 463) / 2048 = 1.1044921875 em`, confirmed on `640 × 360`
+     DX11 `digitalGaugeCapture.swatchbin` for `MAS_LevanteS_17` (`Text_Gear`
+     `"1"`, `S=58.667, sy=0.9`, omitted `Height`: `116 / 117` within 1 byte vs
+     `29 / 104` misses for `S` and `32 / 116` for `+gap`) and cross-checked on
+     `BUG_Chiron_17` (`Text_Speed` `"0"`, `max=5` vs `24` for `S`).
+   - Admits `"Horizon_A"` alongside `{"DG2_LCD", "DG5_QuartzMS", "Moire"}`;
+     `LineHeight` overrides and proportional `DG4_PF_Ronda_Seven` Speed remain
+     blocked.
+   - Unlocks **3** new 3D-bound cars (`AUD_RS6_09`, `HOL_HSVGTS_11`,
+     `INF_Q60_16`) and upgrades `MIN_JCWBuggy_18` (`512 × 512` v1 `28i / 23L`
+     -> `2048 × 2048` `FORZA_DashboardWipe2K` v3 `28i / 24L` + `Moire` live
+     gear).
+4. **Rank 4C — Wrap-aware OOB UV sampling via proven `g_samplerLinearWrap`
+   (`geometry.py`: `_wrapped_bc3_tiles`, `digits.py`:
+   `_eval_wrapped_oob_composite`; `+3` new 3D-bound with 4A synergy, `+1`
+   upgraded 3D-bound, `+1` `find()`-only)**:
+   - Using the confirmed-static Part 9E proof that `digitalgauge` /
+     `digitalgauge_clearcoat` always samples `DigitalGaugeTexture` with
+     `S1[1] = g_samplerLinearWrap` (`18 / 18` RDEF shaders), out-of-bounds
+     composite crops `[ox, x_end) × [oy, y_end)` are partitioned modulo
+     `(1280 * scale, 720 * scale)` into exact in-bounds sub-crops.
+   - **Fail-closed invariant**: the primary tile `k = (0, 0)` supplies all live
+     channels (`FORZA_Dashboard` `o.uv.zw` and cutouts stay strictly in
+     `[0, 1280) × [0, 720)` with zero HLSL changes), while EVERY wrapped tile
+     `k != (0, 0)` touching `crop_s` is evaluated against the XAML and MUST
+     succeed cleanly with zero live gear, speed, needle, `AnalogGear`, or tach
+     ops overlapping the wrapped triangle pixels (dilated by 1 px for bilinear
+     filter support). All in-bounds islands retain the exact existing
+     `_clamped_bc3_crop` path.
+   - Unlocks **3** new 3D-bound cars (`BMW_M4_14`, `BMW_M4GTS_16`, and
+     `POR_992_19` via 4A+4C synergy — unlocking both `Moire` live gear + km/h
+     speed on `Gauges grp=0` and the planar `AnalogSpeed` needle on `Gauges
+     grp=1` onto `1024 × 512` Volt), upgrades `FER_812Superfast_18`
+     (`1024 × 1024` Volt -> `2048 × 2048` `FORZA_Dashboard2K` with `+20` live
+     tach layers + secondary `Moire` gear + `Moire` km/h speed), selects
+     `FER_Portofino_18` in `find()` (cleanly rejected at non-planar 3D
+     `_needle_plane()`), and keeps `FER_F12_13` & `FER_F12tdf_15` **100%
+     byte-identical**.
+
+### 485-page replay and paired `--host-free` verification (Part 9F)
+
+Full replay across all 485 single-XAML FH4 player pages on `ocean` (`nice -n
+19`, `/srv/dsfforza/runs/part9f/{before,after}.json`, `0280f8c6` before vs
+Part 9F after; `470` with display meshes, `0` errors, `0` BC3 4 × 4 block
+overlaps across all `177` live panels):
+
+- **Coverage**: **161 -> 177** selected in `find()` (`+14` new 3D-bound, `+2`
+  upgraded 3D-bound, `+2` `find()`-only rejected at non-planar `_needle_plane()`,
+  `0` lost, `0` regressed, **`159 / 161` existing panels byte-identical**):
+  - **Rank 4A-1 (Animated nested `<Canvas>`)**: `POR_911GT3RS_18` (`1024 × 1024`,
+    `DG5_QuartzMS` gear + km/h speed, `121` tris), `POR_Cayenne_18`
+    (`1024 × 512`, `Moire` gear + km/h speed + `AnalogSpeed` needle),
+    `RIM_Concept2_19` (`1024 × 1024`, `AnalogGear`, `76` tris),
+    `HYU_VelosterN_19` (`512 × 512` v1, `1i / 5L`, `2` tris), `KTM_Xbow_13`
+    (`512 × 512` v1, `1i / 1L`, `14` tris); `FER_GTC4Lusso_17` (`find()`-only,
+    `0` bound tris).
+  - **Rank 4A-2 (`sy != 1.0` off-crop text half-plane)**: `VW_34_BeetleGRC_17`
+    (`1024 × 1024`, `DG2_LCD` gear, `26` tris), `VW_GlobalRallyCross_Bug_15`
+    (`1024 × 1024`, `DG2_LCD` gear, `26` tris), `min_xraidcountryman_13`
+    (`1024 × 1024`, `DG5_QuartzMS` gear, `2` tris).
+  - **Rank 4B (`Horizon_A` `auto_height_em`)**: `AUD_RS6_09` (`1024 × 1024`,
+    `Horizon_A` gear + km/h speed, `90` tris), `HOL_HSVGTS_11` (`2048 × 2048`,
+    `Horizon_A` km/h speed, `102` tris), `INF_Q60_16` (`2048 × 2048`,
+    `AnalogGear` + `Horizon_A` mph speed, `142` tris), and upgraded
+    `MIN_JCWBuggy_18` (`512 × 512` v1 `28i / 23L` -> `2048 × 2048` v3
+    `28i / 24L` [`1` wipe, `MaxRpm=5000`] + `Moire` live gear, `300` tris).
+  - **Rank 4C (Wrap-aware OOB UV sampling)**: `BMW_M4_14` (`2048 × 2048` Volt,
+    `Horizon_A` gear + mph speed, `382` tris), `BMW_M4GTS_16` (`2048 × 2048`
+    Volt, `Horizon_A` gear, `151` tris), `POR_992_19` (`1024 × 512` Volt,
+    `Moire` gear + km/h speed + `AnalogSpeed` needle via 4A+4C synergy),
+    upgraded `FER_812Superfast_18` (`1024 × 1024` Volt -> `2048 × 2048` v2
+    `+20` tach layers + secondary `Moire` gear + `Moire` km/h speed);
+    `FER_Portofino_18` (`find()`-only, `0` bound tris).
+  - **Controls / blocked unchanged**: `FER_F12_13`, `FER_F12tdf_15`,
+    `MAZ_MX5_16` byte-identical; `AUD_RS3_11`, `AUD_RS4Avant_13`,
+    `AUD_RS4_06`, `KTM_XBowGT4_18`, `BEN_ContinentalSS_17` remain `None`.
+
+Matched 9-car paired `--host-free` builds on `ocean`
+(`/srv/dsfforza/runs/part9f/{pkg_before,pkg_after}`, shared manifest
+`specifications.json`, `18 / 18` `dsfcar.validate == []`; offline `1280 × 720`
+physical `DAY` DriverEye renders via `car_render.load_scene` +
+`render_compare.cockpit_camera`):
+
+| Car | Delta | VEHC kind 1 delta | `requires` delta | Changed DriverEye px |
+| --- | --- | ---: | --- | ---: |
+| `POR_911GT3RS_18` | NEW `DG5_QuartzMS` gear + km/h speed (`1024 × 1024` Volt) | `+1,077,248 B` | unchanged (Volt) | `426` |
+| `VW_34_BeetleGRC_17` | NEW `DG2_LCD` gear (`1024 × 1024` Volt) | `+1,052,672 B` | unchanged (Volt) | `1,171` |
+| `AUD_RS6_09` | NEW `Horizon_A` gear + km/h speed (`1024 × 1024` Volt) | `+1,052,672 B` | unchanged (Volt) | `3,365` |
+| `MIN_JCWBuggy_18` | UPGRADED `28i/23L -> 28i/24L` (`v3` wipe + `Moire` gear, `2048 × 2048`) | `+3,936,256 B` | `v1 -> v3` | `2,106` |
+| `BMW_M4_14` | NEW OOB wrap `Horizon_A` gear + mph speed (`2048 × 2048` Volt) | `+4,202,496 B` | unchanged (Volt) | `18,984` |
+| `FER_812Superfast_18` | UPGRADED OOB wrap `+20L` tach + gear + km/h (`2048 × 2048` v2) | `+3,153,920 B` | `+dash_shaders_v2` | `13` (`46,923` passenger MFD) |
+| `POR_992_19` | NEW 4A+4C `Moire` gear + km/h + `AnalogSpeed` needle (`1024 × 512` Volt) | `+573,440 B` | unchanged (Volt) | `15,530` |
+| `FER_F12_13` | CONTROL (`2048 × 2048` v2) | `+0 B` (identical) | unchanged | `0` |
+| `MAZ_MX5_16` | CONTROL (`1024 × 1024` Volt) | `+0 B` (identical) | unchanged | `0` |
+
+All 6 non-needle changed cars leave VEHC kinds `0` and `2` byte-identical;
+`POR_992_19` leaves kind `2` byte-identical and updates kind `0` (`+0 B`, VO3D
+speed-needle calibration for the newly bound `AnalogSpeed` needle); both
+controls (`FER_F12_13`, `MAZ_MX5_16`) are 100% byte-identical across all
+`.dsfcar` members and VEHC kinds `0 / 1 / 2`.
+
+Still open in #935: `LineHeight` overrides (`AUD_RS3_11`, `AUD_RS4Avant_13`,
+`AUD_RS4_06`), kerning, proportional `DG4_PF_Ronda_Seven` `{Binding Speed}`,
+`TextAlignment="Center"` `{Binding Speed}`, `{Binding TachText}`, unproven
+non-DSF bounds (`KTM_XBowGT4_18` `FuelText`, `BEN_ContinentalSS_17`
+`Odomenter`), and structural/shader-ceiling features (animated non-DSF
+telemetry, `ColorAnimation`, circular rotating-arc `Tach`, non-linear
+`AnalogSpeed`, `Path`/`ImageBrush`/`GradientBrush`/`OpacityMask`/
+`ClipToBounds`/`Image.Clip`).

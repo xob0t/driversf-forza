@@ -729,7 +729,7 @@ def _eval_tach_canvas(
     vis = node.get("Visibility", "Visible")
     is_tach_canvas = name in tst.plan.tracks
     if name in tst.plan.unsupported:
-        return name not in st.geom_targets and _subtree_outside_crop(node, px, py, st, parent_m)
+        return _subtree_outside_crop(node, px, py, st, parent_m)
     if not is_tach_canvas:
         if tst.composite and st.is_analog_target(name):
             assert st.analog_gear is not None and st.analog_t is not None
@@ -750,7 +750,7 @@ def _eval_tach_canvas(
         elif name in st.startup_visible and op == 1.0:
             vis = "Visible"
         elif name in st.all_targets or vis != "Visible" or op != 1.0:
-            return name not in st.geom_targets and _subtree_outside_crop(node, px, py, st, parent_m)
+            return _subtree_outside_crop(node, px, py, st, parent_m)
     if node.get("ClipToBounds", "False") == "True" or node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
         return False
     local_m = _canvas_transform_matrix(node, name, st)

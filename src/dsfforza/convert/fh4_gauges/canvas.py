@@ -14,6 +14,7 @@ from dsfforza.convert.fh4_gauges.geometry import (
     _ALLOWED_TRANSFORM_ATTRS,
     _IDENT_2D,
     _TRANSFORM_ORDER,
+    _animated_box_aabb,
     _animated_outside,
     _elem_local_matrix,
     _elem_transformed_bounds,
@@ -25,6 +26,7 @@ from dsfforza.convert.fh4_gauges.geometry import (
     _parse_affine_rt,
     _parse_rto,
     _parse_rto_str,
+    _parse_transform_group,
     _trans_2d,
     _transform_box_aabb,
 )
@@ -337,6 +339,8 @@ def _text_node_params(node: ET.Element, px: float, py: float, st: _GearEvalState
         or sy <= 0
     ):
         return None
+    if (sy != 1.0 or skew_x != 0.0) and ("LineHeight" in node.attrib or "LineHeight" in st_props):
+        return None
     if height is None and (sy != 1 or skew_x != 0):
         font = st.fonts.get(ff or "")
         if font is not None and font.auto_height_em is not None:
@@ -401,6 +405,25 @@ def _text_node_outside_box(
         _, ny0, _, ny1 = box_n
         if y_lo >= ny1 or y_hi <= ny0:
             return True
+        # Vertical scaling cannot move Right-aligned text rightward or Left-aligned text leftward;
+        # skew shear uses the full scaled vertical extent (including conservative max-em height when omitted).
+        skew_h = max(h_max, sz * _DG_MAX_BOT_EM) if (h_decl is None and skew_x != 0.0) else h_max
+        vert_extent = sy * (skew_h - min(0.0, g_top))
+        if _text_outside_crop(
+            ff,
+            left,
+            top,
+            w,
+            sz,
+            align,
+            sx,
+            skew_x,
+            box_n,
+            rto_centre=rto_c,
+            vert_extent=vert_extent,
+            check_y=False,
+        ):
+            return True
         return _bounded_text_outside_crop(
             node.get("Text", ""),
             font,
@@ -412,7 +435,7 @@ def _text_node_outside_box(
             skew_x,
             box_n,
             rto_centre=rto_c,
-            vert_extent=sy * (h_max - min(0.0, g_top)),
+            vert_extent=vert_extent,
         )
     if _text_outside_crop(
         ff,
@@ -460,6 +483,8 @@ def _text_node_bounds(
     min_top_em, max_bot_em = _font_y_bounds_em(font, text)
     g_top, g_max = sz * min_top_em, sz * max_bot_em
     h_max = max(h_decl or 0.0, g_max)
+    if h_decl is None and (sy != 1.0 or skew_x != 0.0):
+        h_max = max(h_max, sz * _DG_MAX_BOT_EM)
     if sy != 1.0:
         rto_pt = _parse_rto_str(rto)
         if rto_pt is None or not (0.0 <= rto_pt[1] <= 1.0):
@@ -622,6 +647,164 @@ def _canvas_bg_outside(
     return x1 <= nx0 or x0 >= nx1 or y1 <= ny0 or y0 >= ny1
 
 
+_EMPTY_AABB: tuple[float, float, float, float] = (math.inf, math.inf, -math.inf, -math.inf)
+
+
+def _union_aabb(
+    a: tuple[float, float, float, float], b: tuple[float, float, float, float]
+) -> tuple[float, float, float, float]:
+    if a == _EMPTY_AABB:
+        return b
+    if b == _EMPTY_AABB:
+        return a
+    return min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])
+
+
+def _rect_or_image_local_aabb(
+    node: ET.Element, tag: str, name: str, st: _GearEvalState
+) -> tuple[float, float, float, float] | None:
+    """Conservative parent-space AABB of one Rectangle/Image over base + storyboard keyframes."""
+    if node.get("Visibility", "Visible") in {"Hidden", "Collapsed"} and name not in st.all_targets:
+        return _EMPTY_AABB
+    if node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
+        return None
+    rx, ry = float(node.get("Canvas.Left", 0)), float(node.get("Canvas.Top", 0))
+    rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
+    if not all(math.isfinite(v) for v in (rx, ry, rw, rh)) or rw < 0 or rh < 0:
+        return None
+    if tag == "Rectangle" and "Stroke" in node.attrib:
+        sw = float(node.get("StrokeThickness", 1.0))
+        if not math.isfinite(sw) or sw < 0:
+            return None
+    if tag == "Image" and (rw <= 0 or rh <= 0):
+        if "Width" in node.attrib and "Height" in node.attrib:
+            return None
+        img = _resolve_rgba8(node, st)
+        if img is None:
+            return None
+        dims = _image_resolved_dims(node, img.shape[1], img.shape[0])
+        if dims is None:
+            return None
+        rw, rh = dims
+    rto = _parse_rto(node)
+    if rto is None:
+        return None
+    tg = _element_transform(node, tag)
+    if tg is not None:
+        return _animated_box_aabb(rx, ry, rw, rh, tg, rto, st.anim_map.get(name), stroke_pad=0.0)
+    if name in st.anim_map or name in st.geom_targets:
+        return None
+    local_m = _element_affine_matrix(node, tag, rx, ry, rw, rh)
+    return _transform_box_aabb(local_m, 0.0, 0.0, rw, rh) if local_m is not None else None
+
+
+def _canvas_rt_child(node: ET.Element, st: _GearEvalState) -> tuple[bool, ET.Element | None]:
+    """Validate property children on `<Canvas>`, returning `(ok, RenderTransform_or_None)`."""
+    rt_tag = f"{_UI}Canvas.RenderTransform"
+    rt_node: ET.Element | None = None
+    for c in node:
+        ctag = c.tag.split("}")[-1]
+        if "." not in ctag or c.tag.endswith("VisualStateGroups"):
+            continue
+        if c.tag == rt_tag and rt_node is None and not _subtree_has_target(c, st.all_targets):
+            rt_node = c
+            continue
+        return False, None
+    return True, rt_node
+
+
+def _canvas_children_aabb(node: ET.Element, st: _GearEvalState) -> tuple[float, float, float, float] | None:
+    acc = _EMPTY_AABB
+    for child in node:
+        if child.tag == f"{_UI}Canvas.RenderTransform":
+            continue
+        cb = _subtree_local_aabb(child, st)
+        if cb is None:
+            return None
+        acc = _union_aabb(acc, cb)
+    return acc
+
+
+def _animated_canvas_local_aabb(
+    node: ET.Element, name: str, st: _GearEvalState
+) -> tuple[float, float, float, float] | None:
+    """Conservative parent-space swept AABB for an animated nested `<Canvas>` subtree (#935 Part 9F)."""
+    if node.get("ClipToBounds", "False") == "True" or node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
+        return None
+    ok_rt, rt_node = _canvas_rt_child(node, st)
+    if not ok_rt:
+        return None
+    anim = st.anim_map.get(name)
+    if anim is None or "other" in anim:
+        return None
+    tg = _parse_transform_group(rt_node) if rt_node is not None else (1.0, 1.0, 0.0, 0.0, 0.0)
+    if tg is None:
+        return None
+    rto = _parse_rto(node)
+    if rto is None:
+        return None
+    cx, cy = float(node.get("Canvas.Left", 0)), float(node.get("Canvas.Top", 0))
+    cw, ch = float(node.get("Width", 0)), float(node.get("Height", 0))
+    if not all(math.isfinite(v) for v in (cx, cy, cw, ch)) or cw < 0 or ch < 0:
+        return None
+    has_non_trans = tg[0] != 1.0 or tg[1] != 1.0 or tg[4] != 0.0 or any(k in anim for k in ("sx", "sy", "rot"))
+    if has_non_trans and rto != (0.0, 0.0) and ("Width" not in node.attrib or "Height" not in node.attrib):
+        return None
+    child_box = _canvas_children_aabb(node, st)
+    if child_box is None:
+        return None
+    has_bg = node.get("Background", "Transparent") not in {"Transparent", "#00000000"}
+    if child_box == _EMPTY_AABB and not has_bg:
+        return _EMPTY_AABB
+    return _animated_box_aabb(
+        cx,
+        cy,
+        cw,
+        ch,
+        tg,
+        rto,
+        anim,
+        local_box=None if child_box == _EMPTY_AABB else child_box,
+        include_self_rect=has_bg,
+    )
+
+
+def _subtree_local_aabb(node: ET.Element, st: _GearEvalState) -> tuple[float, float, float, float] | None:
+    """Conservative parent-space AABB enclosing all poses of every drawable element under `node`."""
+    tag = node.tag.split("}")[-1]
+    name = _node_name(node, tag)
+    if tag in {"StoryboardController", "VisualStateManager.VisualStateGroups"}:
+        return _EMPTY_AABB
+    if tag == "Path":
+        return _EMPTY_AABB if _is_empty_path(node, name, st) else None
+    if tag == "Canvas":
+        if node.get("Visibility", "Visible") in {"Hidden", "Collapsed"} and name not in st.all_targets:
+            return _EMPTY_AABB
+        if name in st.geom_targets or name in st.anim_map:
+            return _animated_canvas_local_aabb(node, name, st)
+        if node.get("ClipToBounds", "False") == "True" or node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
+            return None
+        local_m = _canvas_transform_matrix(node, name, st)
+        if local_m is None:
+            return None
+        child_box = _canvas_children_aabb(node, st)
+        if child_box is None:
+            return None
+        if node.get("Background", "Transparent") not in {"Transparent", "#00000000"}:
+            cw, ch = float(node.get("Width", 0)), float(node.get("Height", 0))
+            if not (math.isfinite(cw) and math.isfinite(ch)) or cw < 0 or ch < 0:
+                return None
+            child_box = _union_aabb(child_box, (0.0, 0.0, cw, ch))
+        return _EMPTY_AABB if child_box == _EMPTY_AABB else _transform_box_aabb(local_m, *child_box)
+    if tag in ("Rectangle", "Image"):
+        return _rect_or_image_local_aabb(node, tag, name, st)
+    if tag == "FastTextBlock":
+        if node.get("Visibility", "Visible") in {"Hidden", "Collapsed"} and name not in st.all_targets:
+            return _EMPTY_AABB
+        return _text_node_bounds(node, 0.0, 0.0, st)
+    return None
+
+
 def _subtree_outside_crop(
     node: ET.Element,
     px: float,
@@ -639,11 +822,20 @@ def _subtree_outside_crop(
     if tag == "Canvas":
         if node.get("Visibility", "Visible") in {"Hidden", "Collapsed"} and name not in st.all_targets:
             return True
-        if (
-            name in st.geom_targets
-            or node.get("ClipToBounds", "False") == "True"
-            or node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS
-        ):
+        if name in st.geom_targets:
+            local_box = _animated_canvas_local_aabb(node, name, st)
+            if local_box is None:
+                return False
+            if local_box == _EMPTY_AABB:
+                return True
+            x0, y0, x1, y1 = (
+                _transform_box_aabb(parent_m, *local_box)
+                if parent_m is not None
+                else (local_box[0] + px, local_box[1] + py, local_box[2] + px, local_box[3] + py)
+            )
+            nx0, ny0, nx1, ny1 = st.box_n
+            return x1 <= nx0 or x0 >= nx1 or y1 <= ny0 or y0 >= ny1
+        if node.get("ClipToBounds", "False") == "True" or node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
             return False
         local_m = _canvas_transform_matrix(node, name, st)
         if local_m is None:
@@ -1713,7 +1905,7 @@ def _eval_canvas(
         if name in st.startup_visible and op == 1.0:
             vis = "Visible"
         elif name in st.all_targets or vis != "Visible" or op != 1.0:
-            return name not in st.geom_targets and _subtree_outside_crop(node, px, py, st, parent_m)
+            return _subtree_outside_crop(node, px, py, st, parent_m)
     if node.get("ClipToBounds", "False") == "True" or node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
         return False
     local_m = _canvas_transform_matrix(node, name, st)
