@@ -1406,3 +1406,59 @@ def test_fallback_mounting_surface_accel_parity():
         dm_sw = front_map(tris)
         res_sw = P.fallback_height(dm_sw, 0.39, SIZE, ground=0.0)
     assert res_native == res_sw
+
+
+def test_fallback_prefers_backed_candidate_over_unbacked_drop():
+    # Mirrors FH4 QDA_VTech_77 front / BMW_98_325iFD_89 rear: an upper painted lip with
+    # >= UNBACKED_DROP (50%) open air > OPENING behind it must not outrank a backed
+    # surface below it at the same face coverage and cause _rest_fallback to drop the plate.
+    tris = (
+        quad(-0.5, 0.5, 0.25, 0.34, 1.91, cls=4, name="bumperFa")
+        + quad(-0.5, 0.5, 0.34, 0.36, 2.00, cls=4, name="bumperFa")
+        + quad(-0.5, 0.5, 0.36, 0.45, 1.91, cls=4, name="bumperFa")
+        + quad(-0.5, 0.5, 0.45, 0.50, 2.00, cls=1, name="bumperFa")
+        + quad(-0.5, 0.5, 0.50, 0.57, 1.80, cls=1, name="bumperFa")
+    )
+    dm = P.depth_map(tris, "front", (-0.6, 0.6), (0.20, 0.58))
+    face = P.face_cells(dm)
+    non_mount = P._non_mount_mask(dm)
+    # Sanity check: the upper lip at y=0.51 itself fails _rest_fallback (>= UNBACKED_DROP).
+    r_hi, c_hi = P._in_bounds_window(dm, (0.0, 0.51), SIZE, 0.20)
+    t_hi, b_hi, n_hi, _ = P.rest(dm, r_hi, c_hi, (0.0, 0.51), face[r_hi, c_hi])
+    assert P._unbacked_fraction(dm, (0.0, 0.51), SIZE, t_hi, b_hi, n_hi - P.PROUD, face, non_mount) >= P.UNBACKED_DROP
+    # fallback_height selects a backed candidate below and _rest_fallback accepts it.
+    y, size, _ = P.fallback_height(dm, 0.50, SIZE, ground=0.20)
+    rows, cols = P._in_bounds_window(dm, (0.0, y), size, 0.20)
+    tilt, bend, depth, _ = P._rest_fallback(dm, rows, cols, (0.0, y), size, np.isfinite(dm.depth[rows, cols]))
+    unbacked = P._unbacked_fraction(dm, (0.0, y), size, tilt, bend, depth, face, non_mount)
+    assert unbacked < P.UNBACKED_DROP and y <= 0.46, (y, unbacked)
+
+
+def test_fallback_rear_preserves_uniform_trim_artwork():
+    # Mirrors #1284 (fh1/MAS_MC12Corsa_08 rear): a flat, fully backed rear dsf_trim_art
+    # panel (cls=4, feat=0) must stay preferred over a narrow, partially unbacked lower
+    # painted bumper edge. (Rear depth uses +z, smaller is nearer the rear viewer.)
+    rear_tris = (
+        quad(-0.5, 0.5, 0.25, 0.34, -1.80, cls=1, name="bumperRa")  # 20 cm recessed underbody (> OPENING)
+        + quad(-0.5, 0.5, 0.34, 0.43, -2.00, cls=1, name="bumperRa")  # narrow painted lower bumper lip
+        + quad(-0.5, 0.5, 0.43, 0.72, -1.96, cls=4, name="bumperRa")  # flat uniform rear trim panel
+    )
+    dm = P.depth_map(rear_tris, "rear", (-0.6, 0.6), (-0.1, 1.0))
+    y, size, _ = P.fallback_height(dm, 0.46, SIZE, ground=0.20)
+    assert y >= 0.49, (y, size)
+
+
+def test_fallback_front_does_not_trade_backed_grille_for_unbacked_lip():
+    # Mirrors FH4 AUD_TTRS_10 front: a front single-frame grille with a thin lower paint
+    # chin must not jump onto the chin where ~45% of the plate hangs over unbacked air.
+    ttrs_like = (
+        quad(-0.5, 0.5, 0.16, 0.24, 1.82, cls=4, name="bumperFa")  # 18 cm deep opening under chin (> OPENING)
+        + quad(-0.5, 0.5, 0.24, 0.30, 2.00, cls=1, name="bumperFa")  # 6 cm thin painted splitter lip
+        + quad(-0.5, 0.5, 0.30, 0.65, 1.94, cls=4, name="bumperFa")  # single-frame backed grille
+    )
+    dm = front_map(ttrs_like)
+    y, size, _ = P.fallback_height(dm, 0.40, SIZE, ground=0.16)
+    rows, cols = P._in_bounds_window(dm, (0.0, y), size, 0.16)
+    tilt, bend, depth, _ = P._rest_fallback(dm, rows, cols, (0.0, y), size, np.isfinite(dm.depth[rows, cols]))
+    unbacked = P._unbacked_fraction(dm, (0.0, y), size, tilt, bend, depth, P.face_cells(dm), P._non_mount_mask(dm))
+    assert y > 0.34 and unbacked < 0.10, (y, unbacked)

@@ -1384,6 +1384,33 @@ def _mounting_surface_mask(dm: DepthMap) -> np.ndarray:
     return np.isin(dm.cls, SURFACE_CLASSES) & (dm.feat != FEAT_GRILLE)
 
 
+def _unbacked_fraction(
+    dm: DepthMap,
+    centre: tuple[float, float],
+    size: tuple[float, float],
+    tilt: float,
+    bend: float,
+    depth: float,
+    face: np.ndarray,
+    non_mount: np.ndarray,
+) -> float:
+    """Share of unclamped inside-plate cells unsupported (> OPENING behind the rested
+    plane, off-map, off face_cells, or over lamp/wing/exhaust/glass; #277, #878)."""
+    pr, pc = _plate_cells(dm, centre, size)
+    p_win = dm.depth[pr, pc]
+    p_ok = np.isfinite(p_win)
+    ii, jj = np.mgrid[pr, pc]
+    plane = depth + tilt * (dm.y_of(ii) - centre[1]) + bend * np.abs(dm.s_of(jj) - centre[0])
+    p_open = ~p_ok | (p_win - plane > OPENING)
+    p_blocked = (dm.feat[pr, pc] == FEAT_LAMP) | non_mount[pr, pc] | (dm.cls[pr, pc] == CLASS["glass"]) | ~face[pr, pc]
+    (cs, cy), (w, h) = centre, size
+    raw_r = max(0, math.floor(dm.row(cy - h / 2)) + 1 - math.ceil(dm.row(cy + h / 2)))
+    raw_c = max(0, math.floor(dm.col(cs + w / 2)) + 1 - math.ceil(dm.col(cs - w / 2)))
+    total = raw_r * raw_c
+    backed = int((~(p_open | p_blocked)).sum()) if p_win.size else 0
+    return 1.0 - backed / total if total else 1.0
+
+
 def _backed_window_mask(
     dm: DepthMap,
     rows: slice,
@@ -1430,7 +1457,11 @@ def fallback_height(
     height, _width = dm.depth.shape
     y_min = dm.y1 - height * PX if ground is None else ground
     face = face_cells(dm)
-    mount = _mounting_surface_mask(dm)
+    # Front textured panels (cls=4, dsf_trim_art) are air intakes/grilles whose mesh is
+    # texture, not geometry (see POCKET_ENDS); on the rear, dsf_trim_art panels are valid
+    # fascia/deck mounts handled by _RearArt (#1284), while FEAT_GRILLE stays non-mounting
+    # on both ends (#1367).
+    mount = _mounting_surface_mask(dm) if dm.end == "front" else (dm.feat != FEAT_GRILLE)
     # Badge cells in a run wider than BADGE_BAND are grille artwork drawn with a badge
     # technique (the BMW M1's nose band), not an emblem.
     badge = dm.feat == FEAT_BADGE
@@ -1459,7 +1490,7 @@ def fallback_height(
             r, c_ = win
             ok = face[r, c_]
             cover = float(ok.mean())
-            gap, mixed, art_mixed = 1.0, 1.0, 0.0
+            gap, mixed, unbacked_ok, unbacked = 1.0, 1.0, 1.0, 1.0
             if ok.sum() > 6:
                 # The mean gap under the plate once tilted and bent onto the face (rest),
                 # including protruding non-mount wing struts or exhausts in the window so a
@@ -1467,28 +1498,31 @@ def fallback_height(
                 rest_mask = ok | (np.isfinite(dm.depth[r, c_]) & non_mount[r, c_])
                 tilt, bend, nearest, gaps = rest(dm, r, c_, (0.0, y), rest_mask)
                 gap = float(gaps.mean())
+                unbacked = _unbacked_fraction(dm, (0.0, y), size, tilt, bend, nearest - PROUD, face, non_mount)
                 # Section and material boundaries (bonnet shut line, bumper to body, the
                 # edge of a grille), excluding unbacked inside-plate air (> OPENING behind
-                # the rested plane, #1297) and non-mounting grilles/textured artwork (#1367):
-                # the plate on one backed solid mounting surface.
+                # the rested plane, #1297) and non-mounting grilles (#1367), while keeping
+                # unbacked air strictly more costly than a backed grille (unbacked_ok).
                 ok_backed = _backed_window_mask(dm, r, c_, y, size, ok, tilt, bend, nearest)
+                unbacked_ok = 1.0 - float(ok_backed.sum()) / float(ok.sum())
                 sc_ok = sec_cls[r, c_][ok_backed & mount[r, c_]]
                 mixed = 1.0 - int(np.bincount(sc_ok).max()) / float(ok.sum()) if sc_ok.size else 1.0
-                if dm.art is not None and cover == 1.0 and mixed == 1.0:
-                    sc_all = sec_cls[r, c_][ok_backed]
-                    if sc_all.size and int(np.bincount(sc_all).max()) == int(ok.sum()):
-                        art_mixed = dm.art.mixed(dm, r, c_)
+                if dm.art is not None and mixed == 0.0 and cover == 1.0:
+                    mixed = dm.art.mixed(dm, r, c_)
             hide = float(hidden[r, c_].mean())
-            cost = GAP_COST * gap + 0.1 * abs(float(dy)) + MIX_COST * (mixed + art_mixed) + SHRINK_COST * (1.0 - k)
+            cost = GAP_COST * gap + 0.1 * abs(float(dy)) + MIX_COST * (mixed + unbacked_ok) + SHRINK_COST * (1.0 - k)
             if float(emblem[r, c_].mean()) > HIDE_NONE:
                 cost += HIDE_STEP
             on_emblem = float(lettering[r, c_].mean())
             pick = (y, size, hide, mixed, float(lamp[r, c_].mean()), on_emblem, float(non_mount[r, c_].mean()))
-            key = (round(cover, 1), -(cost + HIDE_COST * hide))
+            # Prefer candidates that satisfy _rest_fallback's UNBACKED_DROP backing rule
+            # at the same face coverage so a backed face is never dropped for an unbacked one.
+            backed_ok = unbacked < UNBACKED_DROP
+            key = (round(cover, 1), backed_ok, -(cost + HIDE_COST * hide))
             if best is None or key > best[0]:
                 best = (key, *pick)
             cells_hide = float(hidden_cells[r, c_].mean())
-            key = (round(cover, 1), -(cost + HIDE_COST * cells_hide))
+            key = (round(cover, 1), backed_ok, -(cost + HIDE_COST * cells_hide))
             if plain is None or key > plain[0]:
                 plain = (key, y, size, cells_hide, mixed, *pick[4:])
     if best is None:  # the host's height maps outside the depth map (plan() skips the end)
@@ -1629,19 +1663,7 @@ def _rest_fallback(
     rest_mask = on_face | (ok & non_mount[rows, cols])
     b, bend, nearest, _ = rest(dm, rows, cols, centre, rest_mask if rest_mask.sum() >= 6 else ok)
     depth = nearest - PROUD
-    pr, pc = _plate_cells(dm, centre, size)
-    p_win = dm.depth[pr, pc]
-    p_ok = np.isfinite(p_win)
-    ii, jj = np.mgrid[pr, pc]
-    plane = depth + b * (dm.y_of(ii) - centre[1]) + bend * np.abs(dm.s_of(jj) - centre[0])
-    p_open = ~p_ok | (p_win - plane > OPENING)
-    p_blocked = (dm.feat[pr, pc] == FEAT_LAMP) | non_mount[pr, pc] | (dm.cls[pr, pc] == CLASS["glass"]) | ~face[pr, pc]
-    (cs, cy), (w, h) = centre, size
-    raw_r = max(0, math.floor(dm.row(cy - h / 2)) + 1 - math.ceil(dm.row(cy + h / 2)))
-    raw_c = max(0, math.floor(dm.col(cs + w / 2)) + 1 - math.ceil(dm.col(cs - w / 2)))
-    total = raw_r * raw_c
-    backed = int((~(p_open | p_blocked)).sum()) if p_win.size else 0
-    unbacked = 1.0 - backed / total if total else 1.0
+    unbacked = _unbacked_fraction(dm, centre, size, b, bend, depth, face, non_mount)
     if unbacked >= UNBACKED_DROP:
         raise ValueError(f"{dm.end} plate: no solid mounting face near y {centre[1]:.2f} ({unbacked:.0%} unbacked)")
     return b, bend, depth, (on_face if on_face.sum() >= 6 else ok)
