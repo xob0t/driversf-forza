@@ -293,6 +293,113 @@ on 243 (`vm2-20261221-090851`, `vm2-20261221-091120`). In
 `out/rc/host-243-334`, their scores improved from 1.814 to 1.479 and
 0.617 to 0.533. The three controls on 240, 205 and 132 were unchanged.
 
+## FH4 rear side doors (#937, confirmed-static)
+
+At `f514185f`, `fh4._host_free_info` reads the FH4 database for the VSCT
+specification. The hierarchy makes its own call to `host_select.forza_info`
+in `hierarchy_gen.detect_layout`. Because `port_car.build_car` keeps the PC
+database out of the disc camera and damage readers, the second lookup
+normally searches the Xbox databases. A miss used to return the body
+default immediately. For example, `ALF_Giulia_16` gets sedan / 4 from the
+full FH4 database and coupe / 2 in the hierarchy. A hit can also give a
+misleading class or glass measurement. The 1931 Bentley gets a two-door
+glass hint even with the full database.
+
+For loaded FH4 cars in the existing car door classes, use both rear
+bindings before either fallback. In `fh4/parts._window_panels`,
+`fh4_doors.door_bindings` requires selected exterior `Doors` draws named
+`doorlr` and `doorrr`. Each group must be unskinned, with a single
+transform on its corresponding `boneDoorLR` or `boneDoorRR`.
+`fh4_glass._opens` requires a positive-duration GR2 track on that bone
+whose endpoint orientations differ even allowing for q and −q.
+`SceneInputs.door_bones` retains the proof. No extra archive read is needed.
+
+The 759 stock player scenes on ocean gave 107 paired bindings, six
+singletons and 646 without a proved rear side. All 214 paired sides also
+rotate in the closing clip. A raw skeleton name would count the unused
+RR bone on `FER_355Berlinetta_94`. A mesh token alone would count fixed
+geometry, and a single binding would count the asymmetric
+`HYU_VelosterN_19`. The Audi RS7 has both tracks but only RR passes
+the common rigid-transform check. It stays on the fallback.
+
+Two of the 107 pairs are split cargo doors. `FOR_Transit_65` is outside
+the door rule as a van. `MIN_Traveller_65` is also a van in FH4 bucket 16
+but gets the coupe fallback without that row. Where a rigid inward pane
+retains the door's bind matrix, compare the modelbin origin
+`-transform[3][2]` (see `fh4/mesh._geometry` for the z reversal) with
+the rear axle `mid_z + wheelbase / 2`. Both Traveller origins are 1.562 m
+aft, behind its 1.070 m axle. All observed side-door origins on the
+paired four-wheel cars are ahead of the axle. The source side views
+also show the Traveller leaves meeting at the centreline across the
+tail. An unglazed door still has the rigid mesh and clip proof.
+
+### Roster replay
+
+Read the 759 `fh4 stock --all --host-free` specifications with `read_car`
+and the full export. Compare the full database call and the hierarchy
+call separately, then run `detect_layout`, `generate_hierarchy`,
+`upvh.parse` and `validate_invariants` for the 757 four-wheel scenes.
+Reuse the generated tree where both inputs (class and count) agree.
+
+| Check | Before | After |
+| --- | ---: | ---: |
+| Full FH4 lookup with four doors | 126 | 149 |
+| Host-free trees with both type-1 roles 54 and 55 | 38 | 117 |
+| Host-free trees without either role | 719 | 640 |
+| Invalid generated trees | 0 | 0 |
+
+The two six-wheel cars keep legacy hosts. No body class changes. A door
+pair cannot distinguish a sedan from a hatch, pickup or SUV. In particular
+the hierarchy can still report the generic coupe class with four doors.
+The Xbox glass and handle rule, including #1363, is unchanged across 722
+cached inputs (170 FH1 and 552 FM4). All 79 added pairs have left and
+right rear side geometry behind the front doors in the source contact
+sheets. No two-door car gained a rear pair.
+
+**Both lookups changed (22)**
+
+`AUS_FX4_64`, `AUS_FX4_Stories_64`, `BEN_8Litre_31`, `CAD_CTSVSedan_16`, `CHE_ImpalaSS_96`,
+`dod_chargersrthellcat_15`, `for_crownvictoria_10`, `FOR_FalconGTF_15`, `FOR_FalconXAStreet_72`, `FOR_FalconXAStreet_HE_72`,
+`for_superdeluxewoody_46`, `HOL_CommodoreVK_85`, `HOL_CommodoreVL_88`, `HOL_HSVGTSR_96`, `JAG_MkII38_59`,
+`MIT_GalantVR4_92`, `QUA_Regalia_23`, `REN_ClioRS16_16`, `ren_cliors_13`, `SUB_199_WRXSTIVT15r_16`,
+`SUB_199_WRXSTIVT15rWP_16`, `SUB_LegacyRS_90`.
+
+**Only the host-free hierarchy changed (57)**
+
+`ALF_155_92`, `ALF_Giulia_16`, `ALF_Giulia_HE_16`, `ALF_Stelvio_18`, `AUD_RS4_01`,
+`AUD_RS6_15`, `ben_bentayga_16`, `BEN_TurboR_92`, `BMW_M5_18`, `BMW_M5_95`,
+`BMW_M5E28_HE_88`, `CAD_XTSLimo_13`, `CHE_ColoradoZR2_17`, `CIT_2CV6Bond_81`, `CIT_DS23_75`,
+`FOR_DebertiF150_18`, `FOR_FocusRS_17`, `FOR_FocusRS_RETAIL_17`, `FOR_RangerRaptor_19`, `HON_CivicTypeR_15`,
+`HON_CivicTypeR_18`, `INF_Q50ER_14`, `JAG_FPace_17`, `JAG_IPACE_18`, `jag_xes_15`,
+`JAG_XFRS_15`, `JEE_Cherokee_14`, `JEE_Gladiator_20`, `JEE_Trackhawk_18`, `KIA_Stinger_18`,
+`LAM_LM002_86`, `LAM_Urus_12`, `LAM_Urus_19`, `LR_Velar_18`, `MAS_Ghibli_14`,
+`MAS_LevanteS_17`, `MER_A45AMG_13`, `MER_AMGGT4_18`, `MER_E63AMG_13`, `MER_E63SAMG_18`,
+`MER_ProjectEAT_17`, `MER_XClass_18`, `MIN_Countryman_18`, `NIS_SentraNismo_18`, `NIS_Titan_17`,
+`NIS_Titan_HE_17`, `POR_MacanTurbo_19`, `POR_MecanTurbo_15`, `POR_Panamera_17`, `QUA_RegaliaTypeD_23`,
+`RAM_RebelTRX_17`, `REN_MeganeRS_18`, `ROV_SD1_84`, `SUB_WRXSTI_15`, `TOY_HiluxArctic_14`,
+`VOL_850_97`, `vol_v60polestar_15`.
+
+**Only the full lookup changed (1)**
+
+`LAN_Delta_92` already had a four-door tree. All 79 changed trees go from
+two to four doors. The Hilux previously got two by default on a missing
+count. In the full lookup 19 counts move from two to four and four from
+unknown to four (`AUS_FX4_64`, `AUS_FX4_Stories_64`, `REN_ClioRS16_16`,
+`ren_cliors_13`).
+
+### Packed prediction and limits
+
+Paired stock template-266 fleet packages at spool 1 passed UPVH lint
+(12/12). In both Giulias, the I-Pace and the 2015 Civic Type R the new
+roles 54 / 55 swing with slot and model pairs (21,24) / (19,22).
+The packed mask-64 inward glass uses those pairs on 111 / 112 / 92
+triangles per side respectively, previously zero. The 370Z and 2012 M5
+retain identical drawn-data digests. This checks topology and cabin
+binding only. On the I-Pace the visible exterior door skin still uses
+the chassis at mid-door despite the new records (#1375). Held doors,
+detached-part packing, and exterior ownership remain separate from
+the count. No in-game result is inferred.
+
 ## Original 573-car survey (`out/host-picks.tsv`)
 
 Regenerate the donor list with
