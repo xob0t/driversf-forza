@@ -3768,3 +3768,68 @@ already had zero intensity. In paired builds of `BMW_M5_12`,
 per car changed only `g_v4DecalGloss` from `(0.0017, 20, 0, 0)` to
 `(0, 1, 0, 0)`. Its first two components drive `intensity * pow(s, power)`.
 The exterior mirror badge on control `BMW_M5E28_88` kept its highlight.
+
+### DriverEye bonnet and co-moving accessory binding (#1303, confirmed-static)
+
+Vanilla DSF binds kind-1 (DriverEye) bonnet geometry to the vehicle's UPVH
+role-4 bonnet record (`dngvehicles.sp`, all 150 vehicles): **138/140** vanilla
+vehicles with role-4 triangles in kind 2 also bind role 4 in kind 1 (`266`
+`402/816` on `(17, 19)`, `147` `682/682` on `(17, 19)`, `234` `576/576` on
+`(19, 21)`); the only two without role-4 triangles in kind 1 are cab-over
+vehicles with no visible bonnet (`167` `City_Transit_Bus_2010`, `259`
+`VW_Camper_1965`).
+
+Previously `convert_interior` populated kind-1 `skin` only with `glass_skin`,
+`popup_skin`, and `steering_wheel`, leaving all bonnet geometry and co-moving
+bonnet accessories on the chassis `(0, 0)`.
+
+- **759-car stock FH4 audit (`origin/master` `7a01325b`):** `729/759` player
+  scenes have exterior `hooda` (`719` emitted directly to DriverEye `cabin`,
+  `10` exterior/shell-only, `30` with no `hooda`). Among `driver=True` draws,
+  `311` cars carry boned `LidSection` bonnet accessories in `cabin["body"]`
+  (`hoodbadge`, `hoodlivery`, `hoodcustom`, `hoodvent`, `hoodemblem`,
+  `hoodtrim`, `hooddiamond`, `hoodhoneycomb`, `tach`/`gaugeface`, etc.), `1`
+  car (`BUI_GSX_70`) carries a boned hood-tach glass cover in
+  `cabin["glass_glasstachcluster_fh4"]`, `4` cars (`ALF_GiuliaTZ2_65`,
+  `EAE_Speedster_12`, `FER_F40Competizione_89`, `FOR_Supervan3_94`) carry
+  boned passive bonnet side-marker covers in `cabin["light_cover"]`, and `55`
+  of `73` un-boned candidate cars have `RootLidTracker` Voronoi-promoted
+  bonnet accessories in `sections["body"]` with paired `driver=True` draws.
+- **719-car Xbox (`FM4`/`FH1`) cockpit audit:** `695/719` keep `hooda` and
+  `3/719` (`CHE_Chevelle_70`, `CHE_ElCaminoSS_70`, `CHR_GTX_71`) also keep
+  `hooda_vent` under `forza2dsf.vanilla_sections`.
+- **Derived rule (`fh4/parts.py`, `forza2dsf/conversion.py`,
+  `cockpit/interior.py`):**
+  1. `fh4/parts.py` forwards exterior `lid_bind` onto paired `driver` draws
+     in `_DriverMeshes.add` and mirrors `RootLidTracker.bind(sections)`
+     promotions onto their paired `cabin` subsections via
+     `_DriverMeshes.sync_root_lids(sections)`.
+  2. `conversion._interior_bonnet_binding(dmg, car)` resolves `dmg._first((4,))`
+     (actual UPVH role-4 bonnet panel only, never falling back to role 37
+     front structure) and, for FH4 scenes, collects the set of `(bone,
+     transform)` keys uniquely owned by exterior `hooda` (matching
+     `fh4.lid_accessories`, preserving swapped-bone cars like
+     `LAM_LP6704SV_10`).
+  3. `interior._add_cockpit_geometry` splits mixed `current_secs` /
+     `current_shell` sections without renaming them so every `hood*` section
+     and every FH4 `LidSection` with `lid_bind[0] == "hood"` in
+     `bonnet_lid_owners` binds to `bonnet_skin`, while unrelated `body`,
+     `light_cover`, `interior`, `steering_wheel`, door, and windscreen
+     geometry keeps its own `s9`.
+- **Paired verification (`7a01325b` vs branch):**
+  - 6 FH4 host-free builds (`dsfcar.validate` 0 errors, kind 0 and kind 2
+    byte-identical on all 6, intact DriverEye 800×450 renders `0` changed
+    pixels on all 6): `BUI_GSX_70` `(15, 17)` `0 -> 7,148` tris (incl. `36`
+    hood-tach glass cover tris; `7,084/7,084` kind-2 exact matches moved from
+    `(0, 0)` to `(15, 17)`), `TAL_SunbeamLotus_79` `(15, 17)` `0 -> 814`,
+    `CHE_NovaSS_69` `(14, 16)` `0 -> 5,582`, `ALF_GiuliaTZ2_65` `(14, 16)`
+    `0 -> 1,651` (incl. `504` passive marker cover tris); controls
+    `GMC_Vandura_83` (`0 -> 0`) and `KTM_Xbow_13` (`0 -> 0`) byte-identical
+    across all three entries.
+  - 3 Xbox host-free builds (`out/before-xbox-1303` vs `out/after-xbox-1303`,
+    `0` lint errors): `CHE_Chevelle_70@fm4` `(16, 18)` `0 -> 6,425` tris
+    (`hooda` + `hooda_vent`), `FOR_MustangBOSS429_70@fh1` `(15, 17)`
+    `0 -> 1,405` tris (`hooda`), control `LOT_2Eleven_09@fh1` `0 -> 0`
+    (unchanged). `render_compare diff` (`out/rc/xbox-1303`): `2 changed (0
+    drawn differently, 2 alike), 1 unchanged` (`CHE_Chevelle_70` `0.999 ->
+    0.999`, `FOR_MustangBOSS429_70` `3.458 -> 3.458`).
