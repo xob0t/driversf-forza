@@ -11,7 +11,15 @@ from dataclasses import replace
 import numpy as np
 from PIL import Image
 
-from dsfforza.convert import fh4_badge_bake, fh4_calipers, fh4_ext_badges, fh4_forzavista, fh4_lamps, paint
+from dsfforza.convert import (
+    fh4_badge_bake,
+    fh4_calipers,
+    fh4_emboss,
+    fh4_ext_badges,
+    fh4_forzavista,
+    fh4_lamps,
+    paint,
+)
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.fh4_dials import PrivateGauge, black_mask, joint_gauge_window
 from dsfforza.formats import dds
@@ -132,16 +140,21 @@ def signed_mask(data):
     return Image.fromarray(np.rint(np.clip(fh4_badge_bake.signed_red(data), 0, 1) * 255).astype(np.uint8))
 
 
-def _collect_badges(exterior, cabin, kind, part, model, mesh, mat, lods, driver):
+def _collect_badges(exterior, cabin, emboss, kind, part, model, mesh, mat, lods, driver):
     if lods and exterior is not None and fh4_ext_badges.is_exterior_badge(kind, part, mat):
         exterior.append(fh4_ext_badges.BadgeDraw(kind, part, model, mesh, mat))
-    if (
-        driver
-        and getattr(mat.params, "shader_name", None) in fh4_badge_bake.SHADERS
-        and section_name(kind, part) in ("interior", "steering_wheel")
-        and not getattr(mat, "primary_paint", False)
+    if not driver or getattr(mat, "primary_paint", False):
+        return
+    if getattr(mat.params, "shader_name", None) in fh4_badge_bake.SHADERS and section_name(kind, part) in (
+        "interior",
+        "steering_wheel",
     ):
         cabin.append((model, mesh, mat))
+    elif fh4_emboss.is_candidate(mat):
+        from .mesh import section_for_mesh
+
+        if section_for_mesh(kind, part, model, mesh, {}, articulated=False) in ("interior", "steering_wheel"):
+            emboss.append((model, mesh, mat))
 
 
 def _badge_uv(model, mesh, tile):
@@ -365,6 +378,7 @@ class Sheets:
         self.private_gauge = None
         self.badges = None
         self.cabin_art = None
+        self.cabin_emboss = None
 
     @property
     def printed_gauge(self):
@@ -386,11 +400,12 @@ class Sheets:
         surfaces = defaultdict(list)
         rotors = []
         cabin_badges = []
+        cabin_emboss = []
         other_gayge = False
         other_mats = set()
         for kind, model, mask, *_ in parts:
             for mesh, part, mat, lods, driver in selected_meshes(kind, model, mask, panes):
-                _collect_badges(badge_draws, cabin_badges, kind, part, model, mesh, mat, lods, driver)
+                _collect_badges(badge_draws, cabin_badges, cabin_emboss, kind, part, model, mesh, mat, lods, driver)
                 if path := shift_pattern_path(mesh, mat):
                     patterns[path].append((model, mesh))
                 shader = getattr(mat.params, "shader_name", None)
@@ -438,6 +453,7 @@ class Sheets:
         self.plan_lenses(existing, candidates, trim_filters, black_filters)
         self.plan_lamps(lamps)
         self.plan_cabin_badges(cabin_badges)
+        self.plan_cabin_emboss(cabin_emboss)
 
     def _rotor_draw_rgb(self, model, mesh, mat):
         from .mesh import decode
@@ -489,6 +505,16 @@ class Sheets:
                 items.append((mesh, tile, uv))
         if items:
             self.cabin_art, self.cabin_routes = _pack_badges(items)
+
+    def plan_cabin_emboss(self, draws):
+        if not draws:
+            return
+        cache = {}
+
+        def load(path):
+            return fh4_calipers._load_dds_bytes(self.ns, path, cache)
+
+        self.cabin_emboss = fh4_emboss.plan_cabin_emboss(draws, load)
 
     def _lamp_maps(self, mat, *, lens):
         fields = mat.params.parameters

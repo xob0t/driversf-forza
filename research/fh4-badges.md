@@ -674,3 +674,130 @@ positive and negative handedness meshes and convex/concave relief matches FH4.
    via `(float3x3)g_WorldToCam`, reflects `-vc` across `nc`, samples
    `g_samSphericalEnvMap`, and blends via Schlick Fresnel
    `F = saturate(gloss.w * lerp(gloss.z, 1, (1 - saturate(dot(N_bump, E)))^5))`.
+
+## Category 1 embossed cabin exporter (#1313 PR 2, confirmed-static)
+
+`src/dsfforza/convert/fh4_emboss.py` wires FH4's normal-only embossed
+steering-wheel and cabin logos into `FORZA_CockpitEmboss_LOD1` (`0xF024A081`,
+`archive.cockpit_emboss_v1`).
+
+### Confirmed-static shader equations (`Shaders.zip`, `CarLightScenario.pc.{vso,pso}`)
+
+Disassembled from `/srv/dsfforza/fh4/media/_library/Shaders.zip` via
+`d3dcompiler_47.dll` (`D3DDisassemble`) with Grub `CBMP`/`TXMP` hash tables:
+
+* All four shaders unpack `TANGENT0` (`DXGI 24`, `R10G10B10A2_UNORM`) via
+  `T_f = normalize(v2.xyz * 2 - 1)` and `h_f = v2.w * 2 - 1` (`.vso`), sample
+  all maps via `S1[1]` (`g_samplerLinearWrap`), apply `normal_scale`
+  (`4005214566`) only when `use_normal_map` (`1430086685`) is true, and gate
+  cutout alpha from `1770825295` (`T5[16].r`) on `2797540840`.
+* `int_ch1_normdiffuseopacity` (`CBMP 0x74c`, `TXMP 0x898`) and
+  `w_int_ch1_normdiffuseopacity` (`CBMP 0x77c`, `TXMP 0x8f4`) with
+  `94634471=False`:
+  * If `2560295535` (`is_metal`): `D = 0`, `F0 = colour_a * 1559741323`
+    (`colour_a = 2395847380` or `2475239088` for `w_`).
+  * Else: `D = 4111874494`, `F0 = 707099360`.
+  * Normal `T7[18].rg` (`4192733069`); local AO `T7[18].a` gated by
+    `3900104140`.
+* `int_ch1diffnormglossalpha` (`CBMP 0x734`, `TXMP 0x930`) with
+  `83425786=False`:
+  * `D = 4111874494`; `tint = T10[21].rgb` (`1284940182`) if `259058124` else
+    `237580586`; `high = tint * 530277512`; `F0 = lerp(2434032491, high, T7[18].r)`
+    if `1898331831` else `high` (`T7[18] = 2837404023`).
+  * Normal `T9[20].rg` (`4192733069`); local AO is a separate map `T8[19].r`
+    (`4101427739`, tiling `1737689294`) gated by `3900104140`.
+* `int_ch1_dualsurface_diffuse` (`CBMP 0x764`, `TXMP 0x94c`) with
+  `83425786=False`:
+  * `w = T7[18].r` (`2837404023`); `D = lerp(1525282501, 1472405926, w)`.
+  * `tint = T9[20].rgb` (`1284940182`) if `259058124` else `237580586`;
+    `base_f0 = tint * 1535809763`; `F0 = lerp(base_f0, 1141578547, w)` if
+    `1898331831` else `base_f0`.
+  * Normal `T8[19].rg` (`4192733069`); local AO `T8[19].a` gated by
+    `3900104140`.
+
+Clean normal-incidence linear reflectance is baked as
+`R = saturate((D * (1 - F0) + F0) * local_ao)` (matching `fh4_badge_bake`
+`bias=0.0` and `fh4_forzavista.reflectance`), sRGB-encoded into `emboss_diff`
+(`DXT5`, `dwCaps |= 0x8000`) with linear opacity in alpha, while normal `.rg` is
+packed linearly into `emboss_nrm` (`DXT5_NM`: `A = nx`, `G = ny`, `R = B = 0`,
+`dwCaps & 0x8000 == 0`).
+
+### Candidate scope, DXGI formats, and fail-closed rules
+
+* **Data-derived folder scope:** `cars/_library/textures/{mfr,mfr_model,mfr_trimlevel,mfr_partsbrands,amw_badges,mfr_emblems}/swatches/`
+  and `car_local/textures/mfr/swatches/`, excluding `bmw_stitch_*` and
+  `carpaint_standard` / enabled diffuse-map draws (`94634471=True` /
+  `83425786=True`). Driver-only draws (`interior` + `steering_wheel`);
+  exterior sections (`Platform`, `Engine`, `Doors`, `Hood`, `PrimaryLights`)
+  are never routed.
+* **DXGI normal-map decoding (759-car census across 642 driver draws):**
+  * `DXGI 28` (`R8G8B8A8_UNORM`, 544 draws), `DXGI 83` (`BC5_UNORM`, 80 draws),
+    `DXGI 80` (`BC4_UNORM`, 10 draws — D3D11 `(R, 0, 0, 1)`), `DXGI 99`
+    (`BC7_SRGB`, 2 draws: `FOR_FiestaST_14` `st_002_diff`, `LOT_ExigeS_12`
+    `alpine_002_diff` — hardware sRGB decode to linear).
+  * **`DXGI 84` (`BC5_SNORM`, 5 draws — confirmed on `86_002_nrml`,
+    `mustang_006_nrml`, `svt_001_nrml`):** FH4 stores `[0, 1]`-encoded normals
+    in the `[0, +127]` half of SNORM (median `0.500` for flat normals) so D3D11
+    hardware returns `~0.5` before the shader's `2 * nrm - 1`. Clamping decoded
+    SNORM `[-1, 1]` to `[0, 1]` matches D3D11 directly.
+  * **Fail-closed:** Missing texture (`por_928gts_93` `por_emblem_005_nrml`),
+    flat normal map (`max(|nx-128|, |ny-128|) == 0`), inactive draw
+    (`normal_scale == 0` with `use_opacity=False` and `use_local_ao=False`,
+    e.g. `TOY_CelicaGT_74`), mismatched active tilings, missing/non-DXGI-24
+    `TANGENT0`, or active vertex morphing all fail closed to the prior path.
+* **Geometry, tangents, and capability gating:**
+  * `fh4/parts.py` emits `cockpit_badge_emboss.fh4` (cutout, excluded from sky
+    occluders in `forza2dsf/vertices.py`) or `cockpit_badge_emboss_opaque.fh4`
+    (opaque, kept as occluder), both marked `driver_only_overlay=True` so
+    `fit_wheel` is unchanged, and carrying steering-wheel spindle skinning on
+    `steering_wheel`.
+  * `fh4_emboss.attach_pool_tangents` writes Forza-carbin-space `(T_c.xyz, h_dsf)`
+    onto `lod0_vertices.quaternions` after `_apply_rake_pitch` (rotating by
+    `rake_pose[2]` about `+X`), `cockpit/geometry.py` (`transform_cockpit_wheel`)
+    preserves `_VertexPool` and rotates emboss tangents on cockpit wheel
+    overrides, `cull_sections`/`decimate_section` preserve `pool.quaternions`,
+    and `forza2dsf/geometry.py` packs DSF-space `(T_dsf.xyz, h_dsf)` into
+    stride-32 `s12` across fused C++, NumPy batch, and scalar paths.
+  * `decals.plan_cockpit` runs after `cull_sections`, so `emboss_diff` /
+    `emboss_nrm` TEXCs, `FORZA_CockpitEmboss_LOD1` MACOs, and
+    `archive.cockpit_emboss_v1` in `car.json` `requires` are emitted strictly
+    when at least one embossed draw survives.
+
+### 759-car stock FH4 replay and paired verification (`ocean`)
+
+* **Full 759-car `before` (`5cbda24f`) vs `after` `read_car` replay:**
+  * `0` conversion errors across all 759 cars (`0` exterior emboss leaks, `0`
+    exterior subsection hash diffs, `0` Category 2 `cockpit_badge.fh4` count
+    diffs).
+  * **306 cars changed**, **640 draws**, **8,509 triangles**:
+    * Steering wheel (`steering_wheel`): **105 cars / 116 draws** (100% of
+      steering-wheel candidates, including `FOR_MustangSVTCobraR_93`).
+    * Other cabin sections: **261 cars / 524 draws** (the 2 excluded draws are
+      the fail-closed `por_928gts_93` missing normal map and `TOY_CelicaGT_74`
+      inactive draw).
+  * **453 cars** have 0 embossed draws.
+  * Raw emboss DDS (`emboss_diff + emboss_nrm`) across the 306 cars: min 43 KiB,
+    median 1,360 KiB, max 10,880 KiB (`2048x2048` on 3 cars: `FER_599XX_10`,
+    `FER_599XXEvolution_12`, `FER_FXX_05`).
+* **Paired `--host-free` `.dsfcar` builds (`ocean`, `dsfcar.validate == []` on all 12 pairs):**
+  * **Unchanged controls (`ACU_NSX_16`, `ALF_GTA_65`):** 100% byte-identical
+    `car.sp` (`+0 B`), `0` emboss MACOs, NO `archive.cockpit_emboss_v1` in
+    `car.json` `requires`.
+  * **Showcase cars (`FOR_MustangSVTCobraR_93`, `FOR_FiestaST_14`,
+    `TOY_GT86_13`, `HON_NSXR_05`, `FOR_MustangCobraR_00`, `FOR_RacingPuma_99`):**
+    byte-identical kind 0 & kind 2 exterior VEHC, `d_sp = +5 KB..+208 KB`
+    compressed DSFZ, `kind 1` VEHC `6.39..8.25 MiB`, `g_texDiffuseMap`
+    `dwCaps & 0x8000 == True` and `g_texNormalMap` `dwCaps & 0x8000 == False`,
+    `archive.cockpit_emboss_v1` present in `requires`.
+  * **Peak kind-1 VEHC check (heaviest 2048x2048 emboss cars):**
+    `FER_599XX_10` `17.93 MiB` (`+238.8 KB` DSFZ), `FER_599XXEvolution_12`
+    `17.47 MiB` (`+239.5 KB`), `FER_FXX_05` `16.20 MiB` (`+299.7 KB`),
+    `KOE_CCX_06` `11.60 MiB` (`+251.7 KB`) — >14 MiB headroom below the 32 MiB
+    cap with zero mip shedding or overflows.
+  * **Physical DriverEye renders (`car_render.load_scene(entry="interior", physical=True)`):**
+    crisp 3D normal-mapped relief verified on `FOR_MustangSVTCobraR_93`
+    (steering-wheel Ford oval + dash Running Pony), `FOR_RacingPuma_99` (Ford
+    oval), `HON_NSXR_05` (`BC5_UNORM` MOMO cutout + relief), `TOY_GT86_13`
+    (`BC5_SNORM` 86 hub), `FOR_MustangCobraR_00` (Mustang script), and
+    `FOR_FiestaST_14` (`BC7_SRGB` ST cutout). Both Category 1 and Category 2
+    of #1313 are now complete.

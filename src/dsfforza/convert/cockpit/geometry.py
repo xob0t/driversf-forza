@@ -1796,8 +1796,59 @@ def transform_cockpit_wheel(
         return dataclasses.replace(v, position=p, normal=n)
 
     out = copy.copy(section)
-    out.lod0_vertices = [move(v) for v in section.lod0_vertices]
+    has_emboss = any(getattr(sub, "emboss", None) is not None for sub in section.subsections)
+    pool0 = section.lod0_vertices
+    if (
+        (has_emboss or getattr(pool0, "quaternions", None) is not None)
+        and isinstance(pool0, carbin._VertexPool)
+        and pool0._items is None
+    ):
+        pos, nrm, uv0, uv1, ao = carbin.pool_arrays(pool0)
+        new_pos, new_nrm = pos.copy(), nrm.copy()
+        quats = pool0.quaternions.copy() if pool0.quaternions is not None else None
+        if has_rot:
+            rad = math.radians(deg)
+            c_r, s_r = math.cos(rad), math.sin(rad)
+            py, pz = new_pos[:, 1] - pivot[1], new_pos[:, 2] - pivot[2]
+            new_pos[:, 1] = pivot[1] + py * c_r - pz * s_r
+            new_pos[:, 2] = pivot[2] + py * s_r + pz * c_r
+            ny, nz = new_nrm[:, 1].copy(), new_nrm[:, 2].copy()
+            new_nrm[:, 1] = ny * c_r - nz * s_r
+            new_nrm[:, 2] = ny * s_r + nz * c_r
+            if quats is not None:
+                qy, qz = quats[:, 1].copy(), quats[:, 2].copy()
+                quats[:, 1] = qy * c_r - qz * s_r
+                quats[:, 2] = qy * s_r + qz * c_r
+        if has_pos:
+            new_pos += (dx, dy, dz)
+        out.lod0_vertices = carbin._VertexPool(
+            None,
+            (new_pos, new_nrm, uv0, uv1, ao),
+            extra_arr=pool0._extra_arr,
+            position_step=pool0._position_step,
+            quaternions=quats,
+        )
+    else:
+        out.lod0_vertices = [move(v) for v in section.lod0_vertices]
     out.lod_vertices = [move(v) for v in section.lod_vertices]
+    if has_rot and has_emboss:
+        rad = math.radians(deg)
+        c_r, s_r = math.cos(rad), math.sin(rad)
+        subs = []
+        for sub in section.subsections:
+            emb = getattr(sub, "emboss", None)
+            if emb is not None:
+                t_arr = emb.tangents.copy()
+                ty = t_arr[:, 1].copy()
+                tz = t_arr[:, 2].copy()
+                t_arr[:, 1] = ty * c_r - tz * s_r
+                t_arr[:, 2] = ty * s_r + tz * c_r
+                s2 = copy.copy(sub)
+                s2.emboss = dataclasses.replace(emb, tangents=t_arr)
+                subs.append(s2)
+            else:
+                subs.append(sub)
+        out.subsections = subs
     return out
 
 

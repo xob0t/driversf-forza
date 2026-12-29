@@ -14,6 +14,7 @@ from dsfforza.convert import (
     fh4_backing,
     fh4_doors,
     fh4_emblems,
+    fh4_emboss,
     fh4_ext_badges,
     fh4_forzavista,
     fh4_glass,
@@ -291,9 +292,10 @@ def _window_panels(parts, panes, archive, door_panes, door_bones=None):
 
 
 class _DriverMeshes:
-    def __init__(self, cabin, cabin_routes=None):
+    def __init__(self, cabin, cabin_routes=None, cabin_emboss=None):
         self.cabin = cabin
         self.cabin_routes = cabin_routes or {}
+        self.cabin_emboss = cabin_emboss
         self.pods = []
         self.clusters = []
         self.root_links = []
@@ -304,7 +306,8 @@ class _DriverMeshes:
         if section == "glassgaugepod_fh4":
             self.pods.append(GaugeCover.read(model, mesh, vertices, indices))
             return
-        restored = material == fm.CABIN_BADGES
+        restored = material == fm.CABIN_BADGES or material in fh4_emboss.EMBOSS_MATERIALS
+        emb_data = None
         if (uv := self.cabin_routes.get(id(mesh))) is not None:
             # Adjacent triangles can require different wrap translations
             # at a shared vertex. Keep all original triangle positions so
@@ -313,7 +316,21 @@ class _DriverMeshes:
             vertices = _MeshPool((xyz[indices], nrm[indices], uv, uv, None), np.ones_like(uv, dtype=bool))
             indices = np.arange(len(uv))
             material = fm.CABIN_BADGES
+        elif (
+            isinstance(self.cabin_emboss, fh4_emboss.CabinEmbossPlan)
+            and (emb := self.cabin_emboss.routes.get(id(mesh))) is not None
+            and len(indices) == len(emb.uv) == len(emb.tangents)
+        ):
+            xyz, nrm = carbin.pool_arrays(vertices)[:2]
+            uv = emb.uv
+            vertices = _MeshPool((xyz[indices], nrm[indices], uv, uv, None), np.ones_like(uv, dtype=bool))
+            indices = np.arange(len(uv))
+            material = fh4_emboss.EMBOSS_CUTOUT if emb.is_cutout else fh4_emboss.EMBOSS_OPAQUE
+            base = len(self.cabin[section].lod0_vertices) if section in self.cabin else 0
+            emb_data = fh4_emboss.EmbossSubData(self.cabin_emboss, emb.spec, emb.tangents, base)
         _add_mesh(self.cabin, section, 0, material, vertices, indices, origin=origin, dial=dial, lid_bind=lid_bind)
+        if emb_data is not None:
+            self.cabin[section].subsections[-1].emboss = emb_data
         if restored:
             # A previously suppressed slot adds points to the hub. These
             # must not affect the rim fit shared with the exterior.
@@ -410,6 +427,13 @@ def _view_roles(kind, part, mesh, mat, lods, driver, inserts, sheets, routes):
     if not tech and driver and id(mesh) in sheets.cabin_routes:
         # A badge may have an otherwise suppressed slot (gls_clear).
         return fm.CABIN_BADGES, [], True, None, None
+    if (
+        not tech
+        and driver
+        and isinstance(sheets.cabin_emboss, fh4_emboss.CabinEmbossPlan)
+        and (emb := sheets.cabin_emboss.routes.get(id(mesh)))
+    ):
+        return (fh4_emboss.EMBOSS_CUTOUT if emb.is_cutout else fh4_emboss.EMBOSS_OPAQUE), [], True, None, None
     if deferred or not tech:
         tech = route.material if route is not None else None
         exterior, driver = lods, False
@@ -504,7 +528,7 @@ def read_parts(
     panels, inserts, bindings = _window_panels(parts, panes, archive, door_panes, door_bones)
     pivots.update(dial_bindings(parts, inputs))
     routes = _plan_badges(lib, sheets, parts, panes)
-    driver_meshes = _DriverMeshes(cabin, sheets.cabin_routes)
+    driver_meshes = _DriverMeshes(cabin, sheets.cabin_routes, sheets.cabin_emboss)
     shared = _shared_rim(scene, tyres)
     parts.reverse()
     while parts:
@@ -552,7 +576,9 @@ def read_parts(
                 shift,
                 sheets,
                 lamp_lens=tech == "detail_glass_fh4",
-                chrome=(route is not None and not driver) or tech == fm.CABIN_BADGES,
+                chrome=(route is not None and not driver)
+                or tech == fm.CABIN_BADGES
+                or tech in fh4_emboss.EMBOSS_MATERIALS,
                 decoded=decoded,
             )
             if not len(indices) or (kind == "Dash" and detached_dash(xyz, indices, hubs)):

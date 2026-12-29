@@ -722,6 +722,7 @@ _EXTRA_NON_OCCLUDER_TECHNIQUES: frozenset[str] = frozenset(
         "black_glass_breakable",
         "badge_chrome",
         "badge.fh4",  # FORZA_Decal coverage cutout, unlike the opaque badge_opaque.fh4.
+        "cockpit_badge_emboss.fh4",  # FORZA_CockpitEmboss_LOD1 cutout, unlike cockpit_badge_emboss_opaque.fh4.
         "defrost_lines",
         "scaling_text",
         "interior_banner",

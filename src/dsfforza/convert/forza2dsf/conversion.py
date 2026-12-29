@@ -1735,6 +1735,10 @@ def convert(
                 interior_report = _copy.deepcopy(saved_report)
                 chase = saved_chase
             else:
+                if getattr(stowed_car, "scene", None) is not None:
+                    from dsfforza.convert import fh4_emboss
+
+                    fh4_emboss.attach_pool_tangents(cf.static.values(), stowed_car.scene.rake_pose)
                 interior_report = cockpit.convert_interior(
                     stream,
                     interior,
