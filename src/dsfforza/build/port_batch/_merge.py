@@ -6,6 +6,7 @@ import bisect
 import struct
 import sys
 from pathlib import Path
+from typing import BinaryIO
 
 from dsfforza.build.pack_reuse import MERGE_PLAN
 from dsfforza.build.port_batch.runtime import game_from_dsf
@@ -18,11 +19,16 @@ class MultiStream:
     car's chunk file after it, so chnk.write_chunk can copy from all of them."""
 
     def __init__(self, first: Path):
-        self.parts: list[tuple[int, int, object]] = []
+        self.parts: list[tuple[int, int, Path]] = []
         self.starts: list[int] = []  # each part's start, ascending (bisect: a merge reads millions of leaves)
-        self._mmaps: list[object | None] = []
-        self._mvs: list[memoryview | None] = []
-        self._mmap_failed: list[bool] = []
+        # A Unix mmap also holds a descriptor. Cache only vanilla (slot 0) and the
+        # current car (slot 1): each merge pass reads one car's three VEHCs together.
+        self._mmaps: list[object | None] = [None, None]
+        self._mvs: list[memoryview | None] = [None, None]
+        self._mapped_car = -1
+        self._mmap_failed: set[int] = set()
+        self._reader: BinaryIO | None = None
+        self._reader_k = -1
         self._last_k = -1
         self._last_start = 0
         self._last_end = 0
@@ -33,14 +39,10 @@ class MultiStream:
     def add(self, path: Path) -> int:
         """Append a file to the address space, at the next 4 KiB boundary; returns where it
         starts."""
-        handle = path.open("rb")
         size = path.stat().st_size
         base = self.size
-        self.parts.append((base, base + size, handle))
+        self.parts.append((base, base + size, path))
         self.starts.append(base)
-        self._mmaps.append(None)
-        self._mvs.append(None)
-        self._mmap_failed.append(False)
         self.size += -(-size // 0x1000) * 0x1000
         return base
 
@@ -51,28 +53,35 @@ class MultiStream:
     def tell(self) -> int:
         return self.pos
 
-    def _ensure_part_view(self, k: int) -> memoryview | None:
-        mv = self._mvs[k]
-        if mv is not None:
-            return mv
-        if sys.platform == "emscripten" or self._mmap_failed[k]:
-            return None
+    def _map_part(self, k: int):
         import mmap
 
-        _, _, handle = self.parts[k]
-        try:
-            saved = handle.tell()
-            mm = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
-            # On Windows, mmap.mmap(fd, 0) resets the OS file pointer to 0 without invalidating
-            # BufferedReader's internal buffer; flush the buffer and restore the exact position.
-            handle.seek(0, 2)
-            handle.seek(saved)
-            mv = memoryview(mm)
-        except (OSError, ValueError):
-            self._mmap_failed[k] = True
+        # A private handle also avoids disturbing the buffered reader's position on Windows.
+        with self.parts[k][2].open("rb") as handle:
+            try:
+                return mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+            except (OSError, ValueError):
+                self._mmap_failed.add(k)
+                return None
+
+    def _ensure_part_view(self, k: int) -> memoryview | None:
+        if k == 0 and self._mvs[0] is not None:
+            return self._mvs[0]
+        if k == self._mapped_car:
+            return self._mvs[1]
+        if sys.platform == "emscripten" or k in self._mmap_failed:
             return None
-        self._mmaps[k] = mm
-        self._mvs[k] = mv
+        mm = self._map_part(k)
+        if mm is None:
+            return None
+        mv = memoryview(mm)
+        # Drop our references on replacement. A caller still using the previous
+        # view keeps its mapping alive until it finishes with that view.
+        slot = 0 if k == 0 else 1
+        if slot:
+            self._mapped_car = k
+        self._mmaps[slot] = mm
+        self._mvs[slot] = mv
         return mv
 
     def view_part(self, pos: int) -> tuple[memoryview, int] | None:
@@ -98,12 +107,12 @@ class MultiStream:
             return b""
         if self._last_k >= 0 and self._last_start <= pos < self._last_end:
             k = self._last_k
-            start, end, handle = self.parts[k]
+            start, end, path = self.parts[k]
         else:
             k = bisect.bisect_right(self.starts, pos) - 1
             if k < 0:
                 return b""
-            start, end, handle = self.parts[k]
+            start, end, path = self.parts[k]
             if not pos < end:
                 return b""
             self._last_k, self._last_start, self._last_end = k, start, end
@@ -112,55 +121,36 @@ class MultiStream:
         if mv is not None:
             off = pos - start
             return bytes(mv[off : off + avail])
-        handle.seek(pos - start)
-        return handle.read(avail)
+        # Emscripten and files that cannot be mapped still get buffered reads.
+        if self._reader is None or k != self._reader_k:
+            if self._reader is not None:
+                self._reader.close()
+                self._reader = None
+            self._reader = path.open("rb")
+            self._reader_k = k
+        self._reader.seek(pos - start)
+        return self._reader.read(avail)
 
     def read(self, n: int = -1) -> bytes:
         """Up to n bytes from the current position, within the file it falls in (b"" between
         files and past the end)."""
-        k = bisect.bisect_right(self.starts, self.pos) - 1
-        if k < 0:
-            return b""
-        start, end, handle = self.parts[k]
-        if not self.pos < end:
-            return b""
-        if n < 0:
-            n = end - self.pos
-        avail = min(n, end - self.pos)
-        mv = self._ensure_part_view(k)
-        if mv is not None:
-            off = self.pos - start
-            data = bytes(mv[off : off + avail])
-            self.pos += len(data)
-            return data
-        handle.seek(self.pos - start)
-        data = handle.read(avail)
+        data = self.read_slice(self.pos, self.size if n < 0 else n)
         self.pos += len(data)
         return data
 
     def mapped_part(self, pos: int):
         """Return (mmap, part_start) for the file containing ``pos``, or None."""
-        import mmap
-
         # Under Emscripten/Pyodide, mmap copies the entire file into the wasm heap on every call.
         if sys.platform == "emscripten":
             return None
         k = bisect.bisect_right(self.starts, pos) - 1
         if k < 0:
             return None
-        start, end, handle = self.parts[k]
-        if not start <= pos < end:
+        start, end, _ = self.parts[k]
+        if not start <= pos < end or k in self._mmap_failed:
             return None
-        try:
-            saved = handle.tell()
-            mm = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
-            # On Windows, mmap.mmap(fd, 0) resets the OS file pointer to 0 without invalidating
-            # BufferedReader's internal buffer; flush the buffer and restore the exact position.
-            handle.seek(0, 2)
-            handle.seek(saved)
-        except (OSError, ValueError):
-            return None
-        return mm, start
+        mm = self._map_part(k)
+        return (mm, start) if mm is not None else None
 
     def close(self) -> None:
         for mv in self._mvs:
@@ -172,8 +162,8 @@ class MultiStream:
                 mm.close()
         self._mmaps.clear()
         self._mmap_failed.clear()
-        for _, _, handle in self.parts:
-            handle.close()
+        if self._reader is not None:
+            self._reader.close()
 
 
 def _unpack_clash(val) -> tuple[str, list[str]]:
