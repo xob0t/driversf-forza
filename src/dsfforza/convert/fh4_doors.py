@@ -316,10 +316,15 @@ def door_hinges(archive, door_bones):
 
 
 def _donor_upvh_rear_info(damage, *, raw=None, hierarchy=None):
-    buf = raw if raw is not None else getattr(damage, "upvh", None)
-    if not isinstance(buf, (bytes, bytearray)):
+    donor = getattr(damage, "upvh", None)
+    if isinstance(donor, (bytes, bytearray)):
+        buf = donor
+        h = hierarchy if raw is donor else None
+    elif isinstance(raw, (bytes, bytearray)):
+        buf = raw
+        h = hierarchy
+    else:
         return None
-    h = hierarchy
     if h is None:
         try:
             h = upvh.parse(buf)
@@ -350,24 +355,34 @@ def _donor_rear_side_hinge(upvh_info, hinge_index: int, role: int) -> bool:
 
 
 def _rear_sections_on_side(damage, bone: str) -> bool:
-    """Defense in depth: reject rear DoorSection geometry touching/crossing x = 0 or on the wrong side."""
+    """Defense in depth: reject rear DoorSection geometry touching/crossing x = 0 or on the wrong side.
+
+    Evaluates the finest LOD present for ``bone`` (DSF LOD 1 / FH4 LODS0, Forza's
+    articulated ForzaVista hero LOD). Across all 759 FH4 stock cars, all 215 side
+    rear doors stay strictly on their bone's side at LODS0, while Forza's coarse
+    LOD packer merges opposite-side handles or quarter glass onto a single rear
+    bone at LOD >= 2 on 4 sedans (ALF_Giulia_16, ALF_Giulia_HE_16, BMW_M5_09,
+    dod_chargersrthellcat_15).
+    """
     from dsfforza.formats import carbin
 
     body = getattr(getattr(damage, "car", None), "body", None)
     if not body:
         return True
-    xs = []
-    for section in body:
-        for sub in section.subsections:
-            if not isinstance(sub, fh4_glass.DoorSection) or sub.origin.bone != bone:
-                continue
-            t = sub.tri_array()
-            if not len(t):
-                continue
-            pts_x = carbin.pool_arrays(section.vertices_for(sub))[0][:, 0]
-            xs.append(pts_x[np.unique(t)])
-    if not xs:
+    subs = [
+        (section, sub, t)
+        for section in body
+        for sub in section.subsections
+        if isinstance(sub, fh4_glass.DoorSection) and sub.origin.bone == bone and len(t := sub.tri_array())
+    ]
+    if not subs:
         return True
+    finest = min(sub.lod for _, sub, _ in subs)
+    xs = [
+        carbin.pool_arrays(section.vertices_for(sub))[0][np.unique(t), 0]
+        for section, sub, t in subs
+        if sub.lod == finest
+    ]
     all_x = xs[0] if len(xs) == 1 else np.concatenate(xs)
     return float((all_x * _REAR_FORZA_SIGN[bone]).min()) > 0.0
 
@@ -381,6 +396,11 @@ def active_door_hinge(damage, record, pair, *, raw=None, hierarchy=None) -> Door
     hinge = door_hinges_map.get(record.role)
     if hinge is None:
         return None
+    panels_with = getattr(damage, "panels_with", None)
+    if callable(panels_with):
+        panels = panels_with((record.role,))
+        if len(panels) != 1 or panels[0].pair != pair:
+            return None
     if record.role in _REAR_DSF_SIGN:
         bone = _REAR_ROLE_BONE[record.role]
         door_bones = getattr(scene, "door_bones", None)
