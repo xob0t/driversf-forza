@@ -880,3 +880,86 @@ filtering unclaimed `< 0.05 m²` proved-door components out of `rem`
      `VW_Type2_HE_63` move from partial role `53` (`1,326` / `1,343` tris,
      horizontal Z-axis) to full proved suicide role `55` (`4,209` tris each,
      exact FH4 3D vertical hinge). No in-game VM run.
+
+### FH4 finest-LOD door proving & coarse-LOD bilateral side-splitting (`#1402`, `Part of #937`, confirmed-static)
+
+*December 2026, confirmed-static across 1,480 cars (`759` FH4 stock player cars +
+`721` cached Xbox FH1/FM4 cars) and `52` paired `--host-free` `.dsfcar` packages
+(`104` total).*
+
+1. **759-car FH4 census (`7a793844`):**
+   - **Coarse-LOD `root`-bound `Doors` skins (`37` cars / `44` door sides: `36`
+     `LF`, `7` `RF`, `1` `LR` on `AUD_RS7_13`, `0` `RR`):** On all `37` cars,
+     `100%` of `Doors` draws at `finest = 1` (`LODS0`, Forza's articulated
+     ForzaVista hero LOD) bind rigidly (`skinning_elements_count == 0`, single
+     transform) to `boneDoor{LF,RF,LR,RR}` with rotating
+     `Animations/door{side}_open.gr2` clips, while coarse driving LODs
+     (`LOD 2–5`) collapse the door skins onto `bone=root` — either bilateral
+     `doorLF_a_LOD*|doorRF_a_LOD*` / `doorLR_a_LOD*|doorRR_a_LOD*` (`29` cars,
+     including `AUD_RS7_13`, `LAN_Delta_92`, `NIS_370Z_10`, `LAM_Huracan_15`,
+     `LEX_LFA_10`, `SUB_WRXSTi_08/11`) or single-side `doorLF_a_LOD*` /
+     `doorRF_a_LOD*` (`8` cars: `CHE_Chevelle396_67`, `FER_F12_13`,
+     `FER_LaFerrari_13`, `FOR_Mustang_65`, `JEE_Trailcat_17`, `LAM_LP6704SV_10`,
+     `SUB_WRXSTi_04`, `SUB_WRXSTi_05`). Across all `759` cars, `0` fixed/mixed
+     `LODS0` doors pass, and `0` coarse-LOD `root`-bound door-skin triangles
+     cross `x = 0`.
+   - **Coarse-LOD bilateral `boneDoor*` meshes (`16` cars across all `4`
+     bones):** Only `1` car (`bmw_isetta_62`) genuinely spans `x = 0` at
+     `LODS0` (centred single front-opening nose door, no `boneDoorRF`). All
+     other `15` cars are strictly single-sided at `LODS0` (`min(x * sign) > 0`)
+     with `0` `x = 0`-crossing triangles at coarse LODs (`4` rear-door cars
+     from `#1401` + `11` front-door cars: `BMW_Z4_19`, `CHE_HooniganNova_72`,
+     `DON_D8GTO_13`, `FOR_14_FiestaGRC_17`, `FOR_DuallyHotRod_49`,
+     `MIN_Convertible_18`, `NIS_777_240SXFD_97`, `QUA_Regalia_23`,
+     `fer_488gtb_16`, `for_gt_05`, `for_superdeluxewoody_46`).
+2. **Rules (`src/dsfforza/convert/fh4_doors.py`,
+   `src/dsfforza/convert/damage/assignment.py` — zero fitted constants, zero
+   per-car exceptions):**
+   - `door_bindings()` evaluates `_rigid_bone_transforms` (and
+     `_is_rear_side_door` for `LR`/`RR`) on `finest = min(lods)` (`LOD 1` /
+     `LODS0`), proving all `44` previously dropped rigid door sides while
+     keeping `LODS0` `root`-bound fixed doors (e.g. `SUB_WRXSTi_11` rear doors)
+     and behind-axle/centred rear doors rejected.
+   - `door_origin()` recovers strictly coarse-LOD (`not (mesh.levels_of_detail
+     & 2)`, `kind == "Doors"`) `root`-bound door skins whose pipe-delimited
+     tokens are exclusively `DOOR_PARTS` on one axle (`LF|RF` or `LR|RR`) with
+     a proved bone in `bindings`, using that bone's `LODS0` bind transform so
+     driving LODs (`mask=4/8/16`) retain their painted skins instead of losing
+     them to chassis under two-way exclusion.
+   - `split_door_side_tris()` + `is_side_split_door()` +
+     `DamagePlan._assign_split_door_sub()` generalize `#1401`'s `x = 0`
+     per-side split to both front (`31`/`32`) and rear (`54`/`55`) side doors
+     in body, interior, and majority glass (routing unpaired front-door
+     bilateral opposite halves such as `MCL_P1_13`'s `doorLF|doorRF` to
+     swinging role `32` when active), while preserving centred `LODS0` nose
+     doors (`bmw_isetta_62`) untouched.
+   - Fail-closed guards from late `#1396` review: `_rear_axle_z()` guards
+     malformed/empty `.carbin` (`TypeError`/`AttributeError`/`EOFError`) and
+     missing `part_wheels`, and `_donor_rear_side_hinge()` /
+     `active_door_hinge()` fail closed on synthetic UPVHs with zero wheels,
+     negative/out-of-range hinge indices, or corrupt UPVH bytes.
+3. **1,480-car replay & `52`-car paired `--host-free` builds (`7a793844` vs
+   after):**
+   - **Xbox (`721 / 721` cached FH1+FM4 cars):** **`0 / 721` diffs** (`0`
+     invariant errors).
+   - **FH4 (`759 / 759` stock cars):** **`48 / 759` changed** (`37`
+     bone-restored + `11` coarse-bilateral front-door leak fixes), **`711 /
+     759` identical**, `0` errors, `0` UPVH invariant failures, `0`
+     `opp_body`/`opp_glass` leaks across all `758` non-Isetta cars.
+   - **`AUD_RS7_13`:** proves all `4` bones (`[LF, RF, LR, RR]`), `doors` `2
+     -> 4` (both `54` and `55` directly proved in `hierarchy_gen`, no unproved
+     partner recovery needed), exact mirrored 3D hinges (`31`: `[+0.8887,
+     0.0260, 0.9492]` matching `32`; `54`: `[+0.8965, 0.0618, -0.1469]`
+     matching `55`), symmetric packed `kind 0` counts (`mask=4`: `31/32 =
+     158/158`, `54/55 = 140/138`; `mask=8`: `30/30`, `33/33`; `mask=16`:
+     `12/12`, `9/9`), full `kind 2` hero doors (`31`: `5,821 -> 11,864`, `54`:
+     `3,891 -> 6,646`), and DriverEye `glassLR` (`220` tris) bound to `(28,
+     24)` (`55°` separation `867.1 mm -> 0.0 mm`).
+   - **Paired `--host-free` packages (`52` cars / `104` `.dsfcar`):** all
+     `104` pass `dsfcar.validate == []` and `upvh lint` (`0 problem(s)`); all
+     `4` controls (`HYU_VelosterN_19`, `VW_Type2_63`, `AUS_FX4_64`,
+     `bmw_isetta_62`) have byte-identical `car.sp`; `0` mixed-pair tris, `0`
+     opposite-side leaks (`part 0` and detached parts across masks `2, 4, 8,
+     16, 64`), exact `part 0` vs detached-part parity, outward/upward `+30°`
+     swing on every door, and `0.0 mm` `55°` glass-to-door separation. No
+     in-game VM run.

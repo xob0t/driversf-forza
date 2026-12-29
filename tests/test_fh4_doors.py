@@ -1294,6 +1294,345 @@ class RearSideDoorGating(unittest.TestCase):
         self.assertEqual(fh4_doors.majority_door_subs([glass_sec], 1, {"boneDoorLR": door_lr}), {id(l1_lr): door_lr})
         self.assertEqual(fh4_doors.majority_door_subs([glass_sec], 3, {"boneDoorLR": door_lr}), {})
 
+    def test_door_bindings_and_origin_handle_coarse_lod_root_merged_doors(self):
+        """Reproduce #1402 (AUD_RS7_13 / CHE_Chevelle396_67 / SUB_WRXSTi_11):
+        finest-LOD rigid boneDoor* proves the door even when coarse LOD >= 2 collapses
+        door skins onto root, while LODS0 root meshes still fail closed; door_origin
+        recovers coarse-LOD root-bound door skin draws without touching LODS0 or non-skin tokens."""
+        track = Mock()
+        track.orientation.sample.side_effect = lambda t: np.array([0, 1, 0, 0]) if t else np.array([0, 0, 0, 1])
+
+        def _make_part(mesh_name, bone, mask, *, kind="Doors", piv_x=-0.85, piv_z=-0.2):
+            xf = np.eye(4)
+            if bone != "root":
+                xf[3, 0], xf[3, 1], xf[3, 2] = piv_x, 0.55, -piv_z
+            rig = SimpleNamespace(bones=[SimpleNamespace(name=bone, transform=xf)])
+            mesh = SimpleNamespace(
+                name=mesh_name,
+                render_pass=28,
+                levels_of_detail=mask,
+                material_id=0,
+                bone_index=0,
+                skinning_elements_count=0,
+            )
+            model = SimpleNamespace(
+                attachment=(0, f"{kind}_{mesh_name}.modelbin"),
+                draw_groups=3,
+                meshes=[mesh],
+                materials=[_material("slot", "carpaint_standard")],
+                skeleton=rig,
+            )
+            return kind, model, mask
+
+        # AUD_RS7_13 pattern: rigid LOD 1 (mask=2) on boneDoor{LF,RF,LR,RR} + coarse LOD 2..5
+        # (mask=8|16|32|64) merged onto root under doorLF|doorRF and doorLR|doorRR.
+        lf_l1 = _make_part("doorLF_a_LODS0", "boneDoorLF", 2, piv_x=-0.85, piv_z=-0.6)
+        rf_l1 = _make_part("doorRF_a_LODS0", "boneDoorRF", 2, piv_x=0.85, piv_z=-0.6)
+        lr_l1 = _make_part("doorLR_a_LODS0", "boneDoorLR", 2, piv_x=-0.85, piv_z=0.3)
+        rr_l1 = _make_part("doorRR_a_LODS0", "boneDoorRR", 2, piv_x=0.85, piv_z=0.3)
+        f_coarse = _make_part("doorLF_a_LOD2|doorRF_a_LOD2", "root", 8)
+        r_coarse = _make_part("doorLR_a_LOD2|doorRR_a_LOD2", "root", 8)
+        single_coarse = _make_part("doorLF_a_LOD3", "root", 16)
+        jamb_coarse = _make_part("doorJambLF_a_LOD2|doorJambRF_a_LOD2", "root", 8)
+        mixed_axle = _make_part("doorLF_a_LOD2|doorLR_a_LOD2", "root", 8)
+        win_coarse = _make_part("doorLF_a_LOD2|doorRF_a_LOD2", "root", 8, kind="Windows")
+        l1_root_merged = _make_part("doorLR_a_LODS0|doorRR_a_LODS0", "root", 2)
+
+        with (
+            patch.object(fh4, "motion", return_value=(1.0, track, None)),
+            patch.object(fh4_doors, "_rear_axle_z", return_value=1.20),
+        ):
+            bindings = fh4_doors.door_bindings(
+                [lf_l1, rf_l1, lr_l1, rr_l1, f_coarse, r_coarse, single_coarse], set(), FakeArchive(["car.carbin"])
+            )
+            self.assertEqual(set(bindings), {"boneDoorLF", "boneDoorRF", "boneDoorLR", "boneDoorRR"})
+
+            # Fixed rear doors already on root at LOD 1 (SUB_WRXSTi_11) stay rejected.
+            bindings_fixed = fh4_doors.door_bindings(
+                [lf_l1, rf_l1, l1_root_merged, r_coarse], set(), FakeArchive(["car.carbin"])
+            )
+            self.assertEqual(set(bindings_fixed), {"boneDoorLF", "boneDoorRF"})
+
+        def _orig(row, bmap=bindings):
+            kind, model, _ = row
+            m = model.meshes[0]
+            return fh4_doors.door_origin(bmap, kind, model, m, m.name.split("_")[0].lower(), model.materials[0])
+
+        # Coarse root-bound door skins resolve to their proved bone + LODS0 bind transform.
+        orig_f = _orig(f_coarse)
+        orig_r = _orig(r_coarse)
+        orig_s = _orig(single_coarse)
+        self.assertIsNotNone(orig_f)
+        self.assertEqual(orig_f.bone, "boneDoorLF")
+        self.assertEqual(orig_f.transform, bindings["boneDoorLF"])
+        self.assertIsNotNone(orig_r)
+        self.assertEqual(orig_r.bone, "boneDoorLR")
+        self.assertEqual(orig_r.transform, bindings["boneDoorLR"])
+        self.assertIsNotNone(orig_s)
+        self.assertEqual(orig_s.bone, "boneDoorLF")
+        # LODS0 root, non-skin tokens, mixed axles, and non-Doors stay untagged.
+        self.assertIsNone(_orig(l1_root_merged))
+        self.assertIsNone(_orig(jamb_coarse))
+        self.assertIsNone(_orig(mixed_axle))
+        self.assertIsNone(_orig(win_coarse))
+        # Unproved rear bones do not claim coarse root rear skins.
+        self.assertIsNone(_orig(r_coarse, bindings_fixed))
+
+    def test_front_bilateral_split_and_mcl_p1_fallback(self):
+        """Generalize bilateral coarse-LOD splitting to front doors (AUD_RS7_13 / for_gt_05 /
+        BMW_Z4_19 / for_superdeluxewoody_46 / FOR_DuallyHotRod_49 / MCL_P1_13)."""
+        from tests.test_damage import _plan
+
+        from dsfforza.convert.damage.assign_map import _AssignMap
+
+        chassis, door_lf, door_rf = (0, 0), (8, 9), (6, 7)
+        verts = [
+            carbin.Vertex((-0.90, 0.40, -0.40), (0, 0), (0, 0), (-1, 0, 0)),
+            carbin.Vertex((-0.85, 0.40, 0.40), (1, 0), (1, 0), (-1, 0, 0)),
+            carbin.Vertex((-0.85, 1.00, 0.40), (1, 1), (1, 1), (-1, 0, 0)),
+            carbin.Vertex((0.90, 0.40, -0.40), (0, 0), (0, 0), (1, 0, 0)),
+            carbin.Vertex((0.85, 0.40, 0.40), (1, 0), (1, 0), (1, 0, 0)),
+            carbin.Vertex((0.85, 1.00, 0.40), (1, 1), (1, 1), (1, 0, 0)),
+        ]
+        l1_lf = fh4_glass.DoorSection(
+            "body_fh4",
+            1,
+            4,
+            (0, 1, 0, 1) * 2,
+            [0, 1, 2],
+            fh4_glass.DoorDraw(0, "doorlf_a.modelbin", 0, "Doors", "doorlf", "carpaint_standard", "boneDoorLF", ()),
+        )
+        l1_rf = fh4_glass.DoorSection(
+            "body_fh4",
+            1,
+            4,
+            (0, 1, 0, 1) * 2,
+            [3, 4, 5],
+            fh4_glass.DoorDraw(0, "doorrf_a.modelbin", 1, "Doors", "doorrf", "carpaint_standard", "boneDoorRF", ()),
+        )
+        l3_bilat = fh4_glass.DoorSection(
+            "body_fh4",
+            3,
+            4,
+            (0, 1, 0, 1) * 2,
+            [0, 1, 2, 3, 4, 5],
+            fh4_glass.DoorDraw(0, "doorlf_a.modelbin", 2, "Doors", "doorlf", "carpaint_standard", "boneDoorLF", ()),
+        )
+        l3_swapped_rf = fh4_glass.DoorSection(
+            "body_fh4",
+            3,
+            4,
+            (0, 1, 0, 1) * 2,
+            [3, 4, 5],
+            fh4_glass.DoorDraw(
+                0, "doorrfcustom_a.modelbin", 3, "Doors", "doorrfcustom", "carpaint_standard", "boneDoorLF", ()
+            ),
+        )
+        body = carbin.Section(
+            "body",
+            (0, 0, 0),
+            (0, 0, 0),
+            (0, 0, 0),
+            lod_vertices=verts,
+            subsections=[l1_lf, l1_rf, l3_bilat, l3_swapped_rf],
+        )
+
+        def _make_front_plan(door_bones):
+            plan = _plan(
+                {chassis: [(0, 0, 0)], door_lf: [(0.88, 0.7, 0.0)], door_rf: [(-0.88, 0.7, 0.0)]},
+                {chassis: 38, door_lf: 31, door_rf: 32},
+            )
+            plan.panels[door_lf].part = 9
+            plan.panels[door_lf].records = [SimpleNamespace(hinge=0, role=31)]
+            plan.panels[door_rf].part = 7
+            plan.panels[door_rf].records = [SimpleNamespace(hinge=1, role=32)]
+            plan.place = SimpleNamespace(dy=0.0, dz=0.0)
+            plan.car = SimpleNamespace(body=[body], scene=SceneInputs([], {}, [], door_bones=frozenset(door_bones)))
+            plan._nearest_pairs = lambda points, allowed, *_: [
+                (door_lf if p[0] > 0 else door_rf) if (door_lf if p[0] > 0 else door_rf) in allowed else chassis
+                for p in points
+            ]
+            plan._assign, plan._members, plan.report, plan.swinging, plan._host_cache = {}, {}, {}, set(), None
+            return plan
+
+        # Paired front doors active -> bilateral + swapped-side tris route to LF (31) / RF (32).
+        plan = _make_front_plan({"boneDoorLF", "boneDoorRF"})
+        plan.assignment(plan.car.body, 1)
+        l3 = plan.assignment(plan.car.body, 3)
+        self.assertEqual(l3[id(l3_bilat), 0], door_lf)
+        self.assertEqual(l3[id(l3_bilat), 1], door_rf)
+        self.assertEqual(l3[id(l3_swapped_rf), 0], door_rf)
+
+        # Unpaired front door (MCL_P1_13: boneDoorLF proved, boneDoorRF unproved, role 32 swinging) ->
+        # bilateral doorLF|doorRF routes own side to 31 and opposite side to swinging role 32.
+        plan_p1 = _make_front_plan({"boneDoorLF"})
+        plan_p1.assignment(plan_p1.car.body, 1)
+        l3_p1 = plan_p1.assignment(plan_p1.car.body, 3)
+        self.assertEqual(l3_p1[id(l3_bilat), 0], door_lf)
+        self.assertEqual(l3_p1[id(l3_bilat), 1], door_rf)
+
+        # Front interior door card & majority glass bilateral split (FOR_DuallyHotRod_49 / CHE_HooniganNova_72).
+        int_sec = carbin.Section(
+            "interior", (0, 0, 0), (0, 0, 0), (0, 0, 0), lod_vertices=verts, subsections=[l3_bilat]
+        )
+        out_int = _AssignMap()
+        out_int.set_sub_uniform(id(l3_bilat), chassis, 2)
+        per_sec = {}
+        fh4_doors.assign_interior_doors([int_sec], 3, {"boneDoorLF": door_lf, "boneDoorRF": door_rf}, out_int, per_sec)
+        self.assertEqual(out_int[id(l3_bilat), 0], door_lf)
+        self.assertEqual(out_int[id(l3_bilat), 1], door_rf)
+        glass_sec = carbin.Section(
+            "glassLF", (0, 0, 0), (0, 0, 0), (0, 0, 0), lod_vertices=verts, subsections=[l1_lf, l3_bilat]
+        )
+        self.assertEqual(
+            fh4_doors.majority_door_subs([glass_sec], 1, {"boneDoorLF": door_lf, "boneDoorRF": door_rf}),
+            {id(l1_lf): door_lf},
+        )
+        self.assertEqual(
+            fh4_doors.majority_door_subs([glass_sec], 3, {"boneDoorLF": door_lf, "boneDoorRF": door_rf}), {}
+        )
+
+    def test_centred_nose_door_not_split(self):
+        """Centred single-front-door cars (bmw_isetta_62: boneDoorLF spans x=0 at LOD 1,
+        no boneDoorRF) must never split at LOD 1 or coarse LODs."""
+        from tests.test_damage import _plan
+
+        chassis, door_lf = (0, 0), (8, 9)
+        nose_verts = [
+            carbin.Vertex((-0.48, 0.40, -1.0), (0, 0), (0, 0), (0, 0, -1)),
+            carbin.Vertex((0.48, 0.40, -1.0), (1, 0), (1, 0), (0, 0, -1)),
+            carbin.Vertex((0.00, 1.00, -1.0), (0.5, 1), (0.5, 1), (0, 0, -1)),
+            carbin.Vertex((0.42, 0.60, -1.0), (0, 0), (0, 0), (1, 0, 0)),
+            carbin.Vertex((0.48, 0.60, -1.0), (1, 0), (1, 0), (1, 0, 0)),
+            carbin.Vertex((0.45, 0.70, -1.0), (0.5, 1), (0.5, 1), (1, 0, 0)),
+        ]
+        nose_l1 = fh4_glass.DoorSection(
+            "body_fh4",
+            1,
+            4,
+            (0, 1, 0, 1) * 2,
+            [0, 1, 2],
+            fh4_glass.DoorDraw(0, "doorlf_a.modelbin", 0, "Doors", "doorlf", "carpaint_standard", "boneDoorLF", ()),
+        )
+        nose_l3_handle = fh4_glass.DoorSection(
+            "body_fh4",
+            3,
+            4,
+            (0, 1, 0, 1) * 2,
+            [3, 4, 5],
+            fh4_glass.DoorDraw(
+                0, "doorhandlelf_a.modelbin", 1, "Doors", "doorhandlelf", "carpaint_standard", "boneDoorLF", ()
+            ),
+        )
+        nose_body = carbin.Section(
+            "body", (0, 0, 0), (0, 0, 0), (0, 0, 0), lod_vertices=nose_verts, subsections=[nose_l1, nose_l3_handle]
+        )
+        self.assertFalse(fh4_doors.is_side_split_door([nose_body], "boneDoorLF", {"boneDoorLF": door_lf}))
+        plan_isetta = _plan({chassis: [(0, 0, 0)], door_lf: [(0.0, 0.7, 1.0)]}, {chassis: 38, door_lf: 31})
+        plan_isetta.panels[door_lf].part = 9
+        plan_isetta.panels[door_lf].records = [SimpleNamespace(hinge=0, role=31)]
+        plan_isetta.place = SimpleNamespace(dy=0.0, dz=0.0)
+        plan_isetta.car = SimpleNamespace(
+            body=[nose_body], scene=SceneInputs([], {}, [], door_bones=frozenset({"boneDoorLF"}))
+        )
+        plan_isetta._nearest_pairs = lambda points, allowed, *_: (
+            [door_lf if door_lf in allowed else chassis] * len(points)
+        )
+        (
+            plan_isetta._assign,
+            plan_isetta._members,
+            plan_isetta.report,
+            plan_isetta.swinging,
+            plan_isetta._host_cache,
+        ) = ({}, {}, {}, set(), None)
+        plan_isetta.assignment(plan_isetta.car.body, 1)
+        l3_isetta = plan_isetta.assignment(plan_isetta.car.body, 3)
+        self.assertEqual(l3_isetta[id(nose_l3_handle), 0], door_lf)
+
+    def test_fail_closed_guards_for_malformed_carbin_and_synthetic_upvh(self):
+        """PR #1396 late review guards:
+        1. _rear_axle_z returns None on empty/malformed .carbin or scene missing part_wheels.
+        2. _donor_rear_side_hinge / swinging_doors / active_door_hinge fail closed on
+           synthetic UPVH with zero wheels, out-of-range/negative hinge index, or corrupt bytes."""
+        import io
+        import zipfile
+
+        # 1a. Empty and malformed .carbin in a real ZipFile archive -> None (no TypeError).
+        for payload in (b"", b"NOTACARBIN12345", b"burG\x01\x01\x00\x00"):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("car.carbin", payload)
+            buf.seek(0)
+            with zipfile.ZipFile(buf, "r") as zf:
+                self.assertIsNone(fh4_doors._rear_axle_z(zf))
+
+        # 1b. Parsed scene missing part_wheels attribute entirely or None -> None (no AttributeError).
+        archive = FakeArchive(["car.carbin"])
+        for bad_scene in (SimpleNamespace(), None):
+            with (
+                patch.object(fh4_doors, "_carscene_reader", return_value={}),
+                patch.object(fh4, "scene_file", return_value=bad_scene),
+            ):
+                self.assertIsNone(fh4_doors._rear_axle_z(archive))
+
+        # 2. Synthetic UPVH fail-closed checks: zero wheels, out-of-range hinge, negative hinge, corrupt UPVH.
+        hinge_54 = fh4_doors.DoorHinge((-0.83, 0.45, 0.30), (0.0, -1.0, 0.0))
+        hinge_31 = fh4_doors.DoorHinge((-0.83, 0.45, -0.70), (0.0, -1.0, 0.0))
+        car = SimpleNamespace(
+            body=[],
+            scene=SceneInputs(
+                [],
+                {},
+                [],
+                door_bones=frozenset({"boneDoorLF", "boneDoorLR"}),
+                door_hinges={31: hinge_31, 54: hinge_54},
+            ),
+        )
+
+        # 2a. Zero wheels in UPVH -> rear role 54 fails closed in swinging_doors and active_door_hinge.
+        raw_nowheel, h_nowheel = self._upvh_with_hinges([(0.92, -0.05, -0.10)], wheel_zs=())
+        rec_54 = SimpleNamespace(role=54, hinge=0)
+        p54 = SimpleNamespace(pair=(21, 24), part=24, record=rec_54)
+        dmg = SimpleNamespace(
+            upvh=raw_nowheel,
+            car=car,
+            panels_with=lambda roles: [p54] if 54 in roles else [],
+            swinging={(21, 24)},
+        )
+        with patch.object(upvh, "parse", return_value=h_nowheel):
+            self.assertEqual(fh4_doors.swinging_doors(dmg, car.scene.door_bones), {})
+            self.assertIsNone(fh4_doors.active_door_hinge(dmg, rec_54, (21, 24)))
+
+        # 2b. Out-of-range hinge index (>= n_hinges and truncated buffer) and negative hinge -> fail closed.
+        raw_1h, h_1h = self._upvh_with_hinges([(0.92, -0.05, -0.10)], wheel_zs=(1.5, 1.5, -1.3, -1.3))
+        for bad_idx in (-1, 1, 99):
+            rec_bad54 = SimpleNamespace(role=54, hinge=bad_idx)
+            rec_bad31 = SimpleNamespace(role=31, hinge=bad_idx)
+            p54_bad = SimpleNamespace(pair=(21, 24), part=24, record=rec_bad54)
+            p31_bad = SimpleNamespace(pair=(8, 9), part=9, record=rec_bad31)
+            dmg_bad = SimpleNamespace(
+                upvh=raw_1h,
+                car=car,
+                panels_with=lambda roles, _p54=p54_bad, _p31=p31_bad: (
+                    [_p54] if 54 in roles else [_p31] if 31 in roles else []
+                ),
+                swinging={(21, 24), (8, 9)},
+            )
+            with patch.object(upvh, "parse", return_value=h_1h):
+                self.assertEqual(fh4_doors.swinging_doors(dmg_bad, {"boneDoorLR"}), {})
+                self.assertIsNone(fh4_doors.active_door_hinge(dmg_bad, rec_bad54, (21, 24)))
+                self.assertIsNone(fh4_doors.active_door_hinge(dmg_bad, rec_bad31, (8, 9)))
+
+        # 2c. Corrupt/unparseable UPVH bytes -> fails closed instead of failing open.
+        dmg_corrupt = SimpleNamespace(
+            upvh=b"BADUPVH",
+            car=car,
+            panels_with=lambda roles: [p54] if 54 in roles else [],
+            swinging={(21, 24)},
+        )
+        self.assertEqual(fh4_doors.swinging_doors(dmg_corrupt, {"boneDoorLR"}), {})
+        self.assertIsNone(fh4_doors.active_door_hinge(dmg_corrupt, rec_54, (21, 24)))
+
 
 if __name__ == "__main__":
     unittest.main()
