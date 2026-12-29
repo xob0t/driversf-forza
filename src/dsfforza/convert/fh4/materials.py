@@ -811,6 +811,43 @@ METAL_EMISSION_GATED_SHADERS = METAL_CH1_SHADERS | frozenset(
     }
 )
 
+# Brake-disc rotor CarLightScenario.pc.{vso,pso} CBMP & TXMP hashes
+# (research/fh4-paint.md, #1240 PR 2):
+# - rotor (CBMP 16, TXMP 16, VS 369-372, PS 129-194, 1732-1733)
+# - ambakes_rotor (CBMP 15, TXMP 17, VS 363-366, PS 119-165)
+# Both pass transformed TEXCOORD3 in v1.zw, sample T18.a at v1.zw * C4.xy,
+# evaluate clean diffuse D = lerp(C0, C1, T18.a) if C7.x else C0, blend
+# w = lerp(T18.a, T17.a(v1.zw * (18.043480, 7.173913)), T19.r(v1.zw)) if C7.z
+# else T18.a, and evaluate F0 = lerp(C2, C3, w) (at normal incidence C7.y r8 = 1).
+ROTOR_SHADERS = frozenset({"rotor", "ambakes_rotor"})
+ROTOR_DIFFUSE_A = 1152988284  # CB0[0][0]
+ROTOR_DIFFUSE_B = 3713749629  # CB0[0][1]
+ROTOR_DISC_TILING = 2912882079  # CB0[0][4].xy
+ROTOR_DIFFUSE_LERP = 2992870666  # CB0[0][7].x
+ROTOR_GRAIN_BLEND = 926621450  # CB0[0][7].z
+ROTOR_GRAIN_MAP = 398211992  # T6[17].a (rotor) / T7[18].a (ambakes_rotor)
+ROTOR_DISC_MAP = 3905994620  # T7[18].a (rotor) / T8[19].a (ambakes_rotor)
+ROTOR_BLEND_MAP = 2896880834  # T8[19].r (rotor) / T9[20].r (ambakes_rotor)
+ROTOR_GRAIN_TILING = (18.043480, 7.173913)  # PS l(18.043480, 7.173913)
+# 1- and 2-channel DXGI formats (BC4_UNORM/SNORM, BC5_UNORM/SNORM) have no alpha channel; D3D11 returns 1.0.
+_ROTOR_NO_ALPHA_FMTS = frozenset({fh4_emblems.BC4, fh4_badge_bake._BC4_SNORM, fh4_emblems.BC5, 84})
+
+
+def _triangle_quadrature(subdivisions: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Equal-area barycentric centroids of an n x n triangle subdivision."""
+    pts = []
+    for i in range(subdivisions):
+        for j in range(subdivisions - i):
+            pts.append(((i + 1.0 / 3.0) / subdivisions, (j + 1.0 / 3.0) / subdivisions))
+            if i + j + 1 < subdivisions:
+                pts.append(((i + 2.0 / 3.0) / subdivisions, (j + 2.0 / 3.0) / subdivisions))
+    arr = np.asarray(pts, dtype=np.float64)
+    return 1.0 - arr[:, 0] - arr[:, 1], arr[:, 0], arr[:, 1]
+
+
+# n=8 (64 equal-area samples/tri) matches n=16 within <= 2 sRGB on all 2,951 stock draws.
+_ROTOR_QUAD = _triangle_quadrature(8)
+
 
 def _decode_linear_rgb(ns, path, cache):
     """Decode a DX10 DDS swatchbin to hardware-linear float64 RGB (H, W, 3).
@@ -944,6 +981,134 @@ def _ch2_lerp_swatch(ns, params):
     return fh4_forzavista.reflectance((0.0, 0.0, 0.0), f0)
 
 
+def _rotor_vec(params, key) -> np.ndarray | None:
+    val = getattr(params.get(key), "value", None)
+    if val is None or len(val) < 3:
+        return None
+    vec = np.asarray(val[:3], dtype=np.float64)
+    if not np.isfinite(vec).all() or (vec < 0.0).any() or (vec > 1.0).any():
+        return None
+    return vec
+
+
+def _decode_rotor_channel(ns, field, *, channel: int) -> np.ndarray | None:
+    """Cached per-car linear plane for rotor T18.a / T17.a (channel=3) or T19.r (channel=0)."""
+    path = getattr(field, "path", None)
+    if not path:
+        return None
+    planes = ns.setdefault("rotor_channels", {}) if isinstance(ns, dict) else {}
+    key = path.casefold(), channel
+    if key not in planes:
+        if channel == 0:
+            lin = _decode_linear_rgb(ns, path, {})
+            planes[key] = lin[:, :, 0] if lin is not None else None
+        else:
+            data = fh4_calipers._load_dds_bytes(ns, path, {})
+            decoded = fh4_calipers._decode_dds_rgba(data) if data is not None else None
+            if decoded is None:
+                planes[key] = None
+            else:
+                rgba, fmt = decoded
+                if fmt in _ROTOR_NO_ALPHA_FMTS:
+                    planes[key] = np.ones(rgba.shape[:2], dtype=np.float64)
+                else:
+                    planes[key] = rgba[:, :, 3].astype(np.float64) / 255.0
+    return planes[key]
+
+
+def _sample_wrap(plane: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Bilinear wrap sampling matching D3D11 S1[1] (g_samplerLinearWrap)."""
+    h, w = plane.shape
+    x = u * w - 0.5
+    y = v * h - 0.5
+    x0 = np.floor(x).astype(np.int64)
+    y0 = np.floor(y).astype(np.int64)
+    fx = x - x0
+    fy = y - y0
+    x0 %= w
+    x1 = (x0 + 1) % w
+    y0 %= h
+    y1 = (y0 + 1) % h
+    top = plane[y0, x0] + fx * (plane[y0, x1] - plane[y0, x0])
+    bot = plane[y1, x0] + fx * (plane[y1, x1] - plane[y1, x0])
+    return top + fy * (bot - top)
+
+
+def _rotor_uv3_reflectance(
+    t18: np.ndarray,
+    t17: np.ndarray | None,
+    t19: np.ndarray | None,
+    c0: np.ndarray,
+    c1: np.ndarray | None,
+    c2: np.ndarray,
+    c3: np.ndarray,
+    c4: tuple[float, float],
+    uv3_tris: np.ndarray,
+    areas: np.ndarray | None,
+) -> tuple[int, int, int]:
+    b0, b1, b2 = _ROTOR_QUAD
+    u3 = uv3_tris[:, :, 0]
+    v3 = uv3_tris[:, :, 1]
+    qu = u3[:, 0:1] * b0 + u3[:, 1:2] * b1 + u3[:, 2:3] * b2
+    qv = v3[:, 0:1] * b0 + v3[:, 1:2] * b1 + v3[:, 2:3] * b2
+    a18 = _sample_wrap(t18, qu * c4[0], qv * c4[1])
+    if t17 is not None and t19 is not None:
+        a17 = _sample_wrap(t17, qu * ROTOR_GRAIN_TILING[0], qv * ROTOR_GRAIN_TILING[1])
+        m19 = _sample_wrap(t19, qu, qv)
+        w = a18 + m19 * (a17 - a18)
+    else:
+        w = a18
+    n_tris = len(uv3_tris)
+    area_sum = float(areas.sum()) if areas is not None and len(areas) == n_tris else 0.0
+    if area_sum > 0.0:
+        wt = (areas / area_sum)[:, None] / len(b0)
+    else:
+        wt = np.full((n_tris, 1), 1.0 / (n_tris * len(b0)), dtype=np.float64)
+    d = c0 + a18[..., None] * (c1 - c0) if c1 is not None else c0
+    f0 = c2 + w[..., None] * (c3 - c2)
+    r_bar = ((d * (1.0 - f0) + f0) * wt[..., None]).sum(axis=(0, 1))
+    return fh4_forzavista.reflectance(r_bar, (0.0, 0.0, 0.0))
+
+
+def rotor_swatch(ns, mat, *, uv3_tris: np.ndarray | None = None, areas: np.ndarray | None = None):
+    """Clean normal-incidence reflectance for rotor / ambakes_rotor (PS 129-194, 1732-1733)."""
+    if getattr(mat.params, "shader_name", None) not in ROTOR_SHADERS:
+        return None
+    params = mat.params.parameters
+    diff_lerp = getattr(params.get(ROTOR_DIFFUSE_LERP), "value", None)
+    grain_blend = getattr(params.get(ROTOR_GRAIN_BLEND), "value", None)
+    c0 = _rotor_vec(params, ROTOR_DIFFUSE_A)
+    c2 = _rotor_vec(params, fh4_emblems.FIRST)
+    c3 = _rotor_vec(params, fh4_emblems.MULTIPLIER)
+    if not isinstance(diff_lerp, bool) or not isinstance(grain_blend, bool) or c0 is None or c2 is None or c3 is None:
+        return None
+    c1 = _rotor_vec(params, ROTOR_DIFFUSE_B) if diff_lerp else None
+    if diff_lerp and c1 is None:
+        return None
+    diff_varies = diff_lerp and not np.array_equal(c0, c1)
+    f0_varies = not np.array_equal(c2, c3)
+    if not diff_varies and not f0_varies:
+        return fh4_forzavista.reflectance(c0, c2)
+    tiling = getattr(params.get(ROTOR_DISC_TILING), "value", None)
+    if not isinstance(tiling, tuple) or len(tiling) != 2 or not all(np.isfinite(tiling)):
+        return None
+    t18 = _decode_rotor_channel(ns, params.get(ROTOR_DISC_MAP), channel=3)
+    if t18 is None:
+        return None
+    need_grain = grain_blend and f0_varies
+    t17 = _decode_rotor_channel(ns, params.get(ROTOR_GRAIN_MAP), channel=3) if need_grain else None
+    t19 = _decode_rotor_channel(ns, params.get(ROTOR_BLEND_MAP), channel=0) if need_grain else None
+    if need_grain and (t17 is None or t19 is None):
+        return None
+    if uv3_tris is not None and len(uv3_tris) and np.isfinite(uv3_tris).all():
+        return _rotor_uv3_reflectance(t18, t17, t19, c0, c1 if diff_varies else None, c2, c3, tiling, uv3_tris, areas)
+    m18 = float(t18.mean())
+    d = c0 + m18 * (c1 - c0) if diff_varies else c0
+    w = m18 + float(t19.mean()) * (float(t17.mean()) - m18) if need_grain else m18
+    f0 = c2 + w * (c3 - c2)
+    return fh4_forzavista.reflectance(d, f0)
+
+
 def swatch(ns, mat, *, texture_fallback=False):
     if (colour := getattr(mat, "wheel_paint", None)) is not None:
         return tuple(round(paint.linear_to_srgb(x) * 255) for x in colour[:3])
@@ -962,6 +1127,8 @@ def swatch(ns, mat, *, texture_fallback=False):
             return None
     elif shader == METAL_CH2_LERP:
         return _ch2_lerp_swatch(ns, params)
+    elif shader in ROTOR_SHADERS:
+        return rotor_swatch(ns, mat)
     if (f0 := reflector_f0(shader, params, texture_fallback=texture_fallback)) is not None:
         return tuple(round(paint.linear_to_srgb(x) * 255) for x in f0[:3])
     keys = ns.get("ShaderParameterName") if isinstance(ns, dict) else None

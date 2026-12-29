@@ -30,6 +30,7 @@ from .materials import (
     LENS_STRIP_X,
     LENS_TILING,
     OPACITY,
+    ROTOR_SHADERS,
     RTNT_SW,
     SIZE,
     _pre_lens_role,
@@ -45,6 +46,7 @@ from .materials import (
     lens_tint,
     masked_lens,
     role,
+    rotor_swatch,
     section_name,
     swatch,
     zero_emission_cover,
@@ -335,6 +337,7 @@ class Sheets:
         self.shift_patterns = {}
         self.surfaces = {}
         self.surface_solids = {}
+        self.rotors = {}
         self.private_gauge = None
         self.badges = None
         self.cabin_art = None
@@ -357,6 +360,7 @@ class Sheets:
         doors = []
         patterns = defaultdict(list)
         surfaces = defaultdict(list)
+        rotors = []
         cabin_badges = []
         other_gayge = False
         other_mats = set()
@@ -366,6 +370,8 @@ class Sheets:
                 if path := shift_pattern_path(mesh, mat):
                     patterns[path].append((model, mesh))
                 shader = getattr(mat.params, "shader_name", None)
+                if shader in ROTOR_SHADERS:
+                    rotors.append((model, mesh, mat))
                 cluster = kind == "Gauges" and shader in ("int_gauges", "int_gauges_normal", "gauges_diffemissivelerp")
                 aux = kind in ("Dash", "CenterStack", "CenterConsole", "Hood") and shader == "int_gauges"
                 if cluster:
@@ -403,10 +409,48 @@ class Sheets:
                 self.plan_gauges(gauges, auxiliary, paths, doors)
         self.plan_shift_patterns(patterns, paths)
         self.plan_surfaces(surfaces, paths)
+        self.plan_rotors(rotors)
         self.counts.update({name: len(group) for name, group in paths.items()})
         self.plan_lenses(existing, candidates, trim_filters, black_filters)
         self.plan_lamps(lamps)
         self.plan_cabin_badges(cabin_badges)
+
+    @staticmethod
+    def _rotor_key(model, mat, start: int, count: int, uv3_slice: np.ndarray):
+        return (
+            id(model),
+            id(mat),
+            start,
+            count,
+            float(uv3_slice[0, 0]),
+            float(uv3_slice[0, 1]),
+            float(uv3_slice[-1, 0]),
+            float(uv3_slice[-1, 1]),
+        )
+
+    def plan_rotors(self, draws):
+        """Evaluate rotor / ambakes_rotor draws over their transformed TEXCOORD3 triangles."""
+        from .mesh import decode
+
+        for model, mesh, mat in draws:
+            if (
+                hasattr(model, "vertex_layouts")
+                and "TEXCOORD3" not in model.vertex_layouts[mesh.vertex_layout_id].elements
+            ):
+                continue
+            xyz, _, start, indices = decode(model, mesh)
+            if not len(indices) or len(getattr(model, "uvs", ())) <= 3:
+                continue
+            uv3_raw = np.asarray(model.uvs[3][start : start + len(xyz)], dtype=np.float64)
+            if not len(uv3_raw) or not np.isfinite(uv3_raw).all():
+                continue
+            tris = indices.reshape(-1, 3)
+            p3 = xyz[tris]
+            areas = 0.5 * np.linalg.norm(np.cross(p3[:, 1] - p3[:, 0], p3[:, 2] - p3[:, 0]), axis=1)
+            # Undo the reader's V inversion once to match VS mad o1.zw, v7, tr3.
+            uv3 = np.column_stack((uv3_raw[:, 0], 1.0 - uv3_raw[:, 1]))
+            rgb = rotor_swatch(self.ns, mat, uv3_tris=uv3[tris], areas=areas)
+            self.rotors[self._rotor_key(model, mat, start, len(xyz), uv3_raw)] = rgb
 
     def plan_cabin_badges(self, draws):
         items = []
@@ -821,6 +865,15 @@ class Sheets:
         uv = np.asarray(model.uvs[0][start : start + count], dtype=float)
         return [tuple(p) for p in (window.pixels(uv) + pos) / SIZE]
 
+    def _swatch_rgb(self, mat, model, start: int, count: int):
+        if self.rotors and model is not None and count > 0 and len(getattr(model, "uvs", ())) > 3:
+            uv3_raw = np.asarray(model.uvs[3][start : start + count], dtype=np.float64)
+            if len(uv3_raw):
+                key = self._rotor_key(model, mat, start, count, uv3_raw)
+                if key in self.rotors:
+                    return self.rotors[key]
+        return swatch(self.ns, mat)
+
     def uv(self, mat, model, start, count, *, samples=None, heater=False, lamp_lens=False):
         if lamp_lens:
             # The native filter multiplies by the sampled RGB. Encode the
@@ -873,7 +926,7 @@ class Sheets:
                 self.images[x, y] = im.resize((w, h), Image.Resampling.LANCZOS)
             uv = np.asarray(model.uvs[0][start : start + count], dtype=float) if samples is None else samples
             return atlas_uv(uv, x, y, w, h)
-        rgb = swatch(self.ns, mat)
+        rgb = self._swatch_rgb(mat, model, start, count)
         if rgb is None:
             self.unresolved.add(name)
             rgb = (255, 255, 255)
