@@ -1,6 +1,6 @@
 # Licence plates
 
-Updated: 2026-12-27
+Updated: 2026-12-29
 
 How vanilla DSF cars draw licence plates, what Forza cars carry, and how
 `src/dsfforza/convert/plates.py` places plates on converted cars
@@ -987,6 +987,71 @@ unbacked within `OPENING = 100 mm`, `0%` bottom-edge backed).
     (strictly in their moved plate end — `MAS_MC12Corsa_08` rear unchanged), 1 unchanged.
   - *FH4 (`QDA_VTech_77`, `ALF_33Stradale_68`, `FER_F12_13`, `FER_Dino246_69`):* 4/4 build
     and lint `0 problem(s)`, verified visually in physical `car_render` before/after views.
+
+### Rear pockets moulded in textured trim (#1306, confirmed-static)
+
+FH1 `FOR_SVTRaptor_12` carries its bed and step bumper in `winga`. Compare
+the retail `nodamage` and `Combo_Colors.Sequence = 1` `nodamagestripe`
+sheets with the same LOD 1 body and `decals.prepare_body(..., for_plates=True)`.
+The `stripe_badge` triangles are present in both. Removing them from the
+stock planning body changes no depth, class or feature in the central
+50 cm. With both sheets the entire rear depth, section and feature maps
+match, including `FEAT_WING` across the pocket. Only class changes,
+from trim (2) to textured (4) at 2,149 cells.
+
+The 460-triangle `plastic2` source chart spans x 1007.658–1008.151,
+y 7.908–7.971 in the 1024² base sheet. In `trim_art.classify_charts`,
+1,374 samples evaluate to RGB (13,12,13) on both sheets. The other 466
+change from (13,13,13) to (10,10,10). The plain chart rounds to one
+RGB565 cell (2,3,2). The stock chart also needs (1,2,1), so its visible
+floor becomes `dsf_trim_art~plastic2` instead of `dsf_trim_grey~plastic2`.
+All 312 cells under the plate lose their mounting class. The centre-line
+class test in `pockets` rejects all 12 seed rows before measuring a wall.
+Neither sheet has hidden badge or lamp cells there. Both yield the same
+tailgate window when searched independently (0.9 mm RMS, 36% border).
+Neither reaches `fallback_height`. Forcing it with the rounded 0.891 m
+prior gives the same 0.2 rounded cover, 1/3 mixed and 75% wing obstruction
+on both sheets, with zero calls to `dm.art.mixed`.
+
+**Rule.** For a textured seed, the visible winners along all four rays
+must belong to one connected position/UV0 chart of one source
+`BASE_RGB_TRIMS` subsection. Include the first raised cell of each wall
+and stop before a gap. This identifies a floor turning up into its own
+walls, excluding separate inserts even when their section and technique
+match. Use the unsliced subsection for connectivity as in #1284. Refit
+the tilt over the exact plate cells when one such chart covers them all.
+The window and fallback searches keep the textured class. No change to
+the drawn trim, plate size, thresholds or ranking.
+
+**Replay.** Compared full host-free `Plate` records including all LOD
+depths against `03e42d6d` on 170 FH1, 551 FM4 and 759 FH4 player cars.
+Also ran the rear rays with source plates and locators bypassed. Of 275
+textured rows reaching the chart check on 43 Xbox cars, 255 cross
+subsections or leave the artwork and two cross UV charts. The other 18
+form the two pockets below. FH4 has 1,570 such rows on 193 cars, none
+with continuous source trim provenance. Candidate counts change from
+550 to 552 on Xbox and stay at 423 on FH4.
+
+| Changed rear plate | Height above ground (mm) | Opening (mm) | Seed rows | Median face gap (mm) |
+| --- | --- | --- | --- | --- |
+| FH1 FOR_SVTRaptor_12 | recess 940.00 → pocket 718.55 | 420 × 160 | 8 | 4.65 → 3.25 |
+| FM4 MAZ_Mazdaspeed3_09 | fallback 470.97 → pocket 438.55 | 600 × 200 | 10 | 3.22 → 3.84 |
+
+The Raptor's four excluded upper rows reach a different right-hand
+trim surface. The median seed now reports a 99 mm right wall instead
+of plain's 135 mm. Centre, size, slope and all LOD depths match plain.
+The FH4 Raptor's independent stock slab centre is at 722.84 mm.
+Both changed plates have complete support and zero badge/lamp overlap.
+There were no other changes or errors. Native and software plans match
+on both cars, the three build controls and the FH4 Raptor and Sport quattro.
+
+In paired builds of these two cars plus FH1 `AUD_SportQuattro_83`,
+FH1 `MAS_MC12Corsa_08` and FM4 `DOD_ChallengerSRT8_09`, the controls
+retain identical drawn data. Rear and rear three-quarter day renders
+at 1792 × 1008 show the Raptor inside the step with the bed graphic
+intact and the Mazda centred clear of the upper lip. Zero pixels changed
+outside the two plate silhouettes in each view. See `out/trace.log`,
+`out/{audit,final,software}.jsonl` and `out/rc/1306/`.
 
 ### Left fitted or unknown, with their issues
 
