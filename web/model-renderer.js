@@ -21,8 +21,16 @@ export function unpackModel(bytes) {
       if (vertexBytes > payload.length) throw new Error("Incomplete carbon tangents.");
     }
   }
-  for (const { texture, weave } of materials) {
-    for (const map of [texture, weave]) {
+  for (const draw of materials) {
+    if (draw.normalMap) {
+      if (!draw.emboss) throw new Error("Incomplete emboss material.");
+      draw.tangentOffset = vertexBytes;
+      vertexBytes += draw.count * 4 * 4;
+      if (vertexBytes > payload.length) throw new Error("Incomplete emboss tangents.");
+    }
+  }
+  for (const { texture, weave, normalMap, baseTextures } of materials) {
+    for (const map of [texture, weave, normalMap, ...(baseTextures ?? [])]) {
       if (map && (map.offset < vertexBytes || map.offset + map.width * map.height * 4 > payload.length)) {
         throw new Error("Incomplete model texture.");
       }
@@ -89,12 +97,13 @@ layout(location=0) in vec3 position;
 layout(location=1) in vec3 normal;
 layout(location=2) in vec2 uv;
 layout(location=3) in float sky;
-layout(location=4) in vec3 tangent;
+layout(location=4) in vec4 tangent;
 uniform vec3 centre, right, up, eye;
 uniform float distanceToCar;
 uniform vec4 projection;
 uniform vec2 pan;
-out vec3 N, ray, bary, fibre;
+out vec3 N, ray, bary;
+out vec4 fibre;
 out vec2 texcoord;
 out float ao;
 void main() {
@@ -121,15 +130,16 @@ vec3 srgb(vec3 x) {
 
 const FRAGMENT = `#version 300 es
 precision highp float;
-in vec3 N, ray, bary, fibre;
+in vec3 N, ray, bary;
+in vec4 fibre;
 in vec2 texcoord;
 in float ao;
 uniform sampler2D atlas, weaveMap;
-uniform bool trim, carbon, ambientOnly, glassTexkill, glassFilter;
+uniform bool trim, carbon, emboss, embossNormal, ambientOnly, glassTexkill, glassFilter;
 uniform bool paintInk, physicalInk;
 uniform vec4 stripe; // optional linear palette RGB, w = present (#1202)
 uniform vec2 coat;
-uniform float cubeTint, paintReflection;
+uniform float cubeTint, paintReflection, normalScale;
 uniform vec4 thread, gloss;
 uniform float reflection, mipBias;
 uniform vec3 right, up, eye, colour, tint2, tint3, inkTint;
@@ -222,11 +232,11 @@ float phong(vec3 reflected, vec3 key, float power) {
 vec3 physical(vec3 base, vec4 t, vec3 n, vec3 r, vec3 key, float grazing) {
   vec3 albedo = base, bump = n;
   if (carbon) {
-    vec3 bitangent = cross(fibre,n);
-    vec3 strand = t.a < 0.5 ? bitangent : fibre;
+    vec3 bitangent = cross(fibre.xyz,n);
+    vec3 strand = t.a < 0.5 ? bitangent : fibre.xyz;
     albedo = mix(base,thread.rgb,clamp(0.5-0.5*dot(r,strand),0.0,1.0));
     vec2 xy = texture(weaveMap,texcoord,mipBias).ag*2.0-1.0;
-    bump = n*sqrt(max(0.0,1.0-dot(xy,xy))) - fibre*xy.x + bitangent*xy.y;
+    bump = n*sqrt(max(0.0,1.0-dot(xy,xy))) - fibre.xyz*xy.x + bitangent*xy.y;
     bump /= max(length(bump),1e-9);
   }
   float occ = even ? 1.0 : skyOcclusion(n), exposure = even ? 1.0 : clamp(occ*1.6,0.0,1.0);
@@ -242,6 +252,40 @@ vec3 physical(vec3 base, vec4 t, vec3 n, vec3 r, vec3 key, float grazing) {
   if (physicalInk) lit += env*linearRGB(t.rgb)*cubeTint;
   float f = mix(trim ? thread.a : response.y,1.0,pow(grazing,5.0));
   return mix(lit,env,clamp(f*(trim ? reflection : response.z),0.0,1.0));
+}
+
+// FORZA_CockpitEmboss_LOD1 (_shade_emboss, decal_shaders.py): tangent-space
+// normal perturbation across ambient, diffuse, specular and reflection using
+// the unflipped geometric normal and direct vertex AO (GPCH 169).
+vec3 shadeEmboss(vec3 base, vec3 nRaw, vec3 r, vec3 key) {
+  vec3 nUnit = nRaw / max(length(nRaw),1e-9);
+  vec3 bump = nUnit;
+  if (embossNormal) {
+    vec4 nrm = texture(weaveMap,texcoord);
+    float nx = 2.0*nrm.a - 1.0;
+    float ny = 2.0*nrm.g - 1.0;
+    float nz = sqrt(clamp(1.0 - nx*nx - ny*ny,0.0,1.0));
+    float tLen = length(fibre.xyz);
+    vec3 tVec = tLen > 1e-6 ? fibre.xyz/max(tLen,1e-9) : vec3(0.0);
+    float handed = fibre.w >= 0.0 ? 1.0 : -1.0;
+    vec3 bRaw = cross(nUnit,tVec)*handed;
+    float bLen = length(bRaw);
+    vec3 bVec = bLen > 1e-6 ? bRaw/max(bLen,1e-9) : vec3(0.0);
+    vec3 rawBump = nz*nUnit + (normalScale*nx)*tVec + (normalScale*-ny)*bVec;
+    float rbLen = length(rawBump);
+    bump = rbLen > 1e-6 ? rawBump/max(rbLen,1e-9) : nUnit;
+  }
+  float occ = even ? 1.0 : clamp(ao,0.0,1.0);
+  float amb = even ? 0.55 : ambient(bump,occ);
+  float direct = max(dot(bump,key),0.0)*(even ? 0.45 : 1.15*occ);
+  vec3 refl = reflect(r,bump);
+  float lobe = phong(refl,key,max(gloss.y,1e-4));
+  float spec = (25.0*gloss.x)*lobe*(even ? 0.25 : keyScale*occ);
+  float cosV = clamp(-dot(bump,r),0.0,1.0);
+  float f = clamp(gloss.w*mix(gloss.z,1.0,pow(1.0-cosV,5.0)),0.0,1.0);
+  vec3 env = clamp(environment(refl),0.0,1.0)*occ;
+  vec3 lit = base*(amb + direct) + spec;
+  return mix(lit,env,f);
 }
 
 // _eval_backing_rgb, _shade_optics_glass and _shade_optics_cover with
@@ -286,7 +330,7 @@ void main() {
   if (textured) {
     vec3 texel = linearRGB(t.rgb);
     if (decal) base = decalBase(t,paint,grazing);
-    else if (trim) base = colour*texel*(tintByAlpha ? t.a : 1.0);
+    else if (trim || emboss) base = colour*texel*(tintByAlpha ? t.a : 1.0);
     else if (chassis) base = texel.rrr*mix(vec3(1),paint,t.b);
     else if (packedMap) base = texel.rrr;
     else if (!chrome) base = texel;
@@ -308,6 +352,8 @@ void main() {
     pixel = vec4(add,min(1.0,max(add.r,max(add.g,add.b))));
   } else if (lens >= 3) {
     pixel = lampSurface(t,n,r,key,grazing);
+  } else if (emboss) {
+    pixel = vec4(shadeEmboss(base,N,r,key),1.0);
   } else if (trim || physicalInk) {
     pixel = vec4(physical(base,t,n,r,key,grazing)*alpha,alpha);
   } else {
@@ -532,13 +578,16 @@ function uploadScene({ canvas, gl, program, studio, uniforms }, model) {
     upload(null, false);
     // A selector can share its offset with an earlier ordinary trim.
     // Give the shared texture its carbon filter independent of draw order.
-    for (const { texture, weave } of materials) {
+    for (const { texture, baseTextures, weave } of materials) {
       if (!weave) continue;
       if (texture) upload(texture, true);
+      for (const map of baseTextures ?? []) if (map) upload(map, true);
       upload(weave, true);
     }
-    for (const { texture } of materials) {
+    for (const { texture, baseTextures, normalMap } of materials) {
       if (texture) upload(texture, false);
+      for (const map of baseTextures ?? []) if (map) upload(map, false);
+      if (normalMap) upload(normalMap, false);
     }
     gl.uniform1i(uniforms.weaveMap, 1);
     gl.activeTexture(gl.TEXTURE1);
@@ -557,13 +606,20 @@ function uploadScene({ canvas, gl, program, studio, uniforms }, model) {
     (a.layer ?? Infinity) - (b.layer ?? Infinity) || rank[a.kind] - rank[b.kind]);
   const u = uniforms;
   function draw(m, entry) {
-    const { texture, trim, decal, optics, weave } = m;
+    const { texture, baseTextures, trim, decal, optics, weave, emboss, normalMap } = m;
     // Only the body and paint-linked decals reference the car palette.
     // A decal with its own clear coat retains that material response.
     const paint = m.paint && entry ? entry.paint : m.paint;
     const sh = m.paletteShading && entry ? entry.shading : m.shading;
-    gl.bindTexture(gl.TEXTURE_2D, textures.get(texture?.offset));
+    // Multi-base decal/trim shaders select sheet 0..6 via g_vec3TintColour3MinusTintColour2.w
+    // (car_render Paint.base_index); out-of-range or unbound slots fall back to sheet 0.
+    const slot = entry?.paint?.base_index ?? 0;
+    const baseTex = (Number.isInteger(slot) && slot >= 0 && slot < baseTextures?.length && baseTextures[slot]) || texture;
+    const hasNormal = Boolean(emboss && normalMap);
+    gl.bindTexture(gl.TEXTURE_2D, textures.get(baseTex?.offset));
     gl.uniform1i(u.carbon, Boolean(weave));
+    gl.uniform1i(u.emboss, Boolean(emboss));
+    gl.uniform1i(u.embossNormal, hasNormal);
     if (weave) {
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, textures.get(weave.offset));
@@ -573,6 +629,12 @@ function uploadScene({ canvas, gl, program, studio, uniforms }, model) {
       gl.enableVertexAttribArray(4);
       gl.vertexAttribPointer(4, 3, gl.FLOAT, false, 0, m.fibreOffset - m.first * 3 * 4);
       gl.uniform1f(u.mipBias, trim.tint[3]);
+    } else if (hasNormal) {
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, textures.get(normalMap.offset));
+      gl.activeTexture(gl.TEXTURE0);
+      gl.enableVertexAttribArray(4);
+      gl.vertexAttribPointer(4, 4, gl.FLOAT, false, 0, m.tangentOffset - m.first * 4 * 4);
     }
     gl.uniform1i(u.trim, Boolean(trim));
     if (trim) {
@@ -581,7 +643,11 @@ function uploadScene({ canvas, gl, program, studio, uniforms }, model) {
       gl.uniform1f(u.reflection, trim.reflection);
       gl.uniform1i(u.ambientOnly, Boolean(trim.mode[2]));
     }
-    gl.uniform1i(u.textured, Boolean(texture && (!trim || trim.mode[0])));
+    if (emboss) {
+      gl.uniform4fv(u.gloss, emboss.gloss);
+      gl.uniform1f(u.normalScale, emboss.normal_scale);
+    }
+    gl.uniform1i(u.textured, Boolean(baseTex && (!trim || trim.mode[0])));
     gl.uniform1i(u.chassis, m.kind === "paint" || m.kind === "metallic");
     gl.uniform1i(u.packedMap, m.packed);
     gl.uniform1i(u.chrome, m.kind === "chrome");
@@ -622,10 +688,10 @@ function uploadScene({ canvas, gl, program, studio, uniforms }, model) {
     }
     gl.uniform1i(u.blendPaint, Boolean(decal?.paint_blend));
     gl.uniform1f(u.clipAlpha, m.alphaTest ? 0.5 : trim?.clip ?? -1);
-    // _base uses ordinary textures directly. Only _shade_trim multiplies
-    // by the trim tint. Chrome keeps its base even with a texture bound.
-    const colour = texture && m.kind !== "chrome" ? [1,1,1] : m.colour;
-    gl.uniform3fv(u.colour, trim ? trim.tint.slice(0,3) : colour);
+    // _base uses ordinary textures directly. Only _shade_trim and _shade_emboss
+    // multiply by their tint. Chrome keeps its base even with a texture bound.
+    const colour = baseTex && m.kind !== "chrome" ? [1,1,1] : m.colour;
+    gl.uniform3fv(u.colour, trim ? trim.tint.slice(0,3) : emboss ? emboss.tint.slice(0,3) : colour);
     gl.uniform3fv(u.tint2, paint?.c2 ?? m.colour);
     gl.uniform3fv(u.tint3, paint?.c3 ?? m.colour);
     gl.uniform2f(u.pigment, paint?.power ?? 1, paint?.bias ?? 0);
@@ -634,7 +700,7 @@ function uploadScene({ canvas, gl, program, studio, uniforms }, model) {
     gl.uniform4f(u.response, sh.diffuse, sh.f0, sh.reflect, sh.gloss);
     gl.uniform2f(u.specular, sh.highlight, sh.power);
     gl.drawArrays(gl.TRIANGLES, m.first, m.count);
-    if (weave) gl.disableVertexAttribArray(4);
+    if (weave || hasNormal) gl.disableVertexAttribArray(4);
   }
   function render(view) {
     const { width, height } = canvas;

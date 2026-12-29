@@ -183,11 +183,11 @@ def test_model_preview_raw_and_dsfz_use_the_same_garage_scene():
         for source in (plain, car_compression.compress_car_sp(plain)):
             car.write_bytes(source)
 
-            def load(archive, spool_id, *, entry, interior, physical):
+            def load(archive, spool_id, *, entry, interior, physical, base_index=None):
                 assert entry == "exterior"
                 shared, chunk = archive
                 assert shared == vanilla and chunk.read_bytes() == plain
-                assert spool_id == 0 and not interior and not physical
+                assert spool_id == 0 and not interior and not physical and base_index == 0
                 return _scene()
 
             with mock.patch.object(cr, "load_scene", side_effect=load) as loader:
@@ -227,5 +227,140 @@ def test_model_preview_cockpit_uses_only_driver_entry_for_raw_and_dsfz():
             assert header["driverEye"] == camera.return_value
             upvh, vo3d = camera.call_args.args
             assert struct.unpack_from("<I", upvh, 0x14)[0] == struct.unpack_from("<I", vo3d)[0] == 413
-            assert loader.call_args.kwargs == {"entry": "interior", "interior": False, "physical": False}
+            assert loader.call_args.kwargs == {
+                "entry": "interior",
+                "interior": False,
+                "physical": False,
+                "base_index": 0,
+            }
             assert car.read_bytes() == source
+
+
+def test_model_preview_multi_base_deduplicates_sheets_and_reads_chunk():
+    from tests.test_decals import _template
+    from tests.test_lamp_shaders import _container, _leaf
+
+    from dsfforza.convert import decal_shaders as fx
+    from dsfforza.convert import lamp_shaders as ls
+    from dsfforza.formats import chnk, dds
+
+    scene = _scene()
+    sheet0 = scene.materials[1].texture
+    sheet1 = np.full((2, 3, 4), 17, dtype=np.uint8)
+    sheet2 = np.full((2, 3, 4), 99, dtype=np.uint8)
+    scene.materials[1].trim = trims.Surface(-1, (1, 0, 0, 0), (1, 1, 1, 0), (0, 0, 0, 5), (0, 0, 0, 0), 0.1, 1)
+    scene.materials[4].decal = True
+    scene.materials[4].paint = scene.materials[0].paint
+    scene.materials[4].program = "paint"
+    scene.materials[4].texture = sheet0
+    # Shared sheet0/sheet1 across trim and decal plus padded slot 0 copy in slot 1 of decal.
+    scene.info = {"base_textures": {1: [sheet0, sheet1], 4: [sheet0, sheet0, sheet2]}}
+    with mock.patch.object(model_preview, "_load", return_value=(scene, [], None)):
+        header, payload = _unpack(model_preview.pack(Path("vanilla.sp"), Path("car.sp")))
+    paint_d, trim_d, glass_d, decal_d = header["materials"]
+    assert "baseTextures" not in paint_d and "baseTextures" not in glass_d
+    assert trim_d["baseTextures"][0] == trim_d["texture"] == decal_d["texture"]
+    assert decal_d["baseTextures"][0] == decal_d["baseTextures"][1] == trim_d["texture"]
+    assert trim_d["baseTextures"][1]["offset"] != trim_d["texture"]["offset"]
+    assert decal_d["baseTextures"][2]["offset"] == trim_d["baseTextures"][1]["offset"] + sheet1.nbytes
+    end = header["vertexCount"] * 9 * 4
+    assert payload[end:] == sheet0.tobytes() + sheet1.tobytes() + sheet2.tobytes()
+
+    # Exercise _base_textures end-to-end on a synthetic multi-base car.sp chunk.
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        u0, u1, u2 = b"\x01" * 8, b"\x02" * 8, b"\x03" * 8
+        m_multi, m_single = b"\x11" * 8, b"\x22" * 8
+        img0 = np.full((4, 4, 4), [255, 0, 0, 255], dtype=np.uint8)
+        img1 = np.full((4, 4, 4), [0, 255, 0, 200], dtype=np.uint8)
+        img2 = np.full((4, 4, 4), [0, 0, 255, 120], dtype=np.uint8)
+
+        def texc(uid, img):
+            return _container("TEXC", [_leaf("UIDC", uid), _leaf("DXTC", dds.dds_file(img, 4, 4, mips=1))])
+
+        tpl = _template()
+        marps_multi = [
+            *fx.make_base_marps([u0, u1, u2]),
+            ls.marp_float("g_fAlphaClip", -1.0),
+            ls.marp_vec4("g_v4DecalMode", (1.0, 1.0, 1.0, 1.0)),
+            ls.marp_vec4("g_v4DecalGloss", (0.0, 1.0, 0.04, 0.0)),
+            ls.marp_vec4("g_v4DecalTint", (1.0, 1.0, 1.0, 0.0)),
+        ]
+        marps_single = [
+            ls.marp_tex("g_texDiffuseMap", u0),
+            ls.marp_float("g_fAlphaClip", -1.0),
+            ls.marp_vec4("g_v4DecalMode", (1.0, 1.0, 1.0, 1.0)),
+            ls.marp_vec4("g_v4DecalGloss", (0.0, 1.0, 0.04, 0.0)),
+            ls.marp_vec4("g_v4DecalTint", (1.0, 1.0, 1.0, 0.0)),
+        ]
+        maco_multi = ls.build_optics_maco(
+            None, tpl, m_multi, "forza_multi", fx.MULTI_BASE_UIDS["FORZA_DecalMulti_LOD1"], marps_multi
+        )
+        maco_single = ls.build_optics_maco(None, tpl, m_single, "forza_single", fx.UIDS[fx.EXTERIOR], marps_single)
+        drsp0 = _container("DRSP", [texc(u0, img0), texc(u1, img1), texc(u2, img2)])
+        drsp2 = _container("DRSP", [maco_multi, maco_single])
+        v0 = _container("VEHC", [_container("MDXN", [drsp0])])
+        v1 = _container("VEHC", [_container("MDXN", [_container("DRSP", [])])])
+        v2 = _container("VEHC", [_container("MDXN", [drsp2])])
+        chunk_path = root / "multi.sp"
+        with chunk_path.open("wb") as out:
+            chnk.write_chunk(out, None, [v0, v1, v2])
+
+        real_scene = _scene()
+        real_scene.materials[1].decal = True
+        real_scene.materials[1].uid = m_multi
+        real_scene.materials[1].texture = img0
+        real_scene.materials[4].decal = True
+        real_scene.materials[4].uid = m_single
+        real_scene.materials[4].texture = img0
+        resolved = model_preview._base_textures(chunk_path, real_scene)
+        assert list(resolved) == [1]
+        assert len(resolved[1]) == 3
+        assert resolved[1][0] is img0
+        assert tuple(resolved[1][1][0, 0].tolist()) == (0, 255, 0, 200)
+        assert tuple(resolved[1][2][0, 0].tolist()) == (0, 0, 255, 120)
+
+
+def test_model_preview_emboss_tangents_and_shared_normal_map():
+    scene = _scene()
+    scene.fibre = scene.pos.astype(np.float32) / 32
+    scene.tangent = np.concatenate([scene.pos.astype(np.float32) / 16, np.full((5, 3, 1), -1.0, np.float32)], axis=-1)
+    weave = np.arange(16, dtype=np.uint8).reshape(2, 2, 4)
+    nrm = np.full((2, 2, 4), [0, 192, 0, 64], dtype=np.uint8)
+    # Material 1 = carbon trim, Material 4 = emboss with normal map, Material 3 (unused) skipped.
+    scene.materials[1].kind = "textured"
+    scene.materials[1].trim = trims.Surface(
+        -1, (0, 0, 0, 1), (0.1, 0, 0, -0.2), (0, 0, 0, 5), (0, 0.2, 0, 0.1), 0.15, 1
+    )
+    scene.materials[1].weave = weave
+    emb = cr.Emboss(clip=0.5, normal_scale=2.5, gloss=(0.05, 32.0, 0.08, 0.6), tint=(0.8, 0.7, 0.6, 0.0))
+    scene.materials[4].kind = "textured"
+    scene.materials[4].emboss = emb
+    scene.materials[4].normal_map = nrm
+    scene.materials[4].alpha_test = True
+    # Also test a second emboss material sharing the exact same normal_map object.
+    scene.materials[2].kind = "textured"
+    scene.materials[2].emboss = cr.Emboss(clip=-1.0, normal_scale=-1.5)
+    scene.materials[2].normal_map = nrm
+    with mock.patch.object(model_preview, "_load", return_value=(scene, [], None)):
+        header, payload = _unpack(model_preview.pack(Path("vanilla.sp"), Path("car.sp")))
+    paint_d, carbon_d, emb_a, emb_b = header["materials"]
+    assert "emboss" not in paint_d and "normalMap" not in paint_d
+    assert "emboss" not in carbon_d and "normalMap" not in carbon_d
+    assert emb_b["emboss"] == json.loads(json.dumps(asdict(emb)))
+    assert emb_a["normalMap"] == emb_b["normalMap"]
+    base_bytes = header["vertexCount"] * 9 * 4
+    fibre_bytes = 3 * 3 * 4  # 1 carbon triangle (index 3)
+    emb_tangents = np.frombuffer(payload, "<f4", count=2 * 3 * 4, offset=base_bytes + fibre_bytes).reshape(2, 3, 4)
+    np.testing.assert_array_equal(emb_tangents, scene.tangent[[2, 0]])
+    assert paint_d["texture"]["offset"] == base_bytes + fibre_bytes + emb_tangents.nbytes
+    assert payload[emb_a["normalMap"]["offset"] : emb_a["normalMap"]["offset"] + nrm.nbytes] == nrm.tobytes()
+
+    # Without scene.tangent, normalMap and tangent buffer are omitted cleanly.
+    scene.tangent = None
+    with mock.patch.object(model_preview, "_load", return_value=(scene, [], None)):
+        header2, _ = _unpack(model_preview.pack(Path("vanilla.sp"), Path("car.sp")))
+    _, _, emb_a2, emb_b2 = header2["materials"]
+    assert "normalMap" not in emb_a2 and "normalMap" not in emb_b2
+    assert emb_b2["emboss"] == json.loads(json.dumps(asdict(emb)))
+    assert header2["materials"][0]["texture"]["offset"] == base_bytes + fibre_bytes

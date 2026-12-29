@@ -130,6 +130,77 @@ assert.equal(values.reflection,trim.reflection);
 assert.equal(values.mipBias,trim.tint[3]);
 """)
 
+    def test_multi_base_and_emboss_state_are_scoped_and_validated(self):
+        self.run_module("""
+import assert from "node:assert/strict";
+import { createRenderer, garageView, unpackModel } from "./web/model-renderer.js";
+const vertexBytes = 9*36, end = vertexBytes + 3*16;
+const map = offset => ({width:1,height:1,offset});
+const emboss = {clip:0.5, normal_scale:2.0, gloss:[0.03,24,0.04,0.5], tint:[0.9,0.8,0.7,0]};
+const materials = [
+  {kind:"textured", first:0, count:3, colour:[1,1,1], shading:{}, texture:map(end), baseTextures:[map(end),map(end+4)]},
+  {kind:"textured", first:3, count:3, colour:[1,1,1], shading:{}, texture:map(end), emboss, normalMap:map(end+8)},
+  {kind:"textured", first:6, count:3, colour:[1,1,1], shading:{}, texture:map(end)},
+];
+const palette = [
+  {swatch:[255,0,0], stripe:null, paint:{c2:[1,0,0],c3:[1,0,0],metallic:false,base_index:0}},
+  {swatch:[0,255,0], stripe:null, paint:{c2:[0,1,0],c3:[0,1,0],metallic:false,base_index:1}},
+  {swatch:[0,0,255], stripe:null, paint:{c2:[0,0,1],c3:[0,0,1],metallic:false,base_index:5}},
+];
+const header = new TextEncoder().encode(JSON.stringify({bounds:[[-1,0,-2],[1,1,2]],vertexCount:9,materials,palette}));
+const bytes = new Uint8Array(4+header.length+end+12);
+new DataView(bytes.buffer).setUint32(0,header.length,true);
+bytes.set(header,4);
+assert.equal(unpackModel(bytes).vertices.length,end);
+assert.throws(()=>unpackModel(bytes.slice(0,-1)),/texture/);
+assert.throws(()=>unpackModel(bytes.slice(0,-13)),/emboss tangents/);
+const badHeader = new TextEncoder().encode(JSON.stringify({
+  bounds:[[-1,0,-2],[1,1,2]],vertexCount:3,
+  materials:[{kind:"textured",first:0,count:3,colour:[1,1,1],shading:{},normalMap:map(3*36+3*16)}],
+}));
+const badBytes = new Uint8Array(4+badHeader.length+3*36+3*16+4);
+new DataView(badBytes.buffer).setUint32(0,badHeader.length,true);
+badBytes.set(badHeader,4);
+assert.throws(()=>unpackModel(badBytes),/emboss material/);
+
+const names = ["emboss","embossNormal","normalScale","gloss","weaveMap"];
+let unit=0, handles=0, enabled=false, pointer, attribSize, program=0, active;
+const units=[], frames=[], values={};
+function set(name,v) { values[name]=v; }
+const gl = new Proxy({
+  TEXTURE0:0, TEXTURE1:1, NO_ERROR:0, getError:()=>0,
+  createProgram:()=>++program, useProgram:p=>active=p,
+  getInternalformatParameter:()=>[4], FRAMEBUFFER_COMPLETE:1, checkFramebufferStatus:()=>1,
+  getShaderParameter:()=>true, getProgramParameter:()=>names.length,
+  getActiveUniform:(_,i)=>({name:names[i]}), getUniformLocation:(_,name)=>name,
+  uniform1i:set, uniform1f:set, uniform4fv:set,
+  createTexture:()=>++handles, activeTexture:i=>unit=i, bindTexture:(_,t)=>units[unit]=t,
+  enableVertexAttribArray(i) { if (i===4) enabled=true; },
+  disableVertexAttribArray(i) { if (i===4) enabled=false; },
+  vertexAttribPointer(i,size,type,norm,stride,offset) { if (i===4) { attribSize=size; pointer=offset; } },
+  drawArrays(_,first) {
+    if (active===2) return;
+    assert.equal(enabled, values.embossNormal);
+    frames.at(-1).push({
+      first, tex0:units[0], emboss:values.emboss, embossNormal:values.embossNormal,
+      ...(enabled ? {tex1:units[values.weaveMap], size:attribSize, offset:pointer+16*first} : {}),
+    });
+  },
+}, {get:(o,k)=>o[k] ?? (()=>{})});
+const renderer = createRenderer({width:900,height:480,getContext:()=>gl},bytes);
+for (const colour of [0, 1, 2, 0]) {
+  frames.push([]);
+  renderer.render({...garageView,zoom:1,pan:[0,0],colour});
+}
+assert.equal(handles,5); // studio buffer, white fallback, sheet0, sheet1, normalMap
+// Multi-base draw switches tex0 from sheet0 (3) -> sheet1 (4) -> fail-closed sheet0 (3) -> sheet0 (3);
+// emboss draw keeps sheet0 (3) and normalMap (5) with 4-float tangents; single-base draw stays on sheet0 (3).
+assert.deepEqual(frames.map(f => f.map(d => d.tex0)), [[3,3,3],[4,3,3],[3,3,3],[3,3,3]]);
+assert.deepEqual(frames[0][1], {first:3, tex0:3, emboss:true, embossNormal:true, tex1:5, size:4, offset:vertexBytes});
+assert.equal(frames[0][2].emboss, false);
+assert.equal(frames[0][2].embossNormal, false);
+""")
+
     def test_garage_view_matches_picture_camera(self):
         bounds = [[-1.1, -0.2, -2.0], [1.0, 1.4, 2.5]]
         view = car_render._View(None, car_render.VANILLA_CAMERA, 900, 480, box=bounds)
