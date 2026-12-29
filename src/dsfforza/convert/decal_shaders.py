@@ -12,6 +12,7 @@ from dataclasses import dataclass
 CAPABILITY = "archive.decal_shaders_v1"
 TRIM_CAPABILITY = "archive.trim_shaders_v1"
 EMBOSS_CAPABILITY = "archive.cockpit_emboss_v1"
+MULTI_BASE_CAPABILITY = "archive.multi_base_v1"
 TRIM_FULL, TRIM_EXTERIOR = "FORZA_Trim_Full", "FORZA_Trim_LOD1"
 TRIM_UIDS = {
     TRIM_FULL: struct.pack("<II", 0xF024A050, 100),
@@ -30,6 +31,31 @@ UIDS = {
 }
 DAMAGED_DEPTH = 0xC41D2DA4
 CLEAN_DEPTH = 0x55B3FEFD
+
+# One seven-sheet program per pass covers all 53 Xbox cars (research/paint.md).
+# Keep the single-base UIDs and the original SSIC order intact.
+MULTI_BASE_NAMES = {
+    FULL: "FORZA_DecalMulti_Full",
+    EXTERIOR: "FORZA_DecalMulti_LOD1",
+    DEPTH: "FORZA_DecalMultiDepth",
+    TRIM_FULL: "FORZA_TrimMulti_Full",
+    TRIM_EXTERIOR: "FORZA_TrimMulti_LOD1",
+}
+MULTI_BASE_UIDS = {name: struct.pack("<II", 0xF024A090 + i, 100) for i, name in enumerate(MULTI_BASE_NAMES.values())}
+BASE_TEXTURES = ("g_texDiffuseMap", *(f"g_texBase{i}" for i in range(1, 7)))
+_TINT_DELTA = "g_vec3TintColour3MinusTintColour2"
+
+
+def make_base_marps(sheet_uids: list[bytes]) -> list[bytes]:
+    """Texture MARPs for one multi-base MARC, including sheet zero. Repeat its UID in unused slots."""
+    from dsfforza.convert import lamp_shaders as ls
+
+    if not 1 <= len(sheet_uids) <= len(BASE_TEXTURES):
+        raise ValueError(f"expected 1..{len(BASE_TEXTURES)} base texture UIDs")
+    if any(len(uid) != 8 for uid in sheet_uids):
+        raise ValueError("base texture UIDs must be 8 bytes")
+    padded = sheet_uids + [sheet_uids[0]] * (len(BASE_TEXTURES) - len(sheet_uids))
+    return [ls.marp_tex(name, uid) for name, uid in zip(BASE_TEXTURES, padded)]
 
 
 @dataclass(frozen=True)
@@ -65,7 +91,7 @@ float4x4 g_ObjectToWorld;
 float g_fDamageEnabled, g_fAlphaClip;
 texture g_texDiffuseMap;
 sampler2D g_samDiffuseMap = sampler_state { Texture = <g_texDiffuseMap>; };
-struct Vertex {
+/*BASE_SAMPLERS*/struct Vertex {
     float4 pos : POSITION;
     float4 uv : TEXCOORD0;
     float4 panel : TEXCOORD1;
@@ -140,7 +166,7 @@ Shadow mainVS(Vertex v) {
 float4 mainPS(Shadow i) : COLOR0 {
     float z = saturate((-i.zw.x/i.zw.y - g_vDepthBounds.x)/(g_vDepthBounds.y - g_vDepthBounds.x));
     z += (abs(ddx(z))+abs(ddy(z))) * g_vBiasSetting.x + g_vBiasSetting.y;
-    clip(tex2D(g_samDiffuseMap,i.uv).a - g_fAlphaClip);
+    clip(BASE_SAMPLE.a - g_fAlphaClip);
     float4 bytes;
     [unroll] for (int k=0;k<4;k++) {
         bytes[k] = floor(z*256);
@@ -196,7 +222,7 @@ float4 g_vLightMapOffsetScale, s_FogParams, s_FogColour, g_vec4FinalTintColour;
 float4 g_LightAmbVariationDirection, g_LightAmbVariationColBoundUpper, g_LightAmbVariationColBoundLower;
 float4 s_LightDirectionalColour, s_LightSpecularColour, s_LightDirectionalDirection, s_LightSpecularDirection;
 float4 g_vecShadowModifier, g_fTexMul2, g_vecDirtinessDecalControl;
-float3 g_vec3TintColour2, g_vec3TintColour3MinusTintColour2;
+float3 g_vec3TintColour2/*TINT_DELTA*/;
 float g_hCustomFresnelPower, g_hCustomReflectionAmount, g_hCubemapLuminanceBoost;
 float g_hSecondSpecularIntensity, g_hSecondSpecularPower;
 float g_fresnelpower, g_fresnelbias, g_OneMinusFresnelbias, g_hDecalDamageScale;
@@ -275,12 +301,12 @@ float inkScale(float3 ink) {
 }
 
 float4 mainPS(Pixel i) : COLOR0 {
-    float4 t = tex2D(g_samDiffuseMap,i.uv.xy);
+    float4 t = BASE_SAMPLE;
     clip(t.a - g_fAlphaClip);
     float3 N = normalize(i.normal.xyz), E = normalize(i.eye.xyz);
     float edge = 1-saturate(dot(N,E));
     float f = g_fresnelbias + g_OneMinusFresnelbias*pow(max(edge,0.0001),g_fresnelpower);
-    float3 paint = g_vec3TintColour2 + f*g_vec3TintColour3MinusTintColour2;
+    float3 paint = g_vec3TintColour2 + f*PAINT_DELTA;
     float3 ink = t.rgb*lerp(g_v4DecalTint.rgb,1,t.a)*g_v4DecalMode.x;
     float e2 = edge*edge;
     float F = saturate(g_v4DecalGloss.w*lerp(g_v4DecalGloss.z,1,e2*e2*edge));
@@ -339,7 +365,7 @@ sampler2D g_samWeaveMap = sampler_state { Texture = <g_texWeaveMap>; };
 
 float4 mainPS(Pixel i) : COLOR0 {
     float4 uv = float4(i.uv.xy,0,g_v4TrimTint.w);
-    float4 t = tex2Dbias(g_samDiffuseMap,uv);
+    float4 t = BASE_SAMPLE;
     // g_fAlphaClip == 0: fractional alpha-blended coverage (grille1_alpha / grille2_alpha, Forza bucket 0x29).
     // g_fAlphaClip > 0: legacy binary alpha-clip; g_fAlphaClip < 0: opaque trim.
     clip(g_fAlphaClip > 0 ? t.a - g_fAlphaClip : 1);
@@ -501,6 +527,36 @@ float4 mainPS(EmbossPixel i) : COLOR0 {
 )
 
 
+def _base_source(template: str, name: str, *, multi: bool) -> str:
+    """Share all shading and clipping with the original programs, down to the Trim mip bias."""
+    trim = name in TRIM_UIDS
+    fetch = "tex2Dbias" if trim else "tex2D"
+    coords = "uv" if trim else "i.uv" if name == DEPTH else "i.uv.xy"
+    sample = f"{fetch}(g_samDiffuseMap,{coords})"
+    declarations = ""
+    if multi:
+        # Driver.exe 0x8993A6..40F subtracts all four lanes. Select the whole RGBA
+        # texel before clip, leaving the other three lanes for the live paint.
+        declarations = f"float4 {_TINT_DELTA};\n"
+        choices = []
+        for i, tex in enumerate(BASE_TEXTURES[1:], 1):
+            sampler = f"g_samBase{i}"
+            declarations += f"texture {tex};\nsampler2D {sampler} = sampler_state {{ Texture = <{tex}>; }};\n"
+            choices.append(f"    t = abs(sheet - {i}) < 0.5 ? {fetch}({sampler},uv) : t;\n")
+        declarations += (
+            f"float4 sampleBase({'float4' if trim else 'float2'} uv) {{\n"
+            f"    float sheet = {_TINT_DELTA}.w;\n"
+            f"    float4 t = {fetch}(g_samDiffuseMap,uv);\n" + "".join(choices) + "    return t;\n}\n"
+        )
+        sample = f"sampleBase({coords})"
+    return (
+        template.replace("/*BASE_SAMPLERS*/", declarations)
+        .replace("/*TINT_DELTA*/", "" if multi else f", {_TINT_DELTA}")
+        .replace("PAINT_DELTA", _TINT_DELTA + (".xyz" if multi else ""))
+        .replace("BASE_SAMPLE", sample)
+    )
+
+
 def sources(env_snippets):
     result = {DEPTH: _DEPTH, EMBOSS_LOD1: _EMBOSS_LOD1}
     for name in (FULL, EXTERIOR, TRIM_FULL, TRIM_EXTERIOR):
@@ -525,6 +581,10 @@ def sources(env_snippets):
             )
             + _TECH
         )
+    for name, variant in MULTI_BASE_NAMES.items():
+        template = result[name]
+        result[name] = _base_source(template, name, multi=False)
+        result[variant] = _base_source(template, name, multi=True)
     return result
 
 
@@ -603,7 +663,7 @@ def _emboss_parameters():
     return ls._build_gppm(params)
 
 
-def _parameters(name):
+def _parameters(name, *, multi=False):
     from dsfforza.convert import lamp_shaders as ls
 
     trim = name in TRIM_UIDS
@@ -617,6 +677,10 @@ def _parameters(name):
         rec("g_fAlphaClip", 1),
     ]
     textures = {"DiffuseMap": "samDiffuseMap"}
+    if multi:
+        textures.update({f"Base{i}": f"samBase{i}" for i in range(1, len(BASE_TEXTURES))})
+        if name == DEPTH:
+            params.append(rec(_TINT_DELTA, 2))
     columns = []
     if name == DEPTH:
         columns = ["g_WorldToView", "g_ViewToProj"]
@@ -635,7 +699,7 @@ def _parameters(name):
                 "s_LightSpecularColour",
                 "s_LightSpecularDirection",
                 "g_vec3TintColour2",
-                "g_vec3TintColour3MinusTintColour2",
+                _TINT_DELTA,
                 "g_vecDirtinessDecalControl",
                 "g_vecShadowModifier",
                 *(
@@ -719,16 +783,19 @@ def _parameters(name):
 def gpchs(shaders_dir):
     from dsfforza.convert import lamp_shaders as ls
 
+    parameters = {name: _parameters(name) for name in (*UIDS, *TRIM_UIDS)}
+    parameters[EMBOSS_LOD1] = _emboss_parameters()
+    parameters.update({variant: _parameters(name, multi=True) for name, variant in MULTI_BASE_NAMES.items()})
     return {
         name: (
             uid,
             ls._build_gpch_entry(
                 uid,
                 ls.GPVD_STANDARD,
-                _emboss_parameters() if name in EMBOSS_UIDS else _parameters(name),
+                parameters[name],
                 ls.load_gpus(name, shaders_dir),
                 struct.unpack_from("<I", uid)[0],
             ),
         )
-        for name, uid in (UIDS | TRIM_UIDS | EMBOSS_UIDS).items()
+        for name, uid in (UIDS | TRIM_UIDS | EMBOSS_UIDS | MULTI_BASE_UIDS).items()
     }

@@ -349,6 +349,18 @@ class Paint:
     sheen: float = 0.1
     sheen_power: float = 5.0
     stripe: tuple[float, float, float] | None = None
+    base_index: int = 0
+
+    @staticmethod
+    def sheet(params: dict) -> int:
+        """Match sampleBase's disjoint half-unit windows (Driver.exe 0x8993A6..40F)."""
+        from dsfforza.convert.decal_shaders import BASE_TEXTURES
+
+        c2, c3 = params["g_vec3TintColour2"], params["g_vec3TintColour3"]
+        if len(c2) < 4 or len(c3) < 4:
+            return 0
+        selector = c3[3] - c2[3]
+        return next((i for i in range(1, len(BASE_TEXTURES)) if abs(selector - i) < 0.5), 0)
 
     @classmethod
     def flat(cls, srgb: tuple[int, int, int], metallic: bool = False) -> Paint:
@@ -373,6 +385,7 @@ class Paint:
             float(params.get("g_hSecondSpecularIntensity", d.sheen)),
             float(params.get("g_hSecondSpecularPower", d.sheen_power)),
             paint.stripe_colour(params),
+            base_index=cls.sheet(params),
         )
 
     def at(self, ndv: np.ndarray) -> np.ndarray:

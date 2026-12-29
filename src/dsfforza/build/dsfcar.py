@@ -122,6 +122,7 @@ CAPABILITIES = {
     "archive.trim_shaders_v1",
     "archive.wheel_shaders_v1",
     "archive.cockpit_emboss_v1",
+    "archive.multi_base_v1",
     "archive.dash_shaders_v1",
     "archive.dash_shaders_v2",
     "archive.dash_shaders_v3",
@@ -1250,6 +1251,20 @@ def _feature_require_problems(info: CarSpSummary, requires) -> list[str]:
     return out
 
 
+def _decal_requirements(uids: frozenset[bytes]):
+    """Use the same ordered program families for writing and validating the manifest."""
+    from dsfforza.convert import decal_shaders as ds
+
+    for programs, cap, label in (
+        (ds.UIDS, ds.CAPABILITY, "decal GPCH shaders"),
+        (ds.TRIM_UIDS, ds.TRIM_CAPABILITY, "trim GPCH shaders"),
+        (ds.EMBOSS_UIDS, ds.EMBOSS_CAPABILITY, "cockpit emboss GPCH shader"),
+        (ds.MULTI_BASE_UIDS, ds.MULTI_BASE_CAPABILITY, "multi-base GPCH shaders"),
+    ):
+        if uids.intersection(programs.values()):
+            yield cap, label
+
+
 def _shader_problems(
     car_sp: bytes,
     requires=None,
@@ -1265,13 +1280,14 @@ def _shader_problems(
       `archive.lamp_shaders_v4` in `manifest.requires`.
     - Decal colour and depth passes require `archive.decal_shaders_v1` independently.
     - Native exterior trim colour passes require `archive.trim_shaders_v1`.
+    - Palette-switched decal, depth and trim programs require `archive.multi_base_v1`.
     - Live dashboard colour passes require the matching dashboard shader.
     - Type-1 rear hub records require `archive.rear_hubs_v1`, including after ID remapping.
     - Extended reads require the v4 root and a buffer capability covering the largest read.
     - Compressed DSFZ packages require `archive.compressed_packages` (v1) or
       `archive.compressed_packages_v2` (v2 Zstd / Zstd+F1).
     """
-    from dsfforza.convert import dash_shader, decal_shaders, lamp_shaders, wheel_shaders
+    from dsfforza.convert import dash_shader, lamp_shaders, wheel_shaders
 
     info = inspect_car_sp(car_sp) if summary is None else summary
     uids = info.shader_uids
@@ -1283,24 +1299,10 @@ def _shader_problems(
                 f"{CAR}: references retired lamp-optics GPCH UID(s) {', '.join(u.hex() for u in retired)}; "
                 "rebuild the car before packaging"
             )
-    if (
-        requires is not None
-        and uids.intersection(decal_shaders.UIDS.values())
-        and (not isinstance(requires, list) or decal_shaders.CAPABILITY not in requires)
-    ):
-        out.append(f"{CAR}: uses decal GPCH shaders but manifest.requires lacks 'archive.decal_shaders_v1'")
-    if (
-        requires is not None
-        and uids.intersection(decal_shaders.TRIM_UIDS.values())
-        and (not isinstance(requires, list) or decal_shaders.TRIM_CAPABILITY not in requires)
-    ):
-        out.append(f"{CAR}: uses trim GPCH shaders but manifest.requires lacks 'archive.trim_shaders_v1'")
-    if (
-        requires is not None
-        and uids.intersection(decal_shaders.EMBOSS_UIDS.values())
-        and (not isinstance(requires, list) or decal_shaders.EMBOSS_CAPABILITY not in requires)
-    ):
-        out.append(f"{CAR}: uses cockpit emboss GPCH shader but manifest.requires lacks 'archive.cockpit_emboss_v1'")
+    if requires is not None:
+        for cap, label in _decal_requirements(uids):
+            if not isinstance(requires, list) or cap not in requires:
+                out.append(f"{CAR}: uses {label} but manifest.requires lacks '{cap}'")
     if (
         requires is not None
         and uids.intersection(wheel_shaders.UIDS.values())
@@ -1326,7 +1328,7 @@ def _shader_problems(
 
 def shader_requirements(car_sp: bytes, *, summary: CarSpSummary | None = None) -> list[str]:
     """Only require runtime features present in the final car."""
-    from dsfforza.convert import dash_shader, decal_shaders, lamp_shaders, wheel_shaders
+    from dsfforza.convert import dash_shader, lamp_shaders, wheel_shaders
     from dsfforza.convert.forza2dsf import hubs
 
     info = inspect_car_sp(car_sp) if summary is None else summary
@@ -1342,12 +1344,7 @@ def shader_requirements(car_sp: bytes, *, summary: CarSpSummary | None = None) -
         requires.append("archive.lamp_shaders_v4")
     if uids & lamp_shaders.FH4_GPCH_UIDS:
         requires.append("archive.lamp_shaders_v5")
-    if uids.intersection(decal_shaders.UIDS.values()):
-        requires.append(decal_shaders.CAPABILITY)
-    if uids.intersection(decal_shaders.TRIM_UIDS.values()):
-        requires.append(decal_shaders.TRIM_CAPABILITY)
-    if uids.intersection(decal_shaders.EMBOSS_UIDS.values()):
-        requires.append(decal_shaders.EMBOSS_CAPABILITY)
+    requires.extend(cap for cap, _ in _decal_requirements(uids))
     if uids.intersection(wheel_shaders.UIDS.values()):
         requires.append(wheel_shaders.CAPABILITY)
     for uid, cap in dash_shader.CAPABILITIES.items():

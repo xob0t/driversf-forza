@@ -27,6 +27,7 @@ from dsfforza.game.car_render.archive import (
 from dsfforza.game.car_render.materials import (
     _GLOBAL_MAT_UIDS,
     _OPTICS_MARP_PARAMS,
+    _base_texture_uid,
     _chassis_culls_backfaces,
     _configure_vehicle_material,
     _marp_params,
@@ -62,6 +63,9 @@ def load_scene(
     entry: str = "exterior",
     mask: int | None = None,
     physical: bool = False,
+    *,
+    palette_index: int | None = None,
+    base_index: int | None = None,
 ) -> Scene:
     """The clean exterior (kind 2) with its wheel part on every UPVH hub, and the
     interior (kind 1) without its glass and gauge needles.
@@ -75,7 +79,10 @@ def load_scene(
     "interior": the interior entry alone, with its glass and needles (the cockpit view).
     physical: materials as their DSF programs draw them (dsf_shading) and every
     triangle's lamp (Scene.lamp, from vertex semantic 9 byte 2 and the full entry's
-    light table), for render_compare."""
+    light table), for render_compare.
+    palette_index selects an SPSP (default first). Its Tint3.w - Tint2.w selects
+    the base sheet independently of the row number. base_index overrides just
+    that sheet for previews, with unbound or out-of-range indices using sheet 0."""
 
     from dsfforza.formats import chnk
 
@@ -96,10 +103,23 @@ def load_scene(
                 entry=entry,
                 mask=mask,
                 physical=physical,
+                palette_index=palette_index,
+                base_index=base_index,
             )
     archive = Path(archive)
     with archive.open("rb") as raw_stream, chnk.mapped_view(raw_stream) as stream:
-        return _load_scene(archive, stream, spool_id, entries, interior, entry, mask, physical)
+        return _load_scene(
+            archive,
+            stream,
+            spool_id,
+            entries,
+            interior,
+            entry,
+            mask,
+            physical,
+            palette_index=palette_index,
+            base_index=base_index,
+        )
 
 
 def load_silhouette(archive: Path, spool_id: int) -> Scene:
@@ -173,6 +193,8 @@ def _load_scene_direct(
     entry="exterior",
     mask=None,
     physical: bool = False,
+    palette_index: int | None = None,
+    base_index: int | None = None,
 ) -> Scene:
     """Load a car directly from `(vanilla_sp, chunk_path)` without writing a merged shard."""
     from dsfforza.formats.chnk import read_chunk
@@ -209,12 +231,24 @@ def _load_scene_direct(
         entry=entry,
         mask=mask,
         physical=physical,
+        palette_index=palette_index,
+        base_index=base_index,
         deferred_kinds=deferred,
     )
 
 
 def _load_scene(
-    archive: Path, stream, spool_id: int, entries, interior: bool, entry="exterior", mask=None, physical=False
+    archive: Path,
+    stream,
+    spool_id: int,
+    entries,
+    interior: bool,
+    entry="exterior",
+    mask=None,
+    physical=False,
+    *,
+    palette_index: int | None = None,
+    base_index: int | None = None,
 ) -> Scene:
     from dsfforza.formats import upvh as uv
     from dsfforza.formats.chnk import Entry
@@ -259,6 +293,8 @@ def _load_scene(
         entry=entry,
         mask=mask,
         physical=physical,
+        palette_index=palette_index,
+        base_index=base_index,
         deferred_kinds=deferred,
     )
 
@@ -279,6 +315,8 @@ def _build_scene(
     entry="exterior",
     mask=None,
     physical: bool = False,
+    palette_index: int | None = None,
+    base_index: int | None = None,
     deferred_kinds: dict | None = None,
 ) -> Scene:
     from dsfforza.convert import dsf_materials as dm
@@ -372,7 +410,7 @@ def _build_scene(
         info = _material_info(uid)
         if not info or not info["textures"]:
             return None, False
-        t = next(iter(info["textures"]))
+        t = _base_texture_uid(info, sheet)
         te = _texc_entry(t)
         if te is not None:
             if t not in textures:
@@ -388,7 +426,10 @@ def _build_scene(
             return tex, True
         return None, False
 
-    car_paint = paint_colour(stream, kinds[0], 0 if physical else None)
+    if palette_index is None and physical:
+        palette_index = 0
+    car_paint = paint_colour(stream, kinds[0], palette_index)
+    sheet = car_paint.base_index if base_index is None else base_index
     metallic = car_paint.metallic
     h = uv.parse(payload(stream, child(child(kinds[0], "NONR"), "UPVH")))
     # Models whose type-1 records all have vmask (+0x32) == 0 are hidden at rest

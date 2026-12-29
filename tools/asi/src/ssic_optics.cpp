@@ -12,7 +12,7 @@
 // In .dsfcar package mode against unmodified vanilla Install\dngvehicles.sp (#716),
 // mod_archive.cpp inspects SSIC headers once (~2 KiB read, zero persistent RAM), raises
 // DRSP[0] and DRSP[4]'s reported sizes when the MDXN nested reader opens in h_poll, and
-// streams patched DRSP[0] (+5 GPCH) and DRSP[4] (+5 MDID UIDs) directly into the game's
+// streams patched DRSP[0] (GPCH) and DRSP[4] (MDID UIDs) directly into the game's
 // shared spool buffer during h_read_entry.
 #include "ssic_optics.h"
 
@@ -294,7 +294,8 @@ SsicOpticsStatus plan_from_source(const Source& src, uint32_t ssic_off, uint32_t
             if (!read_ok) break;
         }
 
-        uint32_t all_mask = (1u << kLampGpchCount) - 1u;
+        static_assert(kLampGpchCount <= 32, "Widen SSIC plan masks before adding more GPCHs");
+        constexpr uint32_t all_mask = (1ULL << kLampGpchCount) - 1;
         uint32_t need_gpch = all_mask & ~have_gpch;
         uint32_t need_mdid = all_mask & ~have_mdid;
         if (need_gpch == 0 && need_mdid == 0) {
@@ -671,7 +672,7 @@ int ssic_optics_selftest()
     memcpy(orig + ssic_e[0].offset, mdxn_buf, mdxn_sz);
 
     // 1. Happy path: missing custom GPCHs -> kNeedsInject
-    SO_CHECK(kLampGpchCount == 27);  // Includes FH4 lamp programs + FORZA_CockpitEmboss_LOD1.
+    SO_CHECK(kLampGpchCount == 32);  // The five multi-base programs fill both plan masks.
     Source src = {nullptr, orig, ssic_sz};
     SsicOpticsPlan plan = {};
     SO_CHECK(plan_from_source(src, 0, ssic_sz, &plan) == SsicOpticsStatus::kNeedsInject);
@@ -720,7 +721,7 @@ int ssic_optics_selftest()
         free_table(&p_d4);
         free_table(&p_d0);
 
-        // 4. Re-planning an SSIC that already contains all 5 custom GPCHs + MDID UIDs returns kAlreadyPresent.
+        // 4. Re-planning an SSIC with all custom GPCHs + MDID UIDs returns kAlreadyPresent.
         ChnkEntry m2_e[5] = {};
         uint32_t m2_sizes[5] = {plan.drsp0_new_size, 16, 16, 16, plan.drsp4_new_size};
         for (int i = 0; i < 5; i++) {
@@ -847,6 +848,12 @@ int ssic_optics_selftest()
     SO_CHECK(vehc_uses_lamp_shaders(junk_src, 0, sizeof junk));  // fail-closed
     SO_CHECK(ssic_optics_vehc_mem_uses_lamp_shaders(v_custom, vc_sz));
     SO_CHECK(ssic_optics_vehc_mem_uses_lamp_shaders(v_emboss, ve_sz));
+    for (uint64_t uid = 0x00000064F024A090ULL; uid <= 0x00000064F024A094ULL; ++uid) {
+        SO_CHECK(lamp_index_of_uid(uid) >= 0);
+        SO_CHECK(make_vehc(uid, v_custom, &vc_sz));
+        SO_CHECK(vehc_uses_lamp_shaders(sc, 0, vc_sz));
+        SO_CHECK(ssic_optics_vehc_mem_uses_lamp_shaders(v_custom, vc_sz));
+    }
     SO_CHECK(!ssic_optics_vehc_mem_uses_lamp_shaders(v_vanilla, vv_sz));
     SO_CHECK(ssic_optics_vehc_mem_uses_lamp_shaders(nullptr, 0));
 

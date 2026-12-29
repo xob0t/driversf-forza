@@ -58,3 +58,87 @@ In `out/all-bases`, all 154 referenced mains and 153 available LOD0
 originals matched the ZIP member sizes and CRCs. Keeping those copies
 adds 1,082,277,468 bytes across the roster. The extra files stay in the
 extraction cache and do not add texture slots to DSF packages.
+
+## Phase 3 shader contract (#1209, confirmed-static)
+
+The [Driver 1.04 trace and Xbox survey](https://github.com/xob0t/driversf-forza/issues/1209#issuecomment-8188664805)
+give a maximum of seven distinct main sheets per car (FXX and Agera).
+The five new programs support that maximum. Existing conversions still
+use their original programs and one sheet. The next step is to emit the
+additional bindings and palette values on the 53 cars.
+
+### Palette and material
+
+Index the unique `BaseTexture` stems in first-Sequence order. Multiple
+paint choices can use the same index `i`. In the SPSP keep type-3
+`g_vec3TintColour2.w = 1` and write `1 + i` to
+`g_vec3TintColour3.w` (CRC `0x0C66FD71`, MARP payload +0x2C).
+Leave Tint1's stripe RGB and metallic flag intact. Driver caps each
+SPSS at 16 choices and each SPSP at nine parameters (0x88C1E0, 0x88C257).
+0x88C2AF–E5 and 0x899224–25B keep all four floats. 0x8993A6–40F
+subtracts W as well as XYZ and 0xBC2FDF → 0xBC3840 uploads four lanes.
+Thus GPPM type 2 `float4 g_vec3TintColour3MinusTintColour2` (full-name
+CRC `0x0AF8E7CA`) supplies the paint delta in XYZ and the sheet in W.
+All 436 current choices on these cars have W = 1/1. Vanilla has 947
+pairs at 1/1 and one at 0/0. All select zero.
+
+Driver skips type 9 in the palette path (0x899450–45B). Each affected
+material pass instead needs seven type-9 MARPs counted in MARH +0x20
+(0xBBA48E–4C6, 0xBBA3EC–407). `decal_shaders.make_base_marps` binds
+`g_texDiffuseMap` then `g_texBase1` through `g_texBase6`, repeating the
+first UID for unused slots. There is no duplicate TEXC for padding.
+GPPM type 12 refers by CRC to the corresponding type-8 sampler
+(`g_samDiffuseMap`, `g_samBase1` through `g_samBase6`). All use the same
+type-10 wrap U/V and linear min/mag/mip states. Preserve the source
+map's DDS dwCaps bit 15 for sRGB reads on every sheet. Alpha stays linear
+([decal conversion](forza-decal-re.md#62-material-and-pass-contract-confirmed-static)).
+
+Each program starts with the sheet-zero sample. For each other slot k
+it selects the whole RGBA sample when `abs(W - k) < 0.5`. These disjoint
+intervals tolerate roundoff and leave ties and invalid indices at zero.
+Decal colour and depth clip the same alpha. Trim retains its biased
+sample, cutout and fractional-alpha paths. The rest of each pixel shader
+comes from the corresponding single-base source.
+
+### Programs and cost
+
+GPCH UIDs are little-endian pairs with high word 100. The ASI and
+archive append these entries in the order below. A reference in any
+VEHC kind requires `archive.multi_base_v1` in the package manifest.
+Ordinary Decal and Trim references keep their independent requirements.
+
+| Program | UID low word | PS samplers | PS instruction slots | GPCH bytes |
+| --- | --- | ---: | ---: | ---: |
+| FORZA_DecalMulti_Full | `0xF024A090` | 11 | 198 | 25,552 |
+| FORZA_DecalMulti_LOD1 | `0xF024A091` | 12 | 310 | 32,048 |
+| FORZA_DecalMultiDepth | `0xF024A092` | 7 | 45 | 15,568 |
+| FORZA_TrimMulti_Full | `0xF024A093` | 12 | 140 | 25,472 |
+| FORZA_TrimMulti_LOD1 | `0xF024A094` | 13 | 248 | 31,920 |
+
+D3DX9_36 disassembly shows s0–s6, c1.w, seven fetches and conditional
+selects. Each pass costs six extra fetches and about 17 extra instruction
+slots. The largest uses 13 of 16 PS samplers (0xBC3886–99). Five fixed
+variants add 130,560 bytes of serialized GPCH data and fill the ASI's
+32-bit presence masks. Building the mask uses a 64-bit shift. A 33rd
+program will require wider masks.
+
+### Verification
+
+All five vertex token streams match the original programs byte for byte.
+For each compiled pixel shader, the prediction is that binding sheet i
+as the original diffuse map gives identical colour and coverage to
+selecting i. An offscreen D3D9 test with synthetic interpolants, seven
+distinct RGB and alpha patterns, live paint, specular and environment
+terms compared 16×16 draws at 0–6, each integer ±0.00001, −1, 7 and
+2.5. Colour passes used clip values −1, 0.5 and 0, depth used 0.5.
+All 312 pairs matched bit for bit in FP16 RGBA and stencil (79,872 pixels,
+`out/headless/probeFalse.raw` and `probeTrue.raw`).
+
+`car_render.load_scene(..., palette_index=n)` reads the SPSP's W
+difference before resolving the material texture. `base_index=i`
+overrides just the sheet. In a temporary FXX chunk with seven distinct
+kind-0 texture UIDs bound in all three kinds, palette indices 0–6
+selected 0, 5, 3, 6, 2, 4, 1 respectively in full, exterior and interior
+views (`out/render-probe.log`). This exercises texture resolution and
+the preview API. Actual Xbox emission, GPU timing and in-game instance,
+garage, Shift, damage and DriverEye checks remain for the converter PR.
