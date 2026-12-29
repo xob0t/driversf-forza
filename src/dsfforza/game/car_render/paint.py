@@ -10,11 +10,15 @@ from dsfforza.formats.vehicle_mesh import child, payload
 from dsfforza.game.car_render.model import DEFAULT_PAINT, Paint
 
 
-def picture_paint(c2, c3, power: float, bias: float, metallic: bool, *, reflection: float = 0.5, stripe=None) -> Paint:
+def picture_paint(
+    c2, c3, power: float, bias: float, metallic: bool, *, reflection: float = 0.5, stripe=None, base_index=0
+) -> Paint:
     """Palette entry passed through unchanged, matching GPCH 26 (PixelShader.hlsl:337:
     c44 = g_fresnelpower, c42 = g_fresnelbias with no floor or cap; research/paint-re.md,
     "Fresnel", and research/gui-assets.md, "Paint override experiment")."""
-    return Paint(tuple(c2), tuple(c3), power, bias, metallic, reflection=reflection, stripe=stripe)
+    return Paint(
+        tuple(c2), tuple(c3), power, bias, metallic, reflection=reflection, stripe=stripe, base_index=base_index
+    )
 
 
 def paint_colour(stream, full, index: int | None = None) -> Paint:
@@ -29,7 +33,7 @@ def paint_colour(stream, full, index: int | None = None) -> Paint:
     if spss is None or not spss.children:
         return DEFAULT_PAINT
     if index is not None:
-        return Paint.entry(paint.spsp_params(stream, spss.children[min(index, len(spss.children) - 1)]))
+        return Paint.entry(paint.spsp_params(stream, spss.children[max(0, min(index, len(spss.children) - 1))]))
     params = paint.spsp_params(stream, spss.children[0])
     metallic = "g_vec4TintColour1_Alpha" in params and paint.is_metallic(params)
     try:
@@ -41,6 +45,7 @@ def paint_colour(stream, full, index: int | None = None) -> Paint:
             metallic,
             reflection=float(params.get("g_hCustomReflectionAmount", 0.5)),
             stripe=paint.stripe_colour(params),
+            base_index=Paint.sheet(params),
         )
     except (KeyError, TypeError):
         return Paint.flat(tuple(int(255 * paint.linear_to_srgb(x)) for x in paint.apparent(params)), metallic)

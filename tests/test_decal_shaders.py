@@ -1,8 +1,8 @@
-"""Unit tests for FORZA_CockpitEmboss_LOD1 (#1313 Cat 1): GPCH/GPPM/header parity,
-dsfcar capability gating, FH4->DSF handedness derivation, and car_render shading."""
+"""Multi-base and cockpit emboss GPCHs, package capabilities and car_render shading."""
 
 from __future__ import annotations
 
+import ctypes
 import io
 import struct
 import tempfile
@@ -13,12 +13,13 @@ import numpy as np
 from tests.test_dsfcar import vehc as make_vehc
 
 from dsfforza import REPO
-from dsfforza.build import dsfcar
+from dsfforza.build import car_compression, dsfcar
 from dsfforza.convert import decal_shaders as ds
 from dsfforza.convert import lamp_shaders as ls
-from dsfforza.formats import chnk
+from dsfforza.formats import chnk, sm3
 from dsfforza.formats.vehicles import VSCT_RECORD
 from dsfforza.game import car_render as cr
+from dsfforza.game.car_render.materials import _base_texture_uid
 
 
 def _leaf(tag: str, data: bytes) -> chnk.Entry:
@@ -41,19 +42,19 @@ def _parse_gppm_names(payload: bytes) -> dict[str, tuple[int, tuple[float, float
     return out
 
 
-def _pkg_car_sp_kind1(*gp_uids: bytes) -> bytes:
-    """Build a valid car.sp whose kind-1 (interior) VEHC references `gp_uids`."""
+def _pkg_car_sp(*gp_uids: bytes, kind: int = 1) -> bytes:
+    """Build a valid car.sp whose chosen VEHC references `gp_uids`."""
     marcs = []
     for gp_uid in gp_uids:
         marh_data = bytearray(40)
         struct.pack_into("<I", marh_data, 0, next(iter(ls.COLOUR_PASSES)))
         marh_data[16:24] = gp_uid
         marcs.append(_container("MARC", [_leaf("MARH", bytes(marh_data))]))
-    kind1 = make_vehc(None)
-    kind1.children.append(_container("MDXN", [_container("DRSP", [_container("MACO", marcs)])]))
+    kinds = [make_vehc(1), make_vehc(None), make_vehc(None)]
+    kinds[kind].children.append(_container("MDXN", [_container("DRSP", [_container("MACO", marcs)])]))
     records = b"".join(VSCT_RECORD.pack(266, 1, 2, 3, b"host", *range(6)) for _ in range(3))
     out = io.BytesIO()
-    chnk.write_chunk(out, None, [make_vehc(1), kind1, make_vehc(None), _leaf("VSCT", records)])
+    chnk.write_chunk(out, None, [*kinds, _leaf("VSCT", records)])
     return out.getvalue()
 
 
@@ -105,6 +106,159 @@ def _flat_quad_scene(
     return cr.Scene(pos, nrm, uv, ao_arr, mat_arr, [mat], tangent=tan_arr)
 
 
+class TestMultiBase(unittest.TestCase):
+    def test_compiled_passes_and_gppm(self):
+        entries = ls.build_gpch_entries()
+        self.assertEqual(list(entries)[-5:], list(ds.MULTI_BASE_UIDS))
+        self.assertEqual(len(ls.SHADER_UIDS), len(ls.ALL_GPCH_UIDS))
+        self.assertEqual(ls.verify_manifest(), [])
+        counts = {ds.FULL: 11, ds.EXTERIOR: 12, ds.DEPTH: 7, ds.TRIM_FULL: 12, ds.TRIM_EXTERIOR: 13}
+        for i, (name, count) in enumerate(counts.items()):
+            variant = ds.MULTI_BASE_NAMES[name]
+            uid, gpch = entries[variant]
+            self.assertEqual(uid, struct.pack("<II", 0xF024A090 + i, 100))
+            self.assertIn(uid, ls.ALL_GPCH_UIDS)
+            self.assertEqual(gpch.children[1].payload, ls.GPVD_STANDARD)
+            gppm = gpch.children[2].payload
+            records = [gppm[j : j + 64] for j in range(16, len(gppm), 64)]
+            # GPPM truncates the diagnostic name to 27 bytes. Driver uses the full CRC.
+            selector = [rec for rec in records if struct.unpack_from("<I", rec, 32)[0] == 0x0AF8E7CA]
+            self.assertEqual(selector, [ls._gppm_rec("g_vec3TintColour3MinusTintColour2", 2)])
+            shaders = {k: code for k, _, code in sm3.shaders(gpch.children[4].payload)}
+            old = {k: code for k, _, code in sm3.shaders(ls.load_gpus(name))}
+            self.assertEqual(shaders["vs"], old["vs"])
+            self.assertIn("g_vec3TintColour3MinusTintColour2", sm3.registers(shaders["ps"], 2))
+            samplers = sm3.samplers(shaders["ps"])
+            self.assertEqual(len(samplers), count)
+            self.assertLess(max(samplers), 16)
+            for slot, tex in enumerate(ds.BASE_TEXTURES):
+                sampler = "g_samDiffuseMap" if not slot else f"g_samBase{slot}"
+                self.assertEqual(samplers[slot], sampler)
+                self.assertIn(ls._gppm_rec(sampler, 8), records)
+                self.assertIn(ls._gppm_rec(tex, 12, vals_u=(ls.dsf_crc32(sampler), 0, 0, 0)), records)
+                for state in ls._ss_recs(tex, address_clamp=False):
+                    self.assertIn(state, records)
+
+    def test_d3dx_compiles_matching_programs(self):
+        try:
+            ctypes.WinDLL("d3dx9_36.dll")
+        except (AttributeError, OSError):
+            self.skipTest("D3DX9_36 unavailable")
+        for name in ds.MULTI_BASE_UIDS:
+            # D3DX leaves bytes after FX parameter string terminators uninitialized.
+            # Compare both executable streams including CTAB, not the FX string padding.
+            compiled = ls.compile_fx(ls.HLSL_SOURCES[name])
+            self.assertEqual(list(sm3.shaders(compiled)), list(sm3.shaders(ls.load_gpus(name))), name)
+
+    def test_package_gating(self):
+        cap = "archive.multi_base_v1"
+        self.assertIn(cap, dsfcar.CAPABILITIES)
+        for uid in ds.MULTI_BASE_UIDS.values():
+            for kind in range(3):
+                car = _pkg_car_sp(uid, kind=kind)
+                self.assertEqual(dsfcar.shader_requirements(car), [cap])
+        old = _pkg_car_sp(*ds.UIDS.values(), *ds.TRIM_UIDS.values())
+        self.assertEqual(dsfcar.shader_requirements(old), [ds.CAPABILITY, ds.TRIM_CAPABILITY])
+        car = _pkg_car_sp(*ds.MULTI_BASE_UIDS.values(), ds.UIDS[ds.FULL])
+        self.assertEqual(dsfcar.shader_requirements(car), [ds.CAPABILITY, cap])
+        packed = car_compression.compress_car_sp(car, parallel=False)
+        self.assertIn(cap, dsfcar.shader_requirements(packed))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "multi.dsfcar"
+            requires = ["archive.packages", "archive.ids", ds.CAPABILITY]
+            with self.assertRaisesRegex(ValueError, cap):
+                dsfcar.write(path, _manifest(requires, car), car, {})
+            dsfcar.write(path, _manifest([*requires, cap], car), car, {})
+            self.assertEqual(dsfcar.validate(path), [])
+            self.assertIn(cap, dsfcar.requires_of(path))
+
+    def test_palette_uses_w_difference_not_row_number(self):
+        def row(w2, w3):
+            return _container(
+                "SPSP",
+                [
+                    _leaf("MARP", ls.marp_vec4("g_vec3TintColour2", (0.25, 0.5, 0.75, w2))),
+                    _leaf("MARP", ls.marp_vec4("g_vec3TintColour3", (1, 0.5, 0, w3))),
+                    _leaf("MARP", ls.marp_vec4("g_vec4TintColour1_Alpha", (0.25, 1, 0.5, -1.75))),
+                ],
+            )
+
+        rows = [row(0, 0), row(1, 1), row(1, 7), row(1, 3), row(1, 7)]
+        spsr = _container("SPSR", [_container("SPSS", rows)])
+        full = _container("VEHC", [_container("NONR", [spsr])])
+        for index, expected in ((None, 0), (0, 0), (1, 0), (2, 6), (3, 2), (4, 6)):
+            paint = cr.paint_colour(io.BytesIO(), full, index)
+            self.assertEqual(paint.base_index, expected)
+            self.assertTrue(paint.metallic)
+            self.assertEqual(paint.stripe, (0.25, 0.5, 0.75))
+            self.assertEqual(paint.c2, (0.25, 0.5, 0.75))
+            self.assertEqual(paint.c3, (1, 0.5, 0))
+
+    def test_selector_precision_and_unused_marps(self):
+        for i in range(7):
+            for delta in (-1e-5, 0, 1e-5):
+                params = {"g_vec3TintColour2": (0, 0, 0, 1), "g_vec3TintColour3": (0, 0, 0, 1 + i + delta)}
+                self.assertEqual(cr.Paint.entry(params).base_index, i)
+        for invalid in (-1, 0.5, 2.5, 6.5, 7, 100):
+            self.assertEqual(
+                cr.Paint.sheet({"g_vec3TintColour2": (0,) * 4, "g_vec3TintColour3": (0, 0, 0, invalid)}), 0
+            )
+        for bad in ([], [b"a" * 8] * 8, [b"short"]):
+            with self.assertRaises(ValueError):
+                ds.make_base_marps(bad)
+        uids = [b"a" * 8, b"b" * 8]
+        bindings = _base_info(ds.make_base_marps(uids))
+        self.assertEqual(list(bindings["tex_uids"].values()), [*uids, *([uids[0]] * 5)])
+        for invalid in (-1, 7, 100):
+            self.assertEqual(_base_texture_uid(bindings, invalid), uids[0])
+
+    def test_single_and_multi_render_identically_for_each_selected_sheet(self):
+        uids = [struct.pack("<Q", i + 1) for i in range(7)]
+        sheets = {}
+        for i, uid in enumerate(uids):
+            tex = np.full((8, 8, 4), (32 + i * 25, 72, 140, 255), np.uint8)
+            tex[:, : i + 1, 3] = 40
+            sheets[uid] = tex
+        multi = _base_info(ds.make_base_marps(uids))
+        for kind, clip in (("Decal", -1), ("Decal", 0.5), ("Trim", 0.5)):
+            outputs = set()
+            for i, uid in enumerate(uids):
+                single = _base_info([ls.marp_tex("g_texDiffuseMap", uid)])
+                self.assertEqual(_base_texture_uid(single, i), uid)
+                expected = _render_base(sheets[uid], kind, clip)
+                actual = _render_base(sheets[_base_texture_uid(multi, i)], kind, clip)
+                self.assertEqual(actual, expected)
+                outputs.add(actual)
+            self.assertEqual(len(outputs), 7)
+
+
+def _base_info(marps):
+    marc = _container("MARC", [_leaf("MARP", payload) for payload in marps])
+    _, _, bindings = cr._marp_params(io.BytesIO(), _container("MACO", [marc]))
+    return {"textures": {bindings["g_texDiffuseMap"]}, "tex_uids": bindings}
+
+
+def _render_base(texture, kind, clip):
+    mat = cr.Material("textured", texture, np.ones(3, np.float32))
+    info = {
+        "path": kind,
+        "floats": {"g_fAlphaClip": clip, "g_fTrimReflection": 0.5},
+        "vec4s": {
+            f"g_v4{kind}Mode": (1, 1, 1, 1) if kind == "Decal" else (1, 0, 0, 0),
+            f"g_v4{kind}Gloss": (0.05, 24, 0.04, 1) if kind == "Decal" else (0.05, 0.04, 0.03, 24),
+            f"g_v4{kind}Tint": (1, 1, 1, 0),
+            "g_v4TrimThread": (1, 1, 1, 0.04),
+        },
+    }
+    paint = cr.Paint((0.25, 0.5, 0.1), (0.1, 0.2, 0.3), power=5, metallic=True)
+    cr._configure_vehicle_material(mat, b"m" * 8, info, kind, None, paint, physical=True)
+    scene = _flat_quad_scene(mat)
+    cam = cr.Camera(0, 0, 1, eye=(0, 0, -1), look=(0, 0, 1), fov=45)
+    frame = cr.rasterize(scene, cr._View(scene, cam, 32, 32))
+    rgb, _ = cr.shade(scene, frame, cr.DAY, shadow=False)
+    return frame.tri.tobytes(), rgb.tobytes()
+
+
 class TestCockpitEmbossGpchAndCapability(unittest.TestCase):
     def test_gpch_structure_gppm_and_asi_header_parity(self) -> None:
         self.assertEqual(ds.EMBOSS_CAPABILITY, "archive.cockpit_emboss_v1")
@@ -154,7 +308,7 @@ class TestCockpitEmbossGpchAndCapability(unittest.TestCase):
 
     def test_dsfcar_capability_gating_and_requires_of(self) -> None:
         emboss_uid = ds.EMBOSS_UIDS[ds.EMBOSS_LOD1]
-        car_sp = _pkg_car_sp_kind1(emboss_uid)
+        car_sp = _pkg_car_sp(emboss_uid)
 
         self.assertIn(ds.EMBOSS_CAPABILITY, dsfcar.CAPABILITIES)
         reqs = dsfcar.shader_requirements(car_sp)
@@ -183,7 +337,7 @@ class TestCockpitEmbossGpchAndCapability(unittest.TestCase):
             self.assertIn(ds.EMBOSS_CAPABILITY, dsfcar.requires_of(ok_path))
 
         # A vanilla car.sp does NOT require archive.cockpit_emboss_v1.
-        vanilla_sp = _pkg_car_sp_kind1(bytes.fromhex("4433221164000000"))
+        vanilla_sp = _pkg_car_sp(bytes.fromhex("4433221164000000"))
         self.assertEqual(dsfcar.shader_requirements(vanilla_sp), [])
 
     def test_make_emboss_marps_roundtrip_into_car_render_material(self) -> None:

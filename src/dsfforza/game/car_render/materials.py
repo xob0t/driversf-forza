@@ -248,6 +248,16 @@ _OPTICS_MARP_PARAMS = frozenset(
 _GLOBAL_MAT_UIDS = PAINT_UIDS | GLASS_UIDS | INTERIOR_GLASS_UIDS | TRIM_UIDS | TYRE_UIDS | WHEEL_BLUR_UIDS | CHROME_UIDS
 
 
+def _base_texture_uid(info: dict, index: int) -> bytes:
+    """Resolve the draw's diffuse map before rasterization so coverage and lighting agree."""
+    from dsfforza.convert.decal_shaders import BASE_TEXTURES
+
+    diffuse = next(iter(info["textures"]))
+    if 0 < index < len(BASE_TEXTURES):
+        return info.get("tex_uids", {}).get(BASE_TEXTURES[index], diffuse)
+    return diffuse
+
+
 def _configure_vehicle_material(m, uid, info, name, texture_of, car_paint, *, physical):
     if "g_v4TrimMode" in info.get("vec4s", {}):
         from dsfforza.convert import trims

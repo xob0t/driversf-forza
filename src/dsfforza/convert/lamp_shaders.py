@@ -115,6 +115,7 @@ SHADER_UIDS.update(FH4_SHADERS)
 SHADER_UIDS.update(decal_shaders.UIDS)
 SHADER_UIDS.update(decal_shaders.TRIM_UIDS)
 SHADER_UIDS.update(decal_shaders.EMBOSS_UIDS)
+SHADER_UIDS.update(decal_shaders.MULTI_BASE_UIDS)
 SHADER_UIDS.update(dash_shader.SHADERS)
 SHADER_UIDS.update(wheel_shaders.UIDS)
 ALL_GPCH_UIDS = frozenset(SHADER_UIDS.values())
@@ -1841,10 +1842,8 @@ def build_gpch_entries(shaders_dir: Path = SHADERS_DIR) -> dict[str, tuple[bytes
     out.update(wheel_shaders.gpchs(shaders_dir))
     for name, uid in dash_shader.SHADERS.items():
         out[name] = (uid, dash_shader.gpch(shaders_dir, name))
-    # Append v5 and cockpit emboss after the existing SSIC entries in both the archive and ASI.
-    for name in FH4_SHADERS:
-        out[name] = out.pop(name)
-    for name in decal_shaders.EMBOSS_UIDS:
+    # Preserve append order in both the archive and ASI.
+    for name in (*FH4_SHADERS, *decal_shaders.EMBOSS_UIDS, *decal_shaders.MULTI_BASE_UIDS):
         out[name] = out.pop(name)
     return out
 

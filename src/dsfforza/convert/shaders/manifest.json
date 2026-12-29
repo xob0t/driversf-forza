@@ -160,5 +160,35 @@
     "bytes": 14800,
     "hlsl_sha256": "0790c3f6492402bec446e7b1a49c2f9135c48bf419785982c09c552944566ed0",
     "fxb_sha256": "08bb16a2da33131e78e3bad4bac90c8673abd9b61087b35193800b951ef07f97"
+  },
+  "FORZA_DecalMulti_Full": {
+    "uid": "90a024f064000000",
+    "hlsl_sha256": "dbe5881bfad926a245bedaec69d0c653459e724ec0124b0d4d54e788bbb7e067",
+    "fxb_sha256": "2e40c5f309d96d1557ce3a582f2c12b3f24a08a368a507eefd10cf2d92c0e389",
+    "bytes": 17956
+  },
+  "FORZA_DecalMulti_LOD1": {
+    "uid": "91a024f064000000",
+    "hlsl_sha256": "f94a68e784273f779bfa4f9d89f27d6f29bea4982d8fefc0b0a19abb5f64e52b",
+    "fxb_sha256": "461a82e22dfea86dc33e0b5cac9a57110a51fe3c659b34a59855408111bc3c66",
+    "bytes": 22780
+  },
+  "FORZA_DecalMultiDepth": {
+    "uid": "92a024f064000000",
+    "hlsl_sha256": "c8e50656f5608fe41a27a064d433c766c91efcaeddb7670c1b2a371493c4a8cd",
+    "fxb_sha256": "5ebd22c17632bc0322bd0013039c3f5790e43febe6c45a65aa539d6ae91a4e92",
+    "bytes": 11044
+  },
+  "FORZA_TrimMulti_Full": {
+    "uid": "93a024f064000000",
+    "hlsl_sha256": "754d1852e9da238fc5d86e138ff6c57e0d9bc033b341cf46db50c0cb287cf18f",
+    "fxb_sha256": "1aafee5c0acd779ed4e6156374c46afd5f8648b648bb2631e40d78c833adacf7",
+    "bytes": 17360
+  },
+  "FORZA_TrimMulti_LOD1": {
+    "uid": "94a024f064000000",
+    "hlsl_sha256": "5eee511aa1ab6f9c23283a2fdb8a62b5f5302ee2bfa8d8c4aabc6108582d1280",
+    "fxb_sha256": "1128f946a4a1398f6e997532b40624c6084180a481cd74252aeb0b61daefd6a0",
+    "bytes": 22136
   }
 }
