@@ -534,6 +534,141 @@ cockpit. Local evidence under `out/` includes `survey.jsonl`,
 | VW_Baja_70 | Dash/dashStructure_a_LODS0 | int_simpleglass | 192 |
 | VW_KarmannGhia_67 | Dash/dashStructureBezels_a_LODS0 | int_simpleglass | 18 |
 
+## CH1 instrument covers (#1373, confirmed-static)
+
+The Clio 200 Cup uses `int_gls_ch1glossopacityemissive` on a separate
+74-triangle cover. Its slot `gls_customLitCH1_001` gets the ordinary
+`interior` fallback. The simple and CH2 cover tests above missed it.
+Use the same DSF chassis-linked glass section as the Clio 197 for a
+rigid, unskinned, unmorphed `root` cover on `Gauges/glassgaugecluster`
+or `Dash/glassgaugepod`. Keep skipped slots and other techniques intact.
+The restriction to named covers matters here. White CH1 materials
+also occur on dash structures, steering wheels and centre-stack trim.
+
+### PC shader bindings
+
+Read the 21 CBMP records starting at 0x7c6 and four TXMP records at
+0x996 in the interior CH1 shaderbin in `media/_library/Shaders.zip`.
+Disassemble the matching `CarLightScenario.pc.pso` and `.vso` with
+`D3DDisassemble` from d3dcompiler_47. These are byte offsets in CB0[0].
+
+| Bytes | Parameter hashes in order | Pixel shader use |
+| --- | --- | --- |
+| 0, 16 | 421910975, 2614023278 | transmission tint, scalar emission colour |
+| 32, 40, 48, 56 | 1334899531, 2485952580, 1711498804, 763429556 | opacity, normal, gloss and light UV scales |
+| 64, 68, 72, 76 | 1087173465, 3255745165, 691601806, 4005214566 | tint scale in lighting, opacity endpoints, normal strength |
+| 80, 84, 88 | 1391041955, 3118343840, 1866843633 | gloss endpoints, emission gain |
+| 96, 100 | 2428807807, 1227912096 | additional and main controller indices |
+| 112, 116, 120, 124 | 1870311506, 1430086685, 3103923862, 4285001346 | enable opacity, normal and gloss maps, use RGB emission |
+| 128, 132 | 150817243, 200487307 | mix controllers, enable emission |
+
+TXMP maps 1770825295, 2837404023, 1156339763 and 4192733069 to
+t16 (opacity), t17 (gloss), t18 (light) and t19 (normal) respectively.
+The opacity branch at PS lines 101–116 interpolates from [4].y to
+[4].z by t16.r (0.5 when CB3[4][44].x is zero). With [7].x false,
+only [4].y reaches r1.x. Require all three surface maps off, white
+float4 tint and a scalar float in [0, 1). At lines 1723–1728,
+
+```text
+add r0.x, -r0.x, l(1.000000)
+add r0.y, -r1.x, l(1.000000)
+mul r0.yzw, r0.yyyy, CB0[0][0].xxyz
+mul r0.yzw, r0.xxxx, r0.yyzw
+mad r0.yzw, r0.yyzw, r1.zzzz, l(0,-1,-1,-1)
+mad o1.xyz, CB3[4][28].wwww, r0.yzwy, l(1,1,1,0)
+```
+
+Thus the transmission factor before view and scene terms is
+`(1 - opacity) * tint.rgb`, 0.98 for both Clios and 0.70 for the Ranger.
+DSF supplies the neutral cockpit glass response, so these coefficients
+classify the surface and do not set DSF's reflection or transmission.
+
+Neither interior program has a shatter threshold or a separate tint
+mask. Interior CH2 has only hashes 421910975, 1087173465 and 3255745165
+at 0, 16 and 20 (CBMP 0x7c6, PS 1576–1580). The two non-interior
+programs use pass 0x3c and CBMP 0x766. CH2 tests 4193360806 at byte
+24 against the damage product at PS 535. CH1 tests it at byte 112
+(PS 566), uses opacity at 104 and a separate 3570293091 tint mask
+switch at 176. Neither layout applies to the Clio.
+
+### Why the enabled light contributes zero at the driver eye
+
+PS 207–229 selects t18.rgb or t18.r times [1].rgb, then multiplies
+by controller [6].y, or by `controller([6].x) + 0.15 * controller([6].y)`
+when [8].x is set. With [8].y false the result is zero. Otherwise it
+is multiplied by [5].z and `1 - CB4[8][0].y`. Both Clios enable RGB
+emission with controller 13 and gain 0.035. The texture is decisive.
+
+```text
+mad o0.xy, v3.xyxx, CB0[1][1].ywyy, CB0[1][1].xzxx
+mul r4.xyzw, v0.xyxy, CB0[0][3].xyzw
+sample r2.xyz, r4.zwzz, T7[18].xyzw, S1[1]
+```
+
+The first line is the VS expansion of TEXCOORD0 (DXGI 35, R16G16_UNORM).
+Use the whole offset-to-offset-plus-scale interval before the reader's
+V flip. Both Clio draws occupy U 0.02890462–0.03039991 and V
+0.02941328–0.03004563 with unit t18 tiling. The shared swatch
+`defaultch1_lite_562303fa-94b9-44d0-aa78-7cdd8845774c` decodes as
+256 × 256 BC7 sRGB. RGB ranges from 0 to 245, but the first nonzero
+row is 27. Every bilinear sample between row centres 0.5 and 26.5 is
+black. Require that exact binding, UVs inside the texture, and a span
+of at most one base texel per axis for the enabled path. The two spans
+are 0.383 and 0.162 texels. Mips 1–3 also sample black there. This is
+a magnified cover check, not a claim about arbitrary minification
+(the 4 × 4 mip has no black texels). Reject other enabled maps.
+
+### Stock replay and packages
+
+On ocean at nice 19, read stock attachments with scene overrides,
+COCKPIT and LOD0 on all 759 players. `runs/glass1373/stock/census.jsonl`
+records all 8,105 glass/window candidates, including part, slot, pass,
+parameters, bone, skinning, morphs and selection. The table counts
+the four gloss/opacity programs before window filtering. Instrument
+columns cover Dash, Gauges, CenterStack and CenterConsole together.
+
+| Program | Pass | Draws / cars | Distinct parameter sets | Instrument draws / sets |
+| --- | --- | ---: | ---: | ---: |
+| Interior CH1 | 0x1c | 384 / 204 | 289 | 150 / 121 |
+| Interior CH2 | 0x1c | 353 / 186 | 34 | 199 / 31 |
+| CH1 | 0x3c | 583 / 222 | 299 | 5 / 2 |
+| CH2 | 0x3c | 583 / 257 | 197 | 19 / 6 |
+
+Interior CH1 opacity values 0, 0.02, 0.30, 0.50, 0.60, 0.85 and 0.90
+occur 7, 157, 50, 3, 41, 2 and 124 times. Of 150 instrument draws,
+143 are rigid root, seven non-root, 48 enable opacity mapping and
+42 enable emission (12 both). Of eight named covers, five already
+skip and three use opaque interior. No interior CH2 draw has either
+named cover. Its only instrument draw at 0.02 is tinted.
+
+Against f514185f, `stock/replay.jsonl` compares 607,249 selected meshes
+and 156,412 driver draws with zero read errors. All 603,341 exterior
+LOD selections match. Only these three `Gauges/glassGaugeCluster_a_LODS0`
+draws change to `glassgaugecluster_fh4`, 332 source triangles total.
+
+| Car | Slot | Triangles | Driver pixels changed, 1280 × 720 |
+| --- | --- | ---: | ---: |
+| REN_Clio200Cup_10 | gls_customLitCH1_001 | 74 | 23,477 |
+| REN_Clio200Cup_HE_10 | gls_customLitCH1_001 | 74 | 23,429 |
+| FOR_RangerRaptor_19 | ID03_stitch_001&#124;glassgaugecluster_a | 184 | 5,315 |
+
+Paired host-free fleets under `runs/glass1373/final/out/{before,after}`
+pass UPVH lint and package validation on all ten builds. Kind 0 and 2
+visual digests match throughout. Both controls, REN_Clio197_07 and
+SUB_WRXSTi_05, retain identical packed car.sp bytes. The latter has
+the same CH1 slot on a steering wheel. Physical DAY at the report eye,
+17° horizontal toward (0.337036, 0.2146, 0.81885), changes 188,286
+of 740 × 440 pixels on the Clio, all under the cover. Both scales,
+needles and the red gear display are visible. Comparing with the
+pre-#1374 build gives zero display differences behind the opaque cover
+and 6,713 pixels through the glass.
+
+At 75° the Clio head-visibility step retains 16 and 17 additional
+triangles respectively, including four more cockpit badge triangles
+each. Outside the new glass 67 and 46 chassis/decal pixels differ
+(15 and 13 by more than one byte). The Ranger has no differences
+outside the cover. See `final/{verify,regions,compare}.log`.
+
 ## Shared `FORZA_LensMultiply` pass and `MODL T < 16` headroom (#1270, confirmed-static)
 
 `FORZA_LensMultiply` (`UID_LENS_MUL`, `DESTCOLOR, ZERO` blend in `lamp_shaders.py`)
