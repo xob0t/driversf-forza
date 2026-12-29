@@ -1,6 +1,6 @@
 """Stock FH4 non-spinning brake calipers (ForzaHorizon4.exe + CarLightScenario.pc.pso).
 
-See research/wheels.md, "FH4 non-spinning brake calipers".
+See research/wheels.md, "FH4 non-spinning brake calipers", and research/fh4-calipers.md.
 
 Transforms follow confirmed-static `CarScene::BrakePart::InitLocalTransforms` and
 `SetWheelAndTireTransforms`: each exterior `hub{LF,RF,LR,RR}` attachment is paired
@@ -59,6 +59,8 @@ _F0_COLOR = 237580586  # colour multiplier for [3]*[4] / [1]*[2] / ext_simplemet
 _F0_SCALE = 530277512  # F0 base vector
 _F0_FIRST = 2434032491  # F0 lerp low endpoint
 _F0_SIMPLE = 2475239088  # ext_simplemetal [1], simplediffuse [1]
+_CLC_TINT = 2221386404  # clc_metalch2normalch1mask [1]
+_CLC_WEIGHT = 2263846833  # clc_metalch2normalch1mask [11].x
 _F0_AMBAKES = 3222774398  # ambakes_genericmaterials [2], ch1ch2normlerpch1glossdiff [4]
 _F0_GLOSSVAR = 2916885314  # int_ch2_simple_glossvar_001/002 [1]
 _F0_INT_NDO = 707099360  # int_ch1_normdiffuseopacity [3]
@@ -96,6 +98,9 @@ _TEX_NRML = 4192733069  # badge_* normal map with alpha in .w
 _TILE_OPAC = 1334899531  # CH1 opacity tiling
 _TILE_NRML = 2485952580  # badge_* normal/alpha tiling
 _TILE_DIFF = 1972415244  # int_symbols / badge_ch1* diffuse tiling
+_CH2_BLEND = "m_ch1norm_ch2gloss_sch1lerp"
+_CH2_SCALE_U = 2675727233  # CBMP byte 128, [8].x
+_CH2_SCALE_V = 3810360922  # CBMP byte 132, [8].y
 
 _OPAC_SWITCH_BY_SHADER = {
     "ch1diffnormglossalphaemissive": _SW_USE_OPAC_CH1,
@@ -115,7 +120,7 @@ _OPAC_SWITCH_BY_SHADER = {
     "int_m_ch2normglossalphaemissive": _SW_USE_OPAC_CH2,
     "carpaint_standard": _PAINT_OPAC_SW,
     "carpaint_pbc": _PAINT_OPAC_SW,
-    "m_ch1norm_ch2gloss_sch1lerp": _PAINT_OPAC_SW,
+    _CH2_BLEND: _PAINT_OPAC_SW,
 }
 
 _BACKING_SHADERS = frozenset({"simplediffuse", "zeroblack"})
@@ -320,7 +325,7 @@ def _decode_dds_rgba(data: bytes) -> tuple[np.ndarray, int | None] | None:
 
 
 def _to_linear_rgb(rgb_u8: np.ndarray, dxgi_fmt: int | None) -> np.ndarray:
-    if dxgi_fmt in (99, 72, 75, 78):  # explicit SRGB formats
+    if dxgi_fmt in (29, 72, 75, 78, 99):  # RGBA8 and BC1/2/3/7 UNORM_SRGB
         return _SRGB_TO_LINEAR[rgb_u8]
     return rgb_u8.astype(np.float64) / 255.0
 
@@ -405,7 +410,38 @@ def _carpaint_linear(fields: dict) -> tuple[float, float, float]:
     return _vec3(fields, _PAINT_BASE_COL)
 
 
+def _ch2_blend(ns, fields: dict, cache: dict) -> tuple[tuple, np.ndarray] | None:
+    """CarLightScenario PS 139-149. Both samples use the same wrapped TEXCOORD1."""
+    mask_path = getattr(fields.get(_TEX_GLOSS), "path", None)
+    mask = _decode_mask_channel(ns, mask_path, channel=0, cache=cache)
+    if mask is None:
+        return None
+    low = _vec3(fields, _F0_FIRST)
+    scale = _vec3(fields, _F0_SCALE)
+    weight = mask[:, :, None].astype(np.float64) / 255.0
+    if getattr(fields.get(_SW_CH2_DIFF), "value", False):
+        from dsfforza.convert.fh4_badge_bake import _sample
+
+        path = getattr(fields.get(_TEX_RTINT), "path", None)
+        decoded = _decode_diffuse_lin(ns, path, cache)
+        if decoded is None:
+            return None
+        tint = decoded[0]
+        shape = tuple(map(max, mask.shape, tint.shape[:2]))
+        colour = _sample(tint, shape, clamp=False)
+        weight = _sample(weight, shape, clamp=False)
+        source = path.casefold()
+    else:
+        source = _vec3(fields, _F0_COLOR)
+        colour = np.asarray(source)
+    # No LERP switch on this shader. D = 0, so the tile is just linear F0.
+    f0 = low + weight * (colour * scale - low)
+    return (_CH2_BLEND, mask_path.casefold(), low, source, scale), f0
+
+
 def _eval_metal_f0(ns, shader: str, fields: dict, cache: dict) -> tuple[int, int, int]:
+    if shader == _CH2_BLEND and (blend := _ch2_blend(ns, fields, cache)) is not None:
+        return _linear_to_srgb_rgb(blend[1].mean(axis=(0, 1)))
     if shader in ("m_ch2normglossalphaemissive", "int_m_ch2normglossalphaemissive", "int_ch2_dualmetal_rtintmap"):
         base_col = _vec3(fields, _F0_COLOR, (1.0, 1.0, 1.0))
         if getattr(fields.get(_SW_CH2_DIFF), "value", False) is True:
@@ -440,15 +476,23 @@ def _eval_simple_opaque(shader: str, fields: dict) -> tuple[int, int, int] | Non
         "int_ch2_simplenormalao_glossvar_001",
     ):
         f0 = _vec3(fields, _F0_SIMPLE, (0.04, 0.04, 0.04))
-        if shader == "int_ch2_simplenormalao_glossvar" and _F0_AMBAKES in fields:
+        if shader == "int_simplediffuse":
+            # PS 107, 1027-1028, 1038-1039: C1*C2 in both Schlick and C0*(1-F0).
+            f0 = _mul3(f0, _vec3(fields, _F0_COLOR, (1.0, 1.0, 1.0)))
+        elif shader == "int_ch2_simplenormalao_glossvar" and _F0_AMBAKES in fields:
             f0 = _mul3(f0, _vec3(fields, _F0_AMBAKES, (1.0, 1.0, 1.0)))
         return _reflectance_to_srgb(_vec3(fields, _DIFF_SIMPLE), f0)
     if shader in ("int_ch2_simple_glossvar_001", "int_ch2_simple_glossvar_002"):
         return _reflectance_to_srgb(_vec3(fields, _DIFF_GLOSSVAR), _vec3(fields, _F0_GLOSSVAR, (0.04, 0.04, 0.04)))
     if shader == "clc_metalch2normalch1mask":
-        return _reflectance_to_srgb(_vec3(fields, _DIFF_GLOSSVAR), _vec3(fields, _F0_SIMPLE, (0.04, 0.04, 0.04)))
+        # Clean stock PS 148-211, 800-829, 1847-1858. C16.xz select constants
+        # on every caliper. The shader mixes diffuse and tinted specular directly.
+        spec = _mul3(_vec3(fields, _F0_SIMPLE), _vec3(fields, _CLC_TINT))
+        return _linear_to_srgb_rgb(_lerp3(_vec3(fields, _DIFF_GLOSSVAR), spec, fields[_CLC_WEIGHT].value))
     if shader == "clc_ch2norm_ch1knockoutmask":
-        return _reflectance_to_srgb(_vec3(fields, _DIFF_SIMPLE), _vec3(fields, _F0_SIMPLE, (0.04, 0.04, 0.04)))
+        # PS 667-673, 697-708, 728-729, 1700-1711: clean, C10.x off.
+        # Schlick starts at C0, C1 tints the specular result. No diffuse.
+        return _linear_to_srgb_rgb(_mul3(_vec3(fields, _F0_SIMPLE), _vec3(fields, _DIFF_SIMPLE)))
     if shader == "rotor":
         f0 = _lerp3(_vec3(fields, _F0_FIRST, (0.1, 0.1, 0.1)), _vec3(fields, _F0_SCALE, (0.55, 0.55, 0.55)), 0.5)
         return _reflectance_to_srgb((0.0, 0.0, 0.0), f0)
@@ -478,7 +522,7 @@ def evaluate_opaque_swatch(
         "int_m_ch2normglossalphaemissive",
         "int_ch2_dualmetal_rtintmap",
         "m_ch1normglossalphaemissive",
-        "m_ch1norm_ch2gloss_sch1lerp",
+        _CH2_BLEND,
         "int_m_ch1normglossalphaemissive",
     ):
         return _eval_metal_f0(ns, shader, fields, cache)
@@ -538,7 +582,15 @@ def _tiling(fields: dict, key: int | None) -> tuple[float, float] | None:
 def decode_textured_opaque(
     ns, shader: str, fields: dict, tex_cache: dict
 ) -> tuple[tuple, np.ndarray, tuple[float, float]] | None:
-    """Decode opaque draws with an active CH1 diffuse texture (e.g. CIT_DS3Racing_11, MER_CLKGTR_98)."""
+    """Decode opaque CH1 diffuse textures and CH2 metal blends."""
+    if shader == _CH2_BLEND:
+        blend = _ch2_blend(ns, fields, tex_cache)
+        if blend is None:
+            return None
+        key, f0 = blend
+        tiling = tuple(getattr(fields.get(k), "value", 1.0) for k in (_CH2_SCALE_U, _CH2_SCALE_V))
+        alpha = np.full(f0.shape[:2], 255, dtype=np.uint8)
+        return key, _compose_rgba_tile(f0, (0.0, 0.0, 0.0), alpha), tiling
     if shader == "carpaint_standard" and getattr(fields.get(_PAINT_DIFF_SW), "value", False) is True:
         path = getattr(fields.get(_PAINT_DIFF_TEX), "path", None)
         dec = _decode_diffuse_lin(ns, path, tex_cache)
@@ -1126,7 +1178,8 @@ def _extract_corner_draws(
         uv_wrapped = tile_key = None
         if decoded_tile is not None:
             tile_key, tile_rgba, tiling = decoded_tile
-            raw_uv = np.asarray(cal_model.uvs[0][start : start + npts], dtype=np.float64)
+            channel = 1 if tile_key[0] == _CH2_BLEND else 0  # PS v0.zw vs v0.xy
+            raw_uv = np.asarray(cal_model.uvs[channel][start : start + npts], dtype=np.float64)
             if not np.isfinite(raw_uv).all():
                 continue
             uv_src = np.column_stack((raw_uv[:, 0] * tiling[0], (1.0 - raw_uv[:, 1]) * tiling[1]))
