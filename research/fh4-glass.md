@@ -1747,3 +1747,113 @@ Both controls (`NIS_370Z_10` 2-door coupe and `BMW_M5E39_03` static-rear
 On `BMW_M5E28_88`, this also resolves the empty detached rear-door full
 MODL part (`part 24`, previously `0` triangles at masks `4/8/16`, now
 `121 / 102 / 3`) noted on `#937`. No in-game test.
+
+## Textured `int_ch1_normdiffuseopacity` interior labels (#1223, confirmed-static)
+
+The `int_ch1_normdiffuseopacityCarLightScenario.pc.pso` textured branch
+(`94634471=True`, `2560295535=False`, `2797540840=True`, pass `0x38`,
+dielectric `F0 = (0.04, 0.04, 0.04)`) evaluates
+`uv = (reader_u, 1 - reader_v) * diffuse_scale` (`142355561`),
+`q = t17.Sample(LinearWrap, uv)` (`3165326196`), `D = q.rgb`,
+`coverage = q.a`, `o0.w = q.a * CB3[4][28].w`. `t16` (`1770825295`) and
+`HEATER_COLOUR` (`4111874494`, often placeholder green `(0, 1, 0, 1)`) are
+inactive. `DXGI_FORMAT_BC7_UNORM_SRGB (99)` keeps encoded sRGB RGB and
+linear alpha; `DXGI_FORMAT_BC7_UNORM (98)` (9 draws on `FER_F50GTWP_96`,
+`fer_f50gt_96`, `HOL_CommodoreVK_85`, `HOL_HSVGTSR_96`) encodes linear RGB
+to sRGB for DSF's sRGB sampler while keeping coverage alpha linear.
+
+### 759-car census on `c3003bef` (`ocean`)
+
+Across all 759 stock FH4 player scenes, `147` selected `pass=0x38`
+`int_ch1_normdiffuseopacity` draws (`70` cars) use `94634471=True`,
+`2560295535=False`, `2797540840=True`, with `0` overlap against PR #1349
+(`cabin_routes`) or PR #1387 (`cabin_emboss`):
+
+| Bucket | Draws | Cars | Tris | Green `(0,255,0)` | DriverEye / Ext-only | Alpha |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Existing `shift_pattern_path` (#1224) | 7 | 7 | 151 | 6 | 7 / 0 | 6 cutout, 1 opaque |
+| Flat `interior` (Bucket A) | 69 | 39 | 5,195 | 54 | 67 / 2 | 56 cutout, 13 opaque (8 cars) |
+| Flat `dsf_trim_art` (Bucket B) | 14 | 11 | 126 | 7 | 9 / 5 | 14 cutout |
+| `ART` `symbols_embossed` + `int_symbolscustom_001` (Bucket C) | 57 | 24 | 589 | 43 | 44 / 13 | 57 cutout |
+
+All `127` cutout draws in Buckets A/B/C have `a_min == 0`; all `13` opaque
+draws (8 cars: `AUD_2_SportQuattro_86`, `CIT_2CV6Bond_81`,
+`HON_TrophyTruck_15`, `JEE_Wrangler_12`, `LAM_GallardoLP570_11`,
+`NIS_SilviaKs_94`, `RJ_37_Pro2Truck_16`, `for_superdeluxewoody_46`) have
+`a_min in {253, 254}`.
+
+### View-separated routing
+
+* Keep `selection.shift_pattern_path` and `plan_shift_patterns` unchanged so
+  all 7 PR #1224 shift-pattern cars stay byte-identical.
+* Validate active `int_ch1_normdiffuseopacity` `pass=0x38` bindings
+  fail-closed in `selection.interior_label_binding` (strict bool switches,
+  non-empty `t17` path, positive finite non-bool `SHIFT_TILING`) and decode
+  DXGI `98`/`99` BC7 in `sheets._decode_label_t17`.
+* **Alpha-bearing cutouts (`(rgba[..., 3] < 128).any()`):**
+  * **DriverEye (`kind 1`):** pack into the existing `sheets.cabin_art` /
+    `sheets.cabin_routes` (`cockpit_badge.fh4`, `FORZA_Decal_LOD1`, `clip 0.5`,
+    `dwCaps |= 0x8000`, `0` added shaders, `0` exterior cutout triangles),
+    merging shared `t17` tiles via `fh4_ext_badges._assign_group` without
+    affecting unshared Category 2 badges.
+  * **Exterior (`kind 0`/`2`):** never promote non-ART draws to exterior
+    `cockpit_badge` (avoiding `+42,345` `decals.prepare_body` geometric cutout
+    triangles, `+14,867` on `ATS_GT_18` alone). Non-ART exterior draws stay on
+    `interior` / `dsf_trim_art` using `t17`'s opaque-weighted linear area-mean
+    RGB (`surface_solids`) instead of dead-param green `(0, 255, 0)`. Named
+    `OPACITY`-keyed `ART` slots (`symbols_embossed`, `int_symbolscustom_001`,
+    with `OPACITY in mat.params.parameters` so `VOL_242Turbo_83`
+    `slot="symbols"` without `DIFFUSE` never splits `ART["symbols"]`) bake
+    periodic `LinearWrap` `GaugeWindow` tiles from active `t17` RGBA
+    (`self.label_art`, inset by an `ALIGN = 4` px transparent moat) instead of
+    clamped `atlas_uv` or inactive white `t16`, coexisting cleanly with sibling
+    `HEATER_USE_DIFFUSE=False` `t16` draws.
+* **Opaque textures (`a_min >= 128`):** reserve `opaque_count` cells in
+  `plan_surfaces` (so `JEE_Wrangler_12` keeps cell space alongside its four
+  ForzaVista surfaces), force `alpha = 255`, inset each candidate cell by an
+  `ALIGN = 4` px transparent moat (`> cutout.MASK_MARGIN = 2.0`, preventing
+  alpha bleed into adjacent badge cells such as `leather_embossedch1_001` on
+  `LAM_GallardoLP570_11`), and pack via `_surface_fit` (`self.surfaces`, with
+  fail-safe linear 1x1 mip fallback in `self.surface_solids`), staying on
+  `interior` in both views (`0` `cabin_art`, `0` exterior cutouts).
+
+### 759-car replay and paired `--host-free` builds (`ocean`)
+
+* **Full 759-car `before` (`c3003bef`) vs `after` replay (`/tmp/fix1223/out/replay_759.json`):**
+  * `0` conversion errors, `0` atlas overflows; peak `Sheets.cells = 76 / 128`
+    (unchanged).
+  * Exactly **`63` cars** changed (exact union of Bucket A `39`, Bucket B `11`,
+    Bucket C `24`); **`696` cars** are 100% identical across `body`, `cockpit`,
+    and `sheets`.
+  * `0` PR #1224 shift-pattern diffs, `0` PR #1387 Cat 1 emboss diffs, `0`
+    PR #1349 exterior badge diffs, `0` exterior `body_tris`/`body_mats` diffs.
+  * `+1,334` DriverEye `cockpit_badge.fh4` triangles added across `52` cars
+    (`107` DriverEye cutout draws); all `13 / 13` opaque draws across `8` cars
+    (including both `JEE_Wrangler_12` seat draws) mapped to `interior` artwork
+    in both views; all `47 / 47` `label_art` materials use periodic
+    `LinearWrap` windows (`0.00%` bilinear coverage diff on wrapped triangles
+    of `JEE_Cherokee_14`, `JEE_Trackhawk_18`, `MAS_GranTurismoS_10`); all
+    `104` `int_ch1_normdiffuseopacity` `pass=0x38` pure-green `(0, 255, 0)`
+    draws eliminated (`26` cars lose `(0, 255, 0)` from `Sheets.cells`
+    completely).
+  * Net exterior LOD1 `cockpit_badge` geometric cutout delta across all 759
+    cars: **`-5,505` triangles** (`+0` on `ATS_GT_18`, `+0` on
+    `LAM_GallardoLP570_11` (`13,492 -> 13,492`), `+0` on `VOL_242Turbo_83`).
+* **Paired `--host-free` builds (`8` cars, `/tmp/fix1223/out/fleet_{before,after}`):**
+  All `16` `.dsfcar` packages pass `dsfcar.validate == []` with identical
+  `requires` lists (`0` new shaders/capabilities).
+
+| Car | Role / Category | `car.sp` | Packed ext tris (`kind 2`) | Packed full tris (`kind 0`) | DriverEye close-up (`car_render`, DAY) |
+| --- | --- | --- | ---: | ---: | --- |
+| `ATS_GT_18` | Bucket A pure-green (10 draws) + ext-tri control | changed | `245,473 -> 245,473 (+0)` | `87,124 -> 87,122 (-2)` | Green blobs -> crisp `ATS` vent, stalk & `Automobili` door labels |
+| `HOL_HSVGTSR_96` | Bucket A DXGI-98 linear RGBA (5 draws) | changed | `304,041 -> 304,041 (+0)` | `130,220 -> 130,215 (-5)` | Green blobs -> crisp white headlight dial & vent icons |
+| `DOD_ViperACR_16` | Bucket A pure-green dash badge | changed | `265,469 -> 265,469 (+0)` | `94,256 -> 94,256 (+0)` | Neon green rectangle -> crisp carbon-fiber red `ACR 2016` |
+| `AUD_2_SportQuattro_86` | Bucket A opaque `t17` (`interior` both views) | changed | `304,035 -> 304,035 (+0)` | `119,432 -> 119,432 (+0)` | Green circle -> crisp multi-pin dash connector socket |
+| `CAD_Escalade_12` | Bucket C `symbols_embossed` (`t17` vs dummy `t16`) | changed | `266,301 -> 266,355 (+54)` | `93,375 -> 93,375 (+0)` | Solid white square -> crisp AUX jack icon |
+| `FOR_ShelbyGT350R_16` | Bucket A steering + Bucket C `t17` vs `t16` | changed | `292,544 -> 292,743 (+199)` | `131,985 -> 131,985 (+0)` | Wrong white `MAN` (`t16`) -> correct `AIR BAG` (`t17`) |
+| `FOR_Capri_74` | Control: PR #1224 shift pattern | **identical** | `254,923 -> 254,923 (+0)` | `120,716 -> 120,716 (+0)` | Byte-identical `car.sp` |
+| `MAZ_MX5_16` | Control: unchanged car | **identical** | `228,165 -> 228,165 (+0)` | `67,483 -> 67,483 (+0)` | Byte-identical `car.sp` |
+
+No in-game VM run; verified via full 759-car replay, `dsfcar.validate`, and
+physical `car_render` DriverEye close-ups.
+
