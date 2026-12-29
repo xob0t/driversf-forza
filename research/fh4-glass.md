@@ -1627,3 +1627,123 @@ On `AMC_Rebel_70`:
   vertices by the packed UPVH bonnet hinge angle (`hinge[12]`, pivot
   `[0.0, 0.28345, 1.13745]`, axis `[-1, 0, 0]`, `32.40°`) reduces the
   needle-to-pod separation from `160.5 mm` to `0.0 mm`. No in-game test.
+
+## Exterior rear-door bone ownership and pure-1-DOF rear hinges (#1375, confirmed static)
+
+After PR `#1377` (`54515db5`) raised host-free 4-door FH4 cars with UPVH
+roles `54`/`55` from `38` to `117`, `JAG_IPACE_18` gained swinging rear
+doors `(21, 24)` and `(19, 22)` and `112` inward rear-window triangles per
+side, yet its visible painted rear door skin stayed on chassis `(0, 0)`
+(`18` visible exterior side pixels per side at 200 px/m).
+
+### Root cause in `fh4_doors.py` and `hierarchy_gen`
+
+1. `fh4_doors.door_bindings` already proved rigid `boneDoorLR` and
+   `boneDoorRR` transforms from stock `Doors` meshes and rotating
+   `Animations/door{LR,RR}_open.gr2` clips across `107` 4-door scenes (plus
+   `6` single-rear-bone scenes).
+2. `fh4_doors.door_origin` explicitly returned `None` for
+   `boneDoorLR`/`boneDoorRR` outside `InteriorWindows`, and
+   `fh4_doors.swinging_doors` defaulted to `DOOR_ROLES` (front doors
+   `31`/`32` only).
+3. Consequently, rear-door exterior geometry (`Doors` painted skin, handles,
+   jambs, `Windows` exterior rear panes, and `Doors`/`Details` interior rear
+   door cards/speakers) had no `DoorSection` tag and fell through to
+   host-surface nearest voting and geometric `in_door_card`. On
+   `JAG_IPACE_18`, `hierarchy_gen`'s geometry-only rear component picker
+   selected `Platform/doorSill_a_LOD0` (`0.786 m²` > the `0.659 m²` rear door
+   skin, spanning `z = [-1.358, +0.992]`) for roles `54`/`55`, causing
+   `doorSill` to swing on `(21, 24)`/`(19, 22)` while all `4,618` painted L1
+   rear-door triangles (`doorHandle{LR,RR}_a_LODS0|door{LR,RR}_a_LODS0` and
+   `doorJamb{LR,RR}_a_LOD0`) stayed on chassis `(0, 0)` and coarse full LODs
+   (L4/L5) had empty detached MODL parts.
+
+### 759-car audit and before/after replay (`ocean`, `/tmp/fix1375_after`)
+
+Auditing all `759` stock FH4 player scenes at `54515db5`:
+
+* **Rear-door bone provenance:** `113` cars prove at least one rear bone
+  (`107` both `LR`+`RR`, `6` one only). Across all `759` scenes, `0`
+  rear-bone `DoorSection` draws land outside `nearest`/`majority`/`interior`
+  sections (no rear-door mirrors, bumpers, or lamps).
+* **Host-free 4-door set (`117` cars with UPVH roles `54`/`55`):**
+  * `103` prove both `boneDoorLR` and `boneDoorRR`; `14` are legacy
+    static-rear-door assets whose `doorlr`/`doorrr` sit on `root` with no
+    `door{LR,RR}_open.gr2` clip.
+  * `102 / 103` already have roles `54` and `55` swinging; `1` car
+    (`for_superdeluxewoody_46`) keeps roles `54`/`55` held shut
+    (`part m2 = 0.111 < PART_MIN_AREA = 0.15` because `hierarchy_gen`
+    requires paint on its wood-panel rear doors without `claim_proved=True`,
+    left for a separate `hierarchy_gen.py` change).
+  * Before the fix, `103 / 103` proved 4-door cars had rear-door body
+    triangles missing their rear door across L1–L5 (`558,944` L1 rear-door
+    body tris stuck on chassis, `113,231` L1 rear door-card tris stuck on
+    chassis, `30,874` foreign body tris and `93,177` foreign interior tris
+    leaking onto roles `54`/`55`), including `15` swinging cars with
+    `<= 200` painted L1 rear-door triangles on their door (`BMW_M5E28_88`,
+    `BMW_M5E28_HE_88`, `CAD_XTSLimo_13`, `DOD_Durango_18`,
+    `HOL_CommodoreVK_85`, `JAG_IPACE_18`, `KIA_Stinger_18`, `LAM_LM002_86`,
+    `LAM_Urus_19`, `MIN_Countryman_18`, `POR_Cayenne_18`, `REN_MeganeRS_18`,
+    `SUB_199_WRXSTIVT15r_16`, `SUB_199_WRXSTIVT15rWP_16`,
+    `VW_TouaregR50_08`).
+* **Rear-door 1-DOF hinge kinematics:** Inspecting all `41` vanilla role-54
+  and `45` role-55 DSF doors in `dngvehicles.sp` confirms the identical
+  right-handed axis convention as front doors (`(0, -1, 0)` front-hinged /
+  `(0, +1, 0)` rear-hinged on `+x` role `54`, negated on `-x` role `55`).
+  Testing `fh4_doors._pure_hinge` across all `220` proved rear sides yields
+  `197` passing sides (`0.00 mm` origin translation, `<= 0.03°` drift) and
+  `23` compound/drifting exclusions (`>= 1.94 mm` translation or `>= 0.822°`
+  drift), matching front-door kinematic chasms. Rear-hinged (suicide) doors
+  on `AUS_FX4_64`, `AUS_FX4_Stories_64`, and `FOR_SVTRaptor_12` derive exact
+  rear pivots and `(0, ±1, 0)` axes automatically.
+
+Removing the `InteriorWindows`-only gate in `fh4_doors.door_origin` and
+defaulting `swinging_doors` and `door_hinges` to `ALL_DOOR_ROLES`
+(`31, 32, 54, 55`, while keeping `DOOR_ROLES` front-only so
+`hierarchy_gen._collect_body_mesh` does not leak `< 0.05 m²` rear pieces
+into `chassis_pts` before `hierarchy_gen` claims proved rear doors):
+
+* **759-car BEFORE vs AFTER replay:**
+  * Exactly `102` swinging proved 4-door host-free cars change; `0`
+    non-4-door cars, `0` held-rear cars (`for_superdeluxewoody_46`), `0`
+    unproved static-rear 4-door cars (`14`), and `0` legacy 6x6 cars
+    (`HEN_Velociraptor6x6_18`, `MER_G63AMG6x6_14`, host `152`) change.
+  * Across all `102` cars and all LODs `1–5`: `0` rear-bone body or interior
+    triangles remain off their rear door (`1,354,770 / 1,354,770` hit),
+    `0` foreign body or interior triangles remain on roles `54`/`55`,
+    `0` front-door regressions, `0` shared-edge tear increases, and `0` UPVH
+    invariant errors.
+  * Empty coarse rear-door LODs drop from `9 -> 0` at L3, `11 -> 0` at L4,
+    and `20 -> 1` at L5 (the sole remaining L5=0 car is `BMW_M5_12`, which
+    has no LOD5 rear door mesh in its source archive).
+  * `92` cars (`182` swinging rear sides: `90` both sides plus
+    `AUD_RS4Avant_13` RR and `bmw_x6m_16` LR) gain derived 3D FH4 rear
+    hinges.
+  * `_fh4_rear_doors` changes on `1` car (`FOR_Transit_65`: `True -> False`
+    because its rear cargo doors pivot behind the rear axle), with `0`
+    effect on door counts because vans are excluded from `DOOR_RULE_BODIES`.
+  * Xbox cars (`car.scene is None`, all `722` Xbox inputs) never enter
+    `fh4_doors` (`0` Xbox diffs).
+
+### Paired `--host-free` builds and packed verification
+
+Built `7` cars before (`54515db5`) and after (`fh4 fleet --host-free`) on
+`ocean` (`/tmp/fix1375/out/paired_before`, `/tmp/fix1375_after/out/paired_after`).
+All `14` `.dsfcar` packages pass `dsfcar.validate` (`0` errors) and all
+packed meshes have `0` mixed-pair triangles across masks `2, 4, 8, 16, 64`.
+Both controls (`NIS_370Z_10` 2-door coupe and `BMW_M5E39_03` static-rear
+4-door) have byte-identical `.chnk` and `car.sp` payloads.
+
+| Car | Visible side px (200 px/m, +x / -x) | Mid-door probe `(y=0, z=-0.6m)` | Detached part tris `mask 4 / 8 / 16` (per side) | Rear hinge pivot Z (`54`) |
+| --- | --- | --- | --- | --- |
+| `JAG_IPACE_18` | `18 / 18` -> `46,892 / 46,892` | `(0,0)` -> `(21,24)/(19,22)` | `5 / 0 / 0` -> `245 / 126 / 11` | `-1.1165` -> `-0.0957` (tilted 3D) |
+| `BMW_M5E28_88` | `582 / 462` -> `33,796 / 33,779` | `(0,0)` -> `(22,25)/(20,23)` | `0 / 0 / 0` -> `121 / 102 / 3` | `+0.9241` -> `-0.1308` |
+| `VW_TouaregR50_08` | `1,875 / 1,875` -> `40,548 / 40,548` | `(0,0)` -> `(21,24)/(19,22)` | `0 / 0 / 0` -> `150 / 86 / 18` | `+0.9502` -> `-0.1819` |
+| `AUS_FX4_64` | `27,398 / 27,399` -> `38,787 / 38,785` | `(20,23)/(18,21)` (unchanged) | `97 / 79 / 24` -> `172 / 89 / 34` | `-0.0081` -> `-0.7759` (suicide `+y/-y`) |
+| `ALF_Giulia_16` | `22,622 / 22,622` -> `35,047 / 35,047` | `(21,24)/(19,22)` (unchanged) | `59 / 3 / 3` -> `166 / 73,45 / 9,21` | `-0.2056` -> `-0.2286` |
+| `NIS_370Z_10` (ctrl) | — | — | byte-identical `.chnk` / `car.sp` | — |
+| `BMW_M5E39_03` (ctrl) | `14,785 / 14,785` (unchanged) | `(21,24)/(19,22)` (unchanged) | byte-identical `.chnk` / `car.sp` | unchanged |
+
+On `BMW_M5E28_88`, this also resolves the empty detached rear-door full
+MODL part (`part 24`, previously `0` triangles at masks `4/8/16`, now
+`121 / 102 / 3`) noted on `#937`. No in-game test.

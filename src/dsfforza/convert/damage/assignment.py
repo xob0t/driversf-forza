@@ -682,7 +682,7 @@ class _AssignmentMixin:
     def _assign_fh4_body_doors(
         self, sections, lod: int, dy: float, dz: float, pool_cache: dict, active_doors: dict, out, per_section: dict
     ) -> tuple[set[int], dict, dict[str, Counter]]:
-        """Assign proved rigid FH4 front-door body subsections directly to their swinging door."""
+        """Assign proved rigid FH4 door body subsections directly to their swinging door."""
         from dsfforza.convert import fh4_doors, fh4_glass
 
         skip_subs: set[int] = set()
@@ -805,7 +805,7 @@ class _AssignmentMixin:
         out,
         per_section,
     ):
-        """Re-run nearest-surface body voting at finest LOD excluding proved swinging front doors."""
+        """Re-run nearest-surface body voting at finest LOD excluding proved swinging doors."""
         active_pairs = set(active_doors.values())
         self.report.setdefault("islands_merged", {})[str(lod)] = 0
         skip_subs, door_spans, door_counts = self._assign_fh4_body_doors(

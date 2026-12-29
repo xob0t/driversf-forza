@@ -1,4 +1,4 @@
-"""FH4 door ownership and single-axis front hinges. See research/fh4-doors.md and fh4-glass.md."""
+"""FH4 door ownership and single-axis door hinges. See research/fh4-doors.md and fh4-glass.md."""
 
 from __future__ import annotations
 
@@ -13,10 +13,14 @@ from dsfforza.convert import fh4_glass
 from dsfforza.formats import fh4_skeleton
 
 # UPVH front-door roles: 31 is +x (LF in DSF), 32 is -x (RF in DSF).
+# Keep DOOR_ROLES front-only until hierarchy_gen claims proved rear doors too
+# (otherwise <0.05 m^2 rear-door components would fall into chassis_pts).
 DOOR_ROLES = (("boneDoorLF", 31), ("boneDoorRF", 32))
-# Rear doors on vanilla 266 (UPVH records 70 and 66). Only their inward
-# glazing needs provenance here. Leave exterior assignment and hinges alone.
-REAR_GLASS_ROLES = {"boneDoorLR": 54, "boneDoorRR": 55}
+# Rear doors on vanilla 266 (UPVH records 70 and 66): 54 is +x (LR), 55 is -x (RR).
+REAR_DOOR_ROLES = (("boneDoorLR", 54), ("boneDoorRR", 55))
+ALL_DOOR_ROLES = DOOR_ROLES + REAR_DOOR_ROLES
+# Alias retained for host_select._fh4_rear_doors.
+REAR_GLASS_ROLES = dict(REAR_DOOR_ROLES)
 DOOR_PARTS = (("LF", "doorlf"), ("RF", "doorrf"), ("LR", "doorlr"), ("RR", "doorrr"))
 
 # Pure 1-DOF hinge kinematic gates across all 759 FH4 stock cars / 1,518 sides
@@ -36,7 +40,7 @@ MAX_ORTHO_ERR = 1e-2
 
 @dataclass(frozen=True, slots=True)
 class DoorHinge:
-    """Rigid front-door hinge in Forza model space (pitched with body rake)."""
+    """Rigid door hinge in Forza model space (pitched with body rake)."""
 
     pivot: tuple[float, float, float]
     axis: tuple[float, float, float]
@@ -83,15 +87,13 @@ def _rigid_bone_transforms(bone_name, rows):
 
 
 def door_origin(bindings, kind, model, mesh, part, mat):
-    """Tag direct front-door companions and rear inward panes, excluding child bones."""
+    """Tag direct rigid companions on proved front and rear door bones, excluding child bones."""
     if not bindings or mesh.skinning_elements_count:
         return None
     bones = model.skeleton.bones
     if not 0 <= mesh.bone_index < len(bones):
         return None
     bone = bones[mesh.bone_index]
-    if bone.name in REAR_GLASS_ROLES and kind != "InteriorWindows":
-        return None
     transform = bindings.get(bone.name)
     if transform is None or tuple(map(tuple, bone.transform)) != transform:
         return None
@@ -201,7 +203,7 @@ def _pure_hinge(archive, skeleton, side, bone_name):
 
 
 def door_hinges(archive, door_bones):
-    """Derive exact 3D Forza-space door hinges for proved pure-1-DOF front doors."""
+    """Derive exact 3D Forza-space door hinges for proved pure-1-DOF front and rear doors."""
     if not door_bones or archive is None:
         return {}
     sk_name = _skeleton_member(archive)
@@ -212,7 +214,7 @@ def door_hinges(archive, door_bones):
     except (ValueError, KeyError, struct.error):
         return {}
     hinges = {}
-    for bone_name, role in DOOR_ROLES:
+    for bone_name, role in ALL_DOOR_ROLES:
         if bone_name not in door_bones:
             continue
         hinge = _pure_hinge(archive, skeleton, bone_name[-2:], bone_name)
@@ -221,8 +223,8 @@ def door_hinges(archive, door_bones):
     return hinges
 
 
-def swinging_doors(damage, door_bones, *, roles=DOOR_ROLES):
-    """Map proved door bones to active UPVH (slot, model) pairs. Exterior uses fronts only."""
+def swinging_doors(damage, door_bones, *, roles=ALL_DOOR_ROLES):
+    """Map proved front and rear door bones to active UPVH (slot, model) pairs."""
     result = {}
     for bone, role in roles:
         if bone not in door_bones:
@@ -249,8 +251,8 @@ def cabin_door_glass(damage, car, skin):
         and sub.origin.part in ("glasslfsmall", "glassrfsmall")
         and sub.origin.shader == "car_window"
     }
-    pairs = swinging_doors(damage, small)
-    pairs.update(swinging_doors(damage, car.scene.door_bones, roles=REAR_GLASS_ROLES.items()))
+    pairs = swinging_doors(damage, small, roles=DOOR_ROLES)
+    pairs.update(swinging_doors(damage, car.scene.door_bones, roles=REAR_DOOR_ROLES))
     if not pairs:
         return
     for section in car.scene.cockpit:
@@ -289,7 +291,7 @@ def span_from_centroids(chunks):
 
 
 def assign_interior_doors(sections, lod, active_doors, out, per_section):
-    """Assign proved interior DoorSection draws directly to their swinging front door."""
+    """Assign proved interior DoorSection draws directly to their swinging doors."""
     for section in sections:
         if section.name.lower() != "interior":
             continue
@@ -318,7 +320,7 @@ def assign_interior_doors(sections, lod, active_doors, out, per_section):
 
 
 def majority_door_subs(sections, lod, active_doors):
-    """Map every proved majority-section DoorSection subsection id to its front door pair."""
+    """Map every proved majority-section DoorSection subsection id to its door pair."""
     from dsfforza.convert.damage.host import section_rule
 
     owners = {}

@@ -1,4 +1,4 @@
-"""FH4 rigid front-door ownership, two-way assignment, and 3D source hinges."""
+"""FH4 rigid front/rear door ownership, two-way assignment, and 3D source hinges."""
 
 import math
 import struct
@@ -124,8 +124,12 @@ class DoorBindingsAndOrigin(unittest.TestCase):
             part = mesh.name.split("_")[0].lower()
             self.assertIsNone(fh4_doors.door_origin(bindings, kind, model, mesh, part, model.materials[0]))
 
-    def test_rear_origins_only_reach_rigid_inward_glass(self):
+    def test_rear_origins_reach_all_rigid_door_companions(self):
         door = _part("Doors", "doorlr", "carpaint_standard", bone="boneDoorLR")
+        speaker = _part("Details", "speakerdoorlr", "int_simplediffuse", bone="boneDoorLR")
+        ext_pane = _part("Windows", "glasslm", "car_window", bone="boneDoorLR")
+        in_pane = _part("InteriorWindows", "glasslmint", "car_window_interior", bone="boneDoorLR")
+        child = _part("Doors", "handlelr", "ext_simplemetal", bone="boneHandleLR")
         bindings = fh4_doors.door_bindings([door], set(), object())
         self.assertEqual(set(bindings), {"boneDoorLR"})
 
@@ -134,15 +138,14 @@ class DoorBindingsAndOrigin(unittest.TestCase):
             mesh = model.meshes[0]
             return fh4_doors.door_origin(bindings, kind, model, mesh, mesh.name.split("_")[0], model.materials[0])
 
-        pane = _part("InteriorWindows", "glasslmint", "car_window_interior", bone="boneDoorLR")
-        self.assertEqual(origin(pane).bone, "boneDoorLR")
-        self.assertIsNone(origin(door))
-        self.assertIsNone(origin(_part("Windows", "glasslm", "car_window", bone="boneDoorLR")))
-        pane[1].meshes[0].skinning_elements_count = 1
-        self.assertIsNone(origin(pane))
-        pane[1].meshes[0].skinning_elements_count = 0
-        pane[1].skeleton.bones[0].transform[0, 3] = 0.25
-        self.assertIsNone(origin(pane))
+        for row in (door, speaker, ext_pane, in_pane):
+            self.assertEqual(origin(row).bone, "boneDoorLR")
+        self.assertIsNone(origin(child))
+        in_pane[1].meshes[0].skinning_elements_count = 1
+        self.assertIsNone(origin(in_pane))
+        in_pane[1].meshes[0].skinning_elements_count = 0
+        in_pane[1].skeleton.bones[0].transform[0, 3] = 0.25
+        self.assertIsNone(origin(in_pane))
         self.motion.side_effect = ValueError("missing clip")
         self.assertEqual(fh4_doors.door_bindings([door], set(), object()), {})
 
@@ -180,7 +183,7 @@ class CabinDoorGlass(unittest.TestCase):
         self.car.body.clear()
         self.assertEqual(self.bindings(), ({}, None))
 
-    def test_rear_mid_and_quarter_glass_follow_bones_without_affecting_exterior(self):
+    def test_rear_mid_and_quarter_glass_follow_bones_and_swinging_doors(self):
         self.car.scene.cockpit = [
             self.pane("glassLM", "glasslmint", "LR"),
             self.pane("glassLR", "glasslrint", "LR"),
@@ -192,7 +195,12 @@ class CabinDoorGlass(unittest.TestCase):
             self.bindings(), ({"glassLM": left, "glassLR": left, "window_glassrmsmall": right, "glassRR": right}, None)
         )
         self.assertEqual(
-            set(fh4_doors.swinging_doors(self.damage, self.car.scene.door_bones)), {"boneDoorLF", "boneDoorRF"}
+            set(fh4_doors.swinging_doors(self.damage, self.car.scene.door_bones)),
+            {"boneDoorLF", "boneDoorRF", "boneDoorLR", "boneDoorRR"},
+        )
+        self.assertEqual(
+            set(fh4_doors.swinging_doors(self.damage, self.car.scene.door_bones, roles=fh4_doors.DOOR_ROLES)),
+            {"boneDoorLF", "boneDoorRF"},
         )
 
     def test_missing_held_and_incomplete_rear_panels_keep_fallback(self):
@@ -281,6 +289,37 @@ class DoorHingesAndRake(unittest.TestCase):
             patch.object(fh4, "motion", side_effect=ValueError("unsupported packed GR2 curve 10")),
         ):
             self.assertEqual(fh4_doors.door_hinges(archive, {"boneDoorLF"}), {})
+
+    def test_rear_door_hinges_conventional_and_suicide(self):
+        # Conventional LR (54) and suicide/rear-hinged LR (54) + RR (55) like AUS_FX4_64.
+        archive = FakeArchive(["scene/car_skeleton.gr2"])
+        b = np.diag([1.0, 1.0, -1.0, 1.0])
+        piv_lr = (-0.83, 0.47, 0.89)
+        piv_rr = (0.83, 0.47, 0.89)
+        loc_lr, loc_rr = np.eye(4), np.eye(4)
+        loc_lr[:3, 3], loc_rr[:3, 3] = piv_lr, piv_rr
+        bones = {
+            "GrannyRootBone": fh4_skeleton.Bone(None, np.eye(4), np.eye(4), np.eye(4)),
+            "root": fh4_skeleton.Bone("GrannyRootBone", np.eye(4), np.eye(4), np.eye(4)),
+            "boneDoorLR": fh4_skeleton.Bone("root", np.eye(4), loc_lr, np.linalg.inv(loc_lr)),
+            "boneDoorRR": fh4_skeleton.Bone("root", np.eye(4), loc_rr, np.linalg.inv(loc_rr)),
+        }
+        sk = fh4_skeleton.Skeleton("GrannyRootBone", b, np.eye(4), bones)
+        tracks = {
+            "boneDoorLR": _make_track(1.0, (0.0, -1.0, 0.0), 65.0, pivot_local=piv_lr),  # suicide -> Forza +y
+            "boneDoorRR": _make_track(1.0, (0.0, 1.0, 0.0), 65.0, pivot_local=piv_rr),  # suicide -> Forza -y
+        }
+        with (
+            patch.object(fh4_skeleton, "read_skeleton", return_value=sk),
+            patch.object(fh4_doors, "_clip_track_names", side_effect=lambda _a, c: {"boneDoor" + c[4:6]}),
+            patch.object(fh4, "motion", side_effect=lambda _a, _c, bn: (1.0, tracks[bn], b)),
+        ):
+            hinges = fh4_doors.door_hinges(archive, {"boneDoorLR", "boneDoorRR"})
+        self.assertEqual(set(hinges), {54, 55})
+        np.testing.assert_allclose(hinges[54].pivot, (-0.83, 0.47, -0.89), atol=1e-6)
+        np.testing.assert_allclose(hinges[54].axis, (0.0, 1.0, 0.0), atol=1e-3)
+        np.testing.assert_allclose(hinges[55].pivot, (0.83, 0.47, -0.89), atol=1e-6)
+        np.testing.assert_allclose(hinges[55].axis, (0.0, -1.0, 0.0), atol=1e-3)
 
     def test_rake_pitch_preserves_exact_door_motion_for_raked_car(self):
         # Start with a tilted door hinge and a door vertex in Forza space; pitch both by +4 deg rake.
@@ -408,6 +447,110 @@ class TwoWayAssignmentAndUpvh(unittest.TestCase):
         plan.swinging.clear()
         self.assertIs(plan.assignment(plan.car.body, 3), labels)
         self.assertIn(door_lf, plan.swinging)
+
+    def test_rear_two_way_assignment_moves_skin_from_chassis_and_evicts_foreign_sill(self):
+        """Reproduce #1375 (JAG_IPACE_18): foreign doorSill wins nearest voting for role 54,
+        putting role 54 into swinging while the real painted boneDoorLR skin sits on chassis.
+        Two-way bone ownership must move the real rear door skin, interior door card, and
+        rear glass onto role 54 across fine and coarse LODs, and evict foreign sill/cabin draws."""
+        from tests.test_damage import _plan
+
+        chassis = (0, 0)
+        door_lr = (21, 24)
+        # Body at LOD 1 (finest) and LOD 3 (coarse): real painted doorLR + foreign sill at x=-0.8.
+        body = self._quad_sub(
+            "body", "body_fh4", -0.85, -0.6, lod=1, origin=self._draw("Doors", "doorlr", "boneDoorLR")
+        )
+        sill_l1 = carbin.SubSection("body_fh4", 1, 4, (0.0, 1.0, 0.0, 1.0) * 2, [0, 1, 2, 0, 2, 3])
+        rear_l3 = fh4_glass.DoorSection(
+            "body_fh4", 3, 4, (0.0, 1.0, 0.0, 1.0) * 2, [0, 1, 2, 0, 2, 3], self._draw("Doors", "doorlr", "boneDoorLR")
+        )
+        sill_l3 = carbin.SubSection("body_fh4", 3, 4, (0.0, 1.0, 0.0, 1.0) * 2, [0, 1, 2, 0, 2, 3])
+        body.subsections.extend([sill_l1, rear_l3, sill_l3])
+        rear_l1 = body.subsections[0]
+
+        # Interior: proved boneDoorLR door card + foreign root sub inside in_door_card slab.
+        interior = self._quad_sub(
+            "interior",
+            "interior",
+            -0.78,
+            -0.6,
+            lod=1,
+            origin=self._draw("Doors", "doorcardlr", "boneDoorLR"),
+            inward_normal=True,
+        )
+        root_int = carbin.SubSection("interior", 1, 4, (0.0, 1.0, 0.0, 1.0) * 2, [0, 1, 2, 0, 2, 3])
+        interior.subsections.append(root_int)
+        card_lr = interior.subsections[0]
+
+        # Majority glass section on boneDoorLR.
+        glass_lr = self._quad_sub(
+            "glassLR", "window", -0.82, -0.6, lod=1, origin=self._draw("Windows", "glasslr", "boneDoorLR")
+        )
+
+        plan = _plan(
+            {chassis: [(0, 0, 0)], door_lr: [(0.85, 0.7, 0.6)]},
+            {chassis: 38, door_lr: 54},
+        )
+        plan.panels[door_lr].part = 24
+        plan.panels[door_lr].records = [SimpleNamespace(hinge=2, role=54)]
+        plan.place = SimpleNamespace(dy=0.0, dz=0.0)
+        plan.car = SimpleNamespace(
+            body=[body, interior, glass_lr],
+            scene=SceneInputs([], {}, [], door_bones=frozenset({"boneDoorLR"})),
+        )
+        # Pass-1 nearest voting hands everything to door_lr when allowed (causing door_lr to swing),
+        # else chassis once door_lr is excluded in Pass 2.
+        plan._nearest_pairs = lambda points, allowed, *_: [door_lr if door_lr in allowed else chassis] * len(points)
+        plan._assign, plan._members, plan.report, plan.swinging, plan._host_cache = {}, {}, {}, set(), {}
+
+        l1 = plan.assignment(plan.car.body, 1)
+        self.assertIn(door_lr, plan.swinging)
+        self.assertEqual(l1[id(rear_l1), 0], door_lr)
+        self.assertEqual(l1[id(sill_l1), 0], chassis)
+        self.assertEqual(l1[id(card_lr), 0], door_lr)
+        self.assertEqual(l1[id(root_int), 0], chassis)
+        self.assertEqual(l1[id(glass_lr.subsections[0]), 0], door_lr)
+
+        l3 = plan.assignment(plan.car.body, 3)
+        self.assertEqual(l3[id(rear_l3), 0], door_lr)
+        self.assertEqual(l3[id(sill_l3), 0], chassis)
+
+        # Held rear door (not in swinging) stays untouched on chassis.
+        plan_held = _plan({chassis: [(0, 0, 0)], door_lr: [(0.85, 0.7, 0.6)]}, {chassis: 38, door_lr: 54})
+        plan_held.panels[door_lr].part = 24
+        plan_held.panels[door_lr].records = [SimpleNamespace(hinge=2, role=54)]
+        plan_held.place = SimpleNamespace(dy=0.0, dz=0.0)
+        plan_held.car = plan.car
+        plan_held._nearest_pairs = lambda points, *_: [chassis] * len(points)
+        plan_held._assign, plan_held._members, plan_held.report, plan_held.swinging, plan_held._host_cache = (
+            {},
+            {},
+            {},
+            set(),
+            None,
+        )
+        l1_held = plan_held.assignment(plan_held.car.body, 1)
+        self.assertNotIn(door_lr, plan_held.swinging)
+        self.assertEqual(l1_held[id(rear_l1), 0], chassis)
+
+        # 2-door UPVH (no role 54/55) leaves rear-bone DoorSection on chassis with zero false rear assignment.
+        door_lf = (10, 11)
+        plan_2d = _plan({chassis: [(0, 0, 0)], door_lf: [(0.85, 0.7, -0.3)]}, {chassis: 38, door_lf: 31})
+        plan_2d.panels[door_lf].part = 18
+        plan_2d.panels[door_lf].records = [SimpleNamespace(hinge=1, role=31)]
+        plan_2d.place = SimpleNamespace(dy=0.0, dz=0.0)
+        plan_2d.car = SimpleNamespace(body=[body], scene=SceneInputs([], {}, [], door_bones=frozenset({"boneDoorLR"})))
+        plan_2d._nearest_pairs = lambda points, *_: [chassis] * len(points)
+        plan_2d._assign, plan_2d._members, plan_2d.report, plan_2d.swinging, plan_2d._host_cache = (
+            {},
+            {},
+            {},
+            set(),
+            None,
+        )
+        l1_2d = plan_2d.assignment(plan_2d.car.body, 1)
+        self.assertEqual(l1_2d[id(rear_l1), 0], chassis)
 
     def test_held_door_and_non_fh4_stay_untouched(self):
         from tests.test_damage import _plan
