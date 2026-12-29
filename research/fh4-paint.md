@@ -1179,3 +1179,126 @@ and all VEHC digests. ClearDay physical renders (`pr1-1240-exterior.jpg`,
 (`GMC_Vandura_83`, 81 changed px), under-rear `Steel` + `rotor_edge`
 (`ACU_IntegraR_01`, 98 changed px), and `bodygascap` + `rotor_edge`
 (`TAL_SunbeamLotus_79`, 49 changed px).
+
+## Brake-disc `rotor` and `ambakes_rotor` decoding (#1240 PR 2, confirmed-static)
+
+Disassembled `rotor/rotorCarLightScenario.pc.{vso,pso}` and
+`ambakes_rotor/ambakes_rotorCarLightScenario.pc.{vso,pso}` from Steam
+`media/_library/Shaders.zip` (`tools/re/gpch.py`, `disassemble`) and matched
+the `CBMP` (`PMBC`) and `TXMP` (`PMXT`) tables of `rotor.shaderbin` (16 CBMP,
+16 TXMP) and `ambakes_rotor.shaderbin` (15 CBMP, 17 TXMP). Both programs share
+identical parameter hashes and clean reflectance equations:
+
+* **Vertex shader** (`rotor` VS 369–372, `ambakes_rotor` VS 363–366):
+  `mad o1.zw, v7.xxxy, CB0[1][4].yyyw, CB0[1][4].xxxz` transforms `TEXCOORD3`
+  by `mesh.uv_transforms[3]` and passes it to `v1.zw` (undoing the pinned
+  reader's V-flip once recovers exact `v1.zw`). `TEXCOORD0` passes to `v0.xy`
+  via `CB0[1][1]`.
+* **Constant buffer (`CB0[0]`) and textures (`S1[1]` `g_samplerLinearWrap`)**:
+
+| Register | Hash (dec) | Type | Role in `CarLightScenario.pc.pso` |
+| --- | ---: | ---: | --- |
+| `CB0[0][0].xyz` | `1152988284` | 1 (Color) | Clean diffuse endpoint A (`C0`) |
+| `CB0[0][1].xyz` | `3713749629` | 1 (Color) | Clean diffuse endpoint B (`C1`) |
+| `CB0[0][2].xyz` | `2434032491` | 0 (Vector, `FIRST`) | F0 endpoint A (`C2`) |
+| `CB0[0][3].xyz` | `530277512` | 0 (Vector, `MULTIPLIER`) | F0 endpoint B (`C3`) |
+| `CB0[0][4].xy` | `2912882079` | 11 (Vector2) | `T18` tiling scale (`v1.zw * C4.xy`) |
+| `CB0[0][7].x` | `2992870666` | 3 (Bool) | Enable `D = lerp(C0, C1, T18.a)` (else `D = C0`) |
+| `CB0[0][7].y` | `4242362410` | 3 (Bool) | View-dependent brushed anisotropy `r8 = max(0.6, saturate(dot(axle, -R))^2)` |
+| `CB0[0][7].z` | `926621450` | 3 (Bool) | Enable `T19.r` blend between `T18.a` and `T17.a` |
+| `CB0[0][8].x` | `1992599822` | 3 (Bool) | Enable `T24` detail normal + `T16.g` local AO (`v0.xy * C5.xy`) |
+| `T7[18]` / `T8[19]` | `3905994620` | 6 (Tex2D) | Disc surface normal+alpha (`T18.a` at `v1.zw * C4.xy`) |
+| `T6[17]` / `T7[18]` | `398211992` | 6 (Tex2D) | Brushed grain normal+alpha (`T17.a` at `v1.zw * (18.043480, 7.173913)`) |
+| `T8[19]` / `T9[20]` | `2896880834` | 6 (Tex2D) | Radial gradient mask (`T19.r` at `v1.zw`, `gradient_001_mask` BC4 32×32) |
+
+* **Clean normal-incidence reflectance** (`rotor` PS 129–194, 1732–1733;
+  `ambakes_rotor` PS 119–165):
+  1. Sample `a18 = T18(v1.zw * C4.xy).a` (D3D11 linear alpha; 1- and 2-channel
+     BC4/BC5 bindings such as `rotor_drilled_040_nrml` on `MER_AMGHammer_87`
+     and `MER_ProjectEAT_17` return hardware default `1.0`).
+  2. Clean diffuse `D = lerp(C0, C1, a18)` when `C7.x` is true, else `C0`
+     (evaluated **before** the `T19.r` blend).
+  3. On outer rotor faces, model-space `NORMAL0.x = -1` (opposite `spindleLF`
+     local `+X` axle column `CB4[9][8..10].x`), so at normal incidence
+     `V = N = -axle`, `r8 = V - 2*dot(V,N)*N = +axle` gives
+     `dot(axle, r8)^2 = 1.0`; `C7.y` only attenuates grazing angles toward `0.6`.
+  4. Blended weight `w = lerp(a18, T17(v1.zw * (18.043480, 7.173913)).a,
+     T19(v1.zw).r)` when `C7.z` is true, else `w = a18`.
+  5. `F0 = lerp(C2, C3, w)`, giving normal-incidence linear reflectance
+     `R = D * (1 - F0) + F0` before sRGB encoding (cold clean state: brake
+     glow `CB3[4][35] <= 0.08`, zero dirt/snow).
+
+### Why UV3-evaluated solid swatches rather than per-texel baked textures
+
+Auditing all 759 stock FH4 players (2,951 selected rotor draws across 679 cars)
+showed two architectural constraints against emitting per-texel baked rotor
+textures into `Sheets` or `fh4_emblems`:
+
+* `dsf_materials/wheel_plan.py:_scene_wheel_solids` requires every `fm.WHEEL`
+  draw (`Brakes` -> `inner_rim`) to have point UVs (`bounds[:2] == bounds[2:]`);
+  any textured rotor rectangle on `Sheets` forces fallback to the legacy
+  `_wheel_paint_scale` full-atlas rasterizer, regressing `#1240`'s shared-solid
+  wheel paint fix and competing with gauges/badges/interiors inside DSF's
+  single `Chassis` atlas.
+* Routing rotors through `fh4_emblems` (`FORZA_Decal`) would add 1–4 separate
+  BC3 DDS textures (`+87–348 KB` raw per car across 666 cars) with glossy
+  `wheel_emblem` lighting instead of `inner_rim`, while drilled/slotted holes
+  (`T16.g`, `C8.x=True` on 1,410 draws / 350 cars) live on `TEXCOORD0`
+  (wrapping `> 2.0`, up to `52×` on 257 draws) whereas `T18`/`T17`/`T19` live
+  on `TEXCOORD3` (`18×`–`22×` tiled, wrapping `> 2.0` on 87 draws).
+
+Evaluating `R(u3, v3)` over each mesh's actual transformed `TEXCOORD3`
+triangles (64 equal-area sub-triangle centroids per triangle, `n=8` matching
+`n=16` within `<= 2` sRGB on all 2,951 draws and `<= 1` sRGB on 2,927/2,951)
+preserves exact `UV3` sampling for constant-UV and narrow-V rotor hubs/edges
+(where full-texture means err by up to 37 sRGB levels, e.g. `LAM_Reventon_08`
+`rotor_solid_001` `180 -> 143`, `FOR_GT40_64` `180 -> 150`, `POR_918Spyder_14`
+`132 -> 112`) at `+0 B` DDS/MDXN/NONR cost and zero atlas impact.
+
+### 759-car stock replay and paired fleet builds
+
+Replayed all 759 stock FH4 player scenes (`49c56e05` vs after):
+
+| Scope | Cars | Draws | Total tris | LOD1 tris |
+| --- | ---: | ---: | ---: | ---: |
+| `Brakes` (`rotor` + `ambakes_rotor`) | 666 | 2,835 | — | 338,121 |
+| Non-`Brakes` (`InboardBrakes` / `Engine`) | 17 | 116 | — | 21,110 |
+| `ambakes_rotor` subset | 5 | 20 | — | — |
+| **Union (`rotor` + `ambakes_rotor`)** | **679** | **2,951** | **480,165** | **359,231** |
+| Unchanged (drum-brake / no-rotor) | 80 | 0 | 0 | 0 |
+
+* Zero errors, zero metadata/lamp/badge mismatches, zero changes on all 80
+  no-rotor cars, peak `Sheets.cells` `74 -> 77` (limit `128`), and unresolved
+  car/slot pairs dropped `7,110 -> 6,280` (`-830`, resolving 100% of all 2,951
+  `rotor` and `ambakes_rotor` draws, which previously fell through to
+  `Sheets`' unresolved `(255, 255, 255)` white cell before wheel scaling).
+  Keying planned rotor swatches by `(id(model), id(mesh))` eliminates all 42
+  draw-key collisions across the 19 player cars whose LOD meshes share a vertex
+  range and UV3 buffer (e.g. `JAG_MkII38_59` and `JAG_XFRS_15` `LODS0`
+  `(180, 181, 180)` vs `LOD123` `(180, 181, 181)`), with 0 collisions and 0
+  `mesh_data` mismatches across all 2,983 rotor draws (692 archives).
+* Distinct material families cleanly separate by shader inputs without fitting:
+  iron discs (`ACU_IntegraR_01` `(179, 180, 180)`, `NIS_GTR_17` `(180, 181, 180)`),
+  metallic carbon-ceramic (`POR_911GT3RS_16` front `(65, 65, 65)`,
+  `FER_458Speciale_15` `(126, 127, 126)`, `AUD_R8Plus_13` `(136, 137, 136)`),
+  dielectric carbon-ceramic (`BMW_M4GTS_16` `rotor_drilled_027` `(114, 115, 115)`),
+  constant-endpoint rotor edges (`BMW_M4GTS_16` `rotor_edge_001` `(89, 89, 89)`),
+  inboard carbon-ceramic (`343_Warthog_15` `(65, 65, 65)`, previously unscaled
+  white `255`), and `ambakes_rotor` (`FOR_ShelbyGT350R_16` `(194, 195, 195)`).
+
+Paired `--host-free` fleet builds (`out/rc/pr2-1240`, before at `49c56e05` vs
+after) for 7 diverse rotor cars (`ACU_IntegraR_01`, `POR_911GT3RS_16`,
+`FER_458Speciale_15`, `BMW_M4GTS_16`, `NIS_GTR_17`, `AUD_R8Plus_13`,
+`FOR_ShelbyGT350R_16`) plus 2 drum-brake/no-rotor controls (`CHE_BelAir_57`,
+`FIA_595SS_68`) passed `dsfcar.validate` on all 18 packages with `+0 B`
+uncompressed `car.sp` / `MDXN` / `NONR` delta on every car (`-5 B` to `+103 B`
+compressed DSFZ). Both controls matched byte for byte in `car.sp`, DSFZ, and
+all three VEHC kinds. On all 7 rotor cars, kind 1 interior was byte-identical
+and changes were strictly confined to kinds 0 and 2. ClearDay front-wheel
+close-ups (`pr2-1240-rotors.jpg`) confirm dark carbon-ceramic rotors on
+`POR_911GT3RS_16` (`3,802` px, max Δ `34`), `FER_458Speciale_15` (`3,143` px,
+max Δ `47`), `BMW_M4GTS_16` (`3,675` px, max Δ `30`), and `AUD_R8Plus_13`
+(`2,257` px, max Δ `26`), plus brushed iron discs on `NIS_GTR_17` (`1,777` px,
+max Δ `24`), `ACU_IntegraR_01` (`779` px, max Δ `16`), and `ambakes_rotor` on
+`FOR_ShelbyGT350R_16` (`2,780` px, max Δ `10`), with all spokes, badges, and
+calipers unchanged.
