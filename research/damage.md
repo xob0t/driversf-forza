@@ -389,6 +389,71 @@ components by shared vertex index isolate real doors and wings cleanly.
 drops from 3.9–30.7 m/car to **0 m** on all 40 cars. Confirmed in game under `forceOpenPanels` /
 `removeAllPanels` (S5S Raptor, M5, S2000).
 
+### Coarse FH4 fender strips (#966, confirmed-static)
+
+The Integra's `Fenders` paint draw splits the indices at the end of the
+front arch. At each of LOD3 and LOD4, each side has a two-triangle
+strip. One triangle votes for the wing and the other for the chassis.
+The existing component vote and trim leave both on the chassis. Each
+13-triangle `backfacingGeo` return meets eight wing edges and one edge
+on that strip. The strip and wing share an exact edge in opposite
+directions. See also [Fender backing](fh4-views.md#fender-backing-confirmed-static-966).
+
+`assignment._assign_arch_strips` runs after `part_trim`, before publishing
+the completed assignment to the host cache. Only a host-free level
+coarser than the one that established the swinging wings can change.
+Start with a paint-only return touching the chassis and one swinging
+wing in one `body_fh4` subsection. Within that draw, group triangles
+by whole edges at the original endpoint positions. Reject repeated
+directed edges and zero-length edges. This leaves exactly one occurrence
+in each direction for every interior edge. All contacts must belong to
+one such group, entirely on the wing's side (Forza negative x for DSF
+role 33, positive for 34), with no other owners.
+
+Before moving the chassis triangles, check their edges and those of
+every newly attached return against the rest of the level. Use the
+packed SHORT4 position grid (4096 units/m) only to veto a split. A
+shared edge on another panel, a previously unanimous piece becoming
+mixed, or a return that would draw by borrowing contacts outside the
+group cancels the move. The ordinary `Backing.owner` veto still applies.
+Save the original draw partition in `box_votes` for the same reason
+as lid accessories. The first full mask can be coarser than the clean
+entry. Without those votes the Integra's wing pivots and the Astra's
+collision data changed.
+
+The [issue survey](https://github.com/xob0t/driversf-forza/issues/966#issuecomment-8184769878)
+counted potential joins. Exact paint connectivity alone cannot establish
+that the free edge of the lining is safe. In an intermediate experiment
+the Integra gained 54 triangles at LOD2 but introduced eight packed
+edges with different transform slots, two with different crush targets.
+At LOD5 the 4C's strip meets a separate headlamp on each side. Keep
+those boundaries, even when the paint contacts alone would agree.
+
+Stock replay on Ocean, LOD1–5, 759 FH4 scenes and 722 Xbox cars.
+Only the four rows below change. Counts are triangles across both sides.
+The Peugeot also moves seven already drawn lining triangles with the
+paint. No previously drawn lining disappears.
+
+| FH4 car | Paint moved | New LOD3 | New LOD4 | Shared edges checked in full part 0 |
+| --- | ---: | ---: | ---: | ---: |
+| `ACU_IntegraR_01` | 8 | 26 | 26 | 96 |
+| `NIS_SkylineGTR_93` | 4 | 0 | 5 | 17 |
+| `PEU_207Super2000_07` | 10 | 0 | 6 | 36 |
+| `VAU_Astra_12` | 2 | 5 | 5 | 16 |
+
+Paired host-free fleet builds in `out/arch966` (logs and matched views).
+Decode part 0 at masks 4, 8 and 16. Compare triangle multisets by
+packed position and `s9` pair, then both endpoints of every shared
+edge incident on an added or reassigned triangle. All 165 agree at
+rest, after a −4.5° rotation about the packed wing pivot and axis,
+and at full packed `s12`. All UPVH bytes agree before and after.
+The wider seam check also compares old and new edges across the
+whole level, including changes to pinning on unchanged owners.
+No new split. The four controls (4C, F142, Prelude and RX-7) have
+identical chunks. In the 1800 × 900 three-quarter render the Integra
+fills the front arch behind the tyre. The side view still shows an
+opening behind part of the wheel at LOD4. No runtime claim.
+
 ### Side panes crossing a door span (#1323)
 
 Confirmed-static. A triangle in the rear side glass slot can meet a neighbour
