@@ -457,9 +457,8 @@ float4 mainPS(EmbossPixel i) : COLOR0 {
     float ny = 2.0 * nrm.g - 1.0;
     float nz = sqrt(saturate(1.0 - nx * nx - ny * ny));
     float3 N = normalize(i.normal.xyz);
-    float3 tProj = i.tangent.xyz - dot(i.tangent.xyz, N) * N;
-    float tLenSq = dot(tProj, tProj);
-    float3 T = (tLenSq > 1e-12) ? (tProj * rsqrt(tLenSq)) : float3(0.0, 0.0, 0.0);
+    float tLenSq = dot(i.tangent.xyz, i.tangent.xyz);
+    float3 T = (tLenSq > 1e-12) ? (i.tangent.xyz * rsqrt(tLenSq)) : float3(0.0, 0.0, 0.0);
     float handedness = (i.tangent.w >= 0.0) ? 1.0 : -1.0;
     float3 bRaw = cross(N, T) * handedness;
     float bLenSq = dot(bRaw, bRaw);
@@ -471,7 +470,8 @@ float4 mainPS(EmbossPixel i) : COLOR0 {
     float2 lm = tex2D(g_samLightMap, i.lmUV).xy;
     float ao = i.normal.w;
     float amb = (lm.x * 0.4 + 0.6) * ao;
-    float dir = sunlight(i.world, saturate(2.0 * lm.y)) * (1.0 + 0.66 * (ao - 1.0));
+    // Match vanilla GPCH 169 (_Interior, PS 92496A8B L346): multiply directional/specular directly by ao.
+    float dir = sunlight(i.world, saturate(2.0 * lm.y)) * ao;
     float3 ambient = amb * (g_LightAmbVariationColBoundUpper.rgb
                      + dot(N_bump, -g_LightAmbVariationDirection.xyz) * g_LightAmbVariationColBoundLower.rgb);
     float3 direct = dir * max(0.0, dot(N_bump, -s_LightDirectionalDirection.xyz)) * s_LightDirectionalColour.rgb;

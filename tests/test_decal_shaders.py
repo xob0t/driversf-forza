@@ -354,6 +354,111 @@ class TestHandednessAndCarRenderEmboss(unittest.TestCase):
         self.assertGreater(float(a2d[16, 20]), 0.5)
         self.assertEqual(float(a2d[16, 12]), 0.0)
 
+    def test_non_orthogonal_interpolated_tangent_matches_fh4_pso_direct_normalize(self) -> None:
+        """FH4 PSO L132-134 normalizes interpolated T directly (no Gram-Schmidt).
+        Verify dot(N, T) = 0.5 matches direct normalization rather than Gram-Schmidt."""
+        # N = (0, 0, -1), T = (sqrt(3)/2, 0, -0.5) => unit T with dot(N, T) = +0.5.
+        # With nx = 0.6, ny = 0, nz = 0.8, scale = 1.0:
+        #   Direct T:      N_bump = normalize(0.8*(0,0,-1) + 0.6*(sqrt(3)/2, 0, -0.5))
+        #                         = normalize((0.519615, 0, -1.1)) -> N_bump.z = -0.904194
+        #   Gram-Schmidt:  T_gs = (1, 0, 0) -> N_bump = (0.6, 0, -0.8) -> N_bump.z = -0.8
+        # Under light = (0, 0, -1) (camera direction), directional diffuse is proportional to -N_bump.z.
+        diff_tex = np.full((4, 4, 4), 1.0, np.float32)
+        nrm_tex = _dxt5_nm_tex(nx=0.6, ny=0.0)
+        mat = cr.Material(
+            "textured",
+            diff_tex,
+            np.ones(3, np.float32),
+            program="emboss",
+            emboss=cr.Emboss(clip=-1.0, normal_scale=1.0, gloss=(0.0, 24.0, 0.0, 0.0)),
+            normal_map=nrm_tex,
+        )
+        n_vec = np.array([[0.0, 0.0, -1.0]], np.float32)
+        t_nonortho = np.array([[np.sqrt(3.0) / 2.0, 0.0, -0.5, 1.0]], np.float32)
+        t_ortho = np.array([[1.0, 0.0, 0.0, 1.0]], np.float32)
+        uv = np.array([[0.5, 0.5]], np.float32)
+        ao = np.array([1.0], np.float32)
+        ray = np.array([[0.0, 0.0, 1.0]], np.float32)
+        light = np.array([0.0, 0.0, -1.0], np.float32)
+        dir_only = cr.Lighting("dir_only", env=0.0, ambient=0.0, key=1.0)
+        cam = cr.Camera(0.0, 0.0, 1.0, eye=(0.0, 0.0, -1.0), look=(0.0, 0.0, 1.0), fov=45.0)
+        view = cr._View(_flat_quad_scene(mat), cam, 16, 16)
+
+        rgb_direct, _ = cr._shade_emboss(mat, view, light, n_vec, uv, ao, ray, dir_only, t_nonortho)
+        rgb_gs, _ = cr._shade_emboss(mat, view, light, n_vec, uv, ao, ray, dir_only, t_ortho)
+        want_direct = (1.1 / np.hypot(0.6 * np.sqrt(3.0) / 2.0, 1.1)) * cr.KEY_POWER
+        want_gs = 0.8 * cr.KEY_POWER
+        self.assertAlmostEqual(float(rgb_direct[0, 0]), float(want_direct), places=4)
+        self.assertAlmostEqual(float(rgb_gs[0, 0]), float(want_gs), places=4)
+        self.assertGreater(float(rgb_direct[0, 0]) - float(rgb_gs[0, 0]), 0.08)
+
+    def test_interior_direct_ao_scales_ambient_and_directional_identically(self) -> None:
+        """Match vanilla GPCH 169 (_Interior, PS 92496A8B L346): both ambient and directional/specular
+        scale directly by vertex ao (no 1 + 0.66 * (ao - 1) directional seam at ao = 0.5)."""
+        diff_tex = np.full((4, 4, 4), 0.8, np.float32)
+        diff_tex[..., 3] = 1.0
+        nrm_tex = _dxt5_nm_tex(nx=0.0, ny=0.0)
+        cam = cr.Camera(0.0, 0.0, 1.0, eye=(0.0, 0.0, -1.0), look=(0.0, 0.0, 1.0), fov=45.0)
+        mat = cr.Material(
+            "textured",
+            diff_tex,
+            np.ones(3, np.float32),
+            program="emboss",
+            emboss=cr.Emboss(clip=-1.0, normal_scale=1.0, gloss=(0.03, 24.0, 0.04, 0.25)),
+            normal_map=nrm_tex,
+        )
+
+        def _render_at(ao_val: float, lighting: cr.Lighting) -> float:
+            scene = _flat_quad_scene(mat, normal=(0.0, 0.0, -1.0), tangent=(1.0, 0.0, 0.0, 1.0), ao=ao_val)
+            view = cr._View(scene, cam, 32, 32)
+            frame = cr.rasterize(scene, view)
+            col, _ = cr.shade(scene, frame, lighting, shadow=False)
+            return float(col.reshape(32, 32, 3)[16, 16].mean())
+
+        for lighting in (
+            cr.Lighting("amb_only", env=0.0, ambient=1.0, key=0.0),
+            cr.Lighting("dir_only", env=0.0, ambient=0.0, key=1.0),
+            cr.DAY,
+        ):
+            full = _render_at(1.0, lighting)
+            half = _render_at(0.5, lighting)
+            self.assertGreater(full, 0.0)
+            self.assertAlmostEqual(half / full, 0.5, places=5, msg=lighting.name)
+
+    def test_opposite_source_normal_reverses_ny_ambient_relief_like_hlsl(self) -> None:
+        """car_render must pass unflipped geometric N to _shade_emboss so opposite source normals
+        (dot(N, ray) > 0 vs < 0) reverse cross(N, T) * h and ny ambient relief identically to HLSL."""
+        diff_tex = np.full((4, 4, 4), 0.7, np.float32)
+        diff_tex[..., 3] = 1.0
+        nrm_tex = _dxt5_nm_tex(nx=0.0, ny=0.5)
+        shadow_only = cr.Lighting("cabin_shadow", env=0.0, ambient=1.0, key=0.0)
+        cam = cr.Camera(0.0, 0.0, 1.0, eye=(0.0, 0.0, -1.0), look=(0.0, 0.0, 1.0), fov=45.0)
+
+        def _center_luma(normal: tuple[float, float, float], scale: float) -> float:
+            mat = cr.Material(
+                "textured",
+                diff_tex,
+                np.ones(3, np.float32),
+                program="emboss",
+                emboss=cr.Emboss(clip=-1.0, normal_scale=scale, gloss=(0.0, 24.0, 0.0, 0.0)),
+                normal_map=nrm_tex,
+            )
+            scene = _flat_quad_scene(mat, normal=normal, tangent=(1.0, 0.0, 0.0, 1.0))
+            view = cr._View(scene, cam, 32, 32)
+            frame = cr.rasterize(scene, view)
+            col, _ = cr.shade(scene, frame, shadow_only, shadow=False)
+            return float(col.reshape(32, 32, 3)[16, 16].mean())
+
+        # N = (0, 0, -1) (facing camera): B = cross(N, T) = (0, -1, 0), -ny * B = (0, +0.5, 0) -> brighter.
+        # N = (0, 0, +1) (opposite):      B = cross(N, T) = (0, +1, 0), -ny * B = (0, -0.5, 0) -> darker.
+        flat_front = _center_luma((0.0, 0.0, -1.0), 0.0)
+        pos_front = _center_luma((0.0, 0.0, -1.0), +2.0)
+        pos_back = _center_luma((0.0, 0.0, +1.0), +2.0)
+        neg_front = _center_luma((0.0, 0.0, -1.0), -2.0)
+        self.assertGreater(pos_front, flat_front + 0.05)
+        self.assertLess(pos_back, flat_front - 0.05)
+        self.assertAlmostEqual(pos_back, neg_front, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -645,7 +645,7 @@ in DSF space:
 
 ```hlsl
 N = normalize(inN);
-T = normalize(inT - dot(inT, N) * N);
+T = normalize(inT);  // FH4 PSO L132-134: direct normalization, zero-length guarded
 B = normalize(cross(N, T) * (h_dsf >= 0.0 ? 1.0 : -1.0));
 N_bump = normalize(nz * N + (g_fNormalScale * nx) * T + (g_fNormalScale * -ny) * B);
 ```
@@ -664,7 +664,10 @@ positive and negative handedness meshes and convex/concave relief matches FH4.
    `amb = (lm.x * 0.4 + 0.6) * ao` — preserves embossed relief inside
    PSSM-shadowed cabins where `dir -> 0`.
 2. **Directional diffuse:** `dir * max(0, dot(N_bump, -LightDir)) * LightCol`
-   with `dir = sunlight(world, saturate(2 * lm.y)) * (1 + 0.66 * (ao - 1))`.
+   with `dir = sunlight(world, saturate(2 * lm.y)) * ao` — matching vanilla
+   `GPCH 169` (`_Interior`, PS `92496A8B` L346), which multiplies both ambient
+   and directional/specular directly by vertex `ao` (`v1.w`) rather than the
+   exterior chassis `1 + 0.66 * (ao - 1)` factor.
 3. **Specular highlight:** `dir * SpecCol * gloss.x * pow(max(1e-4, dot(E, reflect(SpecDir, N_bump))), gloss.y)`
    (algebraically identical to `dot(-SpecDir, reflect(-E, N_bump))`).
 4. **Spherical environment reflection:** transforms `N_bump` into camera space

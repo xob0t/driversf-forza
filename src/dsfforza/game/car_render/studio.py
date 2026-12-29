@@ -143,9 +143,12 @@ def _shade_material_slice(
     forza_state,
     fib_m,
     tan_m=None,
+    emb_n_m=None,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     if mat.emboss is not None:
-        return _shade_emboss(mat, view, light, nn, uv_m, occ_m, ray_m, lighting, tan_m)
+        return _shade_emboss(
+            mat, view, light, emb_n_m if emb_n_m is not None else nn, uv_m, ao_m, ray_m, lighting, tan_m
+        )
     if mat.trim is not None:
         return _shade_trim(
             mat,
@@ -190,6 +193,7 @@ def _shade(
     forza_state=None,
     fibres=None,
     tangents=None,
+    emboss_n=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Linear colour of opaque surface points, and their Fresnel term. lamp (N,): each
     point's lamp index (-1 none) into lamp_rgb (L, 3) for the emissive materials."""
@@ -200,8 +204,7 @@ def _shade(
     counts = np.bincount(mats, minlength=len(scene.materials))
     present = np.flatnonzero(counts)
     need_occ = (not lighting.ao_direct) or any(
-        scene.materials[m].emboss is not None
-        or scene.materials[m].trim is not None
+        scene.materials[m].trim is not None
         or scene.materials[m].kind == "optics_backing"
         or scene.materials[m].shading is not None
         for m in present
@@ -214,6 +217,7 @@ def _shade(
         lamp_s = lamp[order] if lamp is not None else None
         fib_s = fibres[order] if fibres is not None else None
         tan_s = tangents[order] if tangents is not None else None
+        emb_n_s = emboss_n[order] if emboss_n is not None else None
         out_s = np.zeros((len(n), 3), np.float32)
         fres_s = np.zeros(len(n), np.float32)
         pos = 0
@@ -234,6 +238,7 @@ def _shade(
                 forza_state,
                 fib_s[pos:end] if fib_s is not None else None,
                 tan_s[pos:end] if tan_s is not None else None,
+                emb_n_s[pos:end] if emb_n_s is not None else None,
             )
             out_s[pos:end] = rgb
             if f is not None:
@@ -259,6 +264,7 @@ def _shade(
             forza_state,
             fibres[sel] if fibres is not None else None,
             tangents[sel] if tangents is not None else None,
+            emboss_n[sel] if emboss_n is not None else None,
         )
         out[sel] = rgb
         if f is not None:

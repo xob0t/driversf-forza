@@ -107,6 +107,29 @@ def fit_camera(scene: Scene, score, size: tuple[int, int] = (360, 240)) -> tuple
     return best
 
 
+def _emboss_attributes(
+    scene: Scene, view: _View, sx, sy, sw, hit: np.ndarray, tri: np.ndarray, n: np.ndarray
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Interpolated s12 tangents and unflipped geometric normals for FORZA_CockpitEmboss_LOD1 hits."""
+    if not any(m.emboss is not None for m in scene.materials):
+        return None, None
+    on = np.flatnonzero(np.array([m.emboss is not None for m in scene.materials])[scene.mat[tri[hit]]])
+    if not len(on):
+        return None, None
+    ids = tri[hit[on]]
+    lam = _barycentrics(view, sx, sy, sw, hit[on], ids)
+    tangents = None
+    if scene.tangent is not None:
+        tangents = np.zeros((len(hit), 4), np.float32)
+        tangents[on] = np.einsum("ni,nij->nj", lam, scene.tangent[ids])
+    # Preserve unflipped geometric normals for FORZA_CockpitEmboss_LOD1 so
+    # cross(N, T) * h and N_bump match HLSL even when dot(N, ray) > 0.
+    emboss_n = n.copy()
+    raw_n = np.einsum("ni,nij->nj", lam, scene.nrm[ids])
+    emboss_n[on] = raw_n / np.maximum(np.linalg.norm(raw_n, axis=1, keepdims=True), 1e-9)
+    return tangents, emboss_n
+
+
 def shade(
     scene: Scene,
     frame: Frame,
@@ -137,14 +160,7 @@ def shade(
             ids = tri[hit[on]]
             lam = _barycentrics(view, sx, sy, sw, hit[on], ids)
             fibres[on] = np.einsum("ni,nij->nj", lam, scene.fibre[ids])
-        tangents = None
-        if scene.tangent is not None:
-            tangents = np.zeros((len(hit), 4), np.float32)
-            on = np.flatnonzero(np.array([m.emboss is not None for m in scene.materials])[scene.mat[tri[hit]]])
-            if len(on):
-                ids = tri[hit[on]]
-                lam = _barycentrics(view, sx, sy, sw, hit[on], ids)
-                tangents[on] = np.einsum("ni,nij->nj", lam, scene.tangent[ids])
+        tangents, emboss_n = _emboss_attributes(scene, view, sx, sy, sw, hit, tri, n)
         c, _ = _shade(
             scene,
             view,
@@ -160,6 +176,7 @@ def shade(
             forza_state=forza_state,
             fibres=fibres,
             tangents=tangents,
+            emboss_n=emboss_n,
         )
         colour[hit] = c
         alpha[hit] = 1
