@@ -14,6 +14,7 @@ from PIL import Image
 from dsfforza.convert import (
     fh4_badge_bake,
     fh4_calipers,
+    fh4_emblems,
     fh4_emboss,
     fh4_ext_badges,
     fh4_forzavista,
@@ -59,7 +60,7 @@ from .materials import (
     swatch,
     zero_emission_cover,
 )
-from .selection import heater_mask, selected_meshes, shift_pattern_path
+from .selection import heater_mask, interior_label_binding, selected_meshes, shift_pattern_path
 
 
 def _load_texture(ns, path, cache=None):
@@ -177,12 +178,79 @@ def _badge_uv(model, mesh, tile):
     return uv.reshape(-1, 2)
 
 
-def _pack_badges(items):
+def _decode_label_t17(data: bytes | None) -> np.ndarray | None:
+    """Decode active t17 BC7_UNORM_SRGB (99) or BC7_UNORM (98) to sRGB RGB + linear A."""
+    if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) < 148:
+        return None
+    if bytes(data[:4]) != b"DDS " or bytes(data[84:88]) != b"DX10":
+        return None
+    fmt = struct.unpack_from("<I", data, 128)[0]
+    if fmt not in (98, 99):
+        return None
+    height, width = struct.unpack_from("<II", data, 12)
+    if not width or not height or width % 4 or height % 4:
+        return None
+    if len(data) < 148 + (width // 4) * (height // 4) * 16:
+        return None
+    try:
+        rgba = np.asarray(Image.open(io.BytesIO(data)).convert("RGBA"), dtype=np.uint8).copy()
+    except (OSError, ValueError):
+        return None
+    if rgba.shape != (height, width, 4):
+        return None
+    if fmt == 98:
+        # DXGI_FORMAT_BC7_UNORM carries linear RGB; encode for DSF's sRGB sampler
+        # while keeping coverage alpha linear (research/fh4-glass.md, #1223).
+        rgba[..., :3] = np.rint(255.0 * paint.encode_srgb(rgba[..., :3] / 255.0)).astype(np.uint8)
+    return rgba
+
+
+def _label_mean_rgb(rgba: np.ndarray, *, cutout: bool) -> tuple[int, int, int]:
+    """Linear-light area mean RGB of active t17 (opaque texels only for cutouts)."""
+    mask = rgba[..., 3] >= 128 if cutout else None
+    rgb = rgba[mask, :3] if mask is not None and mask.any() else rgba[..., :3].reshape(-1, 3)
+    mean = fh4_emblems._SRGB_TO_LINEAR[rgb].mean(axis=0)
+    return tuple(round(paint.linear_to_srgb(float(c)) * 255) for c in mean)
+
+
+def _group_badge_items(items, shared):
+    """Build badge packing groups, merging shared label tiles without area bloat."""
+    if not shared:
+        groups = [fh4_ext_badges._Group(tile, {id(mesh): uv * tile.rgba.shape[1::-1]}) for mesh, tile, uv in items]
+        return groups, [[idx] for idx in range(len(items))]
+    groups = []
+    members = []
+    group_pos = {}
+    buckets = defaultdict(list)
+    for idx, (mesh, tile, uv) in enumerate(items):
+        pixels = uv * tile.rgba.shape[1::-1]
+        key = shared.get(id(mesh))
+        if key is None:
+            group = fh4_ext_badges._Group(tile, {id(mesh): pixels})
+            group_pos[id(group)] = len(groups)
+            groups.append(group)
+            members.append([idx])
+            continue
+        bucket = buckets[key, tile.rgba.shape, tile.clamp_alpha]
+        before = len(bucket)
+        fh4_ext_badges._assign_group(bucket, tile, id(mesh), pixels)
+        if len(bucket) > before:
+            group = bucket[-1]
+            group_pos[id(group)] = len(groups)
+            groups.append(group)
+            members.append([idx])
+        else:
+            target = next(g for g in bucket if id(mesh) in g.pixels)
+            members[group_pos[id(target)]].append(idx)
+    return groups, members
+
+
+def _pack_badges(items, *, shared=None):
     # Use the same padded cells and power-of-two budget as exterior badges.
     # Some stitch triangles span many periods. Step down one DDS mip on
     # oversized cells first, then on the largest area only if still full.
     while items:
-        groups = [fh4_ext_badges._Group(tile, {id(mesh): uv * tile.rgba.shape[1::-1]}) for mesh, tile, uv in items]
+        groups, members = _group_badge_items(items, shared)
         cells = [group.bounds()[1] for group in groups]
         if packed := fh4_ext_badges._pack_minimal(cells):
             (w, h), positions = packed
@@ -191,13 +259,16 @@ def _pack_badges(items):
                 group.install(plan, *pos)
             routes = {k: route.uv * (SIZE / w, SIZE / h) for k, route in plan.routes.items()}
             return (w, h, plan.rgba.tobytes()), routes
-        i = max(range(len(items)), key=lambda i: (max(cells[i]) > SIZE, math.prod(cells[i])))
-        mesh, tile, uv = items[i]
-        if tile.rgba.shape[:2] == (1, 1):
-            items.pop(i)  # Even a single texel per period cannot fit this draw.
+        g_idx = max(range(len(groups)), key=lambda i: (max(cells[i]) > SIZE, math.prod(cells[i])))
+        idxs = members[g_idx]
+        if items[idxs[0]][1].rgba.shape[:2] == (1, 1):
+            for idx in reversed(idxs):
+                items.pop(idx)  # Even a single texel per period cannot fit this draw.
             continue
-        data, w, h = dds.downsample(tile.rgba.tobytes(), *tile.rgba.shape[1::-1])
-        items[i] = mesh, replace(tile, rgba=np.frombuffer(data, np.uint8).reshape(h, w, 4)), uv
+        for idx in idxs:
+            mesh, tile, uv = items[idx]
+            data, w, h = dds.downsample(tile.rgba.tobytes(), *tile.rgba.shape[1::-1])
+            items[idx] = mesh, replace(tile, rgba=np.frombuffer(data, np.uint8).reshape(h, w, 4)), uv
     return None, {}
 
 
@@ -371,6 +442,7 @@ class Sheets:
         self.printed_gauges = {}
         self.printed_gauge_placements = {}
         self.shift_patterns = {}
+        self.label_art = {}
         self.surfaces = {}
         self.surface_solids = {}
         self.rotors = {}
@@ -397,6 +469,8 @@ class Sheets:
         auxiliary = []
         doors = []
         patterns = defaultdict(list)
+        interior_labels = []
+        label_cache = {}
         surfaces = defaultdict(list)
         rotors = []
         cabin_badges = []
@@ -431,10 +505,7 @@ class Sheets:
                     other_gayge = True
                 if opacity := heater_mask(part, mat):
                     paths["heater_mask"].add(opacity.path.casefold())
-                if name in ART and (param := mat.params.parameters.get(ART[name][0])):
-                    paths[name].add(param.path.casefold())
-                elif name != "gayge_001" and (binding := fh4_forzavista.driving_binding(mat)):
-                    surfaces[binding].append((model, mesh, mat))
+                self._collect_art(model, mesh, mat, driver, name, interior_labels, paths, surfaces, label_cache)
         # A material is promoted for all of its draws or none. Keep legacy
         # allocations when even one of their draws is outside the candidate set.
         # Door labels participate only in the overflow path. Don't let
@@ -447,12 +518,13 @@ class Sheets:
             if doors or any(not gauge_art(mat) for _, _, mat in (*gauges, *auxiliary)):
                 self.plan_gauges(gauges, auxiliary, paths, doors)
         self.plan_shift_patterns(patterns, paths)
-        self.plan_surfaces(surfaces, paths)
+        remaining_cells = self.plan_surfaces(surfaces, paths)
+        cabin_labels = self.plan_interior_labels(interior_labels, remaining_cells)
         self.plan_rotors(rotors)
         self.counts.update({name: len(group) for name, group in paths.items()})
         self.plan_lenses(existing, candidates, trim_filters, black_filters)
         self.plan_lamps(lamps)
-        self.plan_cabin_badges(cabin_badges)
+        self.plan_cabin_badges(cabin_badges, cabin_labels)
         self.plan_cabin_emboss(cabin_emboss)
 
     def _rotor_draw_rgb(self, model, mesh, mat):
@@ -488,8 +560,9 @@ class Sheets:
                 else:
                     self._rotor_uvs[uv_key] = rgb
 
-    def plan_cabin_badges(self, draws):
+    def plan_cabin_badges(self, draws, extra=()):
         items = []
+        shared = {}
         cache = {}
 
         def load(path):
@@ -503,8 +576,11 @@ class Sheets:
                 continue
             if (uv := _badge_uv(model, mesh, tile)) is not None:
                 items.append((mesh, tile, uv))
+        for mesh, tile, uv, share_key in extra:
+            items.append((mesh, tile, uv))
+            shared[id(mesh)] = share_key
         if items:
-            self.cabin_art, self.cabin_routes = _pack_badges(items)
+            self.cabin_art, self.cabin_routes = _pack_badges(items, shared=shared or None)
 
     def plan_cabin_emboss(self, draws):
         if not draws:
@@ -584,6 +660,91 @@ class Sheets:
             if not lens:
                 self.backings.append((x / SIZE, y / SIZE, (x + cw) / SIZE, (y + ch) / SIZE, backing_pbr(mat.params)))
 
+    def _collect_art(self, model, mesh, mat, driver, name, labels, paths, surfaces, cache) -> None:
+        if self._collect_interior_label(model, mesh, mat, driver, name, labels, paths, cache):
+            return
+        if name in ART and (param := mat.params.parameters.get(ART[name][0])):
+            paths[name].add(param.path.casefold())
+        elif name != "gayge_001" and (binding := fh4_forzavista.driving_binding(mat)):
+            surfaces[binding].append((model, mesh, mat))
+
+    def _collect_interior_label(self, model, mesh, mat, driver, name, labels, paths, cache) -> bool:
+        binding = interior_label_binding(mesh, mat)
+        if binding is None:
+            return False
+        path, tiling = binding
+        key = path.casefold()
+        if key not in cache:
+            tex = _load_texture(self.ns, path)
+            cache[key] = _decode_label_t17(tex.buffer if tex is not None else None)
+        rgba = cache[key]
+        if rgba is None:
+            return False
+        if name in ART and ART[name][0] == OPACITY and OPACITY in mat.params.parameters:
+            # Active t17 replaces inactive t16 (OPACITY) on named ART slots.
+            paths[name].add(key)
+            self.label_art[id(mat)] = (key, Image.fromarray(rgba), tiling)
+        labels.append((model, mesh, mat, driver, name, key, tiling, rgba))
+        return True
+
+    def plan_interior_labels(self, labels, cells):
+        """Route active t17 RGBA labels: DriverEye cutouts to cabin_art, opaque to interior."""
+        if not labels:
+            return []
+        cabin_items = []
+        opaque = defaultdict(list)
+        tiles = {}
+        for model, mesh, mat, driver, name, key, tiling, rgba in labels:
+            is_art = id(mat) in self.label_art
+            is_cutout = bool((rgba[..., 3] < 128).any())
+            if not is_cutout:
+                if not is_art:
+                    opaque[key, tiling].append((model, mesh, mat, rgba))
+                continue
+            if not is_art:
+                # Never promote alpha-bearing draws to exterior geometric cutouts
+                # (decals.prepare_body); supply t17's opaque linear mean for exterior.
+                self.surface_solids[id(mat)] = _label_mean_rgb(rgba, cutout=True)
+            if driver and name != "rivet_003":
+                tile = tiles.get((key, tiling))
+                if tile is None:
+                    tile = fh4_badge_bake.BadgeBake(rgba, tiling, True, False)
+                    tiles[key, tiling] = tile
+                if (uv := _badge_uv(model, mesh, tile)) is not None:
+                    cabin_items.append((mesh, tile, uv, key))
+        self._plan_opaque_labels(opaque, cells)
+        return cabin_items
+
+    def _plan_opaque_labels(self, opaque, cells):
+        if not opaque:
+            return
+        pool = list(cells)
+        while pool and len(pool) < len(opaque):
+            cell = max(pool, key=lambda c: c[2] * c[3])
+            pool.remove(cell)
+            x, y, w, h = cell
+            if w >= h:
+                pool.extend(((x, y, w // 2, h), (x + w // 2, y, w // 2, h)))
+            else:
+                pool.extend(((x, y, w, h // 2), (x, y + h // 2, w, h // 2)))
+        for (_, tiling), group in opaque.items():
+            rgba = group[0][3].copy()
+            rgba[..., 3] = 255  # Opaque interior art must never trigger NODAMAGE _paint_through.
+            image = Image.fromarray(rgba)
+            draws = [(model, mesh) for model, mesh, _, _ in group]
+            fit = _surface_fit(pool, draws, image.size, tiling)
+            if fit is None:
+                rgb = _label_mean_rgb(rgba, cutout=False)
+                for _, _, mat, _ in group:
+                    self.surface_solids[id(mat)] = rgb
+                continue
+            cell, window, size = fit
+            pool.remove(cell)
+            pos = cell[:2]
+            self.images[pos] = window.repeat(image.resize(size, Image.Resampling.LANCZOS))
+            for _, _, mat, _ in group:
+                self.surfaces[id(mat)] = window, pos
+
     def plan_surfaces(self, surfaces, paths):
         cells = _surface_cells(paths, len(surfaces))
         cache = {}
@@ -616,6 +777,7 @@ class Sheets:
             self.images[pos] = window.repeat(image.resize(size, Image.Resampling.LANCZOS))
             for _, _, mat in group:
                 self.surfaces[id(mat)] = window, pos
+        return cells
 
     def plan_shift_patterns(self, patterns, paths):
         for path, draws in patterns.items():
@@ -924,6 +1086,40 @@ class Sheets:
                         return None if rgb is _AMBIGUOUS_ROTOR else rgb
         return swatch(self.ns, mat)
 
+    def _art_uv(self, name, mat, model, start, count, *, samples, heater):
+        params = mat.params.parameters
+        key, x, y, w, h = ART[name]
+        label = None if heater else self.label_art.get(id(mat))
+        if label is None and key not in params:
+            return None
+        path = label[0] if label is not None else params[key].path.casefold()
+        slot = self.paths.setdefault((name, path), sum(n == name for n, _ in self.paths))
+        total = self.counts[name] or 1
+        if slot >= total:
+            raise ValueError(f"Multiple textures in FH4 sheet slot {name}")
+        columns = math.ceil(math.sqrt(total))
+        w //= columns
+        h //= math.ceil(total / columns)
+        x += slot % columns * w
+        y += slot // columns * h
+        if (x, y) not in self.images:
+            if label is not None:
+                im = label[1]
+            else:
+                src = self.texture(params[key].path)
+                im = src.convert("RGBA")
+                if key == OPACITY:
+                    colour = swatch(self.ns, mat) if heater else None
+                    im = Image.new("RGBA", src.size, colour or "white")
+                    im.putalpha(src.convert("L"))
+            self.images[x, y] = im.resize((w, h), Image.Resampling.LANCZOS)
+        uv = np.asarray(model.uvs[0][start : start + count], dtype=float) if samples is None else samples
+        if label is not None and label[2] != (1.0, 1.0):
+            uv = np.array(uv, dtype=float, copy=True)
+            uv[:, 0] *= label[2][0]
+            uv[:, 1] = 1.0 - (1.0 - uv[:, 1]) * label[2][1]
+        return atlas_uv(uv, x, y, w, h)
+
     def uv(self, mat, model, start, count, *, samples=None, heater=False, lamp_lens=False, mesh=None):
         if lamp_lens:
             # The native filter multiplies by the sampled RGB. Encode the
@@ -951,31 +1147,10 @@ class Sheets:
         if fallback is not None:
             return self.solid(fallback, count)
         name = "heater_mask" if heater else mat.name.lower().split("|")[0]
-        params = mat.params.parameters
         if gauge_art(mat, self):
             name = "gayge_001"
-        if name in ART and ART[name][0] in params:
-            key, x, y, w, h = ART[name]
-            path = params[key].path.casefold()
-            slot = self.paths.setdefault((name, path), sum(n == name for n, _ in self.paths))
-            total = self.counts[name] or 1
-            if slot >= total:
-                raise ValueError(f"Multiple textures in FH4 sheet slot {name}")
-            columns = math.ceil(math.sqrt(total))
-            w //= columns
-            h //= math.ceil(total / columns)
-            x += slot % columns * w
-            y += slot // columns * h
-            if (x, y) not in self.images:
-                src = self.texture(params[key].path)
-                im = src.convert("RGBA")
-                if key == OPACITY:
-                    colour = swatch(self.ns, mat) if heater else None
-                    im = Image.new("RGBA", src.size, colour or "white")
-                    im.putalpha(src.convert("L"))
-                self.images[x, y] = im.resize((w, h), Image.Resampling.LANCZOS)
-            uv = np.asarray(model.uvs[0][start : start + count], dtype=float) if samples is None else samples
-            return atlas_uv(uv, x, y, w, h)
+        if name in ART and (coords := self._art_uv(name, mat, model, start, count, samples=samples, heater=heater)):
+            return coords
         rgb = self._swatch_rgb(mat, model, start, count, mesh=mesh)
         if rgb is None:
             self.unresolved.add(name)

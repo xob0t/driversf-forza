@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from copy import copy
 
 import numpy as np
@@ -211,6 +212,60 @@ def shift_pattern_path(mesh, mat):
     ):
         return path
     return None
+
+
+def _positive_tiling(value) -> tuple[float, float] | None:
+    """Validate a finite positive non-bool 2-component UV scale."""
+    if isinstance(value, np.ndarray):
+        if value.ndim != 1 or len(value) != 2 or value.dtype == np.bool_:
+            return None
+        items = value.tolist()
+    elif isinstance(value, (tuple, list)) and len(value) == 2:
+        items = value
+    else:
+        return None
+    out = []
+    for item in items:
+        if isinstance(item, (bool, np.bool_)) or not isinstance(item, (int, float, np.integer, np.floating)):
+            return None
+        num = float(item)
+        if not math.isfinite(num) or num <= 0.0:
+            return None
+        out.append(num)
+    return out[0], out[1]
+
+
+def interior_label_binding(mesh, mat) -> tuple[str, tuple[float, float]] | None:
+    """Active t17 RGBA branch of int_ch1_normdiffuseopacity (pass 0x38, #1223).
+
+    Confirmed-static CarLightScenario.pc.pso branch (94634471=True,
+    2560295535=False, 2797540840=True, t17=3165326196, scale=142355561),
+    excluding the legacy shift_pattern_path subset.
+    """
+    rp = getattr(mesh, "render_pass", None)
+    if (
+        getattr(mat, "primary_paint", False)
+        or getattr(getattr(mat, "params", None), "shader_name", None) != "int_ch1_normdiffuseopacity"
+        or isinstance(rp, bool)
+        or rp != 0x38
+    ):
+        return None
+    fields = getattr(mat.params, "parameters", None)
+    if not isinstance(fields, dict):
+        return None
+    if (
+        getattr(fields.get(HEATER_USE_DIFFUSE), "value", None) is not True
+        or getattr(fields.get(HEATER_ZERO_DIFFUSE), "value", None) is not False
+        or getattr(fields.get(HEATER_USE_OPACITY), "value", None) is not True
+    ):
+        return None
+    path = getattr(fields.get(SHIFT_DIFFUSE), "path", None)
+    if not isinstance(path, str) or not path:
+        return None
+    tiling = _positive_tiling(getattr(fields.get(SHIFT_TILING), "value", None))
+    if tiling is None or shift_pattern_path(mesh, mat) is not None:
+        return None
+    return path, tiling
 
 
 def cutout_heater(part, mesh, mat):

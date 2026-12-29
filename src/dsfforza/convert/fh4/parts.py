@@ -308,7 +308,7 @@ class _DriverMeshes:
             return
         restored = material == fm.CABIN_BADGES or material in fh4_emboss.EMBOSS_MATERIALS
         emb_data = None
-        if (uv := self.cabin_routes.get(id(mesh))) is not None:
+        if (uv := self.cabin_routes.get(id(mesh))) is not None and len(indices) == len(uv):
             # Adjacent triangles can require different wrap translations
             # at a shared vertex. Keep all original triangle positions so
             # fit_wheel sees the same points on the same steering section.
@@ -577,6 +577,7 @@ def read_parts(
                 sheets,
                 lamp_lens=tech == "detail_glass_fh4",
                 chrome=(route is not None and not driver)
+                or (not lods and driver and id(mesh) in sheets.cabin_routes)
                 or tech == fm.CABIN_BADGES
                 or tech in fh4_emboss.EMBOSS_MATERIALS,
                 decoded=decoded,
