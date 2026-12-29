@@ -212,8 +212,10 @@ class _AssignmentMixin:
     def _assign_arch_strips(self, sections, lod, out, members, sec_rep):
         from dsfforza.formats.carbin import pool_arrays
 
+        if not self._host_free_mesh:
+            return
         backing = getattr(getattr(self.car, "scene", None), "exterior_backing", ())
-        if not backing or not self._host_free_mesh:
+        if not backing:
             return
         # Leave the finest level's shut lines, collision boxes and swing
         # decisions intact. Forza x is reversed in DSF (core.ROLES 33/34).
