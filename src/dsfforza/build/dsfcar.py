@@ -118,7 +118,7 @@ CAPABILITIES = {
     vehicle_spool.CAPABILITY,
     vehicle_spool.CAPABILITY_V2,
     car_compression.CAPABILITY,
-    "archive.compressed_packages_v2",  # DSFZ v2 car.sp with Zstd (codec 2) and Zstd + F1 unfilter (codec 3)
+    car_compression.CAPABILITY_V2,  # DSFZ v2 car.sp with Zstd (codec 2) and Zstd + F1 unfilter (codec 3)
     "archive.trim_shaders_v1",
     "archive.wheel_shaders_v1",
     "archive.dash_shaders_v1",
@@ -241,6 +241,7 @@ class CarSpSummary:
     needs_rear_hubs: bool
     buffer_capability: str | None = None
     compressed: bool = False
+    compression_capability: str | None = None
     defined_uids: frozenset[bytes] | None = None
     sound_ids: frozenset[int] | None = None
     car_sp_sha256: str = ""
@@ -467,10 +468,11 @@ def _inspect_dsfz(
     collect_sound_ids: bool = False,
     car_sha256: str | None = None,
 ) -> CarSpSummary:
-    """Validate and inspect a DSFZ v1 compressed `car.sp`."""
+    """Validate and inspect a DSFZ v1/v2 compressed `car.sp`."""
     digest = sha256(car_sp) if car_sha256 is None else car_sha256
     try:
         info = car_compression.parse_dsfz(car_sp)
+        comp_cap = car_compression.capability_for_codec(info.codec, info.format_version)
         payloads = [car_compression.inflate_entry(car_sp, entry) for entry in info.entries]
     except ValueError as error:
         return CarSpSummary(
@@ -556,6 +558,7 @@ def _inspect_dsfz(
         shader_uids=frozenset(shader_uids),
         needs_rear_hubs=needs_rear_hubs,
         compressed=True,
+        compression_capability=comp_cap,
         defined_uids=final_uids,
         sound_ids=sound_ids_res,
         car_sp_sha256=digest,
@@ -606,6 +609,7 @@ def compressed_summary_from_plain(
         version_error=None,
         vehc_children=tuple(rebased_children),
         compressed=True,
+        compression_capability=car_compression.capability_for_codec(info.codec, info.format_version),
         car_sp_sha256=digest,
     )
 
@@ -1137,9 +1141,24 @@ def requires_of(path: Path) -> set[str]:
     try:
         with zipfile.ZipFile(path) as z:
             req = json.loads(z.read(MANIFEST).decode("utf-8")).get("requires")
+            if not isinstance(req, list):
+                return set()
+            out = {r for r in req if isinstance(r, str)}
+            try:
+                with z.open(CAR) as sp:
+                    hdr = sp.read(12)
+            except (KeyError, OSError, zipfile.BadZipFile):
+                hdr = b""
+            if len(hdr) == 12 and hdr[:4] == car_compression.MAGIC_DSFZ:
+                fmt_ver, codec = struct.unpack_from("<II", hdr, 4)
+                if fmt_ver == car_compression.FORMAT_VERSION_V2 or codec in (
+                    car_compression.CODEC_ZSTD,
+                    car_compression.CODEC_ZSTD_F1,
+                ):
+                    out.add(car_compression.CAPABILITY_V2)
     except (OSError, KeyError, ValueError, AttributeError, zipfile.BadZipFile):
         return set()
-    return {r for r in req if isinstance(r, str)} if isinstance(req, list) else set()
+    return out
 
 
 def read(path: Path, *, summary: CarSpSummary | None = None) -> tuple[dict, bytes, dict[str, bytes]]:
@@ -1222,8 +1241,9 @@ def _feature_require_problems(info: CarSpSummary, requires) -> list[str]:
         out.append(f"{CAR}: {info.version_error}")
     elif info.buffer_capability and info.buffer_capability not in req:
         out.append(f"{CAR}: extended vehicle reads require '{info.buffer_capability}' in manifest.requires")
-    if info.compressed and car_compression.CAPABILITY not in req:
-        out.append(f"{CAR}: compressed car.sp requires '{car_compression.CAPABILITY}' in manifest.requires")
+    comp_cap = info.compression_capability or (car_compression.CAPABILITY if info.compressed else None)
+    if comp_cap and comp_cap not in req:
+        out.append(f"{CAR}: compressed car.sp requires '{comp_cap}' in manifest.requires")
     if info.needs_rear_hubs and hubs.CAPABILITY not in req:
         out.append(f"{CAR}: rear hubs require '{hubs.CAPABILITY}' in manifest.requires")
     return out
@@ -1247,7 +1267,8 @@ def _shader_problems(
     - Live dashboard colour passes require the matching dashboard shader.
     - Type-1 rear hub records require `archive.rear_hubs_v1`, including after ID remapping.
     - Extended reads require the v4 root and a buffer capability covering the largest read.
-    - Compressed DSFZ packages require `archive.compressed_packages`.
+    - Compressed DSFZ packages require `archive.compressed_packages` (v1) or
+      `archive.compressed_packages_v2` (v2 Zstd / Zstd+F1).
     """
     from dsfforza.convert import dash_shader, decal_shaders, lamp_shaders, wheel_shaders
 
@@ -1331,8 +1352,9 @@ def shader_requirements(car_sp: bytes, *, summary: CarSpSummary | None = None) -
         raise ValueError(info.version_error)
     if info.buffer_capability:
         requires.append(info.buffer_capability)
-    if info.compressed:
-        requires.append(car_compression.CAPABILITY)
+    comp_cap = info.compression_capability or (car_compression.CAPABILITY if info.compressed else None)
+    if comp_cap:
+        requires.append(comp_cap)
     return requires
 
 
