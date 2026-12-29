@@ -565,3 +565,165 @@ were fixed with zero new fitted thresholds (`damage/plan.py`,
   (FH4) and `DOD_ChargerSRT8_06@fm4` (FM4 control; `render_compare diff`
   `0.682 -> 0.682`, `0 drawn differently, 1 alike`), plus byte-identical
   `--legacy-host` verification on `DOD_ChargerSRT8_06@fm4` against `33bfe4a5`.
+
+### Host-free door-pair alignment and front-cabin anchoring (#1354, confirmed-static)
+
+*December 2026, confirmed-static across 1,478 cars (`721` Xbox FH1/FM4 + `757`
+FH4 4-wheel stock cars).*
+
+Three structural gaps in `hierarchy_gen.py` caused unproved left/right front
+doors (`31`/`32`), rear doors (`54`/`55`), or van side cargo doors (`52`/`53`)
+to select opposite ends of the vehicle, horizontal sills/roofs, or non-door
+upper cargo panels:
+
+1. **Independent per-side area ranking in `_assign_side_pair`:** Each side
+   (`+x` and `-x`) independently chose its single largest `(paint_area, area)`
+   component inside `z_window`. When one side's front door was split into two
+   shut-line sub-components (e.g. `fm4/CIT_DS4_11`: right front `0.3782 + 0.0732`
+   m² vs right rear `0.4296` m²; `fh1/EAE_Speedster_12`: right door vs low sill;
+   `fm4/AUD_2_R10_08`; `fm4/LOT_Eleven_56`; `fm4/MER_300SLR_55`) or faced an
+   asymmetric cargo wall (`fh1/CHE_Express2500Cargo_05`: left upper window
+   recess `0.7541` m² vs left front cab door `0.4367` m²), the two sides
+   selected longitudinally disjoint panels.
+2. **Horizontal low sills/undertrays outranking side doors:** Ranking solely by
+   3D surface area allowed folded horizontal sills/rockers below the steering
+   wheel (`fm4/DOD_2_ViperCC_08`: sills `0.5501` m² 3D paint with only `0.2171`
+   m² outward YZ vs `0.3592` m² horizontal XZ and `y_hi = +0.05 < steer_y =
+   +0.49`, beating the `0.4738` m² left door with `0.4439` m² outward YZ;
+   `fm4/DOD_11_ViperCC_08`; `fm4/DOD_ViperCC_03`; `fh1/AST_DBR1_58`;
+   `fm4/FER_330P4_67`) to beat genuine vertical side doors.
+3. **Missing front-cabin anchor and van Z/Y bounds in
+   `_detect_doors_and_wings`:** Front doors previously used the 2-door
+   rear-reaching lower bound `rear_z + 0.15 * wb` even on vans
+   (`has_side_doors=True`), and never checked that unproved front doors overlap
+   the car's own front occupant cabin span `cabin_z = [drv_seat.z, steer_piv.z]`
+   (already derived from Forza's steering wheel and driver seat markers). Across
+   all 721 Xbox cars, `704/721` already overlapped `cabin_z`, and all `17/17`
+   misses were genuine non-door mis-selections (DS4 rear door,
+   Express/Transit/Vandura cargo walls, AH_3000/MGA/300SLR/Eleven front
+   cowls/louvers, SX4/F1GT/Speed8 rear intakes, TransAm rear arch trim,
+   `BUS_TOUR_12` under-floor luggage bays, two NASCAR roof trims). On
+   cab-forward vans (`GMC_Vandura_83`) and semi trucks (`KEN_T440_12`),
+   `cabin_z[1]` lies ahead of `fw_z_lo`, so extending
+   `fd_w_hi = max(min(fd_z_hi + 0.15, fw_z_lo), cabin_z[1])` recovers their true
+   cab doors without relaxing `box.hi[2] <= front_z`. Meanwhile, van side cargo
+   doors (`52`/`53`) had no vertical or longitudinal bound against the front
+   doors (`31`/`32`), allowing upper blind-window indentations (`y = [+0.57,
+   +1.16]` on `CHE_Express2500Cargo_05`, strictly above `31`/`32`'s `y = [-0.25,
+   +0.20]`) to be claimed as swinging `52`/`53` and leak across the B-pillar
+   into coarse-LOD cab triangles (`LOD 4`/`5`).
+
+- **Derived geometric rules (zero fitted thresholds, zero per-car exceptions):**
+  - **Low-sill rejection (`_BodyComponent.is_side_facing` + `steer_y`):** For
+    door candidates (`31`/`32`, `54`/`55`, `52`/`53`), reject horizontal-dominated
+    components (`yz_out <= xz_abs`, the exact 45° side-vs-horizontal boundary)
+    that sit strictly below the steering wheel (`box.hi[1] < steer_y`),
+    eliminating horizontal sills/rockers and undertrays (`DOD_2_ViperCC_08`,
+    `DOD_ViperCC_03`, `DOD_11_ViperCC_08`, `AST_DBR1_58`, `FER_330P4_67`) while
+    preserving both curved canopy/gullwing doors wrapping at or above
+    steering-wheel height (`MAZ_55_787B_91`, `MAZ_Furai_08`, `GUM_ApolloS_10`,
+    `JOS_JT1_10`) and vertical lower door skins (`yz_out > xz_abs`: `CIT_DS4_11`,
+    `CHE_Express2500Cargo_05`, `FOR_TransitSSV_11`, `GMC_Vandura_83`).
+  - **Front-cabin anchor:** `detect_layout` computes `_detect_steering` and
+    `seat_for_marker` before `_detect_doors_and_wings` and passes
+    `cabin_z = (min(drv_seat.z, steer.z), max(drv_seat.z, steer.z))` and
+    `steer_y = steer.y`. Unproved front doors (`31`/`32`) use
+    `fd_z_lo = mid_z - 0.10 * wb` whenever `doors == 4 or has_side_doors`, must
+    overlap `cabin_z`, and use `align_pair=True`. Rear doors (`54`/`55`) also
+    use `align_pair=True`.
+  - **Van side cargo doors (`52`/`53`):** Keep `align_pair=False` (preserving
+    genuinely asymmetric vans such as `CHE_Express2500Cargo_05`, which has a
+    solid doorless left wall and hinged right cargo doors), and when real front
+    doors (`31`/`32`) exist, require `52`/`53` candidates to overlap the front
+    doors' vertical span `Y` and terminate at or behind the front doors' rear
+    edge (`box.hi[2] <= min(fd.lo[2]) + MOUNT_TOUCH`).
+  - **Joint pair / partner alignment (`_assign_side_pair(..., align_pair=True)`):**
+    Proved FH4 `DoorSection` bones are always claimed verbatim first; if one
+    side is proved and the other is unproved, `_pick_aligned_partner` picks the
+    best unproved candidate overlapping the proved box in both `Z` and `Y`
+    (`_z_iou_if_y_overlap > 0`, suppressing disjoint louvers on single-door cars
+    such as `MER_300slr_55`, `FER_500TR_54`, and `PEE_P50_62`); if neither side
+    is proved, `_pick_aligned_pair` jointly selects `(left, right)` maximizing
+    `z_iou * (score_l + score_r)` over vertically overlapping (`y_overlap > 0`)
+    pairs, preserving genuinely asymmetric doors that share the front shut line
+    (`HYU_Veloster_12`, `HYU_VelosterRMR_11`). Whenever a proved FH4 door
+    (`role in proved_boxes`) or an Xbox single-sided door (`car.scene is None`,
+    where Forza has no `DoorSection` bones) has no aligned opposite partner,
+    the absent partner is omitted (`fallback=None`) rather than fabricating a
+    synthetic box: a phantom partner record in UPVH causes
+    `DamagePlan._partner()` to suppress the real door from `self.swinging`
+    (`fm4/MER_300SLR_55`), whereas omitting it keeps the real single door
+    swinging and eliminates phantom opposite-door glass splits
+    (`fh4/PEE_P50_62` `glassRF:window`). Conversely, on FH4 cars with zero
+    proved door bones (`car.scene is not None` and `not proved_boxes`), an
+    unproved one-sided shut-line hit is an asymmetric welded body seam on a
+    doorless vehicle (`fh4/RJ_37_Pro2Truck_16`, `fh4/JEE_WillysMB_45`,
+    `fh4/PEE_Trident_65`), so the fallback partner is kept and no bogus
+    single-sided door swings.
+- **Why `CIT_DS4_11` stays `doors=2` in `hierarchy_gen.py`:**
+  `host_select.door_count()` previously returned `None` on 5-door hatchbacks
+  with vertical hidden C-pillar rear door handles (`CIT_DS4_11`, `CHE_Spark_11`,
+  `SEA_LeonCupraR_10`); detecting C-pillar rear handles was filed in #1363 and
+  landed on `master` in #1371 (`0682da8c`), giving `CIT_DS4_11` `doors=4`
+  (`31`/`32` front + `54`/`55` rear). `hierarchy_gen.py` stays handle-agnostic
+  and guarantees aligned `31`/`32` in both `doors=2` and `doors=4` modes.
+- **1,478-car before/after audit (`721` Xbox + `757` FH4, `0` errors) and
+  `DamagePlan.assignment()` verification across all changed cars:**
+  - **Xbox (`721` cars):** `29` changed (`28` post-#1371), `692` unchanged.
+    Front-door Z mismatches (`|dcz| > 0.05 m` or `z_iou < 0.85`): **`9 -> 2`**
+    (sole remaining pair: genuinely asymmetric 3-door `HYU_Veloster_12` and
+    `HYU_VelosterRMR_11`, `z_iou = 0.81`). Rear-door mismatches: **`0 -> 0`**.
+    Zero real doors suppressed to chassis across all 29 changed cars.
+    - `fm4/CIT_DS4_11`: `31` & `32` both `[-0.021, +1.032]` (was `32` on right
+      rear `[-0.918, -0.007]` under `doors=2`; post-#1371 `0682da8c`, builds as
+      4-door with `31`/`32` front and `54`/`55` rear).
+    - `fh1/CHE_Express2500Cargo_05`: `31` moves from left upper blind window
+      `[-0.950, +0.311]` to left front cab door `[+0.417, +1.459]` (matching
+      `32` `[+0.418, +1.459]`); `52` drops the doorless left wall (`None`),
+      `53` claims the lower right cargo door `[-0.398, +0.409]`; LOD1 `glassLF`
+      moves from `38` to `31`; `0` cargo triangles leak into the front cab at
+      any LOD (`1..5`); mirrors remain under chassis `38` in packed UPVH.
+    - `fh1/BUS_TOUR_12`: cab-over (`cabin_z = [+6.05, +6.48] > front_z = +4.27`)
+      drops mismatched under-floor luggage bays from `31`/`32` (`real=False`,
+      suppressed by `plan_fields`), removing stray luggage-bay tris on
+      `glassLM`/`glassRM`.
+    - `fm4/DOD_2_ViperCC_08` (plus `DOD_11_ViperCC_08`, `DOD_ViperCC_03`):
+      low horizontal sills (`out_yz = 0.217 < abs_xz = 0.359`, `y_hi = +0.05 <
+      steer_y = +0.49`) are rejected so both `31` and `32` select the real
+      vertical doors (`y = [+0.04, +0.61]`, `z = [-0.76, +0.44]`, preserving
+      right mirror `41` on door `32`).
+    - `fm4/MER_300SLR_55`: rejects the forward right louver (`[-0.015, +0.561]`)
+      and omits the absent right door `32` (`panels` has `31` only), keeping the
+      single real left door `31` swinging (`self.swinging = [31]`).
+    - `fm4/LOT_Eleven_56`: aligns right door `32` off the front footwell panel
+      (`[-0.128, +0.439]`) onto the true driver cockpit door (`[-0.674, -0.129]`,
+      matching `fh4/LOT_Eleven_56`'s authored `boneDoorRF` `[-0.6887, -0.1224]`).
+      With `32` in its true position, `lexanRM`'s `chrome_2` bezel (`26` tris,
+      `9` with `|nx| = 0.053..0.493 < 0.5`) hits the pre-existing `plan.py` /
+      `side_glass.py` non-glass trim split (74 split non-glass trim subsections
+      already present inside `_SIDE_SECTIONS` on `origin/master`, filed in
+      #1379).
+    - Sloped canopy/gullwing controls (`MAZ_55_787B_91`, `MAZ_Furai_08`,
+      `GUM_ApolloS_10`, `JOS_JT1_10`): unchanged from baseline (their real
+      doors wrap above `steer_y` and stay selected).
+    - Other Xbox recoveries (`21` cars): `FOR_TransitSSV_11` & `GMC_Vandura_83`
+      (front cab doors + lower side cargo doors with zero cab leak),
+      `KEN_T440_12`, `EAE_Speedster_12`, `AST_DBR1_58`, `FER_330P4_67`,
+      `AUD_2_R10_08`, `AUD_3_R18TDI_11`, `AH_3000_65`, `MG_MGA_58`,
+      `MCL_F1GT_97`, `MCL_41_McLarenF1GTR_98`, `MCL_43_McLarenF1GTR_97`,
+      `BEN_7_Speed8_03`, `SUZ_1_SX4_11`, `PON_TransAm_73`,
+      `CHE_2_MonteCarloSS_11`, `FOR_1_Fusion_11`, `FOR_FocusZX4_05` (`55`),
+      `POR_16_RSSpyder_08`, `POR_7_RSSpyder_08`.
+  - **FH4 (`757` 4-wheel stock cars, `2` 6-wheel skipped):** `23` changed +
+    `1` single-proved panel-omission cleanup (`bmw_isetta_62`), all `0`-bone,
+    `1`-bone, unproved `54`/`55` rear doors, or `52`/`53` van side doors
+    (**`0` proved 2-door FH4 front doors changed**; `RJ_37_Pro2Truck_16` and
+    `PEE_Trident_65` remain unchanged from `origin/master` with `0` swinging
+    front doors). Front-door Z mismatches: **`11 -> 4`**
+    (`HYU_VelosterN_19` plus unchanged 1-bone `JAG_CType_53`, `JAG_DType_56`,
+    `JAG_Etype_61`; `PEE_P50_62`, `MER_300slr_55`, and `FER_500TR_54` drop
+    their phantom opposite door records, eliminating `PEE_P50_62`'s
+    `glassRF:window` split across LODs 1–3). Rear-door Z mismatches:
+    **`2 -> 0`** (`VW_Baja_70` and `pol_rzr1000_15` — both 2-seat buggies
+    classified as `suv`/`doors=4` in FH4 — align their unproved `54`/`55` side
+    panels). Zero new splits across all changed FH4 cars.
