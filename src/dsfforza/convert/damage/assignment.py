@@ -687,10 +687,10 @@ class _AssignmentMixin:
         keys_of[section.name] = ("arr", tri_vids, q2000_verts)
         return True
 
-    def _assign_split_rear_door_sub(
+    def _assign_split_door_sub(
         self, sub, pair: tuple, cents: np.ndarray, split, out, counts: Counter, by_pair: dict
     ) -> bool:
-        """Assign a bilateral coarse-LOD rear DoorSection per side across x = 0."""
+        """Assign a bilateral coarse-LOD front or rear DoorSection per side across x = 0."""
         own_mask, opp_mask, partner_pair = split
         if not own_mask.any() and partner_pair is None:
             return False
@@ -718,6 +718,20 @@ class _AssignmentMixin:
                 counts[pr] += cnt
         return True
 
+    def _swinging_front_partner(self, bone: str, active_doors: dict) -> tuple | None:
+        from dsfforza.convert import fh4_doors
+
+        role = fh4_doors._FRONT_BONE_PARTNER_ROLE.get(bone)
+        if role is None or fh4_doors._DOOR_PARTNER[bone] in active_doors:
+            return None
+        panels = self.panels_with((role,))
+        if len(panels) != 1:
+            return None
+        panel = panels[0]
+        if panel.pair in self.swinging and panel.pair[0] and panel.part and panel.record.hinge >= 0:
+            return panel.pair
+        return None
+
     def _assign_fh4_body_doors(
         self, sections, lod: int, dy: float, dz: float, pool_cache: dict, active_doors: dict, out, per_section: dict
     ) -> tuple[set[int], dict, dict[str, Counter]]:
@@ -727,6 +741,8 @@ class _AssignmentMixin:
         skip_subs: set[int] = set()
         by_pair: dict[tuple, list[np.ndarray]] = defaultdict(list)
         door_counts: dict[str, Counter] = {}
+        side_split_bones = {b for b in active_doors if fh4_doors.is_side_split_door(sections, b, active_doors)}
+        front_partners = {b: self._swinging_front_partner(b, active_doors) for b in side_split_bones}
         for section in sections:
             if section_rule(section.name)[0] != "nearest":
                 continue
@@ -745,13 +761,23 @@ class _AssignmentMixin:
                 _, cached = self._get_placed_pool(section, sub, pool_cache, dy, dz)
                 placed_arr = cached[1]
                 cents = (placed_arr[t_arr[:, 0]] + placed_arr[t_arr[:, 1]] + placed_arr[t_arr[:, 2]]) / 3.0
-                split = fh4_doors.split_rear_side_tris(bone, placed_arr[t_arr, 0], active_doors, dsf_space=True)
+                split = (
+                    fh4_doors.split_door_side_tris(
+                        bone,
+                        placed_arr[t_arr, 0],
+                        active_doors,
+                        dsf_space=True,
+                        fallback_partner=front_partners[bone],
+                    )
+                    if bone in side_split_bones
+                    else None
+                )
                 if split is None:
                     skip_subs.add(id(sub))
                     out.set_sub_uniform(id(sub), pair, n_t)
                     counts[pair] += n_t
                     by_pair[pair].append(cents)
-                elif self._assign_split_rear_door_sub(sub, pair, cents, split, out, counts, by_pair):
+                elif self._assign_split_door_sub(sub, pair, cents, split, out, counts, by_pair):
                     skip_subs.add(id(sub))
             if counts:
                 door_counts[section.name] = counts
