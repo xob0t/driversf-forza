@@ -429,10 +429,95 @@ def _fits(extent, direction) -> bool:
     return size.min() >= MIN_THICK and MIN_SIZE <= size.max() <= MAX_SIZE
 
 
-def find_tips(body, place) -> list[Tip]:
+def _pick_spread(group: list[Tip], count: int) -> list[Tip]:
+    """Deterministically pick `count` well-separated tips from one side bank."""
+    ordered = sorted(group, key=lambda t: (t.centre[0], t.centre[2], t.centre[1]))
+    if count <= 0:
+        return []
+    if count >= len(ordered):
+        return ordered
+    if count == 1:
+        return [max(ordered, key=lambda t: abs(t.centre[0]))]
+    best = (0, 1)
+    best_dist = -1.0
+    for i in range(len(ordered)):
+        for j in range(i + 1, len(ordered)):
+            dist = math.dist(ordered[i].centre, ordered[j].centre)
+            if dist > best_dist:
+                best_dist = dist
+                best = (i, j)
+    chosen_idx = [best[0], best[1]]
+    chosen_set = set(chosen_idx)
+    while len(chosen_idx) < count:
+        nxt = max(
+            (i for i in range(len(ordered)) if i not in chosen_set),
+            key=lambda i: min(math.dist(ordered[i].centre, ordered[j].centre) for j in chosen_idx),
+        )
+        chosen_set.add(nxt)
+        chosen_idx.append(nxt)
+    return [ordered[i] for i in chosen_idx]
+
+
+def _select_locator_tips(tips: list[Tip], cap: int = MAX_MARKERS) -> list[Tip]:
+    """Cap authoritative locator tips to DSF's `MAX_MARKERS` (4) role-77 slots
+    with deterministic left/right symmetry."""
+    if len(tips) <= cap:
+        return sorted(tips, key=lambda t: (t.centre[0], t.centre[2], t.centre[1]))
+    left = [t for t in tips if t.centre[0] < 0.0]
+    right = [t for t in tips if t.centre[0] > 0.0]
+    centre = [t for t in tips if t.centre[0] == 0.0]
+    n_left = min(len(left), cap // 2)
+    n_right = min(len(right), cap // 2)
+    rem = cap - n_left - n_right
+    n_centre = min(len(centre), rem)
+    rem -= n_centre
+    while rem > 0:
+        if len(left) - n_left >= len(right) - n_right and n_left < len(left):
+            n_left += 1
+        elif n_right < len(right):
+            n_right += 1
+        else:
+            break
+        rem -= 1
+    chosen = _pick_spread(left, n_left) + _pick_spread(centre, n_centre) + _pick_spread(right, n_right)
+    return sorted(chosen, key=lambda t: (t.centre[0], t.centre[2], t.centre[1]))
+
+
+def _locator_tips(locators, place) -> list[Tip]:
+    """Transform Forza-space stock exhaust locators into DSF-space `Tip`s.
+
+    Fails closed (returns `[]`) if any locator carries non-finite coordinates
+    or a zero-length direction vector so `find_tips` falls back cleanly to the
+    geometric detector.
+    """
+    tips: list[Tip] = []
+    for loc in locators:
+        pos = getattr(loc, "position", None)
+        direction = getattr(loc, "direction", None)
+        if pos is None or direction is None or len(pos) != 3 or len(direction) != 3:
+            return []
+        if not all(math.isfinite(v) for v in (*pos, *direction)):
+            return []
+        centre = tuple(float(c) for c in place.point(pos))
+        # Placement rotates 180 deg around Y: (x, y, z) -> (-x, y, -z).
+        dx, dy, dz = -float(direction[0]), float(direction[1]), -float(direction[2])
+        norm = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if norm <= 1e-6 or not math.isfinite(norm) or not all(math.isfinite(c) for c in centre):
+            return []
+        tips.append(Tip(centre, (dx / norm, dy / norm, dz / norm), (0.0, 0.0), 0.0))
+    return _select_locator_tips(tips) if tips else []
+
+
+def find_tips(body, place, *, locators=None) -> list[Tip]:
     """The tailpipe openings of the Forza body's exhaust sections, DSF space,
-    in x order; without any, those of the pipes modelled in other sections
-    (find_pipes)."""
+    in x order; using authoritative FH4 `Locators.xml` stock entries when
+    supplied (via `locators` or `body.exhaust_locators`), else the geometric
+    opening detector and `find_pipes` fallback."""
+    raw = getattr(body, "exhaust_locators", None) if locators is None else locators
+    if raw:
+        tips = _locator_tips(raw, place)
+        if tips:
+            return tips
     others = [s for s in body if not SECTION.match(s.name)]
     other_tris = _triangles(others, place)
     tips = _tips(_triangles(exhaust_sections(body), place), other_tris)
@@ -1452,7 +1537,11 @@ def targets(tips: list[Tip], n: int) -> list[tuple[tuple, tuple]]:
     if extra > 0:
         # Twin tips modelled as one wide opening: split those first, widest first.
         wide = sorted(
-            (i for i, g in enumerate(groups) if len(g) == 1 and g[0].size[0] >= TWIN_ASPECT * g[0].size[1]),
+            (
+                i
+                for i, g in enumerate(groups)
+                if len(g) == 1 and g[0].size[1] > 0.0 and g[0].size[0] >= TWIN_ASPECT * g[0].size[1]
+            ),
             key=lambda i: -groups[i][0].size[0],
         )
         for i in wide[:extra]:
@@ -1634,7 +1723,7 @@ def patch_upvh(
 
 
 def _twins(tips: list[Tip]) -> int:
-    return sum(t.size[0] >= TWIN_ASPECT * t.size[1] for t in tips)
+    return sum(t.size[1] > 0.0 and t.size[0] >= TWIN_ASPECT * t.size[1] for t in tips)
 
 
 def describe(report: dict) -> str:
