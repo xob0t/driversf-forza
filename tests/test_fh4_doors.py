@@ -20,7 +20,14 @@ def _material(name, shader):
 
 
 def _part(kind, name, shader, *, bone="boneDoorLF", mask=10, transform=None, skinned=0):
-    mat = np.eye(4) if transform is None else np.array(transform, dtype=float)
+    if transform is None:
+        mat = np.eye(4)
+        if bone in ("boneDoorLF", "boneDoorLR"):
+            mat[3, 0] = -0.8
+        elif bone in ("boneDoorRF", "boneDoorRR"):
+            mat[3, 0] = 0.8
+    else:
+        mat = np.array(transform, dtype=float)
     rig = SimpleNamespace(bones=[SimpleNamespace(name=bone, transform=mat)])
     mesh = SimpleNamespace(
         name=name + "_a",
@@ -738,6 +745,24 @@ class RearSideDoorGating(unittest.TestCase):
         ):
             self.assertEqual(fh4_doors.door_bindings([canopy], set(), FakeArchive(["HOT_2JetZ_18.carbin"])), {})
 
+        # Wrong-side and x = 0 pivots are rejected even when rear_axle is None (no carbin).
+        lr_wrong = part_at("doorlr", "boneDoorLR", 0.8, 0.2)
+        lr_zero = part_at("doorlr", "boneDoorLR", 0.0, 0.2)
+        rr_wrong = part_at("doorrr", "boneDoorRR", -0.8, 0.2)
+        rr_zero = part_at("doorrr", "boneDoorRR", 0.0, 0.2)
+        with patch.object(fh4, "motion", return_value=(1.0, track, None)):
+            self.assertEqual(fh4_doors.door_bindings([lr_wrong, rr_wrong], set(), object()), {})
+            self.assertEqual(fh4_doors.door_bindings([lr_zero, rr_zero], set(), object()), {})
+
+    def test_rear_axle_z_handles_missing_part_wheels(self):
+        archive = FakeArchive(["car.carbin"])
+        fake_scene = SimpleNamespace(part_wheels=None)
+        with (
+            patch.object(fh4_doors, "_carscene_reader", return_value={}),
+            patch.object(fh4, "scene_file", return_value=fake_scene),
+        ):
+            self.assertIsNone(fh4_doors._rear_axle_z(archive))
+
     def test_door_hinges_rejects_behind_rear_axle_and_wrong_side_pivots(self):
         archive = FakeArchive(["scene/car_skeleton.gr2", "MIN_Traveller_65.carbin"])
         b = np.diag([1.0, 1.0, -1.0, 1.0])
@@ -765,6 +790,25 @@ class RearSideDoorGating(unittest.TestCase):
         ):
             self.assertEqual(fh4_doors.door_hinges(archive, {"boneDoorLR", "boneDoorRR"}), {})
 
+        # Wrong-side and x = 0 pivots ahead of the rear axle (and even with rear_axle=None) -> rejected.
+        for bone, piv in (
+            ("boneDoorLR", (0.817, 0.5, -0.3)),
+            ("boneDoorLR", (0.0, 0.5, -0.3)),
+            ("boneDoorRR", (-0.817, 0.5, -0.3)),
+            ("boneDoorRR", (0.0, 0.5, -0.3)),
+        ):
+            loc_bad = np.eye(4)
+            loc_bad[:3, 3] = piv
+            sk_bad = _make_skeleton(bone, local=loc_bad)
+            tr_bad = _make_track(1.0, (0.0, 1.0, 0.0), 60.0, pivot_local=piv)
+            with (
+                patch.object(fh4_skeleton, "read_skeleton", return_value=sk_bad),
+                patch.object(fh4_doors, "_clip_track_names", return_value={bone}),
+                patch.object(fh4, "motion", return_value=(1.0, tr_bad, b)),
+                patch.object(fh4_doors, "_rear_axle_z", return_value=None),
+            ):
+                self.assertEqual(fh4_doors.door_hinges(archive, {bone}), {})
+
         # Same archive with VW_Type2_63 right-side cargo door ahead of rear axle (Forza z = +0.444 < 1.201) -> accepted.
         piv_vw = (0.817, 0.757, -0.444)
         loc_vw = np.eye(4)
@@ -781,7 +825,7 @@ class RearSideDoorGating(unittest.TestCase):
         self.assertEqual(set(hinges), {55})
         np.testing.assert_allclose(hinges[55].pivot, (0.817, 0.757, 0.444), atol=1e-6)
 
-    def test_swinging_doors_checks_donor_side_donor_rear_axle_and_one_sided_body(self):
+    def test_swinging_doors_checks_donor_side_donor_rear_axle_and_side_sign(self):
         # Donor 259 (VW_Camper_1965) puts both role 54 and role 55 on the -x (right) side:
         # role 54 must reject boneDoorLR (+x left), while role 55 accepts boneDoorRR (-x right).
         raw_259, h_259 = self._upvh_with_hinges([(-0.836, 0.554, 0.768), (-0.836, 0.554, -0.451)])
@@ -809,36 +853,132 @@ class RearSideDoorGating(unittest.TestCase):
         with patch.object(upvh, "parse", return_value=h_198):
             self.assertEqual(fh4_doors.swinging_doors(dmg_198, {"boneDoorLR", "boneDoorRR"}), {})
 
-        # Donor 266 (standard side doors ahead of rear axle) accepts one-sided rear doors
-        # but rejects rear DoorSection geometry touching/crossing x = 0.
+        # Donor 266 (standard side doors ahead of rear axle) rejects rear DoorSection geometry
+        # that touches/crosses x = 0 OR sits strictly on the wrong side (+x for boneDoorLR).
         raw_266, h_266 = self._upvh_with_hinges(
             [(0.922, -0.052, -0.108), (-0.922, -0.052, -0.108)], wheel_zs=(1.58, 1.58, -1.35, -1.35)
         )
-        tail_verts = [
-            carbin.Vertex((-0.54, 0.2, 1.5), (0, 0), (0, 0), (0, 0, 1)),
-            carbin.Vertex((0.01, 0.2, 1.5), (1, 0), (1, 0), (0, 0, 1)),
-            carbin.Vertex((0.01, 0.9, 1.5), (1, 1), (1, 1), (0, 0, 1)),
-        ]
-        tail_sub = fh4_glass.DoorSection(
-            "body_fh4",
-            1,
-            4,
-            (0, 1, 0, 1) * 2,
-            [0, 1, 2],
-            fh4_glass.DoorDraw(0, "door.modelbin", 0, "Doors", "doorlr", "carpaint_standard", "boneDoorLR", ()),
+        for xs_bad in ((-0.54, 0.01, 0.01), (0.65, 0.85, 0.85)):
+            bad_verts = [
+                carbin.Vertex((xs_bad[0], 0.2, 0.5), (0, 0), (0, 0), (0, 0, 1)),
+                carbin.Vertex((xs_bad[1], 0.2, 0.5), (1, 0), (1, 0), (0, 0, 1)),
+                carbin.Vertex((xs_bad[2], 0.9, 0.5), (1, 1), (1, 1), (0, 0, 1)),
+            ]
+            bad_sub = fh4_glass.DoorSection(
+                "body_fh4",
+                1,
+                4,
+                (0, 1, 0, 1) * 2,
+                [0, 1, 2],
+                fh4_glass.DoorDraw(0, "door.modelbin", 0, "Doors", "doorlr", "carpaint_standard", "boneDoorLR", ()),
+            )
+            bad_sec = carbin.Section(
+                "body", (0, 0, 0), (0, 0, 0), (0, 0, 0), lod_vertices=bad_verts, subsections=[bad_sub]
+            )
+            dmg_266 = SimpleNamespace(
+                upvh=raw_266,
+                car=SimpleNamespace(body=[bad_sec]),
+                panels_with=lambda roles: [p54] if 54 in roles else [p55] if 55 in roles else [],
+                swinging={(17, 23), (14, 19)},
+            )
+            with patch.object(upvh, "parse", return_value=h_266):
+                res_266 = fh4_doors.swinging_doors(dmg_266, {"boneDoorLR", "boneDoorRR"})
+            self.assertEqual(res_266, {"boneDoorRR": (14, 19)})
+
+    def test_patch_upvh_gates_fh4_rear_hinges_on_wrong_side_and_behind_axle_donors(self):
+        """Reproduce AUS_FX4_64 on donor 259 (wrong-side role 54) and donor 198 (behind-axle 54/55):
+        _patch_hinge must not teleport donor hinges using rejected FH4 rear door_hinges."""
+        from tests.test_damage import _plan
+
+        def run_patch(piv_54, piv_55, wheel_zs, host_box_54, host_box_55, forza_box_54, forza_box_55):
+            raw, base_h = self._upvh_with_hinges([piv_54, piv_55], wheel_zs=wheel_zs)
+            rec_54 = SimpleNamespace(
+                index=1, type=1, role=54, slot=17, model=23, hinge=0, body=-1, collision=-1, raw=bytes(upvh.RECORD_SIZE)
+            )
+            rec_55 = SimpleNamespace(
+                index=2, type=1, role=55, slot=14, model=19, hinge=1, body=-1, collision=-1, raw=bytes(upvh.RECORD_SIZE)
+            )
+            fake_h = SimpleNamespace(
+                records=[
+                    SimpleNamespace(
+                        index=0,
+                        type=1,
+                        role=38,
+                        hinge=-1,
+                        body=-1,
+                        collision=-1,
+                        raw=bytes(upvh.RECORD_SIZE),
+                    ),
+                    rec_54,
+                    rec_55,
+                ],
+                offsets=base_h.offsets,
+                counts=base_h.counts,
+                vec4s=base_h.vec4s,
+                pdl_offset=len(raw),
+            )
+            p54, p55 = (17, 23), (14, 19)
+            plan = _plan({(0, 0): [(0, 0, 0)], p54: host_box_54, p55: host_box_55}, {(0, 0): 38, p54: 54, p55: 55})
+            plan.upvh = raw
+            plan.panels[p54].records = [rec_54]
+            plan.panels[p55].records = [rec_55]
+            plan.boxes = {p54: forza_box_54, p55: forza_box_55}
+            plan.place = SimpleNamespace(point=lambda p: (-p[0], p[1], -p[2]), dy=0.0, dz=0.0)
+            plan.swinging = {p54, p55}
+            plan.report = {}
+            plan.car = SimpleNamespace(
+                body=[],
+                scene=SceneInputs(
+                    [],
+                    {},
+                    [],
+                    door_bones=frozenset({"boneDoorLR", "boneDoorRR"}),
+                    door_hinges={
+                        54: fh4_doors.DoorHinge((-0.828, 0.433, 0.891), (0.0, 1.0, 0.0)),
+                        55: fh4_doors.DoorHinge((0.828, 0.433, 0.891), (0.0, -1.0, 0.0)),
+                    },
+                ),
+            )
+            with (
+                patch.object(upvh, "parse", return_value=fake_h),
+                patch.object(plan, "_remount_mirrors", side_effect=lambda d: (d, {})),
+                patch.object(plan, "_unbind_fixed_spoiler"),
+                patch.object(plan, "_patch_markers", side_effect=lambda d, _r: d),
+            ):
+                return plan.patch_upvh(raw)
+
+        # Donor 259 (VW_Camper_1965): role 54 sits on the right side (-x); role 55 sits on the right side (-x).
+        # Role 54 must NOT receive FH4's +x left-rear hinge; role 55 DOES receive FH4's -x right-rear hinge.
+        patched_259, rep_259 = run_patch(
+            (-0.836, 0.554, 0.768),
+            (-0.836, 0.554, -0.451),
+            (1.20, 1.20, -1.20, -1.20),
+            [(-0.86, 0.14, 0.17), (-0.67, 1.37, 0.79)],
+            [(-0.86, 0.14, -0.48), (-0.67, 1.37, 0.16)],
+            [(-0.75, 0.20, 0.15), (-0.60, 1.10, 0.70)],
+            [(-0.85, 0.14, -0.45), (-0.68, 1.37, 0.18)],
         )
-        tail_sec = carbin.Section(
-            "body", (0, 0, 0), (0, 0, 0), (0, 0, 0), lod_vertices=tail_verts, subsections=[tail_sub]
+        self.assertNotIn("hinge_source", rep_259["record 1"])
+        piv_54_out = struct.unpack_from("<3f", patched_259, 0)
+        self.assertLess(piv_54_out[0], 0.0)  # stays on the right side matching its host box
+        self.assertEqual(rep_259["record 2"]["hinge_source"], "fh4")
+        np.testing.assert_allclose(struct.unpack_from("<3f", patched_259, 0x30), (-0.828, 0.433, -0.891), atol=1e-5)
+
+        # Donor 198 (GMC_Savana_2005): both roles 54 and 55 sit behind the rear axle (-2.696 < -1.64).
+        # Neither role may receive FH4's side-door hinges.
+        patched_198, rep_198 = run_patch(
+            (0.782, -0.018, -2.696),
+            (-0.782, -0.018, -2.696),
+            (1.79, 1.79, -1.64, -1.64),
+            [(0.05, -0.1, -2.70), (0.78, 1.2, -2.50)],
+            [(-0.78, -0.1, -2.70), (-0.05, 1.2, -2.50)],
+            [(0.05, -0.1, -2.60), (0.75, 1.2, -2.40)],
+            [(-0.75, -0.1, -2.60), (-0.05, 1.2, -2.40)],
         )
-        dmg_266 = SimpleNamespace(
-            upvh=raw_266,
-            car=SimpleNamespace(body=[tail_sec]),
-            panels_with=lambda roles: [p54] if 54 in roles else [p55] if 55 in roles else [],
-            swinging={(17, 23), (14, 19)},
-        )
-        with patch.object(upvh, "parse", return_value=h_266):
-            res_266 = fh4_doors.swinging_doors(dmg_266, {"boneDoorLR", "boneDoorRR"})
-        self.assertEqual(res_266, {"boneDoorRR": (14, 19)})
+        self.assertNotIn("hinge_source", rep_198["record 1"])
+        self.assertNotIn("hinge_source", rep_198["record 2"])
+        np.testing.assert_allclose(struct.unpack_from("<3f", patched_198, 0)[2], -2.60, atol=0.15)
+        np.testing.assert_allclose(struct.unpack_from("<3f", patched_198, 0x30)[2], -2.60, atol=0.15)
 
 
 if __name__ == "__main__":

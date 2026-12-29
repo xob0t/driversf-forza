@@ -30,6 +30,7 @@ DOOR_PARTS = (("LF", "doorlf"), ("RF", "doorrf"), ("LR", "doorlr"), ("RR", "door
 # while DSF car space uses +x left / -x right (research/hosts.md, #1394).
 _REAR_FORZA_SIGN = {"boneDoorLR": -1.0, "boneDoorRR": 1.0}
 _REAR_DSF_SIGN = {54: 1.0, 55: -1.0}
+_REAR_ROLE_BONE = {role: bone for bone, role in REAR_DOOR_ROLES}
 
 # Pure 1-DOF hinge kinematic gates across all 759 FH4 stock cars / 1,518 sides
 # (research/fh4-doors.md, "759-car kinematics"):
@@ -77,7 +78,8 @@ def _rear_axle_z(archive) -> float | None:
             scene = fh4.scene_file(_carscene_reader(), archive, Path(matches[0]).stem)
     except (ValueError, KeyError, IndexError, struct.error, OSError):
         return None
-    hub_zs = [-m.transform[3][2] for m in scene.part_wheels.models]
+    models = getattr(scene.part_wheels, "models", None) or ()
+    hub_zs = [-m.transform[3][2] for m in models]
     return max(hub_zs) if hub_zs else None
 
 
@@ -109,11 +111,13 @@ def _rear_mesh_on_side(side: str, rows) -> bool:
 
 
 def _is_rear_side_door(side: str, transform, rows, rear_axle: float | None) -> bool:
-    """Exclude rear split tailgates/barn doors behind the rear axle and x=0-crossing canopies."""
+    """Exclude rear split tailgates/barn doors behind the rear axle and wrong-side/x=0 pivots."""
     sign = -1.0 if side == "LR" else 1.0
-    # Side doors pivot ahead of the rear axle and on their own side of x = 0
+    # Side doors pivot on their own side of x = 0 and ahead of the rear axle
     # (0.889 m empty chasm [-0.394, +0.495] m across all 759 FH4 cars, #1394).
-    if rear_axle is not None and (-transform[3][2] >= rear_axle or transform[3][0] * sign <= 0.0):
+    if transform[3][0] * sign <= 0.0:
+        return False
+    if rear_axle is not None and -transform[3][2] >= rear_axle:
         return False
     return _rear_mesh_on_side(side, rows)
 
@@ -311,34 +315,42 @@ def door_hinges(archive, door_bones):
     return hinges
 
 
-def _donor_upvh_rear_info(damage):
-    raw = getattr(damage, "upvh", None)
-    if not isinstance(raw, (bytes, bytearray)):
+def _donor_upvh_rear_info(damage, *, raw=None, hierarchy=None):
+    buf = raw if raw is not None else getattr(damage, "upvh", None)
+    if not isinstance(buf, (bytes, bytearray)):
         return None
-    try:
-        h = upvh.parse(raw)
-    except (ValueError, struct.error):
-        return None
-    wheels = h.vec4s("wheels")
+    h = hierarchy
+    if h is None:
+        try:
+            h = upvh.parse(buf)
+        except (ValueError, struct.error):
+            return None
+    hinges_off = h.offsets["hinges"]
+    counts = getattr(h, "counts", None)
+    n_hinges = counts["hinges"] if isinstance(counts, dict) and "hinges" in counts else None
+    wheels = h.vec4s("wheels") if hasattr(h, "vec4s") else ()
     rear_axle_dsf = min(w[2] for w in wheels) if wheels else None
-    return raw, h.offsets["hinges"], h.counts["hinges"], rear_axle_dsf
+    return buf, hinges_off, n_hinges, rear_axle_dsf
 
 
-def _donor_rear_side_panel(upvh_info, panel, role: int) -> bool:
+def _donor_rear_side_hinge(upvh_info, hinge_index: int, role: int) -> bool:
     """Require a donor's rear role 54/55 hinge to sit on the matching side ahead of its rear axle."""
-    if upvh_info is None:
+    if upvh_info is None or hinge_index < 0:
         return True
     raw, hinges_off, n_hinges, rear_axle_dsf = upvh_info
-    if not 0 <= panel.record.hinge < n_hinges:
+    if n_hinges is not None and hinge_index >= n_hinges:
         return True
-    px, _py, pz = struct.unpack_from("<3f", raw, hinges_off + panel.record.hinge * 0x30)
+    at = hinges_off + hinge_index * 0x30
+    if at + 12 > len(raw):
+        return True
+    px, _py, pz = struct.unpack_from("<3f", raw, at)
     if px * _REAR_DSF_SIGN[role] <= 0.0:
         return False
     return rear_axle_dsf is None or pz > rear_axle_dsf
 
 
-def _rear_sections_one_sided(damage, bone: str) -> bool:
-    """Defense in depth: reject rear DoorSection geometry touching or crossing x = 0."""
+def _rear_sections_on_side(damage, bone: str) -> bool:
+    """Defense in depth: reject rear DoorSection geometry touching/crossing x = 0 or on the wrong side."""
     from dsfforza.formats import carbin
 
     body = getattr(getattr(damage, "car", None), "body", None)
@@ -357,7 +369,27 @@ def _rear_sections_one_sided(damage, bone: str) -> bool:
     if not xs:
         return True
     all_x = xs[0] if len(xs) == 1 else np.concatenate(xs)
-    return float(all_x.min()) > 0.0 or float(all_x.max()) < 0.0
+    return float((all_x * _REAR_FORZA_SIGN[bone]).min()) > 0.0
+
+
+def active_door_hinge(damage, record, pair, *, raw=None, hierarchy=None) -> DoorHinge | None:
+    """Return the FH4 3D DoorHinge for a swinging UPVH door record when donor-compatible."""
+    scene = getattr(getattr(damage, "car", None), "scene", None)
+    door_hinges_map = getattr(scene, "door_hinges", None) or {}
+    if not door_hinges_map or pair not in getattr(damage, "swinging", ()):
+        return None
+    hinge = door_hinges_map.get(record.role)
+    if hinge is None:
+        return None
+    if record.role in _REAR_DSF_SIGN:
+        bone = _REAR_ROLE_BONE[record.role]
+        door_bones = getattr(scene, "door_bones", None)
+        if door_bones and bone not in door_bones:
+            return None
+        upvh_info = _donor_upvh_rear_info(damage, raw=raw, hierarchy=hierarchy)
+        if not _donor_rear_side_hinge(upvh_info, record.hinge, record.role) or not _rear_sections_on_side(damage, bone):
+            return None
+    return hinge
 
 
 def swinging_doors(damage, door_bones, *, roles=ALL_DOOR_ROLES):
@@ -375,7 +407,7 @@ def swinging_doors(damage, door_bones, *, roles=ALL_DOOR_ROLES):
         if not (panel.pair in damage.swinging and panel.pair[0] and panel.part and panel.record.hinge >= 0):
             continue
         if role in _REAR_DSF_SIGN and (
-            not _donor_rear_side_panel(upvh_info, panel, role) or not _rear_sections_one_sided(damage, bone)
+            not _donor_rear_side_hinge(upvh_info, panel.record.hinge, role) or not _rear_sections_on_side(damage, bone)
         ):
             continue
         result[bone] = panel.pair

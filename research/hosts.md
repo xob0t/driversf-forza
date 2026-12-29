@@ -451,10 +451,15 @@ exact, parameter-free geometric chasms on both sides:
 
 `fh4_doors.door_bindings` and `fh4_doors.door_hinges` now require rear bones
 (`boneDoorLR`/`boneDoorRR`) to pivot ahead of the archive's `CarScene` rear
-axle and stay strictly on their own side of `x = 0`, and
-`fh4_doors.swinging_doors` additionally verifies that donor UPVH roles
-`54`/`55` hinge on the matching side ahead of the donor rear axle and that
-rear `DoorSection` geometry does not touch or cross `x = 0`.
+axle and stay strictly on their own side of `x = 0`. Both
+`fh4_doors.swinging_doors` and `fh4_doors.active_door_hinge` (shared by
+`hierarchy_patch._patch_hinge` and `hierarchy_gen.finalize_host_free_upvh`)
+additionally verify that donor UPVH roles `54`/`55` hinge on the matching side
+ahead of the donor rear axle and that rear `DoorSection` geometry stays
+strictly on its bone's side of `x = 0` — preventing a 4-door car built on
+donor `259` (`AUS_FX4_64 --legacy-host --host 259`) or a barn-door donor
+(`198`) from writing a rejected FH4 rear hinge onto an opposite-side or
+behind-axle donor panel.
 
 Full 759-car replay changes `door_bindings` on exactly `3 / 759` cars
 (`MIN_Traveller_65`, `FOR_Transit_65`, `HOT_2JetZ_18`: `113 -> 110` rear-bone
