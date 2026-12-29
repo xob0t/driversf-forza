@@ -701,6 +701,80 @@ their respective doors and the S4 and Leon Cupra rear quarters remain
 on (0,0). See `out/measure.log`, `out/packed.log`, `out/finaldelta.csv`
 and `out/sheets/final*.png` in the #1327 worktree.
 
+### Legacy donor side panes (#1329)
+
+Confirmed-static. The generated hierarchy already supplies door bounds
+for #1323 and #1327. With a cloned hierarchy the converter skipped both
+steps, so the trim span of each LOD decided the transform and crack index
+of every triangle separately. A donor's own geometry is in a different
+frame from the placed Forza door.
+
+Use the actual `(slot, model)` pairs from `host_panels` after panel
+allocation. Require a door in `DamagePlan.swinging` (the shut-line test
+above), its own transform, a visible variant mask, a hinge and both
+opening flags. See [UPVH](upvh.md) for the record fields at +0x34,
++0x32, +0x1C and +0x10. Driver.exe 1.04 checks bit 0 and a nonzero
+axis in bits 16–21 for damage states 2/3. A zero hinge limit still
+allows a door to open. Across 150 stock hierarchies 386 of 396 door
+pairs qualify before the Forza shut-line test. Ten have no hinge,
+including both rear doors of 281. Savana 198 has two separate role 53
+pairs, (3,4) and (22,25), so a role alone cannot identify a door.
+
+On the finest body LOD, take only the `nearest` triangles assigned
+to each qualifying pair after `part_trim`. As in `part_spans`, select
+the largest surface by area connected through vertex indices within
+one section and pool. Its placed **corners** give the unpadded bounds.
+This excludes cabin cards, glass and disconnected trim. Use the same
+finest assignment even when the converter requests a coarse LOD first.
+Run the existing pane and projection rules against those boxes. A held
+panel can keep its own damage index on transform zero. Original box votes
+still drive mirror mounts, collision and hinges.
+
+**Packed prediction.** On donor 266 with stock tyres, the Jeep rear
+skins span Z −1.1533 to −0.1400 m and the Prius −1.0759 to −0.0584 m.
+The exterior LOD1 quarter lights should stay fixed. On each side the
+Jeep moves 5 of 22 triangles and the Prius 14 of 28 to (0,0), keeping
+all 19 and 16 main-pane triangles respectively on (23,26) left and
+(21,24) right. RAV4 rear skins span −0.7703 to −0.1464 m. Full mask
+4 (LOD3) puts all four main triangles on (21,24) left and (19,22)
+right, previously two each, leaving the two-triangle insert fixed.
+These are the packed pairs after allocation, which can differ from
+the original donor numbering.
+
+Across these cars, the 300C and the 370Z, part 0 exterior mask 2
+and full masks 4/8/16 have 35 conflicting shared side-glass edges
+before and zero after (matching packed positions and UVs). All five
+keep identical glass positions and UVs and byte-identical UPVH and
+VO3D. The 370Z has no swinging door here and its entire chunk matches.
+See `out/packed.log`, `out/panes.jpg` and `out/rc/legacy-glass` in the
+#1329 worktree.
+
+**Roster replay.** Compare the retained box votes with the new assignments
+through `DamagePlan.bound` on every nonzero-area side pane, including
+opaque inserts, counting each available LOD separately. On 266, 2,309
+of 14,968 components had multiple pairs before and zero after. Of 722
+cached sources, 443 change (102 FH1, 341 FM4), covering 29,294 triangles
+in 3,690 components. In 231 of those components the winning panel stays
+held shut on slot zero with its own damage index.
+
+Repeat on every twentieth source in sorted FH1 then FM4 order plus
+the five builds and FH1 Express, 43 sources per donor. Among 877
+components per donor, split counts were 96 (227), 94 (239), 45 (198),
+45 (231), 85 (281), 64 (200) and 116 (271). All fall to zero. On 271,
+21 splits differed only in the damage index. No changed component ends
+on the opposite side or gains a nonzero slot outside the measured
+opening doors. A hinge-less door can win a shut line and still split
+the trim votes even without any eligible door skin (Vandura 200 role
+53). Resolve such splits without projecting a moving surface. If the
+area fallback selects that hinge-less slot, use the chassis instead.
+See `out/records.log`, `out/summary.log` and `out/sheet-*.png`.
+
+**Runtime check.** VM runs `vm1-20261229-165012` and
+`vm1-20261229-165357` completed full damage, opening and removal on
+the Jeep, Prius and RAV4. Both logs report `forceOpenPanels ok` and
+`removeAllPanels ok` for each car. The snapshots capture different
+stages, so the per-edge comparison above uses the packed meshes.
+
 ### Roof glazing (`glassT` / `lexanT`, #1328)
 
 Confirmed-static. `section_rule` (`src/dsfforza/convert/damage/host.py`) previously routed
