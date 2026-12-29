@@ -286,13 +286,24 @@ LENS_SHADERS = {
     "rad_glm_ch1bumpglass",
 }
 SIDEMARKER_COVER_KINDS = frozenset({"bumperf", "bumperr", "fenders", "doors", "platform"})
-# CarLightScenario dual-source transmission without indexed emission.
-# glm_ch2bumpch1mask CB0[0][1].rgb, [7].x and [7].y (LENS_MASK_ENABLED).
+# CarLightScenario dual-source transmission without indexed emission, plus
+# proven zero-emission constant-transmission glass shaders.
+# glm_ch2bumpch1mask CB0[0][1].rgb, [7].x and [7].y (LENS_MASK_ENABLED);
+# rad_glm_ch2bump_ch1mask CB0[0][1].rgb and [16].x (no LENS_MASK_ENABLED).
 # See research/fh4-lenses.md, "Passive inner lenses and side markers".
 RIDGED_GLASS = "glm_ch2bumpch1mask"
+RAD_RIDGED_GLASS = "rad_glm_ch2bump_ch1mask"
 RIDGED_TINT = 1661209993
 RIDGED_TINT_SELECTOR = 3655031411
-PASSIVE_GLASS = {"glm_ch1bumpglass", "gls_ch2glossopacityemissive", RIDGED_GLASS}
+PASSIVE_GLASS = {
+    "glm_ch1bumpglass",
+    "gls_ch2glossopacityemissive",
+    "rad_gls_ch2bumpglass",
+    "rad_glm_ch1bumpglass",
+    RIDGED_GLASS,
+    RAD_RIDGED_GLASS,
+}
+PASSIVE_EMISSIVE_GLASS = ILLUMINATING_GLASS | {"gls_ch1glossopacityemissive"}
 MARKER_ASSEMBLIES = SIDEMARKER_COVER_KINDS | {"hood", "roof", "trunk"}
 
 
@@ -301,17 +312,39 @@ def lens_tint(mat):
     shader = mat.params.shader_name
     fields = mat.params.parameters
     key = PATTERN_TINT if shader == PATTERN_GLASS else GLASS_TINT
-    if shader == RIDGED_GLASS:
-        # Only the unmasked second tint is resolved. [7].z controls the
-        # opacity pattern independently of these two tint switches.
-        if any(getattr(fields.get(k), "value", None) is not False for k in (RIDGED_TINT_SELECTOR, LENS_MASK_ENABLED)):
+    if shader in (RIDGED_GLASS, RAD_RIDGED_GLASS):
+        # Only the unmasked second tint is resolved. rad_glm_ch2bump_ch1mask
+        # has no LENS_MASK_ENABLED parameter; [7].z/[16].y controls the
+        # opacity pattern independently of the tint selector.
+        switches = (RIDGED_TINT_SELECTOR, LENS_MASK_ENABLED) if shader == RIDGED_GLASS else (RIDGED_TINT_SELECTOR,)
+        if any(getattr(fields.get(k), "value", None) is not False for k in switches):
             return None
         key = RIDGED_TINT
     return getattr(fields.get(key), "value", None)
 
 
-def passive_lamp_lens(kind, part, mat):
-    if mat.params.shader_name not in PASSIVE_GLASS or part.startswith("damage"):
+def _passive_transmission(shader, fields, sheets):
+    if shader in PASSIVE_GLASS:
+        # None of these programs binds a controller. Leave unexpected bindings
+        # (including the unresolved Offset_MarkerLight) on their previous route.
+        return not any(
+            k in fields for k in (fh4_lamps.EMISSIVE_OFFSET, fh4_lamps.LIGHT_OFFSET, fh4_lamps.EMISSIVE_OFFSET_ALT)
+        )
+    if shader not in PASSIVE_EMISSIVE_GLASS or fh4_lamps.LIGHT_OFFSET in fields:
+        return False
+    if not fh4_lamps.glass_emission_zero(fields):
+        return False
+    # gls_ch1glossopacityemissive routes any LENS_MASK_ENABLED=True draw
+    # through lens_uv(); require LENS_MASK_ENABLED explicitly False so solid
+    # swatches never touch unplanned lens strip cells.
+    if shader == "gls_ch1glossopacityemissive":
+        return getattr(fields.get(LENS_MASK_ENABLED), "value", None) is False
+    return constant_transmission(fields, sheets)
+
+
+def passive_lamp_lens(kind, part, mat, *, sheets=None):
+    shader = mat.params.shader_name
+    if (shader not in PASSIVE_GLASS and shader not in PASSIVE_EMISSIVE_GLASS) or part.startswith("damage"):
         return False
     # Outside light groups require an explicit assembly on the mesh,
     # including the stock sidemaker spelling. Slot names are ambiguous.
@@ -320,12 +353,7 @@ def passive_lamp_lens(kind, part, mat):
         and ("sidemarker" in part or "sidemaker" in part or fh4_lamps.SIDED.fullmatch(part))
     ):
         return False
-    # None of these programs binds a controller. Leave unexpected bindings
-    # (including the unresolved Offset_MarkerLight) on their previous route.
-    if any(
-        k in mat.params.parameters
-        for k in (fh4_lamps.EMISSIVE_OFFSET, fh4_lamps.LIGHT_OFFSET, fh4_lamps.EMISSIVE_OFFSET_ALT)
-    ):
+    if not _passive_transmission(shader, mat.params.parameters, sheets):
         return False
     tint = lens_tint(mat)
     return isinstance(tint, tuple) and len(tint) == 4
@@ -646,7 +674,7 @@ def _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets):
         and lods
         and (
             hood_gauge_cover(kind, part, mat, mesh.render_pass)
-            or (mesh.render_pass == 0x3C and passive_lamp_lens(kind, part, mat))
+            or (mesh.render_pass == 0x3C and passive_lamp_lens(kind, part, mat, sheets=sheets))
         )
     ):
         tech = "detail_glass_fh4"
