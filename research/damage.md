@@ -813,3 +813,173 @@ Durango and PT Cruiser the rear lenses pulled away from the body before
 the split and stayed seated afterwards. Paint varies by spawn. The
 second bus view cropped the lower pair. The paired frames check
 displacement separately from the light-object tests in `mixed-lights.md`.
+
+## Host-free front crumple scaling and decal UV1 seam splitting (#1316, #1317)
+
+**Confirmed-static** across all 150 vanilla vehicles in
+`out/vanilla/Install/dngvehicles.sp`, strict held-out LOO validation on all 146
+non-266 crushable vanilla vehicles (`mesh_fields.run_loo()`), 722 cached Xbox
+FH1+FM4 cars, and paired host-free FH4/Xbox package builds.
+
+### 1. Front crumple scaling and under-hood engine-bay crush (#1316)
+
+Measuring per-car OLS crush amplitudes across all 147 crushable vanilla vehicles
+(140 with bonnets `role 4`, 139 with front bumpers `role 35`, 147 with front
+structure `role 37`, 110 with front wings `33/34`) shows that total vehicle
+length `L` and height `H` are **negatively** correlated with front crush
+amplitudes because tall vans, buses, and trucks have large `L`/`H` and short
+bonnets (`bL`), whereas panel length and front crumple depth
+(`front_depth = hi.z - bonnet.lo.z`) predict front crush directly:
+
+| Term | Old basis (`L` / `H`) | New basis (panel / `front_depth`) |
+| --- | --- | --- |
+| Bonnet `dy` (`role 4`, `N=140`) | `H`: `r = -0.268`, RMSE `143.5 mm` (`bL < 1.1 m`: `157.9 mm`, bias `+84.6 mm`) | `bL`: `r = +0.366`, RMSE **`90.8 mm`** (`bL < 1.1 m`: **`64.4 mm`**, bias `-24.5 mm`) |
+| Bonnet `dz` (`role 4`, `N=140`) | `L`: `r = -0.102`, RMSE `194.9 mm` (`bL < 1.1 m`: `226.2 mm`, bias `+138.9 mm`) | `bL`: `r = +0.601`, RMSE **`125.1 mm`** (`bL < 1.1 m`: **`83.6 mm`**, bias **`+4.1 mm`**) |
+| Front wings `dz` (`33/34`, `N=110`) | `L`: `r = +0.284`, RMSE `154.4 mm` | `wL`: `r = +0.699`, RMSE **`125.1 mm`** |
+| Front bumper `dz` (`35`, `N=132` w/ bonnet) | `L`: `r = -0.153`, RMSE `160.2 mm` (`bL < 1.0 m`: `115.9 mm`, bias `+85.2 mm`) | `front_depth`: `r = +0.535`, RMSE **`107.2 mm`** (`bL < 1.0 m`: **`51.2 mm`**, bias **`+8.1 mm`**) |
+| Front structure `dz` (`37`, `N=138` w/ bonnet) | `L`: `r = -0.211`, RMSE `197.9 mm` (`bL < 1.0 m`: `158.3 mm`, bias `+121.6 mm`) | `front_depth`: `r = +0.522`, RMSE **`136.1 mm`** (`bL < 1.0 m`: **`65.7 mm`**, bias `+21.6 mm`) |
+
+On vanilla short-hood vans and cab-overs (`sid=200 GMC_Vandura_1983` `bL=0.47 m`,
+`dz=-0.039 m`, bumper `-0.050 m`; `sid=249 Aston_Martin_Cygnet_2010` `bL=0.60 m`,
+`dz=-0.078 m`, bumper `-0.097 m`; `sid=259 VW_Camper_1965` `bL=0.10 m`, bumper
+`-0.006 m`; `sid=167 City_Transit_Bus_2010` `bL=0.02 m`, bumper `-0.066 m`;
+`sid=201 Tour_Bus_2003` `bL=0`, bumper `-0.124 m`), front deformation scales
+strictly with available crumple depth ahead of the cabin.
+
+**Under-hood `role 38` engine bay:** In vanilla DSF, front inner structure
+(radiator, core support, inner wings) sits on `role 37` (`146/147` cars; median
+`dz / front_depth` along bonnet-local `zf = (z - bonnet.lo.z) / front_depth` is
+`-0.007, -0.047, -0.111, -0.179, -0.228` across `zf` quintiles, uniform in `y`
+below bonnet height and `0.000` above `pn.y = 0.35`). Only `40/140` vanilla cars
+place `>= 5` `role 38` vertices inside the front 75% of the bonnet, almost all
+near the firewall (`zf = 0.25..0.35`, `dz = 0`), while the two vanilla cars
+putting nose/front-bay geometry on `role 38` (`sid=299 Nissan_370Z`, `270` verts
+`zf=[0.77, 1.12]`, `med_dz = -0.214 m`; `sid=208 Jeep_Wrangler_1988`, `40` verts
+`zf=[0.59, 1.19]`, `med_dz = -0.195 m`) crush `role 38` identically to `role 37`.
+Previously, fitting `chassis_front_z` on vanilla `role 38` alone yielded
+`-0.00301` (`-7 mm` on `fh4/GMC_Vandura_83`'s `28,121` Forzavista engine-bay
+vertices and `-2 mm` on `fh4/TAL_SunbeamLotus_79`'s `41,849` engine-bay
+vertices), causing the rigid engine bay to poke ~30 cm past the crushed grille.
+
+**Derived rule (`src/dsfforza/convert/damage/mesh_fields.py`, `plan.py`):**
+- `plan.py` exposes `host_free_layout.windscreen[0]` as `panel_boxes[8]`
+  (`GLASS_ROLE`). `_front_crumple_zone()` clamps every front crumple zone
+  strictly ahead of `cabin_z = max(mid_z, windscreen.hi.z)` (across 139
+  normal bonnett-ed vanilla cars, `windscreen.hi.z` sits median `+0.130 m`
+  forward of `bonnet.lo.z` because rear cowl ears along the A-pillars stay
+  rigid):
+  - Rear-mounted `role 4` engine lids (`bonnet.hi.z <= cabin_z + 1e-3`, e.g.
+    vanilla `sid=259 VW_Camper_1965`) are rejected for front crush (predicted
+    bumper crush `-864 -> -65.8 mm`, vs `-6 mm` measured).
+  - Extended/clamshell bonnet boxes (`POR_997GT3RS_07`, `ACU_66_ARX02a_09`,
+    `POR_550ASpyder_56`) clamp at `z_eff_min = max(bonnet.lo.z, cabin_z)`,
+    bounding both `front_depth` and `bonnet_len` strictly ahead of the rigid
+    windscreen (`0.0 mm` theoretical / `<= 0.98 mm` packed float16 ULP
+    body-vs-windscreen separation).
+  - Bonnet-less cab-overs use `max(windscreen.hi.z, door.hi.z)` whenever a
+    front windscreen exists (`windscreen.hi.z > mid_z`), preventing mid-body
+    passenger doors on buses (`BUS_TOUR_12`) from inflating `front_depth`;
+    otherwise `door.hi.z` (if `> mid_z`) or the 140-car vanilla fleet medians
+    (`_VANILLA_FRONT_DEPTH_FRAC = 0.3131`, `_VANILLA_BONNET_Y_REL = 0.653`).
+- `bonnet_y` and `bonnet_z` scale with `bonnet_len = z_max - z_eff_min`;
+  `wing_z` scales with `wing_len`; `front_z` (`35, 50, 51, 14`) scales with
+  `front_depth`; and `front_struct_z` governs **both** `role 37` and front-zone
+  `role 38` with
+  `front_depth * clip((z - z_fmin) / front_depth, 0, 1)^1.5 * clip((hi.y - y) / (hi.y - y_fmax), 0, 1)`
+  (reusing the existing `1.5` longitudinal crumple exponent from
+  `_BONNET_Z_EXP` / `_WING_Z_EXP` / `_CHASSIS_Z_EXP`, `research/host-free-mesh.md`
+  Part B.4, and removing the near-zero `chassis_front_z` term). Across all 146
+  non-266 strict LOO folds, all 10 `CrushParams` coefficients stay within
+  **`<= 1.81%`** of the full-fleet fit (`boot_z` `1.81%`, `wing_x` `1.79%`,
+  max min-to-max fold spread `3.58%` on `wing_x`).
+- **Strict held-out validation (`uv run python -m dsfforza.convert.damage.mesh_fields`):**
+  - 146 non-266 crushable vanilla cars (strict LOO): **`85.8 / 95.7 mm`**
+    median/mean 3D RMSE (improved from `90.1 / 114.4 mm`, `-18.7 mm` mean; vs
+    `114.7 / 142.4 mm` Desanne `266` role-NN, `-25.2%` median / `-32.8%` mean,
+    beats `266` on `111 / 146` cars).
+  - Strict LMFO: **`85.9 / 95.7 mm`** (146 cars) | **`78.5 / 89.8 mm`** (48 pairs).
+  - 48 vanilla/Forza pairs: strict LOO **`78.5 / 89.8 mm`** (beats `266` on
+    `37 / 48` pairs), strict family-disjoint holdout **`79.3 / 90.3 mm`**
+    (48-pair per-role LOO: `role 4` `93.5 mm`, `role 35` `112.6 mm`, `role 37`
+    `74.0 mm`, `role 38` `38.8 mm`, `33/34` `80.8 mm`).
+
+### 2. Per-triangle UV1 chart classification and seam splitting (#1317)
+
+Across all 150 vanilla vehicles (`kind 0` mask 4), only **`644 / 177,150`
+(`0.364%`)** all-`role 38` non-lit triangles (`s9.byte2 == 0` with in-unit
+`UV1` in `[-0.01, 1.01]`; **`674 / 177,302` (`0.380%`)** without the unit-range
+filter) have `UV1` span `> 0.20` (`0 / 1,405` on
+`sid=259 VW_Camper_1965`, `0 / 733` on `sid=201 Tour_Bus_2003`, `0 / 1,132` on
+`sid=227 Nissan_370Z_2009`, `16 / 1,290` on `sid=200 GMC_Vandura_1983`). Vanilla
+achieves this by duplicating vertices along every UV1 chart boundary
+(`split_seam_pos`: `108` on `sid=200 GMC_Vandura_1983`, `88` on `sid=198
+GMC_Savana_2005`, `62` on `sid=259 VW_Camper_1965`, `48` on `sid=266 Desanne`,
+`42` on `sid=227 370Z`), with upper van side walls (`tileY95 = 0.607` on
+`sid=200`) and door window frames (`60–68%` clean-corner share on `31/32/54/55`)
+placed cleanly on `DECAL_CLEAN_UV1 = (0.9836, 0.0119)`.
+
+Previously, `mesh_fields.synthesize_decal_uv1()` routed `role 38` vertices
+per-vertex (`y_rel <= 0.65 & |nx| > 0.4`) without splitting triangles across
+chart boundaries, and `finish.py` skipped seam splitting in host-free mode. On
+`fh4/GMC_Vandura_83`, large flat side-wall quads spanning `y_rel = 0.59..0.88`
+(e.g. `tri 675`, `0.775 m²`) stretched linearly from `(0.584, 0.826)` to
+`(0.983, 0.012)` — dragging `1,153 / 23,746` (`4.86%`, `12.07 m² = 23.4%` of
+painted area) straight across `v = 0.12..0.40` where `001251560b05e528` has
+`B = 255, G = 18..49` (solid scorch/burn) and producing sharp red/black cutouts.
+
+**Derived rule (`mesh_fields.synthesize_decal_uv1_triangles`, `plan_uv.py`, `finish.py`):**
+- Classify each 32-byte triangle as a whole face into one disjoint chart using
+  its geometric outward face normal `(p1 - p0) x (p2 - p0)` (positive dot with
+  stored outward normals on `22,255 / 22,258` paint tris on `GMC_Vandura_83`,
+  median `+0.990`), centroid `y_rel`, `roles`, `is_plate`, and `is_lit_lamp`:
+  - `role 38` with centroid `y_rel <= WAIST_Y_REL`: `CHART_CHASSIS_LEFT`
+    (`fn.x > 0.4`) or `CHART_CHASSIS_RIGHT` (`fn.x < -0.4`), else `CHART_CLEAN`.
+  - Door roles (`31, 32, 54, 55, 52, 53`) with centroid `y_rel > WAIST_Y_REL`:
+    `CHART_CLEAN` (matching vanilla's clean upper window frames).
+  - Lit lamps: only triangles with all 3 vertices `eligible_lit` enter
+    `CHART_LIT_BASE + q`, preserving `0` non-lit shatter-tile leaks (#916).
+- Duplicate vertices shared across multiple charts in `builder.buffers[32]`
+  after `_write_normal_deltas` (preserving identical smooth normals across UV1
+  seams and guarding `new - sub.base_vertex <= 0xFFFF`).
+
+### 3. Roster survey & paired verification
+
+- **1,505-car full-roster front-crush audit (`722` Xbox FH1+FM4 + `783` FH4,
+  evaluated via `mesh_fields.synthesize_crush`):**
+  - Front-crush body-vs-windscreen `s12.z` separation at windscreen vertices:
+    **`0.000 mm` on all `1,505 / 1,505` cars** (`0` windscreen tears, `0`
+    cabin crushes; `722 / 722` Xbox cars have `0.000 mm` total `ws_gap`, and
+    all `783` FH4 cars have `0.000 mm` front-crush `ws_gap` — the only non-zero
+    `s12.z` on coarse-LOD FH4 glass meshes comes from `chassis_rear_z` on
+    merged traffic/canopy `glassF|glassR` rear windows behind `mid_z`).
+  - Max `front_depth / L`: **`46.0%`** on Xbox (`fm4/MER_SLRStirlingMoss_10`)
+    and **`48.3%`** on FH4 (`CAT_R500_13`); max `bL / L`: **`42.7%`** on Xbox
+    (`fm4/MER_SLRStirlingMoss_10`) and **`43.9%`** on FH4 (`JAG_CType_53`).
+  - Xbox 722-car before-vs-after (LOD 1): bonnet over-crush (`|dz| / bL > 40%`)
+    drops **`26 -> 0`** cars (max `82.1%` on `fm4/GMC_Vandura_83` -> `30.8%`
+    cap by `|bonnet_z| = 0.30817`); `role 38` cross-chart UV1 jumps
+    (`dv > 0.20`) across `10,532,957` triangles drop
+    **`1,907,140 (18.106%) -> 0 (0.000%)`** (`722 / 722` cars improved; total
+    `span > 0.20` `18.162% -> 0.066%`, remaining triangles are wide single-chart
+    planar quads).
+- **Packed mask-4 verification on reviewer repro cars (`out/repro_after/dngvehicles.sp`,
+  `5/5` `upvh lint ok`) and rebuilt FH4 targets (`out/after_v2/packages/*.dsfcar`,
+  `2/2` `dsfcar.validate` ok, bit-identical intact `picture.dds`):**
+
+| Car | `bL` (m) | Bonnet `dy` (m) | Bonnet `dz` (m) | Bumper `dz` (m) | `role 38` front `dz` (m) | Front `ws_gap` (mm) | `role 38` `dv > 0.20` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BUS_TOUR_12@FH1` (cab-over bus) | `0.00` | `+0.000` | `+0.000` | `-0.047` | `-0.007` | **`0.24`** (was `1,859`) | `0 / 2,030` |
+| `POR_997GT3RS_07@FM4` (extended hood) | `3.24` (`1.19` eff) | **`+0.229`** (was `+0.503`) | `-0.368` | `-0.319` | `-0.382` | **`0.24`** (was `471`) | `0 / 2,704` |
+| `ACU_66_ARX02a_09@FM4` (clamshell) | `2.86` (`1.67` eff) | `+0.319` | `-0.513` | `+0.000` | `-0.121` | **`0.98`** | `0 / 2,060` |
+| `POR_550ASpyder_56@FM4` (clamshell) | `1.98` (`1.09` eff) | `+0.207` | `-0.337` | `+0.000` | `-0.407` | **`0.49`** | `0 / 2,357` |
+| `GMC_Vandura_83@FM4` | `0.45` | `+0.064` | `-0.139` | `-0.116` | `-0.159` | **`0.00`** | `0 / 3,915` |
+| `fh4/GMC_Vandura_83` | `0.45` | `+0.278 -> +0.085` | `-0.370 -> -0.137` | `-0.309 -> -0.112` | `-0.014 -> -0.142` | **`0.00`** | `973 -> 0 / 23,746` |
+| `fh4/TAL_SunbeamLotus_79` | `1.15` | `+0.189 -> +0.220` | `-0.281 -> -0.354` | `-0.235 -> -0.277` | `-0.011 -> -0.405` | **`0.00`** | `146 -> 0 / 5,413` |
+
+- **5-car paired Xbox `port_batch` + `render_compare diff` (`out/rc/host-free-crush-uv1`):**
+  `GMC_Vandura_83` (`FM4`), `CHE_Express2500Cargo_05` (`FH1`), `AST_Cygnet_11`
+  (`FM4`), `BUS_TOUR_12` (`FH1`), and `NIS_370Z_10` (`FH1`) all pass archive
+  merge & `upvh lint` (`5/5 ok`), and `render_compare diff` reports **`5 changed
+  (0 drawn differently, 5 alike)`** (`0.000` score delta across all 5 cars at
+  rest: `0 -> 0`, `1.936 -> 1.936`, `0.825 -> 0.825`, `3.679 -> 3.679`,
+  `2.119 -> 2.119`).

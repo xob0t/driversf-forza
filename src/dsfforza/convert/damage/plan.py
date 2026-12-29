@@ -112,6 +112,10 @@ class DamagePlan(
         self.log = log
         self._host_free_mesh = host_free_layout is not None
         self._hf_panel_boxes: dict[int, Box] = dict(host_free_layout.panels) if host_free_layout is not None else {}
+        if host_free_layout is not None and host_free_layout.windscreen is not None:
+            # Expose front windscreen box (role 8) so host-free crush bounds front crumple
+            # zones strictly ahead of the rigid windscreen (#1316).
+            self._hf_panel_boxes[8] = host_free_layout.windscreen[0]
         nonr = child(full, "NONR")
         self._entries = stream, full, exterior, interior
         self.upvh = payload(stream, child(nonr, "UPVH"))

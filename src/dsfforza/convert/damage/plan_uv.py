@@ -284,7 +284,7 @@ class _PlanUVMixin:
         u0, v0, u1, v1 = PLATE_UV
         plate_mats = {self.f2d.PAINT, self.f2d.SHARED_EXTERIOR["paint"]}
         results: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-        for si, (sub, _idx, v_arr, _raw_codes, pos_v, _seam_pos) in enumerate(parsed_subs):
+        for si, (sub, idx, v_arr, _raw_codes, pos_v, _seam_pos) in enumerate(parsed_subs):
             if sub.stride != 32 or not len(v_arr):
                 continue
             offs = v_arr * 32
@@ -301,16 +301,34 @@ class _PlanUVMixin:
                 )
             else:
                 is_plate = None
-            uv_arr = mesh_fields.synthesize_decal_uv1(
-                pos_v,
-                nrm,
-                roles,
-                self.forza_box,
-                is_lit_lamp=is_lit,
-                is_plate=is_plate,
-                panel_boxes=self._hf_panel_boxes,
-            )
-            results[si] = (uv_arr, np.zeros(len(v_arr), dtype=np.int32), np.ones(len(v_arr), dtype=bool))
+            n_tris = len(idx) // 3
+            if n_tris > 0:
+                tri_v = np.asarray(idx[: n_tris * 3], dtype=np.int64).reshape(n_tris, 3) + sub.base_vertex
+                tri_loc = (
+                    tri_v - v_arr[0] if int(v_arr[-1] - v_arr[0]) + 1 == len(v_arr) else np.searchsorted(v_arr, tri_v)
+                )
+                mesh_uv = mesh_fields.synthesize_decal_uv1_triangles(
+                    pos_v,
+                    nrm,
+                    roles,
+                    tri_loc,
+                    self.forza_box,
+                    is_lit_lamp=is_lit,
+                    is_plate=is_plate,
+                    panel_boxes=self._hf_panel_boxes,
+                )
+                results[si] = (mesh_uv.uv1, mesh_uv, np.ones(len(v_arr), dtype=bool))
+            else:
+                uv_arr = mesh_fields.synthesize_decal_uv1(
+                    pos_v,
+                    nrm,
+                    roles,
+                    self.forza_box,
+                    is_lit_lamp=is_lit,
+                    is_plate=is_plate,
+                    panel_boxes=self._hf_panel_boxes,
+                )
+                results[si] = (uv_arr, None, np.ones(len(v_arr), dtype=bool))
         del u8, uv0_all
         return results
 
