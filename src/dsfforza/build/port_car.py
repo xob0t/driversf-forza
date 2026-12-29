@@ -469,20 +469,20 @@ def open_car_zip(source: Source) -> tuple[XIso | BinaryIO, ForzaZip, str]:
     return _open_car_zip_raw(source)
 
 
-def _default_base(gamedb: Path | None, media: str) -> str | None:
-    """XDS stem for palette index zero (Combo_Colors order, paint-re.md §7)."""
+def _factory_bases(gamedb: Path | None, media: str) -> list[str]:
+    """Distinct XDS stems in factory order. The first row supplies palette slot zero (#1209)."""
     if gamedb is None:
-        return None
+        return []
     try:
         with contextlib.closing(sqlite3.connect(gamedb.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-            row = db.execute(
+            rows = db.execute(
                 "SELECT c.BaseTexture FROM Data_Car d JOIN Combo_Colors c ON c.Ordinal = d.Id "
-                "WHERE d.MediaName = ? COLLATE NOCASE ORDER BY c.Sequence LIMIT 1",
+                "WHERE d.MediaName = ? COLLATE NOCASE ORDER BY c.Sequence",
                 (media,),
-            ).fetchone()
+            ).fetchall()
     except sqlite3.Error:
-        return None
-    return Path(row[0].strip()).stem.lower() if row and row[0] else None
+        return []
+    return list(dict.fromkeys(Path((name or "").strip()).stem.lower() or "nodamage" for (name,) in rows))
 
 
 def colour_variants(names: set[str], written: set[str], preferred: str | None = None) -> dict[str, str]:
@@ -515,6 +515,93 @@ def car_folder(cache: Path, game: str, media: str) -> Path:
     return cache / game.lower() / media
 
 
+# Canonical names are consumed by all atlas readers. Keep the original ZIP
+# members separately so selecting a named finish cannot destroy the plain pair.
+_BASE_DIR = "base_textures"
+_BASE_PAIR = ("nodamage.xds", "nodamage_lod0.xds")
+
+
+def _cached_sheets(folder: Path) -> dict[str, Path]:
+    """Index only original members. The canonical filenames at the root can
+    contain other finishes, identified by source.json rather than their names."""
+    return {
+        p.name.lower(): p
+        for p in folder.iterdir()
+        if p.name.lower().startswith("nodamage") and p.suffix.lower() == ".xds" and p.is_file()
+    }
+
+
+def _cached_base_paths(folder: Path, preferred: str) -> dict[str, Path]:
+    """Read-only overrides of the canonical pair. Leave an unavailable member
+    alone, including its recorded provenance. Never relabel a previous LOD0."""
+    stamp = _fs.read_json(folder / "source.json", {})
+    bound = stamp.get("variants", {}) if isinstance(stamp, dict) else None
+    if not isinstance(bound, dict):
+        return {}
+    files = _cached_sheets(folder)
+    sheets = {name: path for name, path in files.items() if name not in _BASE_PAIR}
+    originals = folder / _BASE_DIR
+    if originals.is_dir():
+        sheets.update(_cached_sheets(originals))
+    for key in _BASE_PAIR:
+        current = bound.get(key, key)
+        if not isinstance(current, str):
+            return {}
+        if key in files:
+            sheets[current.lower()] = files[key]
+    if f"{preferred}.xds" not in sheets:
+        return {}
+    variants = colour_variants(set(sheets), set(sheets), preferred)
+    return {
+        key: path
+        for key in _BASE_PAIR
+        if (path := sheets.get(variants.get(key, key))) is not None and path != files.get(key)
+    }
+
+
+def _write_car_files(
+    folder: Path,
+    archive: ForzaZip,
+    prefix: str,
+    infos: dict,
+    wanted: set[str],
+    variants: dict[str, str],
+    bases: list[str],
+) -> list[str]:
+    """Read each ZIP member once, even when it also supplies a canonical file."""
+    targets = {}
+    for key in sorted((wanted & infos.keys()) | variants.keys()):
+        # Keep the ZIP spelling of the plain member on case-sensitive caches.
+        relative = infos[key].filename.replace("\\", "/")[len(prefix) :] if key in infos else key
+        targets.setdefault(variants.get(key, key), []).append(relative)
+    for stem in bases:
+        for name in (f"{stem}.xds", f"{stem}_lod0.xds"):
+            if name in infos:
+                targets.setdefault(name, []).append(f"{_BASE_DIR}/{name}")
+    written = []
+    for member, paths in targets.items():
+        data = archive.read(infos[member])
+        for relative in paths:
+            # Never stamp a changed sheet if a locked file couldn't be replaced.
+            _fs.write_atomic(folder / relative, data, keep_if_locked=not member.startswith("nodamage"))
+            written.append(relative)
+    return written
+
+
+def _car_cache_hit(folder: Path, old: dict, source: Source, preferred: str, bases: list[str]) -> bool:
+    # Record requested stems separately from actual members: missing LOD0
+    # (RAV4 silvertrim) must not cause an extraction on every build.
+    files = old.get("files", [])
+    return (
+        old.get("path") == source.path
+        and old.get("wanted") == list(WANTED)
+        and old.get("default_base", "nodamage") == preferred
+        and old.get("factory_bases", []) == bases
+        and ("variants" in old or "nodamage.xds" in {f.lower() for f in files})
+        and all((folder / f).is_file() for f in files if f.lower() in _BASE_PAIR or f.startswith(f"{_BASE_DIR}/"))
+    )
+
+
 def extract_car(
     source: Source, media: str, cache: Path, log=print, *, cache_only: bool = False, gamedb: Path | None = None
 ) -> Path:
@@ -529,16 +616,13 @@ def extract_car(
             "extract from Forza disc images (assets/*.iso or --iso)"
         )
     old = _fs.read_json(stamp, {})
-    preferred = _default_base(gamedb, media) or "nodamage"
-    # Old stamps used plain or sorted fallback. Record the request separately
-    # from the actual members so an unavailable variant doesn't force a retry.
-    if (
-        isinstance(old, dict)
-        and old.get("path") == source.path
-        and old.get("wanted") == list(WANTED)
-        and old.get("default_base", "nodamage") == preferred
-        and ("variants" in old or "nodamage.xds" in {f.lower() for f in old.get("files", [])})
-    ):
+    if not isinstance(old, dict):
+        old = {}
+    ordered = _factory_bases(gamedb, media)
+    preferred = ordered[0] if ordered else "nodamage"
+    # Single-base cars already have their only pair under the canonical names.
+    bases = ordered if len(ordered) > 1 else []
+    if _car_cache_hit(folder, old, source, preferred, bases):
         return folder
     try:
         image, archive, prefix = open_car_zip(source)
@@ -557,15 +641,7 @@ def extract_car(
             if not info.is_dir() and name.lower().startswith(prefix):
                 infos[name[len(prefix) :].lower()] = info
         variants = colour_variants(set(infos), wanted & infos.keys(), preferred)
-        written = []
-        for key in sorted((wanted & infos.keys()) | variants.keys()):
-            # Keep the plain member's spelling on case-sensitive caches (e.g.
-            # nodamage_LOD0.xds). Read and replace each target exactly once.
-            relative = infos[key].filename.replace("\\", "/")[len(prefix) :] if key in infos else key
-            data = archive.read(infos[variants.get(key, key)])
-            # Do not stamp a new selection if a locked old sheet couldn't be replaced.
-            _fs.write_atomic(folder / relative, data, keep_if_locked=key not in ("nodamage.xds", "nodamage_lod0.xds"))
-            written.append(relative)
+        written = _write_car_files(folder, archive, prefix, infos, wanted, variants, bases)
     finally:
         image.close()
     if f"{media}.carbin".lower() not in {w.lower() for w in written}:
@@ -582,6 +658,7 @@ def extract_car(
                 "files": sorted(written),
                 "wanted": list(WANTED),
                 "default_base": preferred,
+                "factory_bases": bases,
                 "variants": variants,
             },
             indent=1,
@@ -2615,26 +2692,31 @@ def convert_car(
 
         available = {sub.lod for s in car.body for sub in s.subsections if sub.lod > 0}
         car = traffic_lamps(car, set(clamp_lods(FULL_LADDER[0], available).values()), log)
-    clones, report = build_car(
-        stream,
-        entries,
-        host,
-        spool_id,
-        car,
-        prep.dims,
-        args,
-        nonr_limit,
-        mdxn_max,
-        log,
-        prep.gamedb,
-        sound,
-        plan,
-        plan_report,
-        same_vehicle=prep.choice.get("same_vehicle"),
-        animation=prep.animation,
-        game=prep.source.game,
-        info=prep.info,
-    )
+    # Keep the selection local to this conversion, including when a missing
+    # source image made extraction fall back to the existing cache.
+    bases = _factory_bases(prep.gamedb, prep.media) if cache_only or not _has_live_source(prep.source) else []
+    paths = _cached_base_paths(prep.folder, bases[0]) if bases else {}
+    with fm.base_textures(prep.folder, paths):
+        clones, report = build_car(
+            stream,
+            entries,
+            host,
+            spool_id,
+            car,
+            prep.dims,
+            args,
+            nonr_limit,
+            mdxn_max,
+            log,
+            prep.gamedb,
+            sound,
+            plan,
+            plan_report,
+            same_vehicle=prep.choice.get("same_vehicle"),
+            animation=prep.animation,
+            game=prep.source.game,
+            info=prep.info,
+        )
     report["host_choice"] = prep.choice
     return clones, report
 

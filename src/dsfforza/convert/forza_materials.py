@@ -839,10 +839,31 @@ def resolve_all(sections: list[carbin.Section], lod: int | None = None):
                 yield section, sub, resolve(section, sub, classifier)
 
 
+# Like scene_atlas, an offline Xbox conversion may supply sheets without
+# replacing any files in its source folder. Keep concurrent builds isolated.
+_BASE_TEXTURES = ContextVar("base_textures", default=None)
+
+
+@contextmanager
+def base_textures(folder: Path, paths: dict[str, Path]):
+    token = _BASE_TEXTURES.set((folder.resolve(), paths) if paths else None)
+    try:
+        yield
+    finally:
+        _BASE_TEXTURES.reset(token)
+
+
+def selected_base(folder: Path, name: str) -> Path | None:
+    current = _BASE_TEXTURES.get()
+    return current[1].get(name) if current is not None and current[0] == folder.resolve() else None
+
+
 def texture_path(car_dir: Path, family: str, lod0: bool = False, damaged: bool = False) -> Path:
     """The .xds file for a family in an extracted car folder (case-insensitive)."""
     main, high, damage = FAMILY_FILES[family]
     wanted = (damage if damaged else high if lod0 else main).lower()
+    if family == NODAMAGE and not damaged and (selected := selected_base(car_dir, wanted)) is not None:
+        return selected
     for path in car_dir.iterdir():
         if path.name.lower() == wanted:
             return path

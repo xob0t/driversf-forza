@@ -214,7 +214,7 @@ def _sample_rotor_texture(
         tex_path = fm.texture_path(Path(car_dir), fm.NODAMAGE, lod0=True)
     except FileNotFoundError:
         return None
-    if not tex_path.is_file() or tex_path.name.lower() != "nodamage_lod0.xds":
+    if not tex_path.is_file() or not tex_path.name.lower().endswith("_lod0.xds"):
         return None
     uv_arr = np.asarray(uvs, dtype=np.float64)
     # Reject unmapped full-atlas meshes whose triangles cover half the unit exterior sheet
