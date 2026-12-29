@@ -1378,6 +1378,12 @@ class _RearArt:
         return 0.0
 
 
+def _mounting_surface_mask(dm: DepthMap) -> np.ndarray:
+    """Solid body/trim mounting faces (paint, solid trim, chrome), excluding grilles
+    and textured artwork/mesh (#1367)."""
+    return np.isin(dm.cls, SURFACE_CLASSES) & (dm.feat != FEAT_GRILLE)
+
+
 def _backed_window_mask(
     dm: DepthMap,
     rows: slice,
@@ -1424,6 +1430,7 @@ def fallback_height(
     height, _width = dm.depth.shape
     y_min = dm.y1 - height * PX if ground is None else ground
     face = face_cells(dm)
+    mount = _mounting_surface_mask(dm)
     # Badge cells in a run wider than BADGE_BAND are grille artwork drawn with a badge
     # technique (the BMW M1's nose band), not an emblem.
     badge = dm.feat == FEAT_BADGE
@@ -1452,7 +1459,7 @@ def fallback_height(
             r, c_ = win
             ok = face[r, c_]
             cover = float(ok.mean())
-            gap, mixed = 1.0, 1.0
+            gap, mixed, art_mixed = 1.0, 1.0, 0.0
             if ok.sum() > 6:
                 # The mean gap under the plate once tilted and bent onto the face (rest),
                 # including protruding non-mount wing struts or exhausts in the window so a
@@ -1462,14 +1469,17 @@ def fallback_height(
                 gap = float(gaps.mean())
                 # Section and material boundaries (bonnet shut line, bumper to body, the
                 # edge of a grille), excluding unbacked inside-plate air (> OPENING behind
-                # the rested plane, #1297): the plate on one backed surface.
+                # the rested plane, #1297) and non-mounting grilles/textured artwork (#1367):
+                # the plate on one backed solid mounting surface.
                 ok_backed = _backed_window_mask(dm, r, c_, y, size, ok, tilt, bend, nearest)
-                sc_ok = sec_cls[r, c_][ok_backed]
+                sc_ok = sec_cls[r, c_][ok_backed & mount[r, c_]]
                 mixed = 1.0 - int(np.bincount(sc_ok).max()) / float(ok.sum()) if sc_ok.size else 1.0
-                if dm.art is not None and mixed == 0.0 and cover == 1.0:
-                    mixed = dm.art.mixed(dm, r, c_)
+                if dm.art is not None and cover == 1.0 and mixed == 1.0:
+                    sc_all = sec_cls[r, c_][ok_backed]
+                    if sc_all.size and int(np.bincount(sc_all).max()) == int(ok.sum()):
+                        art_mixed = dm.art.mixed(dm, r, c_)
             hide = float(hidden[r, c_].mean())
-            cost = GAP_COST * gap + 0.1 * abs(float(dy)) + MIX_COST * mixed + SHRINK_COST * (1.0 - k)
+            cost = GAP_COST * gap + 0.1 * abs(float(dy)) + MIX_COST * (mixed + art_mixed) + SHRINK_COST * (1.0 - k)
             if float(emblem[r, c_].mean()) > HIDE_NONE:
                 cost += HIDE_STEP
             on_emblem = float(lettering[r, c_].mean())
@@ -1497,7 +1507,7 @@ def window_search(dm: DepthMap, base: tuple[float, float], prior_y: float, groun
     height, width = dm.depth.shape
     wcols, wrows = int(round(base[0] / PX)), int(round(base[1] / PX))
     centre_col = dm.col(0.0)
-    all_surf = ((dm.cls == 1) | (dm.cls == 2)) & np.isfinite(dm.depth)
+    all_surf = _mounting_surface_mask(dm) & np.isfinite(dm.depth)
     cands = []
     for top in range(height - wrows):
         cy = float(dm.y_of(top + (wrows - 1) / 2))
@@ -1553,10 +1563,9 @@ def window_search(dm: DepthMap, base: tuple[float, float], prior_y: float, groun
     ci, cj = int(round(dm.row(cy))), int(round(dm.col(cs)))
 
     def on(i, j):
-        if not (0 <= i < height and 0 <= j < width):
+        if not (0 <= i < height and 0 <= j < width) or not all_surf[i, j]:
             return False
-        d = dm.depth[i, j]
-        return np.isfinite(d) and dm.cls[i, j] in SURFACE_CLASSES and abs(d - (b * float(dm.y_of(i)) + c)) < COPLANAR
+        return abs(float(dm.depth[i, j]) - (b * float(dm.y_of(i)) + c)) < COPLANAR
 
     def walk(di, dj, limit):
         n = 0

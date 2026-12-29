@@ -63,10 +63,11 @@ def test_plate_may_cross_a_grille():
 
 def test_badge_band_is_grille_artwork():
     # A badge-technique band across the whole nose (the BMW M1's kidneys and grille
-    # strip) is no emblem: the plate stays at the host's height on it.
-    tris = quad(-0.45, 0.45, 0.30, 0.50, 2.002, cls=4, feat=P.FEAT_BADGE) + quad(-0.5, 0.5, 0.0, 0.8, 2.0)
-    y, _, _ = P.fallback_height(front_map(tris), 0.40, SIZE)
-    assert abs(y - 0.40) < 0.015
+    # strip) is no emblem: when no solid bumper sits beside it, the plate stays at the
+    # host's height on it and reports no hidden emblem.
+    tris = quad(-0.45, 0.45, 0.0, 0.8, 2.002, cls=4, feat=P.FEAT_BADGE)
+    y, _, note = P.fallback_height(front_map(tris), 0.40, SIZE)
+    assert abs(y - 0.40) < 0.015 and "hides" not in note, (y, note)
 
 
 def test_run_widths():
@@ -1331,4 +1332,77 @@ def test_fallback_unbacked_mixed_accel_parity():
     ):
         dm_sw = front_map(tris)
         res_sw = P.fallback_height(dm_sw, 0.22, SIZE, ground=0.14)
+    assert res_native == res_sw
+
+
+def test_fallback_prefers_solid_bumper_over_recessed_textured_grille():
+    # #1367 (fm4/CHR_300_12): a 10 cm painted bumper bar (y=0.40..0.50) edged with 1 cm
+    # trim bevels below a tall flat recessed textured upper grille (cls=4, y=0.52..0.76,
+    # 5.5 cm deeper). The textured grille is not a solid mounting surface, so fallback
+    # places the plate on the painted bumper bar rather than jumping up onto the grille.
+    chr300_like = (
+        quad(-0.5, 0.5, 0.22, 0.29, 2.00, cls=1, name="bumperFa")  # lower chin
+        + quad(-0.5, 0.5, 0.29, 0.39, 1.95, cls=4, name="bumperFa")  # lower intake mesh
+        + quad(-0.5, 0.5, 0.39, 0.40, 1.97, cls=2, name="bumperFa")  # lower bevel
+        + quad(-0.5, 0.5, 0.40, 0.50, 2.00, cls=1, name="bumperFa")  # 10 cm painted bumper bar
+        + quad(-0.5, 0.5, 0.50, 0.51, 1.995, cls=2, name="bumperFa")  # upper trim lip
+        + quad(-0.5, 0.5, 0.51, 0.52, 1.95, cls=2, name="bumperFa")  # recessed surround
+        + quad(-0.5, 0.5, 0.52, 0.76, 1.945, cls=4, name="bumperFa")  # flat upper grille mesh
+        + quad(-0.5, 0.5, 0.76, 0.85, 1.94, cls=1, name="bumperFa")  # nose above grille
+    )
+    dm = front_map(chr300_like)
+    y, size, _ = P.fallback_height(dm, 0.39, SIZE, ground=0.0)
+    assert 0.43 <= y <= 0.47, (y, size)
+
+
+def test_fallback_keeps_grille_when_no_solid_bumper_exists():
+    # Single-frame grille cars without a flush solid bumper bar still mount on the grille
+    # near the prior rather than jumping onto a steep or recessed edge far away.
+    grille_only = quad(-0.5, 0.5, 0.15, 0.65, 2.00, cls=4, name="bumperFa") + quad(
+        -0.5, 0.5, 0.65, 0.85, 1.85, cls=1, name="hooda"
+    )
+    dm = front_map(grille_only)
+    y, _, _ = P.fallback_height(dm, 0.38, SIZE, ground=0.0)
+    assert abs(y - 0.38) < 0.02, y
+
+
+def test_window_search_rejects_feat_grille_as_mounting_face():
+    # #1367 (fm4/BEN_PMContinental_11): Forza grille1/grille2 techniques classify as
+    # TRIM (cls=2) with FEAT_GRILLE. A flat recessed grille must not pass window_search
+    # as a mounting recess or flat face, and coplanar walks must stop at FEAT_GRILLE.
+    grille_recess = (
+        quad(-0.25, 0.25, 0.52, 0.74, 1.95, cls=2, name="bumperFa", feat=P.FEAT_GRILLE)
+        + quad(-0.5, 0.5, 0.74, 0.85, 2.00, cls=1, name="bumperFa")
+        + quad(-0.5, -0.25, 0.52, 0.74, 2.00, cls=1, name="bumperFa")
+        + quad(0.25, 0.5, 0.52, 0.74, 2.00, cls=1, name="bumperFa")
+        + quad(-0.5, 0.5, 0.20, 0.52, 2.00, cls=1, name="bumperFa")
+    )
+    dm = front_map(grille_recess)
+    found = P.window_search(dm, SIZE, 0.60, 0.0, P.FACE_DOWN)
+    assert found is not None
+    source, (_, cy), _, _, _ = found
+    assert cy < 0.50 and source == "flat", found
+    # Pure grille face with no solid bumper returns None from window_search.
+    dm_pure = front_map(quad(-0.5, 0.5, 0.15, 0.75, 2.00, cls=2, name="bumperFa", feat=P.FEAT_GRILLE))
+    assert P.window_search(dm_pure, SIZE, 0.40, 0.0, P.FACE_DOWN) is None
+
+
+def test_fallback_mounting_surface_accel_parity():
+    from unittest.mock import patch
+
+    tris = (
+        quad(-0.5, 0.5, 0.29, 0.39, 1.95, cls=4, name="bumperFa")
+        + quad(-0.5, 0.5, 0.39, 0.40, 1.97, cls=2, name="bumperFa")
+        + quad(-0.5, 0.5, 0.40, 0.50, 2.00, cls=1, name="bumperFa")
+        + quad(-0.5, 0.5, 0.50, 0.52, 1.96, cls=2, name="bumperFa")
+        + quad(-0.5, 0.5, 0.52, 0.76, 1.945, cls=4, name="bumperFa")
+    )
+    dm_native = front_map(tris)
+    res_native = P.fallback_height(dm_native, 0.39, SIZE, ground=0.0)
+    with (
+        patch("dsfforza._accel.plates_depth_map", return_value=None),
+        patch("dsfforza._accel.plates_rest", return_value=None),
+    ):
+        dm_sw = front_map(tris)
+        res_sw = P.fallback_height(dm_sw, 0.39, SIZE, ground=0.0)
     assert res_native == res_sw
