@@ -32,12 +32,12 @@ def _areas(tris):
     return np.linalg.norm(np.cross(b - a, c - a), axis=1)
 
 
-def _inside(tris, box):
-    return box.lo[2] <= tris[:, :, 2].min() and tris[:, :, 2].max() <= box.hi[2]
+def _inside_z(tris, lo, hi):
+    return lo <= tris[:, :, 2].min() and tris[:, :, 2].max() <= hi
 
 
 def _owner(tris, labels, boxes, chassis):
-    """Resolve the clear glass before binding its opaque border to the same panel."""
+    """Resolve the panel for one connected glazing or opaque-insert surface."""
     if len(set(labels)) == 1:
         return labels[0]
     areas = _areas(tris)
@@ -74,11 +74,11 @@ def _windows(plan, section, lod, pool_cache, sizes):
         return
     triangles = np.concatenate(chunks)
     for indices in _panes(triangles):
-        # A black_glass strip must share an edge with the glazing. Ignore
-        # unrelated trim and keep the frit out of the glass area vote.
+        # Keep the frit out of the glass area vote when a clear pane shares an
+        # edge; resolve disconnected opaque inserts on their own triangles (#1330).
         pane = [i for i in indices if clear[i]]
-        if pane:
-            yield triangles[pane], [refs[i] for i in pane], [refs[i] for i in indices]
+        vote = pane or indices
+        yield bool(pane), triangles[vote], triangles[indices], [refs[i] for i in vote], [refs[i] for i in indices]
 
 
 def bind_panes(plan, sections, lod, pool_cache, out, per_section):
@@ -92,28 +92,32 @@ def bind_panes(plan, sections, lod, pool_cache, out, per_section):
         if panel.role in DOORS and panel.role in plan._hf_panel_boxes and pair in plan.swinging
     }
     sizes, supported, pending = {}, Counter(), []
+    carried = {pair: (box.lo[2], box.hi[2]) for pair, box in boxes.items()}
     for section in windows:
-        for tris, clear, refs in _windows(plan, section, lod, pool_cache, sizes):
-            labels = [out[ref] for ref in clear]
+        for has_clear, tris, whole, vote_refs, refs in _windows(plan, section, lod, pool_cache, sizes):
+            labels = [out[ref] for ref in vote_refs]
             pair = _owner(tris, labels, boxes, plan.chassis)
             if pair is None:
                 continue
             area = _areas(tris).sum()
-            # Support is geometric. A coarse LOD may put the main window
-            # entirely on the chassis even where the door skin fits it.
-            x = tris[:, :, 0].mean()
-            for door, box in boxes.items():
-                if x * box.centre[0] > 0 and _inside(tris, box):
-                    supported[door] = max(supported[door], area)
+            if has_clear:
+                # Support is geometric. A coarse LOD may put the main window
+                # entirely on the chassis even where the door skin fits it.
+                x = tris[:, :, 0].mean()
+                for door, box in boxes.items():
+                    if x * box.centre[0] > 0 and _inside_z(tris, box.lo[2], box.hi[2]):
+                        supported[door] = max(supported[door], area)
+                        lo, hi = carried[door]
+                        carried[door] = (min(lo, whole[:, :, 2].min()), max(hi, whole[:, :, 2].max()))
             if len({out[ref] for ref in refs}) > 1:
-                crosses = pair in boxes and plan.chassis in labels and not _inside(tris, boxes[pair])
-                pending.append((section.name, pair, refs, area, crosses))
+                pending.append((section.name, pair, tris, labels, refs, area))
 
-    # A lower corner of the skin can extend under a separate quarter
-    # light. If the door already carries a larger pane wholly over its
-    # skin, keep a split insert crossing the shut line fixed (#1323).
-    for name, pair, refs, area, crosses in pending:
-        if crosses and supported[pair] > area:
+    # A lower corner of the skin can extend under a separate quarter light.
+    # If the door already carries a larger pane wholly over its skin, keep
+    # a split insert crossing beyond that door and its supported glazing
+    # assembly fixed (#1323, #1330).
+    for name, pair, tris, labels, refs, area in pending:
+        if pair in boxes and plan.chassis in labels and supported[pair] > area and not _inside_z(tris, *carried[pair]):
             pair = plan.chassis
         _bind(out, refs, sizes, pair, per_section[name])
 

@@ -144,7 +144,80 @@ def test_only_frit_connected_to_a_glass_edge_follows_the_clear_pane():
                 ("lexanLF", "badge", adjacent, [BODY, BODY]),
             ]
         )
-        assert result == [[DOOR, DOOR], [DOOR, DOOR, BODY, DOOR], [BODY, BODY]]
+        # Edge-connected frit follows the clear pane onto DOOR; disconnected
+        # opaque insert outside the door resolves to BODY on its own geometry;
+        # unrelated trim stays untouched (#1323, #1330).
+        assert result == [[DOOR, DOOR], [DOOR, DOOR, BODY, BODY], [BODY, BODY]]
+
+
+def test_disconnected_opaque_blanking_panel_unifies_on_chassis():
+    """A solid opaque rear-quarter insert with no clear pane (e.g. 599XX, TT R,
+    Skyline) unifies on chassis when its centroid lies outside the door skin (#1330)."""
+    # Door BOX is z in [-1.0, 0.0]; blanking panel spans [-1.2, -0.95], centroid -1.075.
+    a, b, c, d = [(0.7, y, z) for y, z in [(0.4, -1.2), (0.4, -0.95), (0.7, -1.2), (0.7, -0.95)]]
+    panel = np.array([[a, b, c], [c, b, d]])
+    for material in ("black_glass", "black_glass_breakable"):
+        assert _resolve([("lexanLR", material, panel, [BODY, DOOR])]) == [[BODY, BODY]]
+
+
+def test_disconnected_opaque_door_window_surround_stays_on_door():
+    """A disconnected opaque inner surround (e.g. Mazda 787B) whose border matches
+    the door's own clear+frit window assembly stays on the door in any order, even
+    when the border extends slightly past the painted door skin (#1330)."""
+
+    # Door BOX is z in [-1.0, 0.0].
+    # Main door window: clear pane wholly inside BOX [-0.9, -0.1], attached outer frit
+    # extends 2 mm past BOX.lo[2] to -1.002.
+    def _strip(x, z0, z1):
+        p0, p1, p2, p3 = (x, 0.4, z0), (x, 0.4, z1), (x, 0.7, z0), (x, 0.7, z1)
+        return np.array([[p0, p1, p2], [p2, p1, p3]])
+
+    clear = _strip(0.70, -0.90, -0.10)
+    outer_frit = _strip(0.70, -1.002, -0.90)  # shares packed edge at z=-0.90 with clear
+    inner_surround = _strip(0.698, -1.001, -0.10)  # disconnected 2 mm inward back face
+
+    for material in ("black_glass", "black_glass_breakable"):
+        outer = [("lexanLF", "window", clear, [DOOR, DOOR]), ("lexanLF", material, outer_frit, [DOOR, DOOR])]
+        inner = ("lexanLF", material, inner_surround, [BODY, DOOR])
+        assert _resolve([*outer, inner]) == [[DOOR, DOOR], [DOOR, DOOR], [DOOR, DOOR]]
+        assert _resolve([inner, *outer]) == [[DOOR, DOOR], [DOOR, DOOR], [DOOR, DOOR]]
+
+
+def test_disconnected_opaque_overhanging_quarter_light_stays_on_chassis():
+    """An opaque-only insert that overhangs beyond both the door skin and the door's
+    supported clear+frit glazing assembly still stays fixed on chassis (#1330)."""
+    primary = ("glassLF", "window", _quad(-0.5), [DOOR, DOOR])
+    quarter = _quad(-0.98)
+    quarter[:, :, 1] *= 0.5
+    for material in ("black_glass", "black_glass_breakable"):
+        insert = ("glassLR", material, quarter, [BODY, DOOR])
+        assert _resolve([insert, primary]) == [[BODY, BODY], [DOOR, DOOR]]
+        assert _resolve([primary, insert]) == [[DOOR, DOOR], [BODY, BODY]]
+
+
+def test_opaque_only_insert_does_not_displace_clear_pane_or_change_unanimous():
+    """Opaque-only components do not count as door main-pane support against clear
+    panes, and unanimous opaque inserts keep their existing owner (#1330)."""
+    # Large unanimous opaque piece inside door does not push an overhanging clear pane
+    # onto chassis when no clear main pane sits on the door.
+    big_opaque = _quad(-0.5)
+    big_opaque[:, :, 1] *= 2.0
+    clear_overhang = _quad(-0.98)
+    clear_overhang[:, :, 1] *= 0.25
+    assert _resolve(
+        [
+            ("glassLF", "black_glass", big_opaque, [DOOR, DOOR]),
+            ("glassLR", "window", clear_overhang, [BODY, DOOR]),
+        ]
+    ) == [[DOOR, DOOR], [DOOR, DOOR]]
+    # Unanimous opaque insert outside the door stays untouched.
+    unanimous = _quad(-1.5)
+    assert _resolve(
+        [("glassLF", "window", _quad(-0.5), [BODY, DOOR]), ("glassLR", "black_glass", unanimous, [DOOR, DOOR])]
+    ) == [
+        [DOOR, DOOR],
+        [DOOR, DOOR],
+    ]
 
 
 def _section_from_tris(name: str, draws: list[tuple[str, np.ndarray]]):
