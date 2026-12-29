@@ -252,6 +252,25 @@ class MultiBasePaletteTests(unittest.TestCase):
                     [dark_grey, plain],
                 )
 
+    def test_cached_base_override_to_plain_original_keeps_grey_variant_distinct(self):
+        from tests.test_base_texture_variants import _fixture
+
+        from dsfforza.build import port_car
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, db = _fixture(root)
+            # Default extraction stamps root nodamage.xds / nodamage_lod0.xds as nodamagegrey,
+            # while keeping originals under base_textures/.
+            folder = port_car.extract_car(source, "car", root, gamedb=db)
+            overrides = port_car._cached_base_paths(folder, "nodamage")
+            self.assertEqual(set(overrides), {"nodamage.xds", "nodamage_lod0.xds"})
+            with fm.base_textures(folder, overrides):
+                mains = fm.resolve_base_paths(folder, ["nodamage.tga", "nodamagegrey.tga"], lod0=False)
+                lod0s = fm.resolve_base_paths(folder, ["nodamage.tga", "nodamagegrey.tga"], lod0=True)
+            self.assertEqual([p.read_bytes() for p in mains], [b"plain", b"grey"])
+            self.assertEqual([p.read_bytes() for p in lod0s], [b"plain cockpit", b"grey cockpit"])
+
 
 class MultiBaseDecalsAndCockpitTests(unittest.TestCase):
     @staticmethod

@@ -905,11 +905,15 @@ def available_base_sheets(folder: Path) -> dict[str, Path] | None:
         if any(not isinstance(v, str) for v in variants.values()):
             return None
         bound = {k.lower(): v.lower() for k, v in variants.items()}
+    folder_resolved = folder.resolve()
     for key in _BASE_PAIR:
         selected = selected_base(folder, key)
         if selected is not None and selected.is_file():
             sel_name = selected.name.lower()
-            sheets[bound.get(sel_name, sel_name) if sel_name in _BASE_PAIR else sel_name] = selected
+            if sel_name in _BASE_PAIR and selected.parent.resolve() == folder_resolved:
+                sheets.setdefault(bound.get(sel_name, sel_name), selected)
+            else:
+                sheets[sel_name] = selected
         if key in files:
             sheets.setdefault(bound.get(key, key), files[key])
     return sheets
