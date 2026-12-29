@@ -975,6 +975,98 @@ per-triangle span/normal votes.
   m4: `1` `31->38` + `1` `32->38`, full m8: `1` `31->38`; `-4096 B` on Skyline, `0 B` delta on the
   other 5). `render_compare diff` reports `4 changed (0 drawn differently, 4 alike), 2 unchanged`.
 
+### Non-glass trim and bezels inside Xbox side-glass sections (#1379)
+
+Confirmed-static. In `DamagePlan.assignment`, every triangle of an Xbox `_SIDE_SECTIONS` mesh
+(`glassLF`/`RF`/`LM`/`RM`/`LR`/`RR`, `lexan*`) — including non-glass trim, bezel, latch, scoop,
+seal, and badge subsections (`chrome`, `chrome_2`, `matte_colors`, `plastic2`, `rubber_trim`,
+`black`, `badge`, `liveryBadge`, `misc`, `body`) — is assigned individually by
+`abs(normal[0]) >= 0.5` and `within_span(c, span[d])`. Because `side_glass.bind_panes` previously
+processed only `fm.GLASS` and `black_glass` / `black_glass_breakable` subsections, curved trim rims
+(whose upper/lower faces fail `|nx| >= 0.5`) and trim extending past coarse-LOD `part_spans` split
+across shared edges between swinging doors and chassis `38`, or dropped unanimously onto chassis on
+coarse LODs while their glazing pane stayed on the door.
+
+- **Xbox roster audit (722 cached FH1 + FM4 cars, LODs 1–5, host-free and legacy donor `266`):**
+  - **80 / 722** cars contain non-glass trim subsections inside `_SIDE_SECTIONS`, totalling
+    **`1,686`** packed-edge connected trim components across LODs 1–5 (`237` split components across
+    `191` split subsections in host-free, `102` / `72` at LOD1; `186` split components across `162`
+    split subsections on donor `266`, `61` / `46` at LOD1).
+  - **Edge cases verified across all 80 cars:**
+    - *Fixed cowl/quarter trim inside the door Z-box:* `fm4/MER_SLRStirlingMoss_10` (`lexanLF/RF`
+      `chrome` cowl wind-deflector bezels touch chassis `38` glazing despite lying inside door
+      `31`/`32` Z-bounds); `fh1/FER_California_09` (`glassLR/RR` `plastic2` quarter weatherstrips)
+      and `fm4/POR_23_911GT3Cup_11` / `POR_54_911GT3Cup_11` (`lexanLR` `black` quarter ducts) sit
+      disconnected inside the door Z-box but project along X strictly onto chassis `38` clear
+      quarter glass.
+    - *Clear glazing before stray opaque strips:* `fm4/MAZ_55_787B_91` `lexanLF/RF` `matte_colors`
+      door window frames share edges with a 4/10-triangle roof-curved `black_glass` strip left on
+      chassis `38` while projecting along X directly onto the door's `has_clear` assembly (`31`/`32`).
+    - *Fasteners on edge-resolved bezels:* `fm4/MAZ_16_B09_09` / `10` `lexanLF/RF` `misc` bolts sit
+      disconnected on top of edge-resolved `matte_colors` bezels (`31`/`32`), including ahead of the
+      painted door skin's `hi.z`.
+    - *Glass-less side sections and placeholder cubes:* `fh1/DOD_ViperSRT10ACRX_12` `glassLF` holds
+      a driver window safety net (`body`/`grille2`) with no glazing (coarse LODs project onto
+      finest-LOD trim); `fh1/LAM_ReventonRoadster_09` `glassLR/RR` dummy cubes sit on `x = 0` and
+      unify on chassis `38`; `fm4/HOL_1_CommodoreVE_11` LOD2 `lexanLM` `liveryBadge` packs 11
+      disconnected body-side stickers spanning chassis and doors (every connected sticker unifies on
+      its own panel with `0` shared-edge tears).
+    - *Zero-area degenerate triangles:* `fh1/FER_FXX_05` `lexanLR/RR` `badge` (2 tris/side) and
+      `fh1/DOD_ViperSRT10ACRX_12` LOD1 `glassLF` `body` (1 tri) have `area == 0` and are skipped.
+- **Rule (`side_glass._bind_side_trim`, called from `bind_panes` after glazing panes resolve):**
+  1. Group non-glass trim triangles per side-window section by shared packed 4096-grid edge
+     (`_trim_components`), skipping zero-area components.
+  2. **Pass 1 (glazing-anchored):** Resolve each component against the already-resolved glazing in
+     order: (a) unique owner across shared packed edges with `has_clear` glazing in the same section
+     (rejecting legacy hinge-less swinging doors `pair in plan.swinging and pair not in boxes`),
+     (b) X-projection (`_projected_owner`) onto `has_clear` glazing (current LOD, then finest LOD,
+     accepting only `plan.chassis` or `boxes`), (c) unique shared-edge owner with `has_clear == False`
+     opaque-only glazing in the same section, (d) X-projection onto opaque-only glazing.
+  3. **Pass 2 (disconnected trim):** Project remaining components onto already-resolved trim in the
+     same section, then onto finest-LOD resolved trim when `lod != finest` (same `chassis`/`boxes`
+     guard). If still unresolved and split (`> 1` owner), resolve via `_owner` with the `#1323` /
+     `#1329` / `#1330` hinge-less door and overhanging-quarter-light guards. All rebindings go
+     through `_bind`, preserving `box_votes`.
+- **Full 722-car before/after replay (LODs 1–5; 0 errors):**
+  - **Host-free (`722` cars):**
+    - Pre-`#1364` (`9ee04f7d`): split nonzero-area trim components drop **`237 -> 0`** (LOD1:
+      **`102 -> 0`**); split non-degenerate trim subsections drop **`188 -> 1`** (LOD1: **`71 -> 0`**;
+      the sole remaining multi-owner subsection across all 722 cars × 5 LODs is
+      `fm4/HOL_1_CommodoreVE_11` LOD2 `lexanLM` `liveryBadge`'s 11 disconnected stickers).
+      **`53 / 722`** cars change (**`5,035`** trim triangles across LODs `{1: 41, 2: 40, 3: 21, 4: 16, 5: 8}`).
+    - Post-`#1364` (`450649f3`, adding `fm4/LOT_Eleven_56` `lexanRM` `chrome_2` LOD1–4 `47` tris
+      `38 -> 32`): split nonzero-area trim components drop **`241 -> 0`** (LOD1: **`103 -> 0`**);
+      split non-degenerate trim subsections drop **`194 -> 1`** (LOD1: **`72 -> 0`**); **`55 / 722`**
+      cars change (**`5,086`** trim triangles).
+    - **`0`** clear/opaque glass diffs, **`0`** non-side-section diffs, **`0`** opposite-side bindings,
+      **`0`** FH4 diffs (`bind_panes` runs only when `car.scene is None`).
+  - **Legacy donor `266` (`722` cars):** split trim components drop **`186 -> 0`** (LOD1:
+    **`61 -> 0`**); split non-degenerate trim subsections drop **`159 -> 1`** (LOD1: **`45 -> 0`**).
+    **`39 / 722`** cars change (**`3,596`** trim triangles across LODs `{1: 26, 2: 36, 3: 18, 4: 19, 5: 14}`),
+    **`0`** glass/other-section/opposite-side diffs.
+  - **7 additional legacy donors (`80` trim cars, LODs 1–5):** split trim components drop to **`0`**
+    on all 7 (`200`: `145 -> 0`, `281`: `199 -> 0`, `227`: `242 -> 0`, `239`: `189 -> 0`,
+    `198`: `115 -> 0`, `231`: `164 -> 0`, `271`: `155 -> 0`), with `0` glass/other/opposite-side
+    diffs and `0` promotions onto hinge-less doors.
+- **Paired `--host-free` build + `render_compare diff` (`out/before` at `9ee04f7d`, `out/after`, `out/rc/side-trim-1379`):**
+  7 cars (`MER_63_SauberC9_89@fm4`, `FER_365GTB4_68@fm4`, `SHE_Cobra427_65@fm4`,
+  `MAZ_55_787B_91@fm4`, `FER_FXX_05@fh1`, plus controls `AUD_S4_00@fm4` and `NIS_370Z_10@fh1`)
+  built with `--host-free --port "--vehicle-buffer --damage --no-forza-sound" --packages` pass
+  `upvh lint` (`7/7 ok`). Both controls have byte-identical `.chnk`, `UPVH`, and `VO3D`; `VO3D` is
+  byte-identical on all 7 cars and `UPVH` is byte-identical on 6/7 (`MER_63_SauberC9_89` door `32`
+  box shifts `-1.34 mm` when `assign.box_votes` triggers `_restore_lid_boxes` at mask 4). Packed
+  `MODL` part-0 shared-edge `s9` discontinuities on changed trim drop to **`0`** across every mask:
+  - `MER_63_SauberC9_89`: ext m2 `160` tris (`38->32: 125, 38->31: 35`, split edges **`116 -> 0`**),
+    full m4 `19` (`19 -> 0`), full m8 `19` (`19 -> 0`), full m16 `0` (`-8192 B` `.chnk`).
+  - `FER_365GTB4_68`: ext m2 `110` tris (`38->31: 55, 38->32: 55`, **`86 -> 0`**), full m4 `57`
+    (`45 -> 0`), full m8/m16 `0` (`0 B`).
+  - `SHE_Cobra427_65`: ext m2 `26` tris (`8 -> 0`), full m4 `34` (`8 -> 0`), full m8 `30` (`8 -> 0`),
+    full m16 `9` (`0 -> 0`, `-4096 B`).
+  - `MAZ_55_787B_91`: ext m2 `138` tris (`38->31: 69, 38->32: 69`, **`22 -> 0`**), full m4 `19`
+    (`8 -> 0`), full m8/m16 `0` (`-4096 B`).
+  - `FER_FXX_05`: ext m2 `32` tris (`38->31: 16, 38->32: 16`, **`36 -> 0`**), full m4/m8/m16 `0` (`0 B`).
+  - `render_compare diff` reports `5 changed (0 drawn differently, 5 alike), 2 unchanged`.
+
 ## Visible trims keep their trim
 
 Confirmed-static and confirmed-runtime. Zone maps only tested geometry behind/below a cover or
