@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import struct
 from pathlib import PureWindowsPath
 
 import numpy as np
 from PIL import Image
 
-from dsfforza.convert import fh4_forzavista, fh4_lamps, paint
+from dsfforza.convert import fh4_badge_bake, fh4_calipers, fh4_emblems, fh4_forzavista, fh4_lamps, paint
 from dsfforza.convert import forza_materials as fm
+from dsfforza.formats import dds
 
 # Geometry groups for this scene. Main and driver-eye meshes come from the same car.
 CABIN = {"CenterConsole", "Dash", "Details", "Floor", "Gauges", "Pillar", "Seats", "CenterStack", "InteriorLOD"}
@@ -783,23 +785,192 @@ def reflector_f0(shader, params, *, texture_fallback=False):
     return None
 
 
+# Exterior / wheel / brake metal CarLightScenario.pc.pso CBMP & TXMP hashes
+# (research/fh4-paint.md, #1240 PR 1):
+# - m_ch1normglossalphaemissive (CBMP 0x764, TXMP 0xa94, PS 152-198, 819-845):
+#     [0] FIRST, [1] COLOUR, [2] MULTIPLIER, [3] METAL_EMISSION_COLOUR (gated by
+#     [15].z EMISSION), [14].y DIFFUSE_MAP -> T18[28] METAL_TINT_MAP,
+#     [14].z LERP -> T7[17].r GLOSS.
+# - m_ch1normglossalphaemissive_updated (CBMP 0x824, TXMP 0xb80, PS 143-163, 838-849):
+#     same metal branch at [1]/[2]/[3] & [15].xy / [16].w, plus dielectric override
+#     [15].z METAL_UPDATED_DIELECTRIC -> D = [0] METAL_UPDATED_DIFFUSE, F0 = 0.04.
+# - m_ch1norm_ch2gloss_sch1lerp (CBMP 0x764, TXMP 0x9d0, PS 139-149):
+#     [0] FIRST, [1] COLOUR, [2] MULTIPLIER, [12].x CH2_DIFFUSE -> T17[28] METAL_TINT_MAP,
+#     unconditional T6[17].r GLOSS lerp on shared TEXCOORD1 * [8].xy.
+METAL_TINT_MAP = 1284940182
+METAL_EMISSION_COLOUR = 3272132913
+METAL_UPDATED_DIFFUSE = 915893291
+METAL_UPDATED_DIELECTRIC = 2361114463
+METAL_CH1_SHADERS = frozenset({"m_ch1normglossalphaemissive", "m_ch1normglossalphaemissive_updated"})
+METAL_CH2_LERP = "m_ch1norm_ch2gloss_sch1lerp"
+METAL_EMISSION_GATED_SHADERS = METAL_CH1_SHADERS | frozenset(
+    {
+        "int_m_ch1normglossalphaemissive",
+        "m_ch2normglossalphaemissive",
+        "int_m_ch2normglossalphaemissive",
+    }
+)
+
+
+def _decode_linear_rgb(ns, path, cache):
+    """Decode a DX10 DDS swatchbin to hardware-linear float64 RGB (H, W, 3).
+
+    Honors D3D11 sRGB hardware decode (DXGI 29/72/75/78/99) and missing-channel
+    zero fill (BC4 -> (R, 0, 0), BC5 -> (R, G, 0)) rather than Pillow's greyscale
+    expansion (fh4_badge_bake._decode).
+    """
+    data = fh4_calipers._load_dds_bytes(ns, path, cache)
+    if data is None:
+        return None
+    if len(data) >= fh4_emblems.BLOCK_START and data[:4] == b"DDS " and data[84:88] == b"DX10":
+        fmt = struct.unpack_from("<I", data, dds.DDS_HEADER_SIZE)[0]
+        if fmt == fh4_badge_bake._RGBA_SRGB:
+            h, w = struct.unpack_from("<II", data, 12)
+            if len(data) < fh4_emblems.BLOCK_START + w * h * 4:
+                return None
+            rgba = np.frombuffer(data, np.uint8, w * h * 4, fh4_emblems.BLOCK_START).reshape(h, w, 4)
+            return fh4_emblems._SRGB_TO_LINEAR[rgba[:, :, :3]]
+    decoded = fh4_calipers._decode_dds_rgba(data)
+    if decoded is None:
+        return None
+    rgba, fmt = decoded
+    if fmt in (fh4_emblems.BC4, fh4_badge_bake._BC4_SNORM):
+        rgb = np.zeros((*rgba.shape[:2], 3), dtype=np.float64)
+        rgb[..., 0] = rgba[..., 0].astype(np.float64) / 255.0
+        return rgb
+    lin = fh4_calipers._to_linear_rgb(rgba[:, :, :3], fmt)
+    if fmt == fh4_emblems.BC5:
+        lin = lin.copy()
+        lin[..., 2] = 0.0
+    return lin
+
+
+def _metal_map_mean(ns, field, *, red_only=False):
+    """Cached per-car hardware-linear area mean of an FH4 texture."""
+    path = getattr(field, "path", None)
+    if not path:
+        return None
+    averages = ns.setdefault("metal_surface_averages", {}) if isinstance(ns, dict) else {}
+    key = path.casefold(), red_only
+    if key not in averages:
+        lin = _decode_linear_rgb(ns, path, {})
+        if lin is None:
+            averages[key] = None
+        elif red_only:
+            averages[key] = float(lin[:, :, 0].mean())
+        else:
+            mean = lin.mean(axis=(0, 1))
+            averages[key] = (float(mean[0]), float(mean[1]), float(mean[2]))
+    return averages[key]
+
+
+def _ch1_metal_swatch(ns, shader, params):
+    """Clean normal-incidence reflectance for m_ch1normglossalphaemissive(_updated)."""
+    if getattr(params.get(fh4_emblems.EMISSION), "value", None) is not False:
+        return None
+    if shader == "m_ch1normglossalphaemissive_updated":
+        dielectric = getattr(params.get(METAL_UPDATED_DIELECTRIC), "value", None)
+        if not isinstance(dielectric, bool):
+            return None
+        if dielectric:
+            diff = getattr(params.get(METAL_UPDATED_DIFFUSE), "value", None)
+            return fh4_forzavista.reflectance(diff, (0.04, 0.04, 0.04)) if diff is not None else None
+    mapped = getattr(params.get(fh4_emblems.DIFFUSE_MAP), "value", None)
+    lerp_on = getattr(params.get(fh4_emblems.LERP), "value", None)
+    if not isinstance(mapped, bool) or not isinstance(lerp_on, bool):
+        return None
+    colour = (
+        _metal_map_mean(ns, params.get(METAL_TINT_MAP))
+        if mapped
+        else getattr(params.get(fh4_emblems.COLOUR), "value", None)
+    )
+    mult = getattr(params.get(fh4_emblems.MULTIPLIER), "value", None)
+    if colour is None or mult is None:
+        return None
+    f0 = np.asarray(colour[:3], dtype=np.float64) * np.asarray(mult[:3], dtype=np.float64)
+    if lerp_on:
+        low = getattr(params.get(fh4_emblems.FIRST), "value", None)
+        if low is None:
+            return None
+        low_rgb = np.asarray(low[:3], dtype=np.float64)
+        if not np.array_equal(low_rgb, f0):
+            weight = _metal_map_mean(ns, params.get(fh4_emblems.GLOSS), red_only=True)
+            if weight is None:
+                return None
+            f0 = low_rgb + weight * (f0 - low_rgb)
+    return fh4_forzavista.reflectance((0.0, 0.0, 0.0), f0)
+
+
+def _ch2_lerp_swatch(ns, params):
+    """Clean normal-incidence reflectance for m_ch1norm_ch2gloss_sch1lerp (PS 139-149)."""
+    mapped = getattr(params.get(fh4_emblems.CH2_DIFFUSE), "value", None)
+    low = getattr(params.get(fh4_emblems.FIRST), "value", None)
+    mult = getattr(params.get(fh4_emblems.MULTIPLIER), "value", None)
+    if not isinstance(mapped, bool) or low is None or mult is None:
+        return None
+    low_rgb = np.asarray(low[:3], dtype=np.float64)
+    mult_rgb = np.asarray(mult[:3], dtype=np.float64)
+    if not mapped:
+        colour = getattr(params.get(fh4_emblems.COLOUR), "value", None)
+        if colour is None:
+            return None
+        high_rgb = np.asarray(colour[:3], dtype=np.float64) * mult_rgb
+        if np.array_equal(low_rgb, high_rgb):
+            f0 = low_rgb
+        else:
+            weight = _metal_map_mean(ns, params.get(fh4_emblems.GLOSS), red_only=True)
+            if weight is None:
+                return None
+            f0 = low_rgb + weight * (high_rgb - low_rgb)
+        return fh4_forzavista.reflectance((0.0, 0.0, 0.0), f0)
+    # T17[28] and T6[17] share wrapped TEXCOORD1 * [8].xy (PS 139, 143, 147);
+    # evaluate per-texel on their finer grid before area averaging.
+    gloss_path = getattr(params.get(fh4_emblems.GLOSS), "path", None)
+    tint_path = getattr(params.get(METAL_TINT_MAP), "path", None)
+    if not gloss_path or not tint_path:
+        return None
+    cache = {}
+    gloss_lin = _decode_linear_rgb(ns, gloss_path, cache)
+    tint_lin = _decode_linear_rgb(ns, tint_path, cache)
+    if gloss_lin is None or tint_lin is None:
+        return None
+    weight = gloss_lin[:, :, 0:1]
+    shape = tuple(map(max, weight.shape[:2], tint_lin.shape[:2]))
+    if weight.shape[:2] != shape:
+        weight = fh4_badge_bake._sample(weight, shape, clamp=False)
+    if tint_lin.shape[:2] != shape:
+        tint_lin = fh4_badge_bake._sample(tint_lin, shape, clamp=False)
+    f0 = (low_rgb + weight * (tint_lin * mult_rgb - low_rgb)).mean(axis=(0, 1))
+    return fh4_forzavista.reflectance((0.0, 0.0, 0.0), f0)
+
+
 def swatch(ns, mat, *, texture_fallback=False):
     if (colour := getattr(mat, "wheel_paint", None)) is not None:
         return tuple(round(paint.linear_to_srgb(x) * 255) for x in colour[:3])
+    shader = mat.params.shader_name
     # This reflection-only program has no diffuse term (fh4-glass.md).
     # Cockpit trim samples the sheet, including the black_glass technique.
-    if mat.params.shader_name == "car_limotintglass":
+    if shader == "car_limotintglass":
         return (0, 0, 0)
     if (rgb := fh4_forzavista.surface_swatch(ns, mat)) is not None:
         return rgb
     params = mat.params.parameters
-    if (f0 := reflector_f0(mat.params.shader_name, params, texture_fallback=texture_fallback)) is not None:
+    if shader in METAL_CH1_SHADERS:
+        if (rgb := _ch1_metal_swatch(ns, shader, params)) is not None:
+            return rgb
+        if getattr(params.get(fh4_emblems.EMISSION), "value", None) is False:
+            return None
+    elif shader == METAL_CH2_LERP:
+        return _ch2_lerp_swatch(ns, params)
+    if (f0 := reflector_f0(shader, params, texture_fallback=texture_fallback)) is not None:
         return tuple(round(paint.linear_to_srgb(x) * 255) for x in f0[:3])
-    keys = ns["ShaderParameterName"]
+    keys = ns.get("ShaderParameterName") if isinstance(ns, dict) else None
+    if keys is None:
+        return None
     # carpaint_standard [14].y selects [1]. [14].w replaces it with
     # CH1, [15].x keeps the unique base. See fh4-paint.md, Wheel paint source.
     if (
-        mat.params.shader_name == "carpaint_standard"
+        shader == "carpaint_standard"
         and keys.PaintColorGroupColorParam in params
         and getattr(params.get(keys.ColorGroupSwitchBool), "value", None) is True
         and getattr(params.get(keys.CH1DiffuseTextureSwitchBool), "value", None) is False
@@ -807,6 +978,9 @@ def swatch(ns, mat, *, texture_fallback=False):
     ):
         return tuple(round(paint.linear_to_srgb(x) * 255) for x in params[keys.PaintColorGroupColorParam].value[:3])
     # Named diffuse constants from the reference reader, then the glass tint.
+    skip_emission = (
+        shader in METAL_EMISSION_GATED_SHADERS and getattr(params.get(fh4_emblems.EMISSION), "value", None) is False
+    )
     for k in (
         keys.DiffuseColorAColorParam,
         keys.ColorColorParam,
@@ -817,8 +991,10 @@ def swatch(ns, mat, *, texture_fallback=False):
         keys.PaintColorGroupColorParam,
         keys.PaintColorColorParam,
         GLASS_TINT,
-        3272132913,  # RX-7 turn_signal and wheel_emblem RGBA
+        METAL_EMISSION_COLOUR,  # RX-7 turn_signal and wheel_emblem RGBA
     ):
+        if k == METAL_EMISSION_COLOUR and skip_emission:
+            continue
         if k in params:
             return tuple(round(paint.linear_to_srgb(x) * 255) for x in params[k].value[:3])
     return None
