@@ -247,7 +247,8 @@ Existing panel records and `DamagePlan._finish` supply
 s9, s12 and damage normals without adding box points. The exposed
 bay, boot and inner facing terms light the new vertices. They are
 never in body AO, hull, plate, backing or light planning, the distant
-masks, the shadow hull, kind 1 or kind 2.
+masks, the shadow hull or kind 1. The loaded player exterior now
+receives the same assemblies (see #1319 below).
 
 The limiting index is relative to each draw. Split by 16-bit index
 span, then let split_scene_draws handle the independent 65,535
@@ -1597,3 +1598,124 @@ kind 2 and `picture.dds` are byte-identical on all 7 cars):
 | BMW_M6_13 | 11 | 61 | 10,526,720 | 11,218,944 | +692,224 | 0 px |
 | HON_CivicTypeR_18 | 63 | 69 | 12,070,912 | 12,070,912 | +0 | 0 px |
 | MAZ_RX7_97 (control) | 0 | 0 | 8,876,032 | 8,876,032 | +0 | 0 px (full CHNK byte-identical) |
+
+## Loaded player exterior (#1319, confirmed static)
+
+In PC 1.04 `Driver.exe`, the selector at `0x87A1A4` tests the player
+flag at `+0x12AB` (`0x87A23B`). At `0x87A27C` it checks the two
+vehicle-detail spool slots via `0x5A8510`. The loaded path selects
+mask 2 at `0x87A29B`. The unloaded fallback at `0x87A2C4` selects
+mask 4. At `0x8A633E–0x8A63AB` mask 2 resolves through the exterior
+UPVH LOD link to VEHC kind 2. See also [vehicle submission](gui-assets.md)
+at `0x8A8A50`. Only one entry draws. Changing kind 0 mask 8 would
+leave the loaded player's flat engine photo in place.
+
+The 759 packed stock exteriors have 5, 6, 8, 9 or 10 MODL parts
+(36, 59, 89, 49 and 526 cars respectively). Following each part UID
+back through the UPVH exterior link gives the merged body (type 5,
+role 256), gauge cluster and suspension (185, 188, 190), wheel models
+(27–30, also 42/43 on six-wheel cars) and optional hubs (155–158).
+The chassis (38, 759 records), bonnet (4, 726) and boot (5, 699)
+all have LOD link -1. Kind 0 has separate panel draws. Kind 2 carries
+the same panel slot/model pairs in semantic 9 of part 0.
+
+Use the assemblies actually installed at mask 4, including the existing
+numbered-engine exclusion, bundled bays and chassis-side liner mounts.
+Separate the exterior's own coarse ranges during panel assignment,
+compact them out and install the detail before the part 0 merge.
+`_finish` uses the exterior damage field for s9, s12, UV1 and normals
+without growing panel boxes. The shared TEXCs stay in kind 0. Kind 2
+uses the original cell centres and mapped artwork UVs with its own
+`Chassis_LOD1` and decal colour/depth MACOs and `PAINT_LOD1` for
+selectable paint.
+
+### Stock package replay
+
+On ocean, generate one `fh4 stock --host-free --all` manifest and run
+`fh4 fleet` on it three times. Compare the original player exterior,
+an engine + enginebay trial (including bundled bays), and all installed
+assemblies. The trial filters only the exterior owners, draws and
+referenced pages. Both trials keep the full entry's palette layout.
+Measure the parsed entries from each package. MODL is the payload
+inside NONR, DRSP includes its child table, and the VEHC read includes
+sector rounding. Count draw references across all MODL parts, including
+shared submodels, and also count distinct SBMCs. Package totals sum
+whole `car.sp` streams raw and after `compress_car_sp(..., "deflate")`
+(DSFZ), excluding ZIP wrappers and garage pictures.
+
+| Measure (bytes unless counted) | Original | Engine + bay | All |
+| --- | ---: | ---: | ---: |
+| Changed kind 2 entries | 0 | 539 | 711 |
+| Changed garage picture DDS files | 0 | 452 | 645 |
+| Peak NONR | 2,048 | 2,064 | 2,064 |
+| Peak MODL | 1,988 | 2,012 | 2,012 |
+| Peak DRSP | 13,439,984 | 14,588,912 | 14,848,160 |
+| Peak DRSP children | 100 | 104 | 104 |
+| Peak MDXN | 13,443,072 | 14,592,000 | 14,852,096 |
+| Peak VEHC read | 13,459,456 | 14,606,336 | 14,868,480 |
+| Peak draw references / part 0 / distinct SBMCs | 71 / 55 / 63 | 73 / 57 / 65 | 73 / 57 / 65 |
+| Total draw references | 38,022 | 39,167 | 40,090 |
+| Total raw | 17,174,339,584 | 17,829,851,136 | 18,077,503,488 |
+| Total DSFZ | 4,332,418,621 | 4,601,592,444 | 4,704,819,557 |
+| Peak raw | 33,357,824 | 34,766,848 | 35,053,568 |
+| Peak DSFZ | 8,593,508 | 9,153,519 | 9,782,790 |
+
+All 2,277 packages passed archive lint, `dsfcar.validate` and an
+independent `port_car.check_entry` on kind 2. Every MODL reference
+resolved, all masks were 2 and no SBMC exceeded 65,535 triangles.
+The [limits](spool-limits.md) are 4,096 bytes of NONR including
+MODL, 1,100 children and 33,554,432 bytes per read. The largest
+whole stream spans multiple entries. `SHE_1000_12` has the largest
+read. No retry or LOD reduction was needed. No kind 2 contains a TEXC.
+
+Use all assemblies. Compared with the original this costs 903,163,904
+raw and 372,400,936 DSFZ bytes, versus 655,511,552 and 269,173,823 for
+engine + bay alone. The largest increase is on `POR_356RSREmory_60`
+(4,538,368 raw, 1,879,221 DSFZ). `FER_812Superfast_18` gains the most
+draws (9). The full and exterior reports agree on every assembly's
+pair, vertex, triangle, paint and artwork counts, including 419 engines,
+479 engine bays, 584 boot bays, 533 bonnet liners, 480 boot liners and
+two sets each of bonnet and boot mounts. Counts overlap. All 48 cars
+without detail keep their entries and pictures unchanged.
+
+Kind 1 is byte-identical throughout. In kind 0, 12 cars (9 in the
+engine trial) differ only in a TEXC UIDC and its matching MDID entry.
+The changed UID is referenced by a kind 2 `Chassis_LOD1` MACO.
+Texture payloads, material data and geometry in kind 0, including
+mask 8, match throughout. Garage pictures render kind 2, so the DDS
+counts include detail visible through glass and gaps.
+
+### Paired verification
+
+Build the same six stock specifications twice. Compare source triangles
+after placement at 1/4096 m against packed kind 2 part 0 by multisets
+of three positions, ignoring winding. Hide only UPVH type 1 role 4
+in the offline renderer (clear its visibility mask at +0x32) and keep
+the camera fixed on the original bonnet bounds.
+
+| Car | Photo triangles before → after | 3D matches after | Raw byte delta | DSFZ byte delta |
+| --- | ---: | ---: | ---: | ---: |
+| GMC_Vandura_83 | 74 → 0 | 32,299 bundled engine | +1,531,904 | +638,480 |
+| TAL_SunbeamLotus_79 | 62 → 0 | 23,417 engine + 20,526 bay | +1,777,664 | +686,077 |
+| FER_F142_10 | — | 4,503 numbered engine retained | +450,560 | +186,501 |
+| BMW_2002Turbo_73 | — | no replacement | 0 | 0 |
+| HOT_2JetZ_18 | — | — | +1,945,600 | +802,001 |
+| MCL_600LT_19 | — | — | +3,543,040 | +1,506,937 |
+
+The Talbot also shares 31 triangle positions between a second driving
+trim range and the SLOD bay. Both stripped views expose the 3D engine.
+The Ferrari gains only the boot bay and two liners. The 2JetZ's
+66,492-triangle boot bay exercises the primitive split.
+
+Run `render_compare diff` separately for full and exterior, using the
+FH4 source reader and atlas, with `interior=False` for single-entry
+submission. The BMW skips on equal inputs. All 45 full comparisons
+(nine view/lighting combinations on five cars) match pixel for pixel.
+Exterior regions are GMC added/body (including cargo detail through
+glass), Talbot added/trims, Ferrari added/front_lamps/trims (including
+lid edges), McLaren added behind the rear openings. The 2JetZ is below
+the region threshold with up to 161 changed pixels at 800×450.
+All twelve packages pass archive lint and `dsfcar.validate`.
+Local evidence is under `out/1319/` (stats, `tri.log`, `open2.py`,
+`out/solo/{full,exterior}`). No in-game motion check. The headless
+series was cancelled at the host RAM gate before launch.

@@ -320,15 +320,17 @@ class _GeometryMixin:
             str(mask), {self.label(p): sum(s.index_count // 3 for s in subs) for p, subs in panel_subs.items()}
         )
 
-    def exterior(self, builder, lod: int, sections=None, **kwargs) -> list:
+    def exterior(self, builder, lod: int, sections=None, *, vista=None, **kwargs) -> list:
         """Exterior entry: the merged body only (vanilla exteriors have no panel parts).
         sections: the body's sections to draw (default all; cockpit.chase leaves out the LOD-1 cabin)."""
         hf_plates = kwargs.pop("host_free_plates", None)
         panel_subs = self._geometry(
-            builder, self.car.body if sections is None else sections, lod, self.ext_field, **kwargs
+            builder, self.car.body if sections is None else sections, lod, self.ext_field, vista=vista, **kwargs
         )
         if hf_plates:
             self.append_host_free_plates(builder, panel_subs, hf_plates, lod, exterior=True)
+        if vista:
+            vista.install(self, builder, panel_subs, kwargs["textures"])
         sources = [] if builder.dial_trace else None
         merged = self._merge(builder, panel_subs, sources=sources)
         drop = {id(s) for subs in panel_subs.values() for s in subs}
