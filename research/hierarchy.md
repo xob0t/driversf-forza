@@ -804,3 +804,79 @@ filtering unclaimed `< 0.05 m²` proved-door components out of `rem`
   `JAG_IPACE_18` (`+0.292 m`), `VW_TouaregR50_08` (`+0.327 m`), and
   `AUS_FX4_64` (`+0.215 m`) all rotate cleanly outward with non-empty detached
   parts. No in-game test.
+
+### Host-free asymmetric 3-door single rear side doors (`Part of #937`, confirmed-static)
+
+*December 2026, confirmed-static across 1,480 cars (`721` cached Xbox FH1/FM4 +
+`759` FH4 stock player cars) and all `150` vanilla DSF vehicles.*
+
+1. **Vanilla UPVH evidence:** Vanilla `dngvehicles.sp` natively ships single
+   rear side doors without an opposite partner: spool `199` (`Pick Up 03`,
+   `[31, 32, 55]`), spool `288` (`Pick Up 08`, `[31, 32, 55]`), and spool `208`
+   (`SUV 07`, `[31, 32, 54]`). `DamagePlan._partner()`, `upvh.lint`,
+   `hierarchy_gen.validate_invariants`, `fh4_doors.swinging_doors`,
+   `fh4_doors.active_door_hinge`, and `finalize_host_free_upvh` all support a
+   single rear role (`55` without `54`, or `54` without `55`) with zero phantom
+   opposite-side records.
+2. **759-car FH4 census (`3b229ba7`):** After PR `#1396` (`3edd4ade`) gated
+   `fh4_doors.door_bindings()` to proved side rear doors ahead of the rear axle
+   (rejecting split cargo tailgates `MIN_Traveller_65`/`FOR_Transit_65` and
+   centred canopy `HOT_2JetZ_18`), `110` FH4 cars prove at least one rear side
+   door bone (`105` both `LR`+`RR` — `103` 4-wheel host-free + `2` legacy 6x6;
+   `5` single rear bone `boneDoorRR`, `0` single `boneDoorLR`):
+   - `HYU_VelosterN_19` (`[LF, RF, RR]`, `hinges={31, 32, 55}`, `doors=2`):
+     asymmetric 3-door hatchback; `55` was omitted and inward `glassRR` (`58`
+     tris) was stuck on `(0, 0)`.
+   - `VW_DoubleCab_61` (`[LF, RF, RR]`, `hinges={55}`, `doors=2`; `LF`/`RF`
+     exhibit `2.83`/`2.24 mm` origin translation `>= 1.0 mm` so front doors
+     keep box hinges while `RR` has `0.00 mm` translation): asymmetric 3-door
+     crew-cab pickup; `55` was omitted and inward `glassRR` (`87` tris) was
+     stuck on `(0, 0)`.
+   - `VW_Type2_63` and `VW_Type2_HE_63` (`[LF, RF, RR]`, `hinges={31, 32, 55}`,
+     `body_class="van"`, `has_side_doors=True`, `doors=2`): emitted a partial
+     unproved role `53` (`1,326` / `1,343` lower-skin tris on a horizontal
+     `(0, 0, -1)` Z-axis hinge) instead of proved full `boneDoorRR` role `55`
+     (`4,209` tris including upper window frame + inner door card on its exact
+     FH4 3D rear-hinged suicide axis).
+   - `AUD_RS7_13` (`[RF, RR]`, `hinges={32, 55}`): 4-door Sportback whose
+     coarse LOD 2–5 `doorLF|doorRF` / `doorLR|doorRR` meshes bind to `root`
+     (causing `door_bindings` to drop `boneDoorLF`/`boneDoorLR`, while
+     production FH4 `gamedb=None` falls back to `coupe`/`doors=2`), dropping
+     both rear doors and inward `glassRR` (`220` tris).
+3. **Rule in `hierarchy_gen._detect_doors_and_wings` (zero fitted constants,
+   zero per-car exceptions):** Collect `proved_rear_roles = {c.door_role for c
+   in comps if c.door_role in (54, 55)}`, include `proved_rear_roles` in
+   `claimed_door_roles`, run the `(54, 55)` `_assign_side_pair(...,
+   claim_proved=True, align_pair=True)` pass whenever `doors >= 4 or
+   proved_rear_roles` (with `fallback=None` when `doors < 4`), and skip the
+   unproved van `52`/`53` fallback when `proved_rear_roles` is non-empty
+   (`if has_side_doors and doors < 4 and not proved_rear_roles:`). Because
+   `_assign_side_pair(..., align_pair=True)` only claims an unproved opposite
+   partner that overlaps the proved rear door in Z and Y (`_pick_aligned_partner`,
+   `fallback=None`), doorless left sides (`HYU_VelosterN_19`, `VW_DoubleCab_61`,
+   `VW_Type2_63`, `VW_Type2_HE_63`) omit `54` completely while `AUD_RS7_13`'s
+   real `+x` left rear door (`z_iou = 0.995`) is recovered cleanly alongside
+   proved `55`.
+4. **Full 1,480-car before (`3b229ba7`) vs after replay & 8-car paired builds:**
+   - **Xbox (`721` cached FH1+FM4 cars):** **`0 / 721` diffs** (byte-identical
+     UPVH SHA-256, `0` invariant errors).
+   - **FH4 (`759` stock cars):** exactly **`5 / 759` changed**
+     (`AUD_RS7_13`, `HYU_VelosterN_19`, `VW_DoubleCab_61`, `VW_Type2_63`,
+     `VW_Type2_HE_63`), **`754 / 759` identical**, `0` UPVH invariant errors;
+     host-free inward rear-door glass bindings reach `100%` of 4-wheel cars
+     (`167/174 -> 170/174` sections on the production `gamedb=None` path, leaving
+     only the `2` 6x6 legacy fallbacks `HEN_Velociraptor6x6_18` and
+     `MER_G63AMG6x6_14`).
+   - **Paired `--host-free` builds (`16` `.dsfcar` packages, `dsfcar.validate
+     == []`, `0 problem(s)` lint):** all `3` controls (`AUS_FX4_64`,
+     `FOR_Transit_65`, `MIN_Traveller_65`) have byte-identical `car.sp`. All `5`
+     changed cars have **`0` opposite-side triangle leaks** across `kind 0`
+     (`mask=4/8/16`, both `part 0` and detached parts), `kind 1` (`mask=64`),
+     and `kind 2` (`mask=2`), with `55°` open-door glass-to-door separation
+     dropping to **`0.0 mm`** (`HYU_VelosterN_19`: `666.6 -> 0.0 mm`, `58`
+     inward `glassRR` tris on `(19, 22)`; `VW_DoubleCab_61`: `514.4 -> 0.0 mm`,
+     `87` inward `glassRR` tris on `(16, 19)`; `AUD_RS7_13`: `818.6 -> 0.0 mm`,
+     `220` inward `glassRR` tris on `(19, 22)`). `VW_Type2_63` /
+     `VW_Type2_HE_63` move from partial role `53` (`1,326` / `1,343` tris,
+     horizontal Z-axis) to full proved suicide role `55` (`4,209` tris each,
+     exact FH4 3D vertical hinge). No in-game VM run.
