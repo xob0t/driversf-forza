@@ -42,6 +42,7 @@ from dsfforza.convert.fh4_gauges.geometry import (
     _element_affine_matrix,
     _is_axis_aligned_pos,
     _locate_island,
+    _trans_2d,
     _transform_box_aabb,
 )
 from dsfforza.convert.fh4_gauges.resources import (
@@ -155,8 +156,15 @@ def _tach_static_skip(name: str, vis: str, op: float, st: _GearEvalState) -> boo
 
 
 def _curve_is_binary(curve: tuple[tuple[float, float, float], ...]) -> bool:
-    return all(
+    """True when the effective opacity curve is strictly constant 0 or 1 on every open interval."""
+    if not all(
         (abs(vl) <= 1e-6 or abs(vl - 1.0) <= 1e-6) and (abs(vr) <= 1e-6 or abs(vr - 1.0) <= 1e-6) for _, vl, vr in curve
+    ):
+        return False
+    return all(
+        abs(curve[i][2] - curve[i + 1][1]) <= 1e-6
+        for i in range(len(curve) - 1)
+        if curve[i + 1][0] > curve[i][0] + 1e-9
     )
 
 
@@ -660,6 +668,44 @@ def _eval_tach_text(
     return True
 
 
+def _paint_tach_root_bg(
+    node: ET.Element,
+    col: tuple[int, int, int],
+    next_px: float,
+    next_py: float,
+    next_m: np.ndarray | None,
+    tst: _TachEvalState,
+) -> bool:
+    if next_m is None and next_px == 0.0 and next_py == 0.0:
+        tst.ops.append(_TachOp("static", ("fill", col)))
+        tst.has_base = True
+        return True
+    cw, ch = float(node.get("Width", _PAGE[0])), float(node.get("Height", _PAGE[1]))
+    if not (math.isfinite(cw) and math.isfinite(ch)) or cw < 0 or ch < 0:
+        return False
+    root_m = next_m if next_m is not None else _trans_2d(next_px, next_py)
+    if _rect_covers_box_interior(root_m, cw, ch, 0.0, has_stroke=False, box_n=tst.base_st.box_n):
+        tst.ops.append(_TachOp("static", ("fill", col)))
+        tst.has_base = True
+        return True
+    # FH4 clears DigitalGaugeTexture to (0, 0, 0, 0) before painting the root Canvas.
+    tst.ops.append(_TachOp("static", ("fill", (0, 0, 0))))
+    tst.has_base = True
+    if cw == 0.0 or ch == 0.0:
+        return True
+    nx0, ny0, nx1, ny1 = tst.base_st.box_n
+    bx0, by0, bx1, by1 = _transform_box_aabb(root_m, 0.0, 0.0, cw, ch)
+    if bx1 <= nx0 or bx0 >= nx1 or by1 <= ny0 or by0 >= ny1:
+        return True
+    if next_m is None:
+        bounds = (next_px, next_py, next_px + cw, next_py + ch)
+        clipped = (max(bounds[0], nx0), max(bounds[1], ny0), min(bounds[2], nx1), min(bounds[3], ny1))
+        tst.ops.append(_TachOp("static", ("rect", col, bounds, clipped, 1.0)))
+    else:
+        tst.ops.append(_TachOp("static", ("stroked_rect", col, None, 0.0, next_m, cw, ch, 1.0)))
+    return True
+
+
 def _eval_tach_canvas_bg(
     node: ET.Element,
     root: ET.Element,
@@ -682,9 +728,7 @@ def _eval_tach_canvas_bg(
     if col is None:
         return False
     if node is root:
-        tst.ops.append(_TachOp("static", ("fill", col)))
-        tst.has_base = True
-        return True
+        return _paint_tach_root_bg(node, col, next_px, next_py, next_m, tst)
     cw, ch = float(node.get("Width", 0)), float(node.get("Height", 0))
     nx0, ny0, nx1, ny1 = tst.base_st.box_n
     if not (math.isfinite(cw) and math.isfinite(ch)) or cw < 0 or ch < 0:

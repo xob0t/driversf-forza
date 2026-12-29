@@ -10,6 +10,7 @@ Covers the four zero-fit, zero-HLSL WPF/XAML features:
 from __future__ import annotations
 
 import unittest
+from xml.etree import ElementTree as ET
 
 import numpy as np
 from tests import test_fh4_gauges_part8b as t_8b
@@ -375,6 +376,105 @@ class StaticAffineImageTests(unittest.TestCase):
             make_needle_page(156.0, 168.0), sub2, uv2, ix2, fonts={}, images={"needle": needle_img, "oil": oil_img}
         )
         self.assertIsNone(bad_panel)
+
+    def test_tach_stroked_rect_rejects_linear_opacity_ramp_accepts_discrete_step(self):
+        # Overlapping Fill + Stroke cannot be scaled by a continuous 0->1 opacity ramp on one layer;
+        # _curve_is_binary must reject LinearDoubleKeyFrame 0->1 ramps while accepting DiscreteDoubleKeyFrame steps.
+        _sec, sub, uv, ix = _gear_island_mesh(200.0, 120.0, 260.0, 180.0)
+
+        def make_tach_page(kf_tag: str):
+            sb = (
+                '<Storyboard x:Key="TachSb">'
+                '<DoubleAnimationUsingKeyFrames Storyboard.TargetName="Led" '
+                'Storyboard.TargetProperty="(UIElement.Opacity)">'
+                f'<{kf_tag} KeyTime="0" Value="0"/>'
+                f'<{kf_tag} KeyTime="0:0:0.5" Value="1"/>'
+                f'<{kf_tag} KeyTime="0:0:1" Value="1"/>'
+                "</DoubleAnimationUsingKeyFrames></Storyboard>"
+            )
+            body = (
+                '<f:StoryboardController SeekPct="{Binding Tach}" Target="{StaticResource TachSb}"/>'
+                '<Rectangle x:Name="Led" Fill="#FFFF0000" Stroke="#FF0000FF" StrokeThickness="4" '
+                'Canvas.Left="210" Canvas.Top="130" Width="30" Height="30" Opacity="0"/>'
+            )
+            return fixtures._page(body, resources=sb, max_rpm=8000)
+
+        self.assertIsNone(fixtures._find(make_tach_page("LinearDoubleKeyFrame"), sub, uv, ix, fonts={}))
+        ok_panel = fixtures._find(make_tach_page("DiscreteDoubleKeyFrame"), sub, uv, ix, fonts={})
+        self.assertIsNotNone(ok_panel)
+        self.assertIsNotNone(ok_panel.tach)
+        self.assertEqual(len(ok_panel.tach.layers), 1)
+
+    def test_transformed_root_canvas_background_clips_to_root_bounds(self):
+        # Root <Canvas Background="#FFFF0000"> shifted right by TranslateTransform X=230 over an island at x=200..260:
+        # pixels left of x=230 must stay cleared black (0, 0, 0) instead of leaking red, while x>=230 is red.
+        _sec, sub, uv, ix = _gear_island_mesh(200.0, 120.0, 260.0, 180.0)
+        root_rt = '<Canvas.RenderTransform><TranslateTransform X="230"/></Canvas.RenderTransform>'
+
+        # 1. Gear (canvas.py) path
+        gear_xml = (
+            '<Page xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
+            'xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:f="clr-namespace:ForzaUI">'
+            '<Canvas x:Name="LayoutRoot" Background="#FFFF0000" Width="1280" Height="720">'
+            f"{root_rt}"
+            '<f:FastTextBlock Text="{Binding Gear}" FontFamily="Horizon_A" Foreground="White" '
+            'TextAlignment="Center" Canvas.Left="-25" Canvas.Top="130" Width="50" FontSize="36"/>'
+            "</Canvas></Page>"
+        )
+        gear_panel = fixtures._find(ET.fromstring(gear_xml), sub, uv, ix, fonts=self.fonts)
+        self.assertIsNotNone(gear_panel)
+        tile = gear_panel.gears[0].tiles[0]
+        # Tile origin is (199, 119): x=200 -> col 1 (outside transformed root -> black),
+        # x=255 -> col 56 (inside transformed root -> red; row 2 is above gear glyph).
+        self.assertEqual(tuple(tile[2, 1]), (0, 0, 0))
+        self.assertEqual(tuple(tile[2, 56]), (255, 0, 0))
+
+        # 2. Live tach (tach.py) path
+        tach_xml = (
+            '<Page xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
+            'xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:f="clr-namespace:ForzaUI">'
+            "<Page.Resources>"
+            '<f:DigitalGaugeConfig MaxRpm="8000"/>'
+            '<Storyboard x:Key="TachSb">'
+            '<DoubleAnimationUsingKeyFrames Storyboard.TargetName="Led" '
+            'Storyboard.TargetProperty="(UIElement.Opacity)">'
+            '<DiscreteDoubleKeyFrame KeyTime="0" Value="0"/>'
+            '<DiscreteDoubleKeyFrame KeyTime="0:0:0.5" Value="1"/>'
+            "</DoubleAnimationUsingKeyFrames></Storyboard>"
+            "</Page.Resources>"
+            '<Canvas x:Name="LayoutRoot" Background="#FFFF0000" Width="1280" Height="720">'
+            f"{root_rt}"
+            '<f:StoryboardController SeekPct="{Binding Tach}" Target="{StaticResource TachSb}"/>'
+            '<Rectangle x:Name="Led" Fill="#FF00FF00" Canvas.Left="10" Canvas.Top="140" Width="10" Height="10" Opacity="0"/>'
+            "</Canvas></Page>"
+        )
+        tach_panel = fixtures._find(ET.fromstring(tach_xml), sub, uv, ix, fonts={})
+        self.assertIsNotNone(tach_panel)
+        self.assertIsNotNone(tach_panel.tach)
+        base_rgb = tach_panel.tach.bases[0].pixels
+        # Crop origin is (199, 119): col 1 (x=200) is black, col 56 (x=255) is red.
+        self.assertEqual(tuple(base_rgb[2, 1]), (0, 0, 0))
+        self.assertEqual(tuple(base_rgb[2, 56]), (255, 0, 0))
+
+        # 3. Rotated root Canvas (next_m is not None): top edge rotates downward at y = x * tan(20 deg) ~ 73.2 at x=201,
+        #    so an island at x=200..260, y=20..80 has (201, 21) outside (black) and (201, 79) inside (red).
+        _sec3, sub3, uv3, ix3 = _gear_island_mesh(200.0, 20.0, 260.0, 80.0)
+        rot_xml = (
+            '<Page xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
+            'xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:f="clr-namespace:ForzaUI">'
+            '<Canvas x:Name="LayoutRoot" Background="#FFFF0000" Width="1280" Height="720">'
+            '<Canvas.RenderTransform><RotateTransform Angle="20"/></Canvas.RenderTransform>'
+            '<f:FastTextBlock Text="{Binding Gear}" FontFamily="Horizon_A" Foreground="White" '
+            'TextAlignment="Center" Canvas.Left="205" Canvas.Top="-45" Width="50" FontSize="36"/>'
+            "</Canvas></Page>"
+        )
+        rot_panel = fixtures._find(ET.fromstring(rot_xml), sub3, uv3, ix3, fonts=self.fonts)
+        self.assertIsNotNone(rot_panel)
+        rot_tile = rot_panel.gears[0].tiles[0]
+        # Crop origin is (199, 19): (x=201, y=21) -> row 2, col 2 is outside rotated root -> black;
+        # (x=201, y=79) -> row 60, col 2 is inside rotated root -> red.
+        self.assertEqual(tuple(rot_tile[2, 2]), (0, 0, 0))
+        self.assertEqual(tuple(rot_tile[60, 2]), (255, 0, 0))
 
 
 if __name__ == "__main__":
