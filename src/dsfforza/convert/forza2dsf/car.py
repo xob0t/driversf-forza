@@ -155,7 +155,7 @@ def load_car(folder: Path, name: str, gamedb: Path | None = None) -> ForzaCar:
         [s for s in vanilla if s.name != "wheel" and id(s) not in taken],
         wheel,
         load_rotors(folder),
-        factory_livery=forza_materials.has_factory_livery(db, name),
+        factory_livery=forza_materials.has_factory_livery(db, name, folder=folder),
     )
     try:
         st = path.stat()

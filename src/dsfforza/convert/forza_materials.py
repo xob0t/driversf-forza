@@ -40,10 +40,12 @@ UVs: atlas uv = raw * scale + offset with the subsection's m_UVOffsetScale
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import re
 import sqlite3
 import sys
+from collections.abc import Sequence
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -321,25 +323,34 @@ ALPHA_TESTED = {
 }
 
 
-def has_factory_livery(gamedb: Path | None, media: str) -> bool:
-    """Can one nodamage atlas supply the stock livery for every factory colour?
+def has_factory_livery(gamedb: Path | None, media: str, folder: Path | None = None) -> bool:
+    """Can the car's available nodamage sheet(s) supply the stock livery for every factory colour?
 
-    FM4 0x82407bbc..0x82407c0c loads HasRaceLivery == 1. The same flag
-    also covers colour-dependent artwork, but the port has only one base
-    texture. See research/forza-decal-re.md §10 for the shader and variants.
+    FM4 0x82407bbc..0x82407c0c loads HasRaceLivery == 1. Single-base cars use
+    nodamage.tga directly; multi-base HasRaceLivery cars (KOE_Agera_11) enable
+    the stock race shader once at least two of their factory sheets are present
+    on disk (#1209). See research/forza-decal-re.md §10.
     """
     if gamedb is None:
         return False
     try:
         with closing(sqlite3.connect(Path(gamedb).resolve().as_uri() + "?mode=ro", uri=True)) as db:
             bases = db.execute(
-                "SELECT DISTINCT lower(c.BaseTexture) FROM Data_Car d JOIN Combo_Colors c ON c.Ordinal = d.Id "
+                "SELECT DISTINCT lower(trim(c.BaseTexture)) FROM Data_Car d JOIN Combo_Colors c ON c.Ordinal = d.Id "
                 "WHERE d.MediaName = ? COLLATE NOCASE AND d.HasRaceLivery = 1",
                 (media,),
             ).fetchall()
     except sqlite3.Error:
         return False
-    return bases == [("nodamage.tga",)]
+    if bases == [("nodamage.tga",)]:
+        return True
+    if folder is None or len(bases) <= 1:
+        return False
+    sheets = available_base_sheets(folder)
+    if not sheets:
+        return False
+    present = sum(1 for (b,) in bases if b and f"{Path(b).stem.lower()}.xds" in sheets)
+    return present >= 2
 
 
 def triangle_max_alpha(atlas: tuple[int, int, bytearray], uvs) -> int:
@@ -842,6 +853,8 @@ def resolve_all(sections: list[carbin.Section], lod: int | None = None):
 # Like scene_atlas, an offline Xbox conversion may supply sheets without
 # replacing any files in its source folder. Keep concurrent builds isolated.
 _BASE_TEXTURES = ContextVar("base_textures", default=None)
+BASE_DIR = "base_textures"
+_BASE_PAIR = ("nodamage.xds", "nodamage_lod0.xds")
 
 
 @contextmanager
@@ -856,6 +869,72 @@ def base_textures(folder: Path, paths: dict[str, Path]):
 def selected_base(folder: Path, name: str) -> Path | None:
     current = _BASE_TEXTURES.get()
     return current[1].get(name) if current is not None and current[0] == folder.resolve() else None
+
+
+def available_base_sheets(folder: Path) -> dict[str, Path] | None:
+    """All readable nodamage*.xds sheets in `folder`, keyed by lower-case original filename.
+
+    Checks loose root sheets, `base_textures/` originals extracted by Phase 1 (#1209),
+    and the canonical pair mapped via `source.json` and any active `base_textures()` override.
+    Returns None when `source.json` exists and is malformed (fail closed).
+    """
+    folder = Path(folder)
+    if not folder.is_dir():
+        return {}
+    files = {
+        p.name.lower(): p
+        for p in folder.iterdir()
+        if p.name.lower().startswith("nodamage") and p.suffix.lower() == ".xds" and p.is_file()
+    }
+    sheets = {name: path for name, path in files.items() if name not in _BASE_PAIR}
+    originals = folder / BASE_DIR
+    if originals.is_dir():
+        for p in originals.iterdir():
+            low = p.name.lower()
+            if low.startswith("nodamage") and p.suffix.lower() == ".xds" and p.is_file():
+                sheets[low] = p
+    bound: dict[str, str] = {}
+    stamp_path = folder / "source.json"
+    if stamp_path.is_file():
+        try:
+            stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(stamp, dict) or not isinstance(variants := stamp.get("variants", {}), dict):
+            return None
+        if any(not isinstance(v, str) for v in variants.values()):
+            return None
+        bound = {k.lower(): v.lower() for k, v in variants.items()}
+    folder_resolved = folder.resolve()
+    for key in _BASE_PAIR:
+        selected = selected_base(folder, key)
+        if selected is not None and selected.is_file():
+            sel_name = selected.name.lower()
+            if sel_name in _BASE_PAIR and selected.parent.resolve() == folder_resolved:
+                sheets.setdefault(bound.get(sel_name, sel_name), selected)
+            else:
+                sheets[sel_name] = selected
+        if key in files:
+            sheets.setdefault(bound.get(key, key), files[key])
+    return sheets
+
+
+def resolve_base_paths(folder: Path, bases: Sequence[str], *, lod0: bool = False) -> list[Path]:
+    """Resolve ordered `BaseTexture` stems/filenames to `.xds` paths in `folder`.
+
+    Missing LOD0 variants (e.g. `TOY_RAV4Sport_04/nodamage_silvertrim_LOD0.xds`)
+    fall back to plain `nodamage_lod0.xds`, then to `texture_path(..., NODAMAGE, lod0=lod0)`.
+    """
+    sheets = available_base_sheets(folder) or {}
+    fallback = sheets.get("nodamage_lod0.xds" if lod0 else "nodamage.xds")
+    if fallback is None:
+        fallback = texture_path(folder, NODAMAGE, lod0=lod0)
+    out: list[Path] = []
+    for base in bases:
+        stem = Path(base).stem.lower() or "nodamage"
+        want = f"{stem}_lod0.xds" if lod0 else f"{stem}.xds"
+        out.append(sheets.get(want, fallback))
+    return out
 
 
 def texture_path(car_dir: Path, family: str, lod0: bool = False, damaged: bool = False) -> Path:

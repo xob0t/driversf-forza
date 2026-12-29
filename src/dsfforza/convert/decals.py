@@ -228,6 +228,7 @@ class Plan:
     routes: dict[int, Route] = field(default_factory=dict)
     textures: dict[str, bytes] = field(default_factory=dict)
     materials: dict[str, tuple[str, Spec | trims.Surface]] = field(default_factory=dict)
+    multi_textures: dict[str, list[str]] = field(default_factory=dict)
 
     def for_lods(self, lods):
         """Select trim MACOs per entry. All passes share the same MACO, and
@@ -457,6 +458,106 @@ def _apply_layout(slices, uv, w: int, h: int, layout):
     return width, height, rects
 
 
+def _decoded_image(path) -> np.ndarray:
+    w, h, raw = fm._decoded(path)
+    return np.frombuffer(raw, np.uint8).reshape(h, w, 4)
+
+
+def _encode_rects(
+    path, image: np.ndarray, width: int, height: int, rects, *, opaque=False, is_srgb=False, repeat=False
+):
+    """PWL to DSF sRGB over `rects`, preserving BC3 alpha blocks at mip zero when available."""
+    h, w = image.shape[:2]
+    rgba = np.zeros((height, width, 4), np.uint8)
+    src = None
+    fmt = None
+    if path is not None:
+        blocks, sw, sh, fmt = _untiled(path)
+        if fmt == b"DXT5" and (sw, sh) == (w, h):
+            src = np.frombuffer(blocks, np.uint8).reshape(h // 4, w // 4, 16)
+    for (x, y), (dx, dy), (u, v) in rects:
+        if x >= 0 and x + dx <= w and y >= 0 and y + dy <= h:
+            rgba[v : v + dy, u : u + dx] = image[y : y + dy, x : x + dx]
+        else:
+            rgba[v : v + dy, u : u + dx] = image[np.arange(y, y + dy)[:, None] % h, np.arange(x, x + dx) % w]
+    if not is_srgb:
+        rgba[:, :, :3] = ls.PWL_TO_SRGB_LUT[rgba[:, :, :3]]
+    # BC1 shared sheets (bumper frame and undercarriage) have no alpha input.
+    fourcc = b"DXT1" if opaque or (repeat and fmt == b"DXT1") else b"DXT5"
+    overwrite_mip0_alpha = src is not None and not opaque and fourcc == b"DXT5"
+    data = bytearray(dds.dds_file(rgba, width, height, fourcc=fourcc, skip_mip0_alpha=overwrite_mip0_alpha))
+    # DDS dwCaps 0x8000 selects the sRGB read, as on DSF's shared paint.
+    struct.pack_into("<I", data, 108, struct.unpack_from("<I", data, 108)[0] | 0x8000)
+    if src is not None and not opaque:
+        dst = np.frombuffer(data, np.uint8, width * height, 128).reshape(height // 4, width // 4, 16)
+        for (x, y), (dx, dy), (u, v) in rects:
+            dst[v // 4 : (v + dy) // 4, u // 4 : (u + dx) // 4, :8] = src[
+                np.arange(y // 4, (y + dy) // 4)[:, None] % (h // 4), np.arange(x // 4, (x + dx) // 4) % (w // 4), :8
+            ]
+    return bytes(data)
+
+
+def _pack_multi_rects(paths, images, width: int, height: int, rects, *, opaque=False, is_srgb=False):
+    """Pack multiple variant sheets onto shared `rects`, deduplicating identical paths and DDS blobs."""
+    by_path: dict[object, int] = {}
+    by_blob: dict[bytes, int] = {}
+    unique: list[bytes] = []
+    slots: list[int] = []
+    for path, img in zip(paths, images):
+        pkey = path.resolve() if path is not None else None
+        if pkey is not None and pkey in by_path:
+            slots.append(by_path[pkey])
+            continue
+        blob = _encode_rects(path, img, width, height, rects, opaque=opaque, is_srgb=is_srgb)
+        idx = by_blob.get(blob)
+        if idx is None:
+            idx = len(unique)
+            unique.append(blob)
+            by_blob[blob] = idx
+        if pkey is not None:
+            by_path[pkey] = idx
+        slots.append(idx)
+    return unique, slots
+
+
+def _store_multi_textures(
+    textures: dict[str, bytes], multi: dict[str, list[str]], family: str, unique, slots
+) -> list[str]:
+    keys = [family if i == 0 else f"{family}#{i}" for i in range(len(unique))]
+    textures.update(zip(keys, unique))
+    slot_keys = [keys[i] for i in slots]
+    if len(unique) >= 2:
+        multi[family] = slot_keys
+    return keys
+
+
+def _group_differs(images: list[np.ndarray], group: list[Route], *, opaque: bool) -> bool:
+    """True if any variant differs from sheet 0 across `group`'s wrapped UV pixel support."""
+    base = images[0]
+    h, w = base.shape[:2]
+    if any(img.shape[:2] != (h, w) for img in images[1:]):
+        return True
+    uv = np.concatenate([r.uv[r.selected] for r in group if r.selected.any()])
+    if not len(uv):
+        return False
+    lo, hi = uv.min(axis=1), uv.max(axis=1)
+    ch = 3 if opaque else 4
+    if ((hi - lo) >= 1.0).any():
+        return any(not np.array_equal(base[:, :, :ch], img[:, :, :ch]) for img in images[1:])
+    mask = np.zeros((h, w), dtype=bool)
+    u_px, v_px = uv[:, :, 0] * w, uv[:, :, 1] * h
+    x0 = np.floor(u_px.min(axis=1)).astype(np.int64) - 1
+    y0 = np.floor(v_px.min(axis=1)).astype(np.int64) - 1
+    x1 = np.ceil(u_px.max(axis=1)).astype(np.int64) + 1
+    y1 = np.ceil(v_px.max(axis=1)).astype(np.int64) + 1
+    for a, b, c, d in zip(x0.tolist(), y0.tolist(), x1.tolist(), y1.tolist()):
+        xs = np.arange(a, c) % w
+        ys = np.arange(b, d) % h
+        mask[np.ix_(ys, xs)] = True
+    ref = base[mask, :ch]
+    return any(not np.array_equal(ref, img[mask, :ch]) for img in images[1:])
+
+
 def _pack_slices(path, image, slices, *, repeat=False, layout=None, opaque=False):
     """PWL to DSF sRGB, preserving the original BC3 alpha block bits at mip zero."""
     cache_key = None
@@ -490,28 +591,7 @@ def _pack_slices(path, image, slices, *, repeat=False, layout=None, opaque=False
         width, height, rects = w, h, [((0, 0), (w, h), (0, 0))]
     else:
         width, height, rects = _apply_layout(slices, uv, w, h, layout)
-    rgba = np.zeros((height, width, 4), np.uint8)
-    blocks, sw, sh, fmt = _untiled(path)
-    src = np.frombuffer(blocks, np.uint8).reshape(h // 4, w // 4, 16) if fmt == b"DXT5" and (sw, sh) == (w, h) else None
-    for (x, y), (dx, dy), (u, v) in rects:
-        if x >= 0 and x + dx <= w and y >= 0 and y + dy <= h:
-            rgba[v : v + dy, u : u + dx] = image[y : y + dy, x : x + dx]
-        else:
-            rgba[v : v + dy, u : u + dx] = image[np.arange(y, y + dy)[:, None] % h, np.arange(x, x + dx) % w]
-    rgba[:, :, :3] = ls.PWL_TO_SRGB_LUT[rgba[:, :, :3]]
-    # BC1 shared sheets (bumper frame and undercarriage) have no alpha input.
-    fourcc = b"DXT1" if opaque or (repeat and fmt == b"DXT1") else b"DXT5"
-    overwrite_mip0_alpha = src is not None and not opaque and fourcc == b"DXT5"
-    data = bytearray(dds.dds_file(rgba, width, height, fourcc=fourcc, skip_mip0_alpha=overwrite_mip0_alpha))
-    # DDS dwCaps 0x8000 selects the sRGB read, as on DSF's shared paint.
-    struct.pack_into("<I", data, 108, struct.unpack_from("<I", data, 108)[0] | 0x8000)
-    if src is not None and not opaque:
-        dst = np.frombuffer(data, np.uint8, width * height, 128).reshape(height // 4, width // 4, 16)
-        for (x, y), (dx, dy), (u, v) in rects:
-            dst[v // 4 : (v + dy) // 4, u // 4 : (u + dx) // 4, :8] = src[
-                np.arange(y // 4, (y + dy) // 4)[:, None] % (h // 4), np.arange(x // 4, (x + dx) // 4) % (w // 4), :8
-            ]
-    out_bytes = bytes(data)
+    out_bytes = _encode_rects(path, image, width, height, rects, opaque=opaque, repeat=repeat)
     if cache_key is not None:
         _REPEAT_PACK_CACHE[cache_key] = out_bytes
         while len(_REPEAT_PACK_CACHE) > _REPEAT_PACK_KEEP:
@@ -733,14 +813,40 @@ def _trim_maps(group, w, h, *, opaque: bool = True):
     yield "", all_slices, layout
 
 
-def _pack_body(result, folder, image, routes):
+def _pack_trim_group(result, path, image, name, group, w: int, h: int, shared: list) -> None:
+    opaque = name != "frame"
+    maps = list(_trim_maps(group, w, h, opaque=opaque))
+    near_ids = {id(r) for suffix, parts, _ in maps if not suffix for r, _ in parts}
+    for suffix, parts, layout in maps:
+        key = name + suffix
+        for r, mask in parts:
+            if suffix and id(r) in near_ids:
+                r.coarse = mask
+            else:
+                r.name = key
+        family = "trim_" + key
+        if layout is None and name == "frame":
+            shared.extend(parts)
+            family = fm.NODAMAGE
+        else:
+            result.textures[family] = _pack_slices(path, image, parts, layout=layout, opaque=opaque)
+        result.materials[key] = (family, result.materials[name][1])
+
+
+def _pack_body(result, folder, image, routes, *, base_paths=None, base_images=None):
     """Pack the race RGB charts separately from the livery and cabin (#315).
 
     Frame can share the original sheet if it wraps or cannot be
     reduced. Each cropped map is a texel translation with real neighbours
     around every rectangle. Only frame needs the source alpha.
+
+    For multi-base Xbox cars (`len(base_paths) >= 2`), keep all active main
+    sheets uncropped in kind 0 so kind 2 and retained kind-1 main-shell parts
+    share the same TEXC UIDs, and route any RGB-varying trims to those sheets
+    with zero duplicate TEXC bytes (#1209).
     """
-    path = fm.texture_path(folder, fm.NODAMAGE)
+    multi = base_paths is not None and len(base_paths) >= 2
+    path = base_paths[0] if multi else fm.texture_path(folder, fm.NODAMAGE)
     h, w = image.shape[:2]
     shared: list[tuple[Route, np.ndarray]] = []
     groups: dict[str, list[Route]] = {}
@@ -749,36 +855,27 @@ def _pack_body(result, folder, image, routes):
             groups.setdefault(r.name, []).append(r)
         else:
             shared.append((r, r.selected))
+    varying_trims = False
     for name, group in groups.items():
-        opaque = name != "frame"
-        maps = list(_trim_maps(group, w, h, opaque=opaque))
-        near_ids = {id(r) for suffix, parts, _ in maps if not suffix for r, _ in parts}
-        for suffix, parts, layout in maps:
-            key = name + suffix
-            for r, mask in parts:
-                if suffix:
-                    if id(r) in near_ids:
-                        r.coarse = mask
-                    else:
-                        r.name = key
-                else:
-                    r.name = key
-            family = "trim_" + key
-            if layout is None and name == "frame":
-                shared.extend(parts)
-                family = fm.NODAMAGE
-            else:
-                result.textures[family] = _pack_slices(path, image, parts, layout=layout, opaque=opaque)
-            result.materials[key] = (family, result.materials[name][1])
-    if shared:
-        result.textures[fm.NODAMAGE] = _pack_slices(path, image, shared)
+        if multi and base_images is not None and _group_differs(base_images, group, opaque=name != "frame"):
+            varying_trims = True
+            result.materials[name] = (fm.NODAMAGE, result.materials[name][1])
+        else:
+            _pack_trim_group(result, path, image, name, group, w, h, shared)
+    if shared or varying_trims:
+        if multi and base_images is not None:
+            rects = [((0, 0), (w, h), (0, 0))]
+            unique, slots = _pack_multi_rects(base_paths, base_images, w, h, rects, opaque=False)
+            _store_multi_textures(result.textures, result.multi_textures, fm.NODAMAGE, unique, slots)
+        else:
+            result.textures[fm.NODAMAGE] = _pack_slices(path, image, shared)
 
 
-def _pack_family(result, folder, family, groups, image, routes):
+def _pack_family(result, folder, family, groups, image, routes, *, base_paths=None, base_images=None):
     if not routes:
         return
     if family == fm.NODAMAGE:
-        _pack_body(result, folder, image, routes)
+        _pack_body(result, folder, image, routes, base_paths=base_paths, base_images=base_images)
     elif family == "solid":
         result.textures[family] = dds.dds_file(bytes([255]) * 64, 4, 4)
     else:
@@ -793,7 +890,97 @@ def _nodamage_techniques(native, *, factory_livery):
     return techniques - {"liverybadge"}
 
 
-def plan(folder, sections, lods, wheels, *, factory_livery=False, encode=True):
+def _union_alpha_mask(images: list[np.ndarray], *, threshold: int) -> tuple[np.ndarray, np.ndarray]:
+    """Union of `alpha >= threshold` (or `> 0` when threshold == 1) across variant sheets."""
+    h, w = images[0].shape[:2]
+    mask = images[0][:, :, 3] >= threshold
+    for img in images[1:]:
+        if img.shape[:2] == (h, w):
+            mask = mask | (img[:, :, 3] >= threshold)
+        else:
+            mask = np.ones((h, w), dtype=bool)
+            break
+    summed = np.pad(mask, ((1, 0), (1, 0))).cumsum(0, dtype=np.int32).cumsum(1, dtype=np.int32)
+    return summed, mask
+
+
+def _load_family_images(family, groups, root, atlases, multi_bases):
+    if family == "solid":
+        return None, None
+    if family == fm.NODAMAGE and multi_bases is not None:
+        variant_images = [_decoded_image(p) for p in multi_bases]
+        return variant_images[0], variant_images
+    w, h, raw = fm._decoded(root / family) if family in groups else atlases.get(family)
+    return np.frombuffer(raw, np.uint8).reshape(h, w, 4), None
+
+
+def _plan_family(
+    result,
+    folder,
+    family,
+    parts,
+    levels,
+    techniques,
+    settings,
+    *,
+    native,
+    groups,
+    root,
+    atlases,
+    factory_livery,
+    encode,
+    multi_bases,
+):
+    routes = []
+    alpha_pos = summed = image = variant_images = None
+    for section in parts:
+        for sub in section.subsections:
+            tech = sub.material.lower()
+            if sub.lod not in levels or tech not in techniques or not _eligible(section, sub, tech, native):
+                continue
+            if image is None and family != "solid":
+                try:
+                    image, variant_images = _load_family_images(family, groups, root, atlases, multi_bases)
+                except FileNotFoundError:
+                    continue
+            uv = source_uv(section, sub)
+            if not np.isfinite(uv).all():
+                continue
+            # A transparent texel still multiplies live paint by PaintScale.
+            # Shared DSF paint can replace it only for the identity scale.
+            if not factory_livery and tech in BODY and settings.get(tech, {}).get("PaintScale", 1.0) == 1:
+                if summed is None:
+                    summed, alpha_pos = _union_alpha_mask(variant_images or [image], threshold=1)
+                chosen = paint_mask(uv, summed, alpha_pos)
+                if not chosen.any():
+                    continue
+            else:
+                chosen = np.ones(len(uv), bool)
+            s = (
+                trims.surface(tech, native[tech])
+                if tech in native
+                else spec(tech, settings, factory_livery=factory_livery)
+            )
+            r = Route(tech, uv, chosen, lod=sub.lod)
+            if family in groups:
+                r.origin = trims.transform(uv, family, s.scale)
+            routes.append(r)
+            result.routes[id(sub)] = r
+            result.materials[tech] = (family, s)
+    if encode:
+        _pack_family(
+            result,
+            folder,
+            family,
+            groups,
+            image,
+            routes,
+            base_paths=multi_bases if family == fm.NODAMAGE else None,
+            base_images=variant_images if family == fm.NODAMAGE else None,
+        )
+
+
+def plan(folder, sections, lods, wheels, *, factory_livery=False, encode=True, base_paths=None):
     result = Plan()
     atlases = fm.AtlasCache(folder, read_only=True)
     body_settings = fm.shader_settings(folder)
@@ -803,6 +990,7 @@ def plan(folder, sections, lods, wheels, *, factory_livery=False, encode=True):
     for tech in native.keys() - trims.RGB:
         groups.setdefault(trims.SHARED.get(tech, "solid"), set()).add(tech)
     body_techs = _nodamage_techniques(native, factory_livery=factory_livery)
+    multi_bases = list(base_paths) if base_paths and len(base_paths) >= 2 else None
     for family, parts, levels, techniques, settings in (
         (fm.NODAMAGE, sections, lods, body_techs, body_settings),
         (fm.LIGHTS, sections, lods, {"lights_body"} if factory_livery else set(), body_settings),
@@ -810,54 +998,32 @@ def plan(folder, sections, lods, wheels, *, factory_livery=False, encode=True):
         (fm.BADGE2, sections, lods, {"badge2"}, body_settings),
         (fm.WHEEL, *wheels, WHEEL, fm.wheel_shader_settings(folder)),
     ):
-        routes = []
-        alpha_pos = summed = image = None
-        for section in parts:
-            for sub in section.subsections:
-                tech = sub.material.lower()
-                if sub.lod not in levels or tech not in techniques or not _eligible(section, sub, tech, native):
-                    continue
-                if image is None and family != "solid":
-                    try:
-                        w, h, raw = fm._decoded(root / family) if family in groups else atlases.get(family)
-                    except FileNotFoundError:
-                        continue
-                    image = np.frombuffer(raw, np.uint8).reshape(h, w, 4)
-                uv = source_uv(section, sub)
-                if not np.isfinite(uv).all():
-                    continue
-                # A transparent texel still multiplies live paint by PaintScale.
-                # Shared DSF paint can replace it only for the identity scale.
-                if not factory_livery and tech in BODY and settings.get(tech, {}).get("PaintScale", 1.0) == 1:
-                    if summed is None:
-                        alpha_pos = image[:, :, 3] > 0
-                        summed = np.pad(alpha_pos, ((1, 0), (1, 0))).cumsum(0, dtype=np.int32).cumsum(1, dtype=np.int32)
-                    chosen = paint_mask(uv, summed, alpha_pos)
-                    if not chosen.any():
-                        continue
-                else:
-                    chosen = np.ones(len(uv), bool)
-                s = (
-                    trims.surface(tech, native[tech])
-                    if tech in native
-                    else spec(tech, settings, factory_livery=factory_livery)
-                )
-                r = Route(tech, uv, chosen, lod=sub.lod)
-                if family in groups:
-                    r.origin = trims.transform(uv, family, s.scale)
-                routes.append(r)
-                result.routes[id(sub)] = r
-                result.materials[tech] = (family, s)
-        if encode:
-            _pack_family(result, folder, family, groups, image, routes)
+        _plan_family(
+            result,
+            folder,
+            family,
+            parts,
+            levels,
+            techniques,
+            settings,
+            native=native,
+            groups=groups,
+            root=root,
+            atlases=atlases,
+            factory_livery=factory_livery,
+            encode=encode,
+            multi_bases=multi_bases,
+        )
     if encode and trims.CARBON & result.materials.keys():
         result.textures[trims.NORMAL] = trims.normal_map(root / trims.NORMAL)
     return result
 
 
 def _maco(stream, template, uid, name, tex, s, lod1, normal=None):
+    multi = isinstance(tex, (list, tuple))
+    diffuse_uid = tex[0] if multi else tex
+    textures = fx.make_base_marps(list(tex)) if multi else [ls.marp_tex("g_texDiffuseMap", tex)]
     program = fx.EXTERIOR if lod1 else fx.FULL
-    texture = ls.marp_tex("g_texDiffuseMap", tex)
     blended_trim = isinstance(s, trims.Surface) and s.clip >= 0
     clip = ls.marp_float("g_fAlphaClip", 0.0 if blended_trim else s.clip)
     if isinstance(s, trims.Surface):
@@ -868,7 +1034,7 @@ def _maco(stream, template, uid, name, tex, s, lod1, normal=None):
             ls.marp_vec4("g_v4TrimTint", s.tint),
             ls.marp_vec4("g_v4TrimThread", s.thread),
             ls.marp_float("g_fTrimReflection", s.reflection),
-            ls.marp_tex("g_texWeaveMap", normal if name in trims.CARBON else tex),
+            ls.marp_tex("g_texWeaveMap", normal if name in trims.CARBON else diffuse_uid),
         ]
     else:
         material = [
@@ -877,7 +1043,7 @@ def _maco(stream, template, uid, name, tex, s, lod1, normal=None):
             ls.marp_vec4("g_v4DecalTint", s.tint),
         ]
     params = [
-        texture,
+        *textures,
         clip,
         *material,
         ls.marp_tex("g_texDecalNormalMap", ls.SHARED_DECAL_NORMAL_UID),
@@ -907,12 +1073,12 @@ def _maco(stream, template, uid, name, tex, s, lod1, normal=None):
         )
     else:
         params.append(ls.marp_sortmode(0))
-    maco = ls.build_optics_maco(
-        stream, template, uid, PREFIX + name, (fx.UIDS | fx.TRIM_UIDS)[program], params, opaque=True
-    )
+    program_uid = fx.MULTI_BASE_UIDS[fx.MULTI_BASE_NAMES[program]] if multi else (fx.UIDS | fx.TRIM_UIDS)[program]
+    maco = ls.build_optics_maco(stream, template, uid, PREFIX + name, program_uid, params, opaque=True)
     if s.clip < 0:
         return maco  # solid panel, keep vanilla depth programs
     depth_clip = ls.marp_float("g_fAlphaClip", s.clip)
+    depth_uid = fx.MULTI_BASE_UIDS[fx.MULTI_BASE_NAMES[fx.DEPTH]] if multi else fx.UIDS[fx.DEPTH]
     sample = next(p for m in maco.children if m.tag == "MARC" for p in m.children if p.tag == "MARP")
     for marc in maco.children:
         if marc.tag != "MARC":
@@ -921,12 +1087,12 @@ def _maco(stream, template, uid, name, tex, s, lod1, normal=None):
         mh = list(struct.unpack_from("<10I", leaf_bytes(stream, header)))
         if mh[0] in (fx.DAMAGED_DEPTH, fx.CLEAN_DEPTH):
             values = [
-                texture,
+                *textures,
                 depth_clip,
                 ls.marp_float("g_fDamageEnabled", float(mh[0] == fx.DAMAGED_DEPTH)),
                 ls.marp_sortmode(0),
             ]
-            mh[4:6] = struct.unpack("<II", fx.UIDS[fx.DEPTH])
+            mh[4:6] = struct.unpack("<II", depth_uid)
             mh[6], mh[8] = mh[0], len(values)
             header.payload = struct.pack("<10I", *mh)
             marc.children = [header] + [ls._make_marp_entry(sample, v) for v in values]
@@ -953,12 +1119,17 @@ def install(stream, full, exterior, bindings, data, seed, *, trim_lods):
         binding.decals, materials = data.for_lods(trim_lods[lod1])
         for i, name, family, s in materials:
             key = uid(0x72 + lod1, i)
+            tex_arg = (
+                [tex_uids[k] for k in data.multi_textures[family]]
+                if family in data.multi_textures
+                else tex_uids[family]
+            )
             maco = _maco(
                 stream,
                 binding._lights_template or bindings[0]._lights_template,
                 key,
                 name,
-                tex_uids[family],
+                tex_arg,
                 s,
                 bool(lod1),
                 tex_uids.get(trims.NORMAL),
@@ -1159,6 +1330,8 @@ class CockpitDecalPlan:
     materials: dict[str, tuple[str, Spec | fx.EmbossSpec]] = field(default_factory=dict)
     emboss_normals: dict[str, str] = field(default_factory=dict)  # emboss mat_name -> normal texture family
     triangles: dict[str, int] = field(default_factory=dict)
+    multi_textures: dict[str, list[str]] = field(default_factory=dict)
+    shared_textures: dict[str, list[bytes]] = field(default_factory=dict)
 
     def layout_for(self, info: tuple[str, str]) -> CockpitAtlasLayout:
         """Stock paint and clipped ink can share a sheet, but only ink culls by alpha."""
@@ -1269,11 +1442,37 @@ def _cockpit_mat_name(tech: str, family: str, *, is_out: bool) -> str:
     return f"main_{name}" if family in fm.COCKPIT_MAIN.values() else name
 
 
-def _cockpit_family_image(atlases, images: dict, family: str):
+def _cockpit_variant_paths(folder, family: str, base_textures, *, lod0: bool) -> list | None:
+    if not base_textures or len(base_textures) < 2 or fm.decoded_atlas(folder) is not None:
+        return None
+    if family not in (fm.NODAMAGE, fm.COCKPIT_MAIN[fm.NODAMAGE]):
+        return None
+    use_lod0 = lod0 and family not in fm.COCKPIT_MAIN.values()
+    try:
+        return fm.resolve_base_paths(folder, base_textures, lod0=use_lod0)
+    except FileNotFoundError:
+        return None
+
+
+def _cockpit_family_image(atlases, images: dict, family: str, *, folder=None, base_textures=(), lod0: bool = True):
     if family.startswith("emboss_"):
         return None
     cached = images.get(family)
     if cached is not None:
+        return cached
+    paths = _cockpit_variant_paths(folder, family, base_textures, lod0=lod0) if folder is not None else None
+    if paths is not None:
+        by_path = {}
+        variant_imgs = []
+        for p in paths:
+            rp = p.resolve()
+            if rp not in by_path:
+                by_path[rp] = _decoded_image(p)
+            variant_imgs.append(by_path[rp])
+        img = variant_imgs[0]
+        summed_128, alpha_128 = _union_alpha_mask(variant_imgs, threshold=128)
+        cached = (img, summed_128, alpha_128)
+        images[family] = cached
         return cached
     try:
         w, h, raw = atlases.get(family)
@@ -1285,6 +1484,72 @@ def _cockpit_family_image(atlases, images: dict, family: str):
     cached = (img, summed_128, alpha_128)
     images[family] = cached
     return cached
+
+
+def _encode_cockpit_plan(
+    result: CockpitDecalPlan,
+    folder,
+    atlases,
+    images: dict,
+    fam_uvs: dict[str, list[np.ndarray]],
+    *,
+    lod0: bool = True,
+    base_textures=(),
+    shared_textures: dict[str, list[bytes]] | None = None,
+) -> None:
+    """Encode kind-1 decal textures, sharing kind-0 TEXCs for main-shell multi-base families
+    and 1:1 UV-packing multi-base LOD0 sheets onto one shared layout (#1209)."""
+    for family, chunks in fam_uvs.items():
+        cached = _cockpit_family_image(atlases, images, family, folder=folder, base_textures=base_textures, lod0=lod0)
+        if cached is None:
+            continue
+        img, summed_128, alpha_128 = cached
+        if shared_textures and family in shared_textures:
+            h, w = img.shape[:2]
+            result.shared_textures[family] = list(shared_textures[family])
+            result.layouts[family] = CockpitAtlasLayout(
+                (w, h), (w, h), None, summed_128=summed_128, alpha_128=alpha_128
+            )
+            continue
+        paths = _cockpit_variant_paths(folder, family, base_textures, lod0=lod0)
+        if paths is not None:
+            uvs = np.concatenate(chunks, axis=0)
+            h, w = img.shape[:2]
+            layout = None if (w & (w - 1) or h & (h - 1)) else _layout(uvs, w, h)
+            if layout is None:
+                width, height, rects, layout_rects = w, h, [((0, 0), (w, h), (0, 0))], None
+            else:
+                width, height, _, rects = layout
+                layout_rects = rects
+            by_path = {}
+            variant_imgs = []
+            for p in paths:
+                rp = p.resolve()
+                if rp not in by_path:
+                    by_path[rp] = _decoded_image(p)
+                variant_imgs.append(by_path[rp])
+            unique, slots = _pack_multi_rects(paths, variant_imgs, width, height, rects, opaque=False, is_srgb=False)
+            keys = _store_multi_textures(result.textures, result.multi_textures, family, unique, slots)
+            _, min_sz = _dds_sizes(width, height, opaque=False)
+            for key in keys:
+                result.min_bytes[key] = min_sz
+            wrapped = bool(layout_rects is not None and not ((uvs >= 0.0).all() and (uvs <= 1.0).all()))
+            result.layouts[family] = CockpitAtlasLayout(
+                (w, h), (width, height), layout_rects, summed_128=summed_128, alpha_128=alpha_128, wrapped=wrapped
+            )
+            continue
+        blob, min_sz, atlas_layout = _pack_cockpit_family(
+            folder,
+            family,
+            img,
+            np.concatenate(chunks, axis=0),
+            summed_128,
+            alpha_128,
+            lod0=lod0,
+        )
+        result.textures[family] = blob
+        result.min_bytes[family] = min_sz
+        result.layouts[family] = atlas_layout
 
 
 def stock_rgb(tech: str, *, outside: bool) -> bool:
@@ -1348,6 +1613,8 @@ def plan_cockpit(
     shell=(),
     shell_lod: int = 1,
     encode: bool = True,
+    base_textures=(),
+    shared_textures: dict[str, list[bytes]] | None = None,
 ) -> CockpitDecalPlan:
     """Plan cockpit cutouts and opaque stock race artwork on the same 1:1 DXT5 sheets."""
     result = CockpitDecalPlan()
@@ -1358,7 +1625,7 @@ def plan_cockpit(
     exterior = _iter_stock_shell(shell, shell_lod, lod0=lod0) if factory_livery else ()
     for section, sub, tech, family, is_out, stock, uv in chain(cabin, exterior):
         sid = id(sub)
-        cached = _cockpit_family_image(atlases, images, family)
+        cached = _cockpit_family_image(atlases, images, family, folder=folder, base_textures=base_textures, lod0=lod0)
         if cached is None:
             continue
         _img, summed_128, alpha_128 = cached
@@ -1382,20 +1649,16 @@ def plan_cockpit(
         result.triangles[mat_name] = result.triangles.get(mat_name, 0) + int(keep.sum())
     _collect_cockpit_emboss(result, sections)
     if encode:
-        for family, chunks in fam_uvs.items():
-            img, summed_128, alpha_128 = images[family]
-            blob, min_sz, atlas_layout = _pack_cockpit_family(
-                folder,
-                family,
-                img,
-                np.concatenate(chunks, axis=0),
-                summed_128,
-                alpha_128,
-                lod0=lod0,
-            )
-            result.textures[family] = blob
-            result.min_bytes[family] = min_sz
-            result.layouts[family] = atlas_layout
+        _encode_cockpit_plan(
+            result,
+            folder,
+            atlases,
+            images,
+            fam_uvs,
+            lod0=lod0,
+            base_textures=base_textures,
+            shared_textures=shared_textures,
+        )
     return result
 
 
@@ -1477,7 +1740,13 @@ def install_cockpit(
                 opaque=True,
             )
         else:
-            maco = _maco(stream, template, m_uid, name, tex_uids[family], s, True)
+            if family in data.shared_textures:
+                tex_arg = data.shared_textures[family]
+            elif family in data.multi_textures:
+                tex_arg = [tex_uids[k] for k in data.multi_textures[family]]
+            else:
+                tex_arg = tex_uids[family]
+            maco = _maco(stream, template, m_uid, name, tex_arg, s, True)
         dm._upsert_drsp_entry(drsp, stream, "MACO", "MAHE", m_uid, maco)
         mat_layout[m_uid] = (32, 5)
     return mat_uids, tex_uids, mat_layout
