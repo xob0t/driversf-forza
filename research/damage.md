@@ -517,6 +517,125 @@ Other uncertain cases in the contact sheets and LOD comparisons follow.
   Skyline (1/3/4) are resolved below (#1330). Donor-based side-glass
   conversions have a separate report #1329.
 
+### One panel per side pane across Xbox LODs (#1327)
+
+Confirmed-static, including packed `s9`. The glass test in
+`DamagePlan.assignment` uses `part_spans`, the centre bounds of the
+largest **index-connected** component won by each door at the current
+LOD. Simplification can separate its triangles or join them to adjacent
+panels. A whole pane then gets the wrong unanimous vote, which the
+split-surface rule above deliberately preserves.
+
+Measurements with stock tyres, template 266 and the generated hierarchy.
+Coordinates below are placed DSF metres. The glass normals still pass
+the existing side test.
+
+- FM4 `CHR_300C_08`, right front. The 24, 10 and 4 clear triangles
+  span Z −0.2224 to 0.6618 at LODs 1, 2 and 3. Their absolute X normals
+  range from 0.817 to 0.924, 0.854 to 0.916 and 0.878 to 0.917.
+  The largest door-32 component shrinks from 96 faces spanning centroid
+  Z −0.1702 to 0.9966 to **one face** out of 180 components, then five
+  faces at 0.2088 to 0.6039. The single LOD2 centroid is at
+  (−0.9099, −0.3928, 0.6263). Even with the existing 0.05 m trim
+  margin, the foremost window centroid at 0.5419 misses. On the left
+  the single centre at 0.0208 catches two votes, enough to invoke
+  #1323. The finest skin box is −0.2003 to 0.9993 on both sides.
+  Testing full Z containment would reject the main pane on both.
+- FM4 `BMW_M5_09`. Each rear door wins a largest component of 151,
+  16 and 55 faces at LODs 1, 2 and 3. The LOD2 components span just
+  −0.2241 to −0.1496 and −0.2242 to −0.1480, against −1.1394 to
+  −0.2224 at LOD1 and about −1.089 to −0.224 at LOD3. All 18 left
+  and 19 right main-pane centres are behind −0.3625. Both quarters
+  miss too. Minimum absolute X normal on the main panes is 0.842.
+- FM4 `HYU_ix20_11`. The two 216-face rear door components at LOD1
+  span −1.0471 to −0.1719. At LOD5 the only spans are 26 faces on 31
+  stretching from −1.3916 to 1.7032, and two on 55 at −1.1864 to
+  −1.0896. All three left main-window triangles therefore take 31,
+  the three right triangles take 38. Minimum absolute X normal is
+  0.939. Both quarters overhang the unpadded rear skin (−1.0718 to
+  −0.0704), unlike the main panes (−0.8644 to −0.2000).
+
+**Correspondence.** The finest body assignment already determines
+which doors can swing, before any coarse level is assigned. For each
+coarse connected pane, project the centres of its nondegenerate clear
+triangles along X onto the finest clear glass on that side. A point is
+strictly inside a YZ triangle when its three oriented edge cross products
+all have the same nonzero sign. Ignore boundaries and misses. Accept a
+single distinct owner across all hits, provided it is chassis or a
+swinging door with a skin box. Otherwise keep the previous local
+resolution. No match by section order or name is required. The FH1 LFA
+rear quarter moves from `glassLM` to `glassLR` between LOD1 and LOD2.
+Frit sharing a pane edge still travels with it. A disconnected opaque
+sheet can cover the opening or the surround, so project its centres
+onto complete assemblies. Save original box votes as in #1323.
+
+**Upper frames.** None of the ten insert examples in #1327 has a
+separate `door*` draw. Following packed edges through `body` joins
+the trim at the main pane and the insert into one component, including
+fixed bodywork. On the E28 the left quarter and main pane share six and
+eight edges respectively with `rubber_trim` on role 38. The SX4 front
+insert shares 16 with `black_glass` on 38, while the main pane touches
+12 trim edges on 38 too. On the Leaf the insert touches seven painted
+edges on wing 33 and four body edges on 38. At original vertex-index
+seams the Lancer's main and quarter panes touch the same 21-face
+`plastic2` component on 38. The Insignia's touch the same 20-face
+`misc` component on 54 as well as separate fixed trim. On the Ceed
+the quarter touches only fixed plastic and on the G8 only fixed
+`black_glass`, but both main windows also touch only fixed trim.
+These contacts alone cannot prove articulation. Preserve the finest assignment, including its
+uncertainties. E28, Lancer Evo X GSR, Insignia VXR, S4 and Leon Cupra
+rear quarters stay fixed. Ceed and G8 GXP rear quarters follow the
+rear doors. SX4, Leaf and Leon Supercup front inserts follow the front
+doors. These predictions assume the existing finest assignment is
+correct. The physical attachment of these inserts remains open.
+
+**Roster replay.** Compare `DamagePlan.assignment(car.body, lod)` at
+`0ee5a18b` and the revision for 170 FH1 and 552 FM4 sources, all five
+levels, both generated and donor 266 hierarchies. Of 11,894 nonzero
+coarse clear components, 20 have no finest hit (16 Holden #88 Commodore
+and four Cortina, all fixed). None hits competing owners. Differences
+from the projected owner fall from 2,334 to 11. Those 11 map to
+non-swinging 31 at LOD1 on #2 Monte Carlo SS and #1 Fusion. Both
+records use transform zero via `DamagePlan.bound`. Leave their distinct
+damage indices alone pending evidence for the correct crack state.
+
+| Source LOD | Sources changed | Components | Clear triangles | Opaque triangles |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 0 | 0 | 0 | 0 |
+| 2 | 320 | 743 | 10,823 | 1,424 |
+| 3 | 45 | 82 | 856 | 112 |
+| 4 | 109 | 221 | 1,597 | 571 |
+| 5 | 488 | 1,285 | 3,936 | 457 |
+
+563 sources change (130 FH1 and 433 FM4). No new split or opposite-side
+binding. All 12 previously split opaque inserts from #1330 keep their
+owners. Of 59 opaque-only components, eight previously unanimous ones
+change. At LOD5 the #8 TT R left blank and both 458 Challenge blanks
+become fixed, both Leaf front inserts move from rear to front doors,
+and both #55 787B ten-face back sheets follow the outer windows. Their
+Z extents match the 20/21-face LOD4 back sheets at 0.0408 to 0.6913.
+One separate LOD4 left 787B surround triangle also joins the door.
+All 10,699 roof-section triangles including the ZR1 hood window remain
+unchanged, as do non-side sections and all donor assignments (#1329).
+
+Reflecting each clear component across X and repeating the projection
+against its own level gives 676 to 69 directed mismatches with one
+opposite owner. The remaining five sources are the two rigid race cars
+above and the tour bus, Express and DS4 with longitudinally different
+left and right door boxes (#1354). The asymmetric Velosters account for
+12 multi-owner projections. Another 52 have no opposite hit. A mirror
+match is a diagnostic only.
+
+**Prediction checked on packed geometry.** Forcing exterior LOD2,
+mask 2 changes the Chrysler's ten right-front triangles from (0,0)
+to (8,9) and the BMW's 18/19 rear main panes from (0,0) to (23,26)
+and (21,24). At default full mask 16 the Hyundai's left/right rear
+main panes change from (8,9)/(0,0) to (22,24)/(20,22), with both
+quarters on (0,0). At full mask 4 the SX4 front inserts move with
+their respective doors and the S4 and Leon Cupra rear quarters remain
+on (0,0). See `out/measure.log`, `out/packed.log`, `out/finaldelta.csv`
+and `out/sheets/final*.png` in the #1327 worktree.
+
 ### Roof glazing (`glassT` / `lexanT`, #1328)
 
 Confirmed-static. `section_rule` (`src/dsfforza/convert/damage/host.py`) previously routed
