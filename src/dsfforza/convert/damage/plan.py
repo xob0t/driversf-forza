@@ -714,7 +714,7 @@ class DamagePlan(
             from dsfforza.convert.damage import side_glass
 
             if self._host_free_mesh:
-                side_glass.bind_panes(self, sections, lod, pool_cache, out, per_section)
+                side_glass.bind_panes(self, sections, lod, pool_cache, out, per_section, finest=finest)
             side_glass.bind_lid_glass(self, sections, lod, pool_cache, out, per_section)
         # Keep the original body votes for shut lines, door spans and majorities.
         # Only an existing lid can take its rigid accessories (#1161). Never use
