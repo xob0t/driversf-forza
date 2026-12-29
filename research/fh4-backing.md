@@ -35,7 +35,7 @@ In `src/dsfforza/convert/fh4_backing.py`:
    CBMP diffuse colour).
 2. Partition the draw's index components (`_pieces`) into edge-connected seam
    groups (`part_components` along shared boundary edges).
-3. Select a group (`_free_fender_screens`) only when all four invariants hold:
+3. Select a group (`_free_fender_screens`) only when all five invariants hold:
    - **Zero skin contacts:** no boundary edge has a reversed edge on any
      non-`backfacingGeo` mesh in `Fenders` at this LOD (no skin seam to tear
      under panel crush or wing swing).
@@ -54,6 +54,15 @@ In `src/dsfforza/convert/fh4_backing.py`:
      distance constant or threshold (e.g. `SUN_Tiger_67` L5 `-35.9 mm`,
      `FOR_EscortRSCosworth_92` L5 `-59.9 mm`, `AMC_JavelinAMX_71` L5
      `-1.8 mm`, `FIA_131AbarthStradale_80` L4 `-3.3 mm`).
+   - **Zero strict shell triangle intersections (`_intersects_shell`):** no
+     triangle in the screen strictly intersects (non-coplanar Möller 1997
+     interior piercing or coplanar 2D interior overlap, zero clearance margin)
+     any opaque (`0x11`) unmerged non-`backfacingGeo` `fenders_a_LOD*`
+     triangle at this LOD. AABB containment alone is insufficient when a
+     coarse-LOD decimated screen sits inside the fender bounding box yet
+     pierces a recessed grille surround (e.g. `AMC_JavelinAMX_71` LOD3/LOD4
+     protruding `2.77 mm` through `chrome_satin`, producing `223`/`238` broken
+     black pixels across the intact silver surround at masks 4/8).
 4. Emit with `contacts = []` and `required_role = FRONT_STRUCTURE` (`37`).
    In `draw()`, `_resolve_owner` binds contact-less backing only when `roles`
    (the existing drawn rigid panels in `DamagePlan._geometry`) contains
@@ -71,69 +80,79 @@ protruding ahead of the crumpled headlight pods and front wings.
 
 ## Full 759-car stock FH4 replay
 
-Replayed across all **759** stock player FH4 scenes at standard output levels
-(LOD1/3/4/5 -> masks 2/4/8/16):
+Replayed across all **759** stock player FH4 scenes (and all **783** FH4 zip
+scenes) at standard output levels (LOD1/3/4/5 -> masks 2/4/8/16):
 
-- **9 changed cars**, **19 groups**, **834 source triangles** total.
+- **6 changed cars**, **11 groups**, **532 source triangles** total.
 - **0** exact cross-attachment edge incidences (same-direction or reversed)
-  against any other exterior attachment across all 19 groups.
+  against any other exterior attachment, and **0** strict triangle
+  intersections against any non-`backfacingGeo` mesh in `Fenders`, across all
+  11 surviving groups.
 
 | FH4 media | Groups | LOD1 (mask 2) | LOD3 (mask 4) | LOD4 (mask 8) | LOD5 (mask 16) | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `AMC_JavelinAMX_71` | 3 | 24 | 24 | 24 | 0 | 72 |
+| `AMC_JavelinAMX_71` | 1 | 24 | 0 | 0 | 0 | 24 |
 | `BMW_2002Turbo_73` | 4 | 108 | 32 | 28 | 6 | 174 |
 | `FIA_131AbarthStradale_80` | 1 | 0 | 0 | 0 | 12 | 12 |
-| `FIA_X19_75` | 2 | 0 | 60 | 56 | 0 | 116 |
-| `LOT_Cortina_66` | 3 | 286 | 20 | 0 | 0 | 306 |
-| `LOT_ExigeS_12` | 1 | 54 | 0 | 0 | 0 | 54 |
+| `LOT_Cortina_66` | 2 | 286 | 0 | 0 | 0 | 286 |
 | `ROV_SD1_84` | 1 | 0 | 0 | 0 | 4 | 4 |
-| `TG_TrackTor_18` | 3 | 14 | 16 | 16 | 0 | 46 |
-| `TOY_MR2SC_89` | 1 | 50 | 0 | 0 | 0 | 50 |
+| `TG_TrackTor_18` | 2 | 0 | 16 | 16 | 0 | 32 |
 
-Rejected centreline-straddling candidates outside `fenders_a` shell AABB:
-`SUN_Tiger_67` L5 (`-35.9 mm`, 2t), `FOR_EscortRSCosworth_92` L5 (`-59.9 mm`,
-30t), `AMC_JavelinAMX_71` L5 (`-1.8 mm`, 24t), and `FIA_131AbarthStradale_80`
-L4 (`-3.3 mm`, 14t). All 22 cars with one-sided (`x > 0` or `x < 0`)
-disconnected pieces remain excluded (no wing-vs-front-structure ownership
-proof; several also protrude through outer fender paint/trim at coarse LODs).
+Rejected centreline-straddling candidates:
+
+- **Outside `fenders_a` shell AABB:** `SUN_Tiger_67` L5 (`-35.9 mm`, 2t),
+  `FOR_EscortRSCosworth_92` L5 (`-59.9 mm`, 30t), `AMC_JavelinAMX_71` L5
+  (`-1.8 mm`, 24t), and `FIA_131AbarthStradale_80` L4 (`-3.3 mm`, 14t).
+- **Inside `fenders_a` shell AABB, strictly intersecting opaque `fenders_a`
+  shell triangles (8 groups, 302 tris):**
+  - `AMC_JavelinAMX_71` L3 (`24t`, `chrome_satin`: 35 pairs) and L4 (`24t`,
+    `chrome_satin`: 27, `blkplastic_lgl`: 4)
+  - `FIA_X19_75` L3 (`60t`, `Material__25`: 48, `undercarriage`: 9) and L4
+    (`56t`, `Material__25`: 42, `undercarriage`: 9)
+  - `LOT_Cortina_66` L3 (`20t`, `chrome`: 4)
+  - `LOT_ExigeS_12` L1 (`54t`, `blkplastic_lgl`: 134)
+  - `TG_TrackTor_18` L1 (`14t`, `carPaint`: 44)
+  - `TOY_MR2SC_89` L1 (`50t`, `carpaint`: 8)
+
+All 22 cars with one-sided (`x > 0` or `x < 0`) disconnected pieces remain
+excluded (no wing-vs-front-structure ownership proof; several also protrude
+through outer fender paint/trim at coarse LODs).
 
 ## Paired host-free verification
 
-Paired `--host-free` builds (`dsff fh4 fleet --manifest`) on `b2b3d4ef`
-(before vs after) across 5 candidate cars + 2 unchanged controls
+Paired `--host-free` builds (`dsff fh4 fleet --host-free`) before
+(`origin/master`) vs after across candidate cars + 2 unchanged controls
 (`ACU_IntegraR_01` and `SUN_Tiger_67`):
 
 | FH4 media | `dsfcar.validate` | `car.sp` | UPVH / `k1` | `k2` (m2) | `k0` (m4 / m8 / m16) | Chunk delta |
-| --- | --- | --- | --- | ---: | --- | ---: |
+| --- | --- | --- | --- | ---: | ---: | ---: |
+| `AMC_JavelinAMX_71` | OK | changed | identical / identical | +24 | 0 / 0 / 0 | +4,096 B |
 | `BMW_2002Turbo_73` | OK | changed | identical / identical | +108 | +32 / +28 / +6 | +8,192 B |
-| `LOT_Cortina_66` | OK | changed | identical / identical | +286 | +20 / 0 / 0 | +16,384 B |
+| `LOT_Cortina_66` | OK | changed | identical / identical | +286 | 0 / 0 / 0 | +16,384 B |
 | `FIA_131AbarthStradale_80` | OK | changed | identical / identical | 0 | 0 / 0 / +12 | +0 B |
-| `LOT_ExigeS_12` | OK | changed | identical / identical | +54 | 0 / 0 / 0 | +4,096 B |
-| `FIA_X19_75` | OK | identical | identical / identical | 0 | 0 / 0 / 0 | +0 B (no drawn role 37 at m4/m8) |
 | `ACU_IntegraR_01` (control) | OK | identical | identical / identical | 0 | 0 / 0 / 0 | +0 B |
 | `SUN_Tiger_67` (control) | OK | identical | identical / identical | 0 | 0 / 0 / 0 | +0 B |
 
-Across all 9 source-level cars under `--host-free`, **8 cars** (17 groups,
-**718 packed triangles**) have a unique drawn `role 37` panel at their
-matching LODs (`AMC_JavelinAMX_71` +24/+24/+24/0, `BMW_2002Turbo_73`
-+108/+32/+28/+6, `FIA_131AbarthStradale_80` 0/0/0/+12, `LOT_Cortina_66`
-+286/+20/0/0, `LOT_ExigeS_12` +54/0/0/0, `ROV_SD1_84` 0/0/0/+4,
-`TG_TrackTor_18` +14/+16/+16/0, `TOY_MR2SC_89` +50/0/0/0). `FIA_X19_75`
-lacks a drawn `role 37` panel at full masks 4 and 8 and stays cleanly
-unmodified.
+All **6** source-level cars (**11 groups, 532 packed triangles**) have a
+unique drawn `role 37` panel at every matching LOD under `--host-free`:
+`AMC_JavelinAMX_71` (+24/0/0/0), `BMW_2002Turbo_73` (+108/+32/+28/+6),
+`FIA_131AbarthStradale_80` (0/0/0/+12), `LOT_Cortina_66` (+286/0/0/0),
+`ROV_SD1_84` (0/0/0/+4), and `TG_TrackTor_18` (0/+16/+16/0).
 
 Physical `car_render` checks across intact (`kind 2` clean and `kind 0`
-mask 4/16), bumper-detached (role 35 omitted), and frontal-crushed
+mask 4/8/16), bumper-detached (role 35 omitted), and frontal-crushed
 (`roles 4, 33, 34, 37` at full `s12`) views confirm zero poke-through and
 zero z-fighting across all changed cars:
 
+- `AMC_JavelinAMX_71`: `k0` masks 4 and 8 are byte-identical (`+0` tris, `0`
+  diff pixels front and front-3/4, eliminating the `223`/`238` px silver grille
+  surround intersection); `k2` adds `+24` tris behind the grille (`2` px
+  front, `4` px front-3/4, closing background/cabin gaps behind the slots).
 - `BMW_2002Turbo_73`: closes open-grille cabin see-through when intact
-  (`1,082` px at `k2`, `1,230` px at `k0` m4), closes the hollow nose when
-  `bumperFa` detaches (`1,321` px front-3/4), and crushes cleanly inside the
-  deformed front end on `role 37`.
+  (`2,150` px front / `423` px front-3/4 at `k2`, `1,730` px front / `383` px
+  front-3/4 at `k0` m4), closes the hollow nose when `bumperFa` detaches, and
+  crushes cleanly inside the deformed front end on `role 37`.
 - `LOT_Cortina_66`: closes painted-through chrome grille recess (`2,922` px
   at `k2`).
 - `FIA_131AbarthStradale_80`: closes see-through grille aperture (`3,927` px
   at `k0` m16).
-- `LOT_ExigeS_12`: `0` intact pixel diff (`yaw 0°` and `28°`) behind
-  `grilleplastic_011`.

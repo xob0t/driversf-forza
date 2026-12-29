@@ -407,12 +407,88 @@ def _closed_returns(kind, model, meshes, body, first, lod, xyz, pieces, contacts
             yield np.vstack(missing), votes
 
 
-def _fender_shell_bounds(model, meshes, lod):
-    """Axis-aligned bounds of non-backing fenders_a_LOD* draws at this LOD."""
+_EPS = 1e-12  # IEEE 754 float64 degeneracy guard for exact triangle intersection
+
+
+def _unit_normal(tri):
+    normal = np.cross(tri[1] - tri[0], tri[2] - tri[0])
+    length = float(np.linalg.norm(normal))
+    return None if length <= _EPS else normal / length
+
+
+def _plane_interval(dist, proj):
+    """Interval [min, max] where a plane-straddling triangle crosses dist == 0."""
+    ts = []
+    for i in range(3):
+        j = (i + 1) % 3
+        di, dj = dist[i], dist[j]
+        if di == 0.0:
+            ts.append(proj[i])
+        elif (di < 0.0) != (dj < 0.0):
+            ts.append(proj[i] + (proj[j] - proj[i]) * (di / (di - dj)))
+    return min(ts), max(ts)
+
+
+def _coplanar_overlap(a, b, normal):
+    """True when coplanar triangles a and b have overlapping 2D interiors."""
+    drop = int(np.argmax(np.abs(normal)))
+    axes = [k for k in range(3) if k != drop]
+    a2, b2 = a[:, axes], b[:, axes]
+    for tri in (a2, b2):
+        for i in range(3):
+            edge = tri[(i + 1) % 3] - tri[i]
+            length = float(np.hypot(edge[0], edge[1]))
+            if length <= _EPS:
+                continue
+            axis = np.array((-edge[1] / length, edge[0] / length))
+            pa, pb = a2 @ axis, b2 @ axis
+            if pa.max() <= pb.min() + _EPS or pb.max() <= pa.min() + _EPS:
+                return False
+    return True
+
+
+def _triangles_intersect(a, b):
+    """Exact strict interior intersection between two 3D triangles (Möller 1997)."""
+    na, nb = _unit_normal(a), _unit_normal(b)
+    if na is None or nb is None:
+        return False
+    da, db = (a - b[0]) @ nb, (b - a[0]) @ na
+    if da.min() > _EPS or da.max() < -_EPS or db.min() > _EPS or db.max() < -_EPS:
+        return False
+    line = np.cross(na, nb)
+    line_len = float(np.linalg.norm(line))
+    if line_len <= _EPS:
+        return _coplanar_overlap(a, b, na)
+    if da.min() >= -_EPS or da.max() <= _EPS or db.min() >= -_EPS or db.max() <= _EPS:
+        return False
+    line /= line_len
+    ta0, ta1 = _plane_interval(da, a @ line)
+    tb0, tb1 = _plane_interval(db, b @ line)
+    return max(ta0, tb0) + _EPS < min(ta1, tb1)
+
+
+def _intersects_shell(screen_tris, shell_tris, shell_lo, shell_hi):
+    """True if any triangle in screen_tris strictly intersects any triangle in shell_tris."""
+    screen_tris = np.asarray(screen_tris, dtype=np.float64)
+    grp_lo, grp_hi = screen_tris.min(axis=(0, 1)), screen_tris.max(axis=(0, 1))
+    cand = np.flatnonzero(np.all(shell_hi >= grp_lo, axis=1) & np.all(shell_lo <= grp_hi, axis=1))
+    if not len(cand):
+        return False
+    c_tris, c_lo, c_hi = shell_tris[cand], shell_lo[cand], shell_hi[cand]
+    for tri in screen_tris:
+        t_lo, t_hi = tri.min(axis=0), tri.max(axis=0)
+        hits = np.flatnonzero(np.all(c_hi >= t_lo, axis=1) & np.all(c_lo <= t_hi, axis=1))
+        if any(_triangles_intersect(tri, c_tris[j]) for j in hits):
+            return True
+    return False
+
+
+def _fender_shell(model, meshes, lod):
+    """Opaque unmerged non-backing fenders_a_LOD* bounds and triangles at this LOD."""
     from dsfforza.convert import fh4
 
     prefix = PREFIX["fenders"]
-    lo = hi = None
+    chunks = []
     for mesh, _, mat, lods, _ in meshes:
         if (
             lod not in lods
@@ -423,13 +499,12 @@ def _fender_shell_bounds(model, meshes, lod):
         ):
             continue
         xyz, _, _, indices = fh4.decode(model, mesh)
-        if not len(indices):
-            continue
-        pts = xyz[np.unique(indices)]
-        p_lo, p_hi = pts.min(axis=0), pts.max(axis=0)
-        lo = p_lo if lo is None else np.minimum(lo, p_lo)
-        hi = p_hi if hi is None else np.maximum(hi, p_hi)
-    return None if lo is None else (lo, hi)
+        if len(indices):
+            chunks.append(xyz[indices.reshape(-1, 3)])
+    if not chunks:
+        return None
+    tris = np.concatenate(chunks, axis=0).astype(np.float64)
+    return tris.min(axis=(0, 1)), tris.max(axis=(0, 1)), tris
 
 
 def _free_fender_screens(model, meshes, lod, xyz, pieces):
@@ -451,10 +526,10 @@ def _free_fender_screens(model, meshes, lod, xyz, pieces):
             centred.append((group, tris, lo, hi))
     if not centred:
         return
-    shell = _fender_shell_bounds(model, meshes, lod)
+    shell = _fender_shell(model, meshes, lod)
     if shell is None:
         return
-    shell_lo, shell_hi = shell
+    shell_lo, shell_hi, shell_tris = shell
     contained = [(g, t) for g, t, lo, hi in centred if np.all(lo >= shell_lo) and np.all(hi <= shell_hi)]
     if not contained:
         return
@@ -471,6 +546,7 @@ def _free_fender_screens(model, meshes, lod, xyz, pieces):
         counts[edge] += 1
         if mat.name.casefold() != "backfacinggeo":
             non_backing.add(edge)
+    tri_lo, tri_hi = shell_tris.min(axis=1), shell_tris.max(axis=1)
     for group, tris in contained:
         boundary = Counter(edge for i in group for edge in pieces[i][1])
         if any(n != 1 or (b, a) in non_backing for (a, b), n in boundary.items()):
@@ -480,6 +556,8 @@ def _free_fender_screens(model, meshes, lod, xyz, pieces):
             counts[a, b] != 1 or counts[b, a] != (0 if boundary[a, b] and not boundary[b, a] else 1)
             for a, b in group_edges
         ):
+            continue
+        if _intersects_shell(xyz[tris], shell_tris, tri_lo, tri_hi):
             continue
         yield tris
 

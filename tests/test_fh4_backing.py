@@ -882,6 +882,8 @@ class BackingTests(unittest.TestCase):
         extra=None,
         touch_skin=False,
         shell_pass=0x11,
+        pierce_shell=False,
+        pierce_pass=0x11,
     ):
         # Fender shell AABB: x in [-1, 1], y in [0, 1], z in [-2, -1].
         shell_pts = np.array(
@@ -929,6 +931,13 @@ class BackingTests(unittest.TestCase):
             ("backfacingGeo", scr_pts, scr_nrm, np.array(scr_idx), 0x11),
             ("carpaint", shell_pts, np.tile([0.0, 0.0, -1.0], (4, 1)), np.array(shell_idx), shell_pass),
         ]
+        if pierce_shell:
+            # An opaque grille-surround triangle inside the fender AABB that crosses z=-1.9
+            # cleanly through the screen interior without sharing any edge or vertex.
+            pierce_pts = np.array([(-0.4, 0.3, -1.95), (0.4, 0.3, -1.95), (0.0, 0.3, -1.85)], float)
+            draws.append(
+                ("chrome_satin", pierce_pts, np.tile([0.0, 1.0, 0.0], (3, 1)), np.array([0, 1, 2]), pierce_pass)
+            )
         if touch_skin:
             draws.append(("rubbertrim", extra_skin, np.tile([0.0, 0.0, -1.0], (3, 1)), np.array([0, 1, 2]), 0x11))
         if extra is not None:
@@ -979,6 +988,28 @@ class BackingTests(unittest.TestCase):
         self.assertEqual(self.free_fender_screen(extra=extra_boundary), [])
         extra_seam = np.array([(0.0, 0.2, -1.9), (0.0, 0.5, -1.9), (0.2, 0.4, -1.9)], float)
         self.assertEqual(self.free_fender_screen(split=True, extra=extra_seam), [])
+
+    def test_free_fender_screen_rejects_opaque_shell_triangle_intersection(self):
+        # Screen inside the fender AABB that pierces an opaque grille-surround triangle is rejected,
+        # while the same screen without an opaque intersection remains accepted.
+        self.assertEqual(len(self.free_fender_screen()), 1)
+        self.assertEqual(self.free_fender_screen(pierce_shell=True), [])
+        self.assertEqual(self.free_fender_screen(split=True, pierce_shell=True), [])
+        # Non-opaque passes (0x38) are not part of the opaque fender shell.
+        self.assertEqual(len(self.free_fender_screen(pierce_shell=True, pierce_pass=0x38)), 1)
+
+        # Direct triangle-triangle exact intersection invariants (strict interior only).
+        base = np.array([(-0.5, 0.0, 0.0), (0.5, 0.0, 0.0), (0.0, 1.0, 0.0)], float)
+        piercing = np.array([(-0.2, 0.3, -0.1), (0.2, 0.3, -0.1), (0.0, 0.3, 0.1)], float)
+        disjoint = np.array([(-0.2, 0.3, -0.2), (0.2, 0.3, -0.2), (0.0, 0.3, -0.1)], float)
+        vertex_touch = np.array([(0.0, 0.5, 0.0), (-0.2, 0.5, 0.2), (0.2, 0.5, 0.2)], float)
+        coplanar_overlap = np.array([(-0.2, 0.1, 0.0), (0.2, 0.1, 0.0), (0.0, 0.8, 0.0)], float)
+        coplanar_adjacent = np.array([(-0.5, 0.0, 0.0), (0.5, 0.0, 0.0), (0.0, -1.0, 0.0)], float)
+        self.assertTrue(ff._triangles_intersect(base, piercing))
+        self.assertTrue(ff._triangles_intersect(base, coplanar_overlap))
+        self.assertFalse(ff._triangles_intersect(base, disjoint))
+        self.assertFalse(ff._triangles_intersect(base, vertex_touch))
+        self.assertFalse(ff._triangles_intersect(base, coplanar_adjacent))
 
     def test_free_fender_screen_binds_only_to_unique_drawn_front_structure(self):
         (piece,) = self.free_fender_screen()
