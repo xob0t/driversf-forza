@@ -531,16 +531,19 @@ normal crossed `|nx| >= 0.5` inside the front doors' Z-span was still bound to d
   `224` McLaren F1, `239` Range Rover Sport) or fixed slot-0 records (`238` Trans Am T-tops),
   never to opening doors.
 - **Xbox roster (721 cached FH1 + FM4 cars, LODs 1–5):** 87 cars carry `glassT` (86) or `lexanT`
-  (1, `fm4/SPY_C8LM85_10`). All 81 non-placeholder cars hold roof/sunroof/T-top/cabin-partition
-  glazing over the chassis (including `fh1/PAG_Huayra_12`, whose DSF door skins `31`/`32` stop at
-  `y = 0.058 m` while the roof surround above `y = 0.30 m` is 100% chassis `38`, and LODs 2–5
-  already kept `glassT` 100% on chassis). Zero of the 87 place a moving door window in `glassT`
-  or `lexanT`. FH4 never emits `glassT`/`lexanT` into exterior `car.body`, so 0 FH4 cars change.
+  (1, `fm4/SPY_C8LM85_10`): 6 FH1 dummy placeholder cubes (`glassT_LOD1`), 80 cars with
+  roof/sunroof/T-top/cabin-partition glazing over the chassis (including `fh1/PAG_Huayra_12`,
+  whose DSF door skins `31`/`32` stop at `y = 0.058 m` while the roof surround above `y = 0.30 m`
+  is 100% chassis `38`, and LODs 2–5 already kept `glassT` 100% on chassis), and 1 hood-window
+  counterexample (`fh1/CHE_CorvetteZR1_09`, whose `glassT` is the 94-triangle LOD1 supercharger
+  window embedded in `hooda` role `4`; already bound to chassis `38` before #1328 and tracked
+  separately in #1342). Zero of the 87 place a moving door window in `glassT` or `lexanT`. FH4
+  never emits `glassT`/`lexanT` into exterior `car.body`, so 0 FH4 cars change.
 - **Rule:** `section_rule` maps `glass_name(name) == "glasst"` (`glassT`, `lexanT`) to
   `("fixed", (38,))`, while preserving `self.independent` overrides and leaving all side-window
   sections (`glassLF/RF/LM/RM/LR/RR`, `lexan*`) untouched.
 - **Full 721-car before/after replay (LODs 1–5):**
-  - Host-free: **11 / 721 cars** change (`166` triangles total, `145 -> 0` cross-role shared
+  - Host-free: **11 / 721 cars** change (`166` triangles total, `149 -> 0` cross-role shared
     edges), all strictly in `glassT`: `fm4/MAZ_RX7_85` LOD1 (`window` `20/108`, `misc` `4/48`),
     `fm4/HYU_TuscaniElisa_03` LOD3 (`window` `1/14`), `fh1/PAG_Huayra_12` LOD1 (`black_glass`
     `28/168`), `fh1/KOE_Agera_11` LOD3/4 (`black_glass` `1/52`, `2/42`),
