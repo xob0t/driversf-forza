@@ -46,7 +46,7 @@ import sqlite3
 import sys
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dsfforza.formats import carbin
@@ -68,6 +68,9 @@ LIGHTS_FH4 = "lights#fh4"
 # Cockpit carbins only: dial faces, needles, switch labels (interior_LOD0.xds;
 # its alpha is the label cut-out mask).
 INTERIOR = "interior"
+# DriverEye-only FH4 badge artwork. The exterior can copy the entire
+# shared scene atlas, including otherwise unused pixels.
+CABIN_BADGES = "cockpit_badge.fh4"
 # The wheel section's rim techniques (rim, chrome_rim, inner_rim, wheel_black,
 # wheel_emblem...): the car's own wheel texture, wheel.xds in the wheel archive
 # media/wheels/<car> (not in the car's zip; port_car.extract_wheel puts it in
@@ -532,6 +535,8 @@ def classify_cockpit(name: str, section: str | None = None) -> tuple[str, str | 
     n = name.lower()
     if TECHNIQUES.get(name, (None,))[0] == SKIP:
         return SKIP, None
+    if n == CABIN_BADGES:
+        return TEXTURED, CABIN_BADGES
     outside = section is not None and is_cockpit_exterior(section)
     if n.startswith(("gauge", "z_gauge", "digital_gauge")) or ("badge" in n and not outside):
         return TEXTURED, INTERIOR
@@ -1154,6 +1159,8 @@ class SceneSheets:
     # Cell bounds in normalized sheet coordinates and the source IsMetal/gloss.
     backings: tuple[tuple[float, float, float, float, tuple[bool, float]], ...]
 
+    cabin_badges: tuple[int, int, bytes] | None = field(default=None, kw_only=True)
+
     def backing(self, bounds):
         u, v, right, bottom = bounds
         return next(
@@ -1212,8 +1219,11 @@ class AtlasCache:
                 family == LIGHTS_RAW or base_family(family) == family
             ):
                 width, height, rgba = atlas
-                if family in (LIGHTS, LIGHTS_RAW) and (sheets := scene_sheets(self.car_dir)):
-                    rgba = sheets.lights
+                if sheets := scene_sheets(self.car_dir):
+                    if family in (LIGHTS, LIGHTS_RAW):
+                        rgba = sheets.lights
+                    elif family == CABIN_BADGES and sheets.cabin_badges is not None:
+                        width, height, rgba = sheets.cabin_badges
                 self._cache[family] = (width, height, rgba if self.read_only else bytearray(rgba))
             elif family == LIGHTS_RAW:
                 width, height, rgba = _decoded(texture_path(self.car_dir, LIGHTS, self.lod0))

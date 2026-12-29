@@ -6,13 +6,15 @@ import io
 import math
 import struct
 from collections import defaultdict
+from dataclasses import replace
 
 import numpy as np
 from PIL import Image
 
-from dsfforza.convert import fh4_ext_badges, fh4_forzavista, fh4_lamps, paint
+from dsfforza.convert import fh4_badge_bake, fh4_calipers, fh4_ext_badges, fh4_forzavista, fh4_lamps, paint
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.fh4_dials import PrivateGauge, black_mask, joint_gauge_window
+from dsfforza.formats import dds
 
 from .materials import (
     ART,
@@ -43,6 +45,7 @@ from .materials import (
     lens_tint,
     masked_lens,
     role,
+    section_name,
     swatch,
     zero_emission_cover,
 )
@@ -124,20 +127,63 @@ def gauge_face(ns, path, size, *, draws=None, cache=None, engine_start=False):
 
 
 def signed_mask(data):
-    """DXGI_FORMAT_BC4_SNORM, D3D block palette and 3-bit selectors, as opacity."""
-    height, width = struct.unpack_from("<II", data, 12)
-    rows, cols = (height + 3) // 4, (width + 3) // 4
-    blocks = np.frombuffer(data, dtype="<u8", count=rows * cols, offset=148)
-    a, b = (np.maximum(-127, ((blocks >> shift) & 255).astype(np.int8).astype(np.float64)) for shift in (0, 8))
-    palette = [a, b]
-    for i in range(1, 7):
-        high = ((7 - i) * a + i * b) / 7
-        low = ((5 - i) * a + i * b) / 5 if i < 5 else (-127 if i == 5 else 127)
-        palette.append(np.where(a > b, high, low))
-    selectors = (blocks[:, None] >> (16 + np.arange(16, dtype=np.uint64) * 3)) & 7
-    pixels = np.take_along_axis(np.stack(palette, axis=1), selectors.astype(np.intp), axis=1)
-    pixels = pixels.reshape(rows, cols, 4, 4).transpose(0, 2, 1, 3).reshape(rows * 4, cols * 4)
-    return Image.fromarray(np.rint(np.clip(pixels[:height, :width] / 127, 0, 1) * 255).astype(np.uint8))
+    return Image.fromarray(np.rint(np.clip(fh4_badge_bake.signed_red(data), 0, 1) * 255).astype(np.uint8))
+
+
+def _collect_badges(exterior, cabin, kind, part, model, mesh, mat, lods, driver):
+    if lods and exterior is not None and fh4_ext_badges.is_exterior_badge(kind, part, mat):
+        exterior.append(fh4_ext_badges.BadgeDraw(kind, part, model, mesh, mat))
+    if (
+        driver
+        and getattr(mat.params, "shader_name", None) in fh4_badge_bake.SHADERS
+        and section_name(kind, part) in ("interior", "steering_wheel")
+        and not getattr(mat, "primary_paint", False)
+    ):
+        cabin.append((model, mesh, mat))
+
+
+def _badge_uv(model, mesh, tile):
+    from .mesh import decode
+
+    if hasattr(model, "vertex_layouts") and "TEXCOORD0" not in model.vertex_layouts[mesh.vertex_layout_id].elements:
+        return None
+    xyz, _, start, indices = decode(model, mesh)
+    if not len(indices):
+        return None
+    uv = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=float)[indices].reshape(-1, 3, 2)
+    uv[..., 1] = 1 - uv[..., 1]
+    uv *= tile.tiling
+    if not np.isfinite(uv).all():
+        return None
+    # One integer translation per whole triangle preserves interpolation
+    # through seams on repeated stitches. Hybrid s12 coverage must clamp.
+    if not (tile.clamp_alpha and tile.is_cutout):
+        uv -= np.floor((uv.min(axis=1) + uv.max(axis=1)) / 2)[:, None, :]
+    return uv.reshape(-1, 2)
+
+
+def _pack_badges(items):
+    # Use the same padded cells and power-of-two budget as exterior badges.
+    # Some stitch triangles span many periods. Step down one DDS mip on
+    # oversized cells first, then on the largest area only if still full.
+    while items:
+        groups = [fh4_ext_badges._Group(tile, {id(mesh): uv * tile.rgba.shape[1::-1]}) for mesh, tile, uv in items]
+        cells = [group.bounds()[1] for group in groups]
+        if packed := fh4_ext_badges._pack_minimal(cells):
+            (w, h), positions = packed
+            plan = fh4_ext_badges.BadgePlan(rgba=np.zeros((h, w, 4), np.uint8))
+            for group, pos in zip(groups, positions, strict=True):
+                group.install(plan, *pos)
+            routes = {k: route.uv * (SIZE / w, SIZE / h) for k, route in plan.routes.items()}
+            return (w, h, plan.rgba.tobytes()), routes
+        i = max(range(len(items)), key=lambda i: (max(cells[i]) > SIZE, math.prod(cells[i])))
+        mesh, tile, uv = items[i]
+        if tile.rgba.shape[:2] == (1, 1):
+            items.pop(i)  # Even a single texel per period cannot fit this draw.
+            continue
+        data, w, h = dds.downsample(tile.rgba.tobytes(), *tile.rgba.shape[1::-1])
+        items[i] = mesh, replace(tile, rgba=np.frombuffer(data, np.uint8).reshape(h, w, 4)), uv
+    return None, {}
 
 
 def _collect_lens(kind, part, mat, model, mesh, existing, candidates, trim_filters, black_filters):
@@ -291,6 +337,7 @@ class Sheets:
         self.surface_solids = {}
         self.private_gauge = None
         self.badges = None
+        self.cabin_art = None
 
     @property
     def printed_gauge(self):
@@ -310,12 +357,12 @@ class Sheets:
         doors = []
         patterns = defaultdict(list)
         surfaces = defaultdict(list)
+        cabin_badges = []
         other_gayge = False
         other_mats = set()
         for kind, model, mask, *_ in parts:
             for mesh, part, mat, lods, driver in selected_meshes(kind, model, mask, panes):
-                if lods and badge_draws is not None and fh4_ext_badges.is_exterior_badge(kind, part, mat):
-                    badge_draws.append(fh4_ext_badges.BadgeDraw(kind, part, model, mesh, mat))
+                _collect_badges(badge_draws, cabin_badges, kind, part, model, mesh, mat, lods, driver)
                 if path := shift_pattern_path(mesh, mat):
                     patterns[path].append((model, mesh))
                 shader = getattr(mat.params, "shader_name", None)
@@ -359,6 +406,25 @@ class Sheets:
         self.counts.update({name: len(group) for name, group in paths.items()})
         self.plan_lenses(existing, candidates, trim_filters, black_filters)
         self.plan_lamps(lamps)
+        self.plan_cabin_badges(cabin_badges)
+
+    def plan_cabin_badges(self, draws):
+        items = []
+        cache = {}
+
+        def load(path):
+            return fh4_calipers._load_dds_bytes(self.ns, path, cache)
+
+        for model, mesh, mat in draws:
+            try:
+                # decals.cockpit_spec has zero Fresnel bias, unlike wheel_emblem.
+                tile = fh4_badge_bake.bake_badge(mat, load, bias=0.0)
+            except fh4_badge_bake.UnsupportedBadgeError:
+                continue
+            if (uv := _badge_uv(model, mesh, tile)) is not None:
+                items.append((mesh, tile, uv))
+        if items:
+            self.cabin_art, self.cabin_routes = _pack_badges(items)
 
     def _lamp_maps(self, mat, *, lens):
         fields = mat.params.parameters
@@ -834,7 +900,9 @@ class Sheets:
                 lights.paste(image, pos)
             lights = lights.tobytes()
         if self.badges is not None:
-            self.raw = fh4_ext_badges.BadgeSheets(self.raw, lights, tuple(self.backings), self.badges)
-        elif self.lamp_images:
-            self.raw = fm.SceneSheets(self.raw, lights, tuple(self.backings))
+            self.raw = fh4_ext_badges.BadgeSheets(
+                self.raw, lights, tuple(self.backings), self.badges, cabin_badges=self.cabin_art
+            )
+        elif self.lamp_images or self.cabin_art:
+            self.raw = fm.SceneSheets(self.raw, lights, tuple(self.backings), cabin_badges=self.cabin_art)
         print("Unresolved swatches:", sorted(self.unresolved))
