@@ -920,6 +920,60 @@ def _body_section(name: str, z_forza: float, *, x0=-0.6, x1=0.6, y0=0.1, y1=0.9,
     return carbin.Section(name, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), verts, verts, [sub], 3)
 
 
+def _step_bumper(material, *, seam=None):
+    """A moulded recess open above. The left and right halves have slightly different slopes."""
+    from types import SimpleNamespace
+
+    from dsfforza.formats import carbin
+
+    body = _body_section("winga", 2.0, material=material)
+    pool = body.lod_vertices
+    pool.clear()
+    sub = body.subsections[0]
+    sub.indices = []
+
+    def panel(name, points):
+        start = len(pool)
+        for x, y, z in points:
+            uv = (x + (1 if name == seam else 0), y)
+            pool.append(carbin.Vertex((x, y, z), uv, (0.0, 0.0), (0.0, 0.0, 1.0)))
+        sub.indices.extend(start + k for k in (0, 1, 2, 0, 2, 3))
+
+    a, b = (-0.21, 0.64, 2.0), (0.21, 0.64, 2.0)
+    c, d = (0.21, 0.8, 2.0), (-0.21, 0.8, 2.003)
+    panel("floor", (a, b, c, d))
+    panel("left", (a, d, (-0.25, 0.8, 2.14), (-0.25, 0.64, 2.14)))
+    panel("right", (b, c, (0.25, 0.8, 2.14), (0.25, 0.64, 2.14)))
+    panel("bottom", (a, b, (0.21, 0.6, 2.14), (-0.21, 0.6, 2.14)))
+    pack = P._body_triangles_arrays([_body_section("bumperFa", -2.0), body], 1, SimpleNamespace(dy=0.0, dz=0.0))
+    return P._body_tris_slice(pack, np.arange(len(pack[0])) >= 2)
+
+
+def test_moulded_trim_pocket_survives_a_change_of_finish():
+    from unittest.mock import patch
+
+    def plan(material):
+        return P.plan_end(_step_bumper(material), "rear", P.standard_plates().plates["rear"], 0.94, 0.0, 0.9)
+
+    plain = plan("dsf_trim_grey~plastic2")
+    assert plain.source == "pocket" and plain.surface == "winga"
+    assert plan("dsf_trim_art~plastic2") == plain
+    with patch("dsfforza._accel.plates_depth_map", return_value=None):
+        assert plan("dsf_trim_art~plastic2") == plain
+
+
+def test_textured_pocket_requires_source_trim_continuous_onto_every_wall():
+    for tris in (
+        _step_bumper("dsf_trim_art"),
+        _step_bumper("dsf_trim_art~numplate"),
+        _step_bumper("dsf_trim_art~plastic2", seam="left"),
+        _step_bumper("dsf_trim_art~plastic2", seam="right"),
+        _step_bumper("dsf_trim_art~plastic2", seam="bottom"),
+    ):
+        dm = P.depth_map(tris, "rear", (-0.9, 0.9), (0.05, 1.6))
+        assert not P.pockets(dm, 0.0)
+
+
 def _trim_map(*bands, separate=False, end="rear"):
     """Horizontal bands (bottom, top, Forza z), each with its own UV chart."""
     from types import SimpleNamespace
