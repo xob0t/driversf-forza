@@ -82,11 +82,13 @@
             <span id="pill-xma" class="dot" title="Idle">XMA2</span>
           </div>
           <label class="setting-label" for="setting-car-compression">Car compression</label>
-          <select id="setting-car-compression">
-            <option value="deflate">DEFLATE (smallest, lossless)</option>
+          <select id="setting-car-compression" aria-describedby="compression-help">
+            <option value="deflate">DEFLATE (default)</option>
+            <option value="zstd-f1">Zstd + F1 (smallest)</option>
+            <option value="zstd">Zstd</option>
             <option value="off">Off (uncompressed)</option>
           </select>
-          <p>Compresses built <code>car.sp</code> files directly (~82% smaller for direct installs, ZIPs, and .dsfcar).</p>
+          <p id="compression-help">All modes are lossless. Both Zstd modes require <code>dsfcars.asi</code> with DSFZ v2 support. Use DEFLATE with v1.0.1.</p>
           <strong>Browser storage</strong>
           <p>Clear cached game data to rebuild it on the next scan. Installed cars stay in place.</p>
           <button id="btn-clear-cache">Clear cache</button>

@@ -35,7 +35,7 @@ import {
   buildTextRuntimeFiles,
   canWriteUnpackedPackage,
   checkGameRuntime,
-  checkPluginCapabilitiesForRequires,
+  checkBuildCapabilities,
   clearSha256Cache,
   installTextRuntimeFiles,
 } from "./runtime-check.js";
@@ -189,13 +189,7 @@ const state = {
       return "grid";
     }
   })(),
-  carCompression: (() => {
-    try {
-      return localStorage.getItem("dsfforza.carCompression") === "off" ? "off" : "deflate";
-    } catch {
-      return "deflate";
-    }
-  })(),
+  carCompression: "deflate",
   carThumbs: new Map(), // key -> { stamp, url } | { stamp, missing: true }
   wakeLock: null,
   overlayBlob: null,
@@ -2148,7 +2142,7 @@ async function startBuild() {
   // Refuse direct writable installation before touching any file when an outdated/legacy
   // plugins/dsfcars.asi is present (prevents overwriting an enabled car before finalize fails).
   if (state.gameSource.writable) {
-    const preCheck = checkPluginCapabilitiesForRequires(state.checklist, state.checklist?.asiRequiredCapabilities);
+    const preCheck = checkBuildCapabilities(state.checklist, state.carCompression);
     if (!preCheck.ok) {
       showBanner(dom.globalBanner, preCheck.reason, "error");
       appendLog(`[install] Blocked: ${preCheck.reason}`);
@@ -2785,6 +2779,25 @@ async function reopenSavedSession() {
   await runOperation(() => onGameSourceSelected(openGameSourceFromHandle(rec.handle)));
 }
 
+function wireCarCompression(select) {
+  const key = "dsfforza.carCompression";
+  try {
+    const saved = localStorage.getItem(key);
+    if (Array.from(select.options).some(option => option.value === saved)) state.carCompression = saved;
+  } catch {
+    // Keep the default when browser storage is unavailable.
+  }
+  select.value = state.carCompression;
+  select.addEventListener("change", () => {
+    state.carCompression = select.value;
+    try {
+      localStorage.setItem(key, select.value);
+    } catch {
+      // The selection still applies to builds in this tab.
+    }
+  });
+}
+
 function wireEvents() {
   $("open-model").addEventListener("click", () => $("model-file").click());
   $("model-file").addEventListener("change", e => {
@@ -2925,17 +2938,7 @@ function wireEvents() {
     if (e.target.closest("[data-install-text]")) handleInstallTextRuntime();
   });
 
-  if (dom.settingCarCompression) {
-    dom.settingCarCompression.value = state.carCompression;
-    dom.settingCarCompression.addEventListener("change", () => {
-      state.carCompression = dom.settingCarCompression.value === "off" ? "off" : "deflate";
-      try {
-        localStorage.setItem("dsfforza.carCompression", state.carCompression);
-      } catch {
-        // ignore storage restrictions
-      }
-    });
-  }
+  wireCarCompression(dom.settingCarCompression);
 
   dom.btnClearCache.addEventListener("click", async () => {
     if (dom.btnClearCache.disabled) return;

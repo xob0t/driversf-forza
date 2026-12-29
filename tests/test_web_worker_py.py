@@ -20,7 +20,7 @@ from tests.test_car_manager import archive, plugin
 from tests.test_dsfcar import car_sp, dds, manifest, png
 
 from dsfforza import REPO
-from dsfforza.build import car_gui, car_manager, dsfcar, forza_roster
+from dsfforza.build import car_compression, car_gui, car_manager, dsfcar, forza_roster
 from dsfforza.formats import forza_audio as fa
 from dsfforza.game import gui_assets
 
@@ -621,6 +621,43 @@ class ApplyManagerTest(unittest.TestCase):
         worker_py._EMBLEM_CACHE.clear()
 
 
+def _check_compression_modes(test: unittest.TestCase, tmp: Path, job: dict, plain: bytes) -> None:
+    """Exercise both download and direct-install paths with the same synthetic conversion."""
+    for mode, header, caps in (
+        ("deflate", (1, 1), {"archive.compressed_packages"}),
+        ("zstd-f1", (2, 3), {"archive.compressed_packages_v2"}),
+        ("zstd", (2, 2), {"archive.compressed_packages_v2"}),
+        ("off", None, set()),
+    ):
+        with test.subTest(game=job["game"], mode=mode):
+            options = {**job, "car_compression": mode}
+            with mock.patch.object(car_compression, "compress_car_sp", wraps=car_compression.compress_car_sp) as encode:
+                packed = worker_py.build_car({**options, "unpack_only": False})
+                test.assertTrue(packed["ok"], packed.get("error"))
+                if mode in ("zstd-f1", "zstd"):
+                    encode.assert_called_once_with(plain, mode, level=6)
+            path = tmp / f"{job['game']}-{mode}.dsfcar"
+            path.write_bytes(packed["dsfcar_bytes"])
+            test.assertEqual(dsfcar.validate(path), [])
+            manifest, sp, _ = dsfcar.read(path)
+            test.assertEqual(manifest["source"]["game"], job["game"])
+            test.assertEqual(
+                set(manifest["requires"]) & {car_compression.CAPABILITY, car_compression.CAPABILITY_V2}, caps
+            )
+            test.assertEqual(dsfcar.requires_of(path), set(manifest["requires"]))
+            if header is None:
+                test.assertEqual(sp, plain)
+            else:
+                info = car_compression.parse_dsfz(sp)
+                test.assertEqual((info.format_version, info.codec), header)
+                test.assertEqual(car_compression.decompress_car_sp(sp), plain)
+
+            unpacked = worker_py.build_car({**options, "unpack_only": True})
+            test.assertTrue(unpacked["ok"], unpacked.get("error"))
+            test.assertEqual(unpacked["members"][dsfcar.CAR], sp)
+            test.assertEqual(json.loads(unpacked["members"][dsfcar.MANIFEST]), manifest)
+
+
 class BuildCarTest(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(mock.patch.dict("os.environ"))
@@ -837,10 +874,14 @@ class BuildCarTest(unittest.TestCase):
         ):
             packed = worker_py.build_car(base_job)
             unpacked = worker_py.build_car({**base_job, "unpack_only": True, "render_preview_png": False})
+            self.assertEqual(render_calls, [True, False])
+            for game in ("FH1", "FM4"):
+                source = {**base_job["source"], "game": game, "where": game, "iso": f"/repo/assets/{game}.iso"}
+                job = {**base_job, "game": game, "games": game, "source": source}
+                _check_compression_modes(self, self.tmp, job, sp_bytes)
 
         self.assertTrue(packed["ok"], packed.get("error"))
         self.assertTrue(unpacked["ok"], unpacked.get("error"))
-        self.assertEqual(render_calls, [True, False])
 
         self.assertIsNotNone(packed["dsfcar_bytes"])
         self.assertEqual(packed["picture_png_bytes"], fake_preview)
@@ -2003,19 +2044,17 @@ class Fh4WebWorkerTest(unittest.TestCase):
             mock.patch.object(car_package, "make_bytes", return_value=(1, fake_sp)),
             mock.patch.object(worker_py, "_render_fh4_car_images", return_value=("MAZDA", fake_images, None)),
         ):
-            res = worker_py.build_car(
-                {
-                    "media": "MAZ_RX7_97",
-                    "game": "FH4",
-                    "game_dir": str(self.game),
-                    "cache": str(self.cache),
-                    "fh4_cars": str(fh4_cars),
-                    "fh4_db": str(db_path),
-                    "builder": "release v0.9.0",
-                    "unpack_only": True,
-                    "car_compression": "off",
-                }
-            )
+            job = {
+                "media": "MAZ_RX7_97",
+                "game": "FH4",
+                "game_dir": str(self.game),
+                "cache": str(self.cache),
+                "fh4_cars": str(fh4_cars),
+                "fh4_db": str(db_path),
+                "builder": "release v0.9.0",
+            }
+            res = worker_py.build_car({**job, "unpack_only": True, "car_compression": "off"})
+            _check_compression_modes(self, self.tmp, job, fake_sp)
 
         self.assertTrue(res["ok"], res.get("error"))
         self.assertEqual(res["key"], "forza.fh4.MAZ_RX7_97")
