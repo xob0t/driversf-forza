@@ -547,6 +547,16 @@ class CabinBadges(unittest.TestCase):
         np.testing.assert_allclose(uv[:, 0], [-0.05, 0.25, 0.1, 0.95, 1.1, 0.1])
         np.testing.assert_array_equal(uv[:, 1], [0, 0, 1, 0, 1, 1])
 
+    def test_oversized_stitch_uses_next_mip_without_shrinking_hub(self):
+        stitch, hub = object(), object()
+        tile = b.bake_badge(clc_badge(), _load)
+        uv = np.array([(0, 0), (1, 0), (0, 1)])
+        # 300 periods at 8 pixels each exceed the 2048-wide sheet.
+        (w, h, _), routes = fh4.sheets._pack_badges([(stitch, tile, uv * (300, 1)), (hub, tile, uv)])
+        for mesh, span in ((stitch, (1200, 2)), (hub, (8, 4))):
+            xy = routes[id(mesh)] * (w, h)
+            np.testing.assert_allclose(xy - xy[0], uv * span)
+
     def test_invalid_badge_retains_original_swatch(self):
         item = _part("Seats", "seat", outside=True, groups=fh4.EXTERIOR | fh4.COCKPIT)
         _, cabin, raw = _read(item)
