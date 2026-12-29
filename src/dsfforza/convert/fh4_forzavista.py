@@ -60,6 +60,35 @@ class Draw:
         return self.rgb is None and self.uv is None
 
 
+@dataclass
+class _Preserved:
+    """Non-replaced driving geometry in a Forzavista modelbin kept across separate().
+
+    Carries `positions` and `normals` so `fh4._apply_rake_pitch` pitches it in
+    lockstep with `body` and `Draw` entries (#1345). When `lid_bone` is set
+    (`"bonehood"` or `"bonetrunk"`), `separate()` keeps a matching subsection
+    only if that driving subsection itself carries the same lid ownership,
+    preventing lid-descendant geometry from ever staying on chassis `(0, 0)`.
+    """
+
+    assembly: str
+    positions: np.ndarray
+    normals: np.ndarray
+    indices: np.ndarray
+    lid_bone: str | None = None
+
+
+# Spatial-hash cell (0.1 mm) and Euclidean corner tolerance (1 nm) for matching
+# preserved driving triangles across float64 rake pitch in separate().
+# 1 nm is ~1e6x above float64 rake rounding (~1e-15 m) and 1e3x below 1 um.
+_TRI_CELL = 1e-4
+_TRI_TOL = 1e-9
+_CELL_OFFSETS = tuple((dx, dy, dz) for dx in (0, -1, 1) for dy in (0, -1, 1) for dz in (0, -1, 1))
+_LID_OPEN_CLIPS = ("hood_open", "hood_close", "trunk_open", "trunk_close")
+_LID_STOP_BONES = frozenset({"root", "<root>", "bonehood", "bonetrunk"})
+_LID_BONES = frozenset({"bonehood", "bonetrunk"})
+
+
 def model_assembly(model):
     if not hasattr(model, "attachment"):
         return None
@@ -1005,12 +1034,204 @@ def candidates(parts, *, render_pass=0x11, strut_owner=None):
                     yield owner, model, mesh
 
 
+def _bone_name(model, mesh) -> str | None:
+    bones = getattr(getattr(model, "skeleton", None), "bones", None)
+    index = getattr(mesh, "bone_index", -1)
+    if bones and 0 <= index < len(bones):
+        return bones[index].name.casefold()
+    return None
+
+
+def _car_archives(lib, model):
+    index = getattr(lib, "index", None)
+    if not index:
+        return ()
+    archives = []
+    key = lib.resolve(model.attachment[1]) if hasattr(lib, "resolve") else model.attachment[1]
+    if entry := index.get(key):
+        archives.append(entry[0])
+    primary = next(iter(index.values()))[0]
+    if primary not in archives:
+        archives.append(primary)
+    return tuple(archives)
+
+
+def _lid_tracks(lib, model, cache):
+    """Casefolded bone names animated by this car's hood/trunk open/close GR2 clips."""
+    from dsfforza.convert import fh4_aero
+
+    tracks = set()
+    for archive in _car_archives(lib, model):
+        if archive not in cache:
+            found = set()
+            for clip_name in _LID_OPEN_CLIPS:
+                try:
+                    clip = fh4_aero._read_clip(archive, clip_name)
+                except (KeyError, ValueError, IndexError, OSError, struct.error, zipfile.BadZipFile, zlib.error):
+                    clip = None
+                if clip:
+                    found.update(bone.casefold() for bone in clip.tracks)
+            cache[archive] = frozenset(found)
+        tracks.update(cache[archive])
+    return frozenset(tracks)
+
+
+def _gr2_skeleton(lib, model, cache):
+    """Load the car's GR2 skeleton once per archive for parent-chain checks."""
+    from dsfforza.convert import fh4_needles
+
+    for archive in _car_archives(lib, model):
+        if archive not in cache:
+            try:
+                cache[archive] = fh4_needles._scene(archive)
+            except (KeyError, ValueError, IndexError, OSError, struct.error, zipfile.BadZipFile, zlib.error):
+                cache[archive] = None
+        if cache[archive] is not None:
+            return cache[archive]
+    return None
+
+
+def _lid_ancestor(bones, index, gr2_skeleton=None) -> str | None:
+    """Return 'bonehood'/'bonetrunk' if `index` is that lid bone or descends from it."""
+    if not bones or not (0 <= index < len(bones)):
+        return None
+    cur = index
+    seen = set()
+    while 0 <= cur < len(bones) and cur not in seen:
+        seen.add(cur)
+        name = bones[cur].name.casefold()
+        if name in _LID_BONES:
+            return name
+        cur = getattr(bones[cur], "parent_index", -1)
+    if gr2_skeleton is not None:
+        gr2_bones = gr2_skeleton.bones
+        by_lower = {k.casefold(): v for k, v in gr2_bones.items()}
+        cur_name = bones[index].name.casefold()
+        seen_names = set()
+        while cur_name and cur_name in by_lower and cur_name not in seen_names:
+            seen_names.add(cur_name)
+            if cur_name in _LID_BONES:
+                return cur_name
+            parent = by_lower[cur_name].parent
+            cur_name = parent.casefold() if parent else ""
+    return None
+
+
+def _animated_by_lid(bones, index, lid_tracks):
+    """True if `index` or any ancestor below root/boneHood/boneTrunk is in a lid clip."""
+    cur = index
+    seen = set()
+    while 0 <= cur < len(bones) and cur not in seen:
+        seen.add(cur)
+        name = bones[cur].name.casefold()
+        if name in _LID_STOP_BONES:
+            return False
+        if name in lid_tracks:
+            return True
+        cur = getattr(bones[cur], "parent_index", -1)
+    return False
+
+
+def _preserved_bones(lib, model, mask, assembly, collected_meshes, collected_bones, track_cache):
+    """Non-assembly bones on shared LODS0 opaque draws outside lid open/close clips."""
+    bones = getattr(getattr(model, "skeleton", None), "bones", None)
+    if not bones or not (mask & SLOD and mask & ~SLOD):
+        return set()
+    model_id = id(model)
+    taken = collected_bones.get(model_id, ())
+    expected = BONES[assembly][0]
+    tracks = None
+    kept = set()
+    for mesh in model.meshes:
+        if (
+            mesh.material_id < 0
+            or mesh.render_pass != 0x11
+            or mesh.skinning_elements_count
+            or not (0 <= mesh.bone_index < len(bones))
+            or not (mesh.levels_of_detail & SLOD and mesh.levels_of_detail & ~SLOD)
+            or (model_id, id(mesh)) in collected_meshes
+        ):
+            continue
+        if model.materials[mesh.material_id].name.lower().split("|")[0] == "backfacinggeo":
+            continue
+        bone_name = bones[mesh.bone_index].name.casefold()
+        if (
+            bone_name == expected
+            or bone_name in taken
+            or bone_name in ("root", "<root>")
+            or bone_name.startswith("root_")
+        ):
+            continue
+        if tracks is None:
+            tracks = _lid_tracks(lib, model, track_cache)
+        if not _animated_by_lid(bones, mesh.bone_index, tracks):
+            kept.add(bone_name)
+    return kept
+
+
+def _collect_preserved(lib, parts, draws, replaced, collected_meshes, collected_bones):
+    """Record non-replaced driving draws inside replaced Forzavista assemblies (#1345).
+
+    Preserves two data-derived classes that `collect` intentionally skips:
+    1. Shared LODS0 `int_gauges` draws on pass 0x38 (non-cutout printed dial/label faces).
+    2. Opaque 0x11 draws on independent non-assembly bones outside hood/trunk open/close
+       GR2 clips (e.g. `boneTach` hood tach needle, `boneWiper*`/`boneBlade*` wipers),
+       across both shared LODS0 and coarser driving LODs of that bone.
+    """
+    from dsfforza.convert import fh4
+
+    if not replaced:
+        return
+    track_cache = {}
+    skel_cache = {}
+    for _, model, mask, _, _ in parts:
+        if not getattr(model, "draw_groups", 0) & fh4.EXTERIOR:
+            continue
+        assembly = model_assembly(model)
+        if assembly not in replaced:
+            continue
+        bones = getattr(getattr(model, "skeleton", None), "bones", None)
+        model_id = id(model)
+        kept_bones = _preserved_bones(lib, model, mask, assembly, collected_meshes, collected_bones, track_cache)
+        for mesh in model.meshes:
+            if (
+                mesh.material_id < 0
+                or not (mask & mesh.levels_of_detail & ~SLOD)
+                or (model_id, id(mesh)) in collected_meshes
+            ):
+                continue
+            mat = model.materials[mesh.material_id]
+            shader = getattr(getattr(mat, "params", None), "shader_name", None)
+            shared_gauge = bool(
+                (mask & SLOD)
+                and (mesh.levels_of_detail & SLOD)
+                and mesh.render_pass == ART_PASS
+                and shader == "int_gauges"
+            )
+            independent_bone = bool(
+                kept_bones
+                and bones
+                and mesh.render_pass == 0x11
+                and not mesh.skinning_elements_count
+                and 0 <= mesh.bone_index < len(bones)
+                and bones[mesh.bone_index].name.casefold() in kept_bones
+                and mat.name.lower().split("|")[0] != "backfacinggeo"
+            )
+            if shared_gauge or independent_bone:
+                lid_bone = _lid_ancestor(bones, mesh.bone_index, _gr2_skeleton(lib, model, skel_cache))
+                xyz, nrm, _, indices = fh4.decode(model, mesh)
+                used, local = np.unique(indices, return_inverse=True)
+                draws.append(_Preserved(assembly, xyz[used], nrm[used], local, lid_bone=lid_bone))
+
+
 def collect(lib, parts, draws):
     from dsfforza.convert import fh4
 
     if draws is None:
         return
     opaque = set()
+    collected_meshes = set()
+    collected_bones = defaultdict(set)
     cache = {}
     resolve = _strut_resolver(lib)
     for name, model, mesh in candidates(parts, strut_owner=resolve):
@@ -1021,6 +1242,9 @@ def collect(lib, parts, draws):
         # suffix identifies the source assembly, e.g. frame|enginebay_a.
         bundled_bay = name == "engine" and mat.name.lower().endswith("|enginebay_a")
         opaque.add(name)
+        collected_meshes.add((id(model), id(mesh)))
+        if (bone := _bone_name(model, mesh)) is not None:
+            collected_bones[id(model)].add(bone)
         # A shared LODS0 photo (MX-5) would replace the textured driving
         # bay with a white SLOD swatch. Keep its original UVs in the full entry.
         shader = getattr(getattr(mat, "params", None), "shader_name", None)
@@ -1061,7 +1285,13 @@ def collect(lib, parts, draws):
             # Neither bilinear filtering nor box mips can lift an entire
             # source draw below decals.spec's 0.5 cutout past that threshold.
             if any(d.tile[:, :, 3].max() >= 128 for d in regions):
+                collected_meshes.add((id(model), id(mesh)))
                 draws.extend(regions)
+
+    replaced = set(opaque)
+    if any(isinstance(d, Draw) and d.bundled_bay for d in draws):
+        replaced.add("enginebay")
+    _collect_preserved(lib, parts, draws, replaced, collected_meshes, collected_bones)
 
 
 def _span(draw):
@@ -1193,6 +1423,125 @@ def _emit(builder, damage, material, cells, draws, pair, damage_field):
     return sub
 
 
+def _cyclic_match(a, b) -> bool:
+    """True when ordered triangle corners `a` match any cyclic rotation of `b` within `_TRI_TOL`."""
+    a0, a1, a2 = a
+    b0, b1, b2 = b
+    for c0, c1, c2 in ((b0, b1, b2), (b1, b2, b0), (b2, b0, b1)):
+        if (
+            abs(a0[0] - c0[0]) <= _TRI_TOL
+            and abs(a0[1] - c0[1]) <= _TRI_TOL
+            and abs(a0[2] - c0[2]) <= _TRI_TOL
+            and abs(a1[0] - c1[0]) <= _TRI_TOL
+            and abs(a1[1] - c1[1]) <= _TRI_TOL
+            and abs(a1[2] - c1[2]) <= _TRI_TOL
+            and abs(a2[0] - c2[0]) <= _TRI_TOL
+            and abs(a2[1] - c2[1]) <= _TRI_TOL
+            and abs(a2[2] - c2[2]) <= _TRI_TOL
+        ):
+            return True
+    return False
+
+
+def _preserved_index(preserved: tuple[_Preserved, ...], replaced: set[str]):
+    """Build per-(assembly, lid_bone) centroid-hashed triangle tables."""
+    buckets: dict[tuple[str, str | None], list[np.ndarray]] = defaultdict(list)
+    for item in preserved:
+        if item.assembly in replaced and item.indices.size:
+            pts = np.asarray(item.positions, dtype=np.float64)[item.indices.reshape(-1, 3)]
+            buckets[(item.assembly, item.lid_bone)].append(pts)
+    index = {}
+    for key, chunks in buckets.items():
+        all_tris = np.concatenate(chunks, axis=0)
+        cells = np.floor(all_tris.mean(axis=1) / _TRI_CELL).astype(np.int64)
+        tris_list = all_tris.tolist()
+        grid: dict[tuple[int, int, int], list] = defaultdict(list)
+        for cell, tri in zip(map(tuple, cells.tolist()), tris_list, strict=True):
+            grid[cell].append(tri)
+        index[key] = grid
+    return index
+
+
+_LID_ROLE_TO_BONE = {4: "bonehood", 5: "bonetrunk"}
+_LID_SECTION_ROLES = {"hooda": 4, "trunk": 5}
+_LID_KIND_ROLES = {"hood": 4, "trunk": 5}
+
+
+def _assigned_lid_bone(damage, sub, k_arr) -> tuple[bool, str | None]:
+    """Return `(found, lid_bone)` from DamagePlan's resolved panel assignment."""
+    assigns = getattr(damage, "_assign", None)
+    panels = getattr(damage, "panels", None)
+    if not assigns or not panels or not len(k_arr):
+        return False, None
+    sid = id(sub)
+    k0 = int(k_arr[0])
+    sub_lod = getattr(sub, "lod", None)
+    for (_, entry_lod), assign in reversed(list(assigns.items())):
+        if sub_lod is not None and entry_lod != sub_lod:
+            continue
+        pair = assign.get((sid, k0))
+        if pair is None:
+            continue
+        role = getattr(panels.get(pair), "role", None)
+        return True, _LID_ROLE_TO_BONE.get(role)
+    return False, None
+
+
+def _lid_owners(sections) -> dict[tuple, set[int]]:
+    """Map `(bone, transform)` on `hooda`/`trunk` LidSections to UPVH roles (lids.py:169)."""
+    owners: dict[tuple, set[int]] = defaultdict(set)
+    for section in sections:
+        role = _LID_SECTION_ROLES.get(getattr(section, "name", "").casefold())
+        if role is None:
+            continue
+        for sub in section.subsections:
+            lid_bind = getattr(sub, "lid_bind", None)
+            if lid_bind is not None and len(lid_bind) >= 3:
+                owners[(str(lid_bind[1]).casefold(), lid_bind[2])].add(role)
+    return owners
+
+
+def _fallback_lid_bone(damage, sec, sub, lid_owners) -> str | None:
+    """Resolve lid bone from `hooda`/`trunk` transform ownership when `_assign` is absent."""
+    first = getattr(damage, "_first", None)
+    sec_name = getattr(sec, "name", "").casefold()
+    if sec_name in _LID_SECTION_ROLES:
+        role = _LID_SECTION_ROLES[sec_name]
+        if callable(first) and first((role,)) is None:
+            return None
+        return _LID_ROLE_TO_BONE[role]
+    if sec_name == "body":
+        lid_bind = getattr(sub, "lid_bind", None)
+        if lid_bind is not None and len(lid_bind) >= 3:
+            kind, bone, transform = lid_bind[0], str(lid_bind[1]).casefold(), lid_bind[2]
+            role = _LID_KIND_ROLES.get(str(kind).casefold())
+            if (
+                role is not None
+                and lid_owners.get((bone, transform)) == {role}
+                and (not callable(first) or first((role,)) is not None)
+            ):
+                return _LID_ROLE_TO_BONE[role]
+    return None
+
+
+def _match_preserved_tris(positions: np.ndarray, tri_arr: np.ndarray, grids: list[dict]) -> np.ndarray:
+    pts = np.asarray(positions, dtype=np.float64)[tri_arr]
+    cells = np.floor(pts.mean(axis=1) / _TRI_CELL).astype(np.int64)
+    out = np.zeros(len(tri_arr), dtype=bool)
+    for ti, ((cx, cy, cz), tri) in enumerate(zip(cells.tolist(), pts.tolist(), strict=True)):
+        matched = False
+        for grid in grids:
+            for dx, dy, dz in _CELL_OFFSETS:
+                cands = grid.get((cx + dx, cy + dy, cz + dz))
+                if cands and any(_cyclic_match(tri, cand) for cand in cands):
+                    matched = True
+                    break
+            if matched:
+                break
+        out[ti] = matched
+    return out
+
+
 @dataclass
 class Replacement:
     owners: dict
@@ -1202,6 +1551,8 @@ class Replacement:
     palette: _Texture | None = None
     cells: dict = field(default_factory=dict)
     artwork: list[tuple[list[Draw], _Texture]] = field(default_factory=list)
+    preserved: tuple[_Preserved, ...] = ()
+    _damage: object | None = field(default=None, repr=False, compare=False)
 
     @staticmethod
     def original_draw_count(damage, builder, lod, kwargs):
@@ -1226,12 +1577,56 @@ class Replacement:
         plan.full_lod(probe, parts, 4, lod, **kwargs)
         return merged_count(parts, kwargs["textures"])
 
+    def _preserved_grids(self, kept, assembly, sec, sub, k_arr, sections, lid_cache):
+        grids = []
+        if (g := kept.get((assembly, None))) is not None:
+            grids.append(g)
+        if any(a == assembly and lb is not None for a, lb in kept):
+            found, lid = _assigned_lid_bone(self._damage, sub, k_arr)
+            if not found:
+                if "owners" not in lid_cache:
+                    body = getattr(getattr(self._damage, "car", None), "body", None) or sections
+                    lid_cache["owners"] = _lid_owners(body)
+                lid = _fallback_lid_bone(self._damage, sec, sub, lid_cache["owners"])
+            if lid is not None and (g := kept.get((assembly, lid))) is not None:
+                grids.append(g)
+        return grids
+
     def separate(self, sections, triangles):
         replaced = set(self.owners)
         if any(d.bundled_bay for d in self.draws):
             replaced.add("enginebay")
-        old = {id(s) for sec in sections for s in sec.subsections if getattr(s, "assembly", None) in replaced}
-        return {sid: triangles.pop(sid) for sid in old.intersection(triangles)}
+        kept = _preserved_index(self.preserved, replaced) if self.preserved else {}
+        if not kept:
+            old = {id(s) for sec in sections for s in sec.subsections if getattr(s, "assembly", None) in replaced}
+            return {sid: triangles.pop(sid) for sid in old.intersection(triangles)}
+        coarse = {}
+        xyz_cache = {}
+        lid_cache = {}
+        for sec in sections:
+            for sub in sec.subsections:
+                sid = id(sub)
+                assembly = getattr(sub, "assembly", None)
+                if sid not in triangles or assembly not in replaced:
+                    continue
+                k_arr, tri_arr = triangles[sid]
+                grids = self._preserved_grids(kept, assembly, sec, sub, k_arr, sections, lid_cache)
+                if not grids:
+                    coarse[sid] = triangles.pop(sid)
+                    continue
+                pool = sec.vertices_for(sub)
+                pid = id(pool)
+                if pid not in xyz_cache:
+                    xyz_cache[pid] = carbin.pool_arrays(pool)[0]
+                keep_mask = _match_preserved_tris(xyz_cache[pid], tri_arr, grids)
+                if keep_mask.all():
+                    continue
+                if not keep_mask.any():
+                    coarse[sid] = triangles.pop(sid)
+                    continue
+                triangles[sid] = (k_arr[keep_mask], tri_arr[keep_mask])
+                coarse[sid] = (k_arr[~keep_mask], tri_arr[~keep_mask])
+        return coarse
 
     def _materials(self, damage, builder, textures, fixed):
         # Like decals.install, only kind 0 owns TEXCs. Carry the exact cell
@@ -1302,10 +1697,11 @@ def replacement(damage, mask, textures, *, full=None):
     if mask == 2 and textures is not None and full is not None:
         # Kind 2 has a merged body, no separate lid draws. Its s9 still
         # indexes the same UPVH panels. Only the coarse draw UIDs differ.
-        return replace(full, coarse=set(), exterior=True)
+        return replace(full, coarse=set(), exterior=True, _damage=damage)
     if mask != 4 or textures is None:
         return None
-    draws = getattr(damage.car.scene, "forzavista", ())
+    items = getattr(damage.car.scene, "forzavista", ())
+    draws = [d for d in items if isinstance(d, Draw)]
     owners = {}
     for name in dict.fromkeys(d.assembly for d in draws):
         role = 38 if name in ("hoodmount", "trunkmount") else BONES[name][1]
@@ -1314,4 +1710,9 @@ def replacement(damage, mask, textures, *, full=None):
             owners[name] = pair
     if not owners:
         return None
-    return Replacement(owners, [d for d in draws if d.assembly in owners])
+    owned = [d for d in draws if d.assembly in owners]
+    active = set(owners)
+    if any(d.bundled_bay for d in owned):
+        active.add("enginebay")
+    preserved = tuple(d for d in items if isinstance(d, _Preserved) and d.assembly in active)
+    return Replacement(owners, owned, preserved=preserved, _damage=damage)

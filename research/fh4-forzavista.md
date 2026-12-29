@@ -1719,3 +1719,93 @@ All twelve packages pass archive lint and `dsfcar.validate`.
 Local evidence is under `out/1319/` (stats, `tri.log`, `open2.py`,
 `out/solo/{full,exterior}`). No in-game motion check. The headless
 series was cancelled at the host RAM gate before launch.
+
+## Preserving non-replaced driving draws (#1345, confirmed static)
+
+Extending `Replacement.separate` to `mask == 2` (`kind 2` clean
+exterior) in `#1336` (`03e42d6d`) popped every subsection carrying
+`assembly` in a replaced assembly (`engine`, `enginebay`, `trunkbay`,
+`hoodliner`, `trunkliner`), even when `fh4_forzavista.collect` skipped
+that draw. On `AMC_Rebel_70`, the exterior hood tachometer lives in
+`Hood/hoodliner_a.modelbin` as shared `LODS0` meshes (`mask & 3 == 3`):
+`collect` takes the two opaque `TachPod_a_LODS0` housing draws (`29 +
+104` tris on `boneHood`) but skips `TachPod_a_LODS0|TachPod_label_a_LODS0`
+(`int_gauges`, pass `0x38`, `30` tris) and `tach_a_LODS0` (`needle_orange`,
+`boneTach`, `10` tris), so `separate` dropped both and left a hollow pod
+in `kind 2` (and hid `#1304`'s bonnet binding `(15, 17)` on the needle).
+
+### 759-car audit
+
+Auditing all 759 stock FH4 player scenes (711 with replaced Forzavista
+assemblies) classifies every exterior driving draw inside a replaced
+assembly by `collect` outcome:
+
+| Category | All LODs | `lod 1` (`kind 2`) | Cars (`lod 1`) | `lod 3` (`kind 0`) | Disposition |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Coarse numbered-only (`not_slod_mesh`) | 14,329 | 4,935 | 570 | 2,934 | Strip (coarse proxy replaced by SLOD; except coarser LODs of a preserved non-lid bone below) |
+| Shared `LODS0` collected (`0x11`) | 1,079 | 1,079 | 284 | 0 | Strip (re-emitted by `Replacement.install`) |
+| Shared `LODS0` collected (`0x38`) | 52 | 52 | 30 | 0 | Strip (re-emitted in bay artwork atlas) |
+| Shared `LODS0` skipped (`0x38`, `int_gauges`) | 2 | 2 | 2 | 0 | **Preserve** (non-cutout printed dial/label face) |
+| Shared `LODS0` skipped (`0x38`, cutouts) | 146 | 146 | 66 | 0 | Strip (opacity-masked screws/rivets/patterns/livery excluded by `artwork()`) |
+| Shared `LODS0` skipped (`0x1c`/`0x3c`) | 23 | 23 | 21 | 0 | Strip (7 `car_tinthack` tint planes, 16 glass/lens draws outside cutout path) |
+| Shared `LODS0` skipped (`0x11`, non-lid bone) | 28 | 28 | 5 | 0 | **Preserve** (independent bone outside `hood`/`trunk` open/close GR2 clips and, for lid descendants, lid-bound in the driving model; plus 4 coarser `LOD3` draws on `LEX_ISF_09`) |
+| Shared `LODS0` skipped (`0x11`, lid-clip / `root` / unbound lid-descendant bone) | 177 | 177 | 50 | 0 | Strip (128 articulated struts/hinges, 48 lid-animated sub-parts/root hinges, and 1 unbound `boneHood001 -> root_boneHood001 -> boneHood` sub-panel on `TVR_TuscanS_01`) |
+
+Two data-derived classes are preserved across `Replacement.separate`
+without touching `fh4/parts.py`:
+
+1. **Shared `LODS0` `int_gauges` on pass `0x38`** (no `USE_OPACITY`
+   cutout switch): `AMC_Rebel_70` (`TachPod_a_LODS0|TachPod_label_a_LODS0`,
+   30 tris) and `BEN_TurboR_92` (`trunkLiner_label_a_LODS0`, 2 tris).
+   All other 146 skipped `0x38` `LODS0` draws across the roster bind
+   opacity cutout masks (138 with `USE_OPACITY = True` in `screws/`,
+   `geometricpatterns/`, `donotuse/`, etc., including `TAL_SunbeamLotus_79`'s
+   four trunk-bay screws/rivets; 8 `carpaint_standard*` with screw/livery
+   masks) and remain stripped.
+2. **Opaque `0x11` unskinned non-assembly bones outside `hood_open` /
+   `hood_close` / `trunk_open` / `trunk_close`**: bones present on a
+   shared `LODS0` mesh that are not `BONES[assembly][0]`, not collected
+   by `_strut_mesh`, not `root`/`<root>`/`root_*`, and have neither the
+   bone nor any ancestor below `boneHood`/`boneTrunk` in the lid
+   open/close GR2 clips. Any draw whose bone is `boneHood`/`boneTrunk`
+   or descends from it in either the modelbin or GR2 skeleton is only
+   preserved when its driving subsection itself carries that lid
+   binding (`LidSection` or `hooda`/`trunk`), preventing lid-descendant
+   geometry from ever staying on chassis `(0, 0)` (excluding
+   `TVR_TuscanS_01`'s `boneHood001 -> root_boneHood001 -> boneHood`,
+   which has no driving lid binding). Coarser numbered driving LODs of
+   those same preserved bones in the same modelbin are also preserved
+   so `kind 0` (`mask 4`) keeps them too. Across all 759 cars this
+   matches 5 cars (28 `LODS0` draws + 4 `LOD3` draws; **6 cars total**
+   combined with `int_gauges`, leaving 705 Forzavista cars untouched):
+   - `AMC_Rebel_70` (`hoodliner`, `boneTach -> boneHood` — `tachometer.gr2`, `LidSection` on bonnet `(15, 17)`, 10 tris)
+   - `LEX_ISF_09` (`enginebay`, `boneWiperL/R`, `boneBladeL/R` — `wiperFront.gr2`, 2,564 `LODS0` tris + 71 `LOD3` tris)
+   - `REN_5Turbo_80` and `REN_5Turbo_HE_80` (`enginebay`, `boneStorage`, `boneStorageDoor` — `storage_open.gr2`, 2,458 tris each)
+   - `for_superdeluxewoody_46` (`trunkliner`, `boneRoof`, `boneRoof_Hinge` — `roof_open.gr2`, 610 tris)
+
+`fh4_forzavista.collect` records each preserved mesh as a `_Preserved`
+entry in `forzavista` (with `positions`, `normals`, and optional
+`lid_bone` so `fh4._apply_rake_pitch` pitches it in lockstep with
+`body`). `Replacement.separate` matches triangles using a `0.1 mm`
+3x3x3 centroid spatial hash and `1 nm` winding-preserving cyclic
+corner tolerance (immune to `.5` rounding boundaries across float64
+rake pitch, zero overlap with stripped meshes on all 6 cars, and zero
+cost on the other 705 cars where `preserved` is empty).
+
+### Paired verification
+
+Paired host-free builds (`fh4 fleet --manifest`, baseline `d8dfe7a9`)
+across 5 affected cars and 4 controls (`0` `dsfcar.validate` errors
+across all 18 packages):
+
+| Car | `kind 2` `dT` | `kind 0` (`mask 4`) `dT` | Restored `s9` pair(s) | `car.sp` / `picture.dds` |
+| --- | ---: | ---: | --- | --- |
+| `AMC_Rebel_70` | +40 | 0 | `(15, 17)` (bonnet: 30 face + 10 needle) | `kind 2` +0 B / same pic |
+| `BEN_TurboR_92` | +2 | 0 | `(20, 23)` (boot: 2 `int_gauges` label) | `kind 2` +0 B / same pic |
+| `LEX_ISF_09` | +2,564 | +71 (+142 serialized) | `(0, 11)`, `(0, 0)` (chassis wipers) | `kind 2` +16,384 B / wipers visible |
+| `REN_5Turbo_80` | +2,458 | 0 | `(0, 0)` (rear storage compartment) | `kind 2` +12,288 B / changed pic |
+| `for_superdeluxewoody_46` | +610 | 0 | `(0, 0)` (upper liftgate) | `kind 2` +4,096 B / changed pic |
+| `TVR_TuscanS_01` (lid-descendant guard) | 0 | 0 | — | 100% byte-identical (0 chassis tear-off tris) |
+| `GMC_Vandura_83` (control) | 0 | 0 | — | 100% byte-identical (0 flat photo tris) |
+| `TAL_SunbeamLotus_79` (control) | 0 | 0 | — | 100% byte-identical (0 flat photo tris) |
+| `BUI_GSX_70` (control) | 0 | 0 | — | 100% byte-identical (0 flat photo tris) |
