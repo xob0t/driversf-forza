@@ -145,3 +145,140 @@ def test_only_frit_connected_to_a_glass_edge_follows_the_clear_pane():
             ]
         )
         assert result == [[DOOR, DOOR], [DOOR, DOOR, BODY, DOOR], [BODY, BODY]]
+
+
+def _section_from_tris(name: str, draws: list[tuple[str, np.ndarray]]):
+    """Build a Forza-space carbin.Section (DSF x=-fx, y=fy, z=-fz) from DSF-space triangles."""
+    from dsfforza.formats import carbin
+
+    verts, subs, index_by_pos = [], [], {}
+    for material, tris in draws:
+        idx = []
+        for tri in tris:
+            for x, y, z in tri:
+                pos = (-float(x), float(y), -float(z))
+                vid = index_by_pos.get(pos)
+                if vid is None:
+                    vid = len(verts)
+                    index_by_pos[pos] = vid
+                    verts.append(carbin.Vertex(pos, (0.5, 0.5), (0.0, 0.0), (0.0, 1.0, 0.0)))
+                idx.append(vid)
+        subs.append(carbin.SubSection(material, 1, 4, (0.0, 1.0, 0.0, 1.0), idx))
+    return carbin.Section(name, (0, 0, 0), (0, 0, 0), (1, 1, 1), verts, [], subs)
+
+
+def test_roof_glazing_stays_on_chassis_while_side_door_glass_follows_doors():
+    """Sunroof perimeter bevels, opaque borders and latches in glassT/lexanT stay on the
+    chassis even inside swinging front doors' Z-span, while genuine side door glass (including
+    sloped/curved panes) keeps binding to the opening doors (#1328)."""
+    from dsfforza.convert import damage
+
+    door_l, door_r = (9, 10), (7, 8)
+    plan = object.__new__(damage.DamagePlan)
+    plan.panels = {
+        BODY: damage.Panel(BODY, [], None, 38),
+        door_l: damage.Panel(door_l, [], None, 31),
+        door_r: damage.Panel(door_r, [], None, 32),
+    }
+    plan.chassis = BODY
+    plan.swinging = {door_l, door_r}
+    plan.drawn = set()
+    plan._assign, plan._members, plan.report = {}, {}, {}
+    plan._host_cache = plan.independent = None
+    plan._host_free_mesh = True
+    plan._hf_panel_boxes = {
+        31: Box((0.72, -0.3, -0.55), (0.85, 0.15, 0.65)),
+        32: Box((-0.85, -0.3, -0.55), (-0.72, 0.15, 0.65)),
+    }
+    plan.place = SimpleNamespace(dy=0.0, dz=0.0)
+    box = Box((-0.9, -0.4, -2.0), (0.9, 0.6, 2.0))
+    pts = [(0.8, -0.1, 0.0), (-0.8, -0.1, 0.0), (0.0, 0.5, 0.0)]
+    pairs = [door_l, door_r, BODY]
+    f = damage.HostField(pts, [(0.0, 0.0, 0.0)] * 3, pairs, box)
+    for p in pairs:
+        ns = [i for i, q in enumerate(pairs) if q == p]
+        f.by_pair[p] = damage.Grid([f.normalise(pts[i]) for i in ns], ns)
+    f.all_grid = damage.Grid([f.normalise(pt) for pt in pts], [0, 1, 2])
+    plan.full_field = plan.ext_field = f
+    plan.forza_box = box
+    plan.opts = damage.DamageOptions()
+
+    # Body door skins (shared vertices per door so part_spans covers each door's full Z span).
+    door_skin_l = np.array(
+        [
+            [[0.80, -0.20, -0.55], [0.80, -0.20, -0.50], [0.80, 0.15, -0.55]],
+            [[0.80, 0.15, -0.55], [0.80, -0.20, -0.50], [0.80, 0.15, -0.50]],
+            [[0.80, -0.20, -0.50], [0.80, -0.20, 0.60], [0.80, 0.15, -0.50]],
+            [[0.80, 0.15, -0.50], [0.80, -0.20, 0.60], [0.80, 0.15, 0.60]],
+            [[0.80, -0.20, 0.60], [0.80, -0.20, 0.65], [0.80, 0.15, 0.60]],
+            [[0.80, 0.15, 0.60], [0.80, -0.20, 0.65], [0.80, 0.15, 0.65]],
+        ]
+    )
+    door_skin_r = door_skin_l * [-1.0, 1.0, 1.0]
+    body_sec = _section_from_tris("body", [("body", np.vstack((door_skin_l, door_skin_r)))])
+
+    # Sunroof with flat upward top + steep sideways perimeter bevels (|nx|=1) + border + latch,
+    # all strictly inside the front doors' Z-span [-0.50, 0.60].
+    roof_flat = np.array(
+        [
+            [[-0.40, 0.52, -0.40], [0.40, 0.52, -0.40], [0.40, 0.52, 0.10]],
+            [[-0.40, 0.52, -0.40], [0.40, 0.52, 0.10], [-0.40, 0.52, 0.10]],
+        ]
+    )
+    bevel_l = np.array([[[0.40, 0.49, -0.40], [0.40, 0.49, 0.10], [0.40, 0.52, 0.10]]])
+    bevel_r = bevel_l * [-1.0, 1.0, 1.0]
+    latch_l = np.array([[[0.30, 0.51, -0.02], [0.30, 0.51, 0.01], [0.30, 0.53, 0.01]]])
+    glass_t = _section_from_tris(
+        "glassT",
+        [
+            ("window", np.vstack((roof_flat, bevel_l, bevel_r))),
+            ("black_glass", np.vstack((bevel_l, bevel_r))),
+            ("misc", latch_l),
+        ],
+    )
+    lexan_t = _section_from_tris("lexanT", [("window", np.vstack((roof_flat, bevel_l, bevel_r)))])
+
+    # Genuine sloped side door windows (|nx| ~ 0.6, ny ~ 0.8: curved/gullwing door glass).
+    side_l = np.array(
+        [
+            [[0.70, 0.15, -0.35], [0.70, 0.15, 0.45], [0.54, 0.35, -0.35]],
+            [[0.54, 0.35, -0.35], [0.70, 0.15, 0.45], [0.54, 0.35, 0.45]],
+        ]
+    )
+    side_r = side_l * [-1.0, 1.0, 1.0]
+    glass_lf = _section_from_tris("glassLF", [("window", side_l)])
+    glass_rf = _section_from_tris("glassRF", [("window", side_r)])
+
+    def _nearest(points, allowed, *_args):
+        out_p = []
+        for x, y, _z in points:
+            if y < 0.25 and x > 0.5 and door_l in allowed:
+                out_p.append(door_l)
+            elif y < 0.25 and x < -0.5 and door_r in allowed:
+                out_p.append(door_r)
+            else:
+                out_p.append(BODY)
+        return out_p
+
+    plan._nearest_pairs = _nearest
+    sections = [body_sec, glass_t, lexan_t, glass_lf, glass_rf]
+    plan.car = SimpleNamespace(body=sections, scene=None)
+
+    assigned = plan.assignment(sections, 1)
+    for roof in (glass_t, lexan_t):
+        for sub in roof.subsections:
+            got = [assigned[id(sub), k] for k in range(len(sub.tri_array()))]
+            assert got == [BODY] * len(got), (roof.name, sub.material, got)
+    assert [assigned[id(glass_lf.subsections[0]), k] for k in range(2)] == [door_l, door_l]
+    assert [assigned[id(glass_rf.subsections[0]), k] for k in range(2)] == [door_r, door_r]
+
+    # An explicit independent panel binding on glassT still wins over the fixed chassis default.
+    custom = (18, 22)
+    plan._assign.clear()
+    plan._members.clear()
+    plan.panels[custom] = damage.Panel(custom, [], None, 0)
+    plan.independent = SimpleNamespace(sections={"glassT": custom}, groups={}, reserved_owners=())
+    assigned_ind = plan.assignment(sections, 1)
+    for sub in glass_t.subsections:
+        got = [assigned_ind[id(sub), k] for k in range(len(sub.tri_array()))]
+        assert got == [custom] * len(got)

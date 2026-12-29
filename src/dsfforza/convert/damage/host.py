@@ -298,6 +298,11 @@ def section_rule(name: str) -> tuple[str, tuple]:
         return "glass", ("front",)
     if n == "glassr":
         return "glass", ("rear",)
+    # Roof glazing (glassT / lexanT: sunroofs, T-tops, cabin partitions) stays on
+    # the chassis like vanilla DSF sunroofs (147, 196, 224, 239) rather than voting
+    # against opening doors, whose Z-span steals steep perimeter bevels (#1328).
+    if n == "glasst":
+        return "fixed", (38,)
     if n.startswith("taillight") or n in ("glassltl", "glassrtl"):
         return "majority", (5, 38, 36)
     if n.startswith(("glass", "window")):
