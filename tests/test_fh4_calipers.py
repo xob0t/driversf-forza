@@ -281,6 +281,91 @@ class FH4CaliperMathTests(unittest.TestCase):
         )
         self.assertEqual(chiron, (0, 120, 163))
 
+    def test_int_simplediffuse_multiplies_f0_before_diffuse_attenuation(self):
+        fields = _mat(
+            "metal",
+            "int_simplediffuse",
+            {
+                1472405926: (0.25, 0.5, 0.75, 1.0),
+                2475239088: (0.4, 0.2, 0.1, 1.0),
+                237580586: (0.5, 0.0, 1.0, 0.0),
+            },
+        ).params.parameters
+        # F0 = (.2, 0, .1), R = D*(1-F0)+F0. Exterior simplediffuse has no C2.
+        for shader, linear in (("int_simplediffuse", (0.4, 0.5, 0.775)), ("simplediffuse", (0.55, 0.6, 0.775))):
+            self.assertEqual(
+                fh4_calipers.evaluate_opaque_swatch({}, shader, fields),
+                tuple(round(paint.linear_to_srgb(c) * 255) for c in linear),
+            )
+
+    def test_clc_clean_reflectance(self):
+        knockout = "clc_ch2norm_ch1knockoutmask"
+        fields = _mat(
+            "aluminium",
+            knockout,
+            {
+                2475239088: (0.971519, 0.959915, 0.915324, 1.0),
+                1472405926: (1.0, 1.0, 1.0, 0.0),
+            },
+        ).params.parameters
+        self.assertEqual(fh4_calipers.evaluate_opaque_swatch({}, knockout, fields), (252, 250, 245))
+        fields[1472405926].value = (0.0, 0.5, 1.0, 0.0)
+        self.assertEqual(fh4_calipers.evaluate_opaque_swatch({}, knockout, fields), (0, 184, 245))
+
+        metal = "clc_metalch2normalch1mask"
+        fields = _mat(
+            "carbon",
+            metal,
+            {
+                1940513503: (0.2, 0.4, 0.6, 1.0),
+                2221386404: (0.5, 1.0, 0.0, 1.0),
+                2475239088: (0.2, 0.8, 0.4, 1.0),
+                2263846833: 0.75,
+            },
+        ).params.parameters
+        # Mix D with C1*C2, without applying the generic (1-F0) factor to D.
+        self.assertEqual(
+            fh4_calipers.evaluate_opaque_swatch({}, metal, fields),
+            tuple(round(paint.linear_to_srgb(c) * 255) for c in (0.125, 0.7, 0.15)),
+        )
+
+    def test_ch2_metal_unconditional_mask_and_optional_tint(self):
+        shader = "m_ch1norm_ch2gloss_sch1lerp"
+        fields = _mat(
+            "steel",
+            shader,
+            {
+                2434032491: (0.1, 0.2, 0.3, 1.0),
+                237580586: (0.5, 0.4, 0.2, 1.0),
+                530277512: (0.6, 0.5, 0.8, 1.0),
+                1870714593: False,
+                1898331831: False,
+                582772019: False,
+                2837404023: "mask",
+                1284940182: "tint",
+                2675727233: 0.75,
+                3810360922: 0.25,
+            },
+        ).params.parameters
+        mask = _rgba8_dds(4, 4, (0, 0, 0, 0))[:-64] + b"".join(bytes((r, 255, 0, 0)) for r in (0, 85, 170, 255)) * 4
+        tint = bytearray(_rgba8_dds(4, 4, (255, 0, 128, 0)))
+        struct.pack_into("<I", tint, dds.DDS_HEADER_SIZE, 29)  # RGBA8_UNORM_SRGB
+        cache = {"mask": mask, "tint": bytes(tint)}
+        for enabled, high in ((False, (0.3, 0.2, 0.16)), (True, (0.6, 0.0, 0.8 * paint.srgb_to_linear(128 / 255)))):
+            fields[1870714593].value = enabled
+            _, tile, tiling = fh4_calipers.decode_textured_opaque({}, shader, fields, cache)
+            self.assertEqual(tiling, (0.75, 0.25))
+            low = np.array([0.1, 0.2, 0.3])
+            self.assertEqual(
+                fh4_calipers.evaluate_opaque_swatch({}, shader, fields, tex_cache=cache),
+                tuple(round(paint.linear_to_srgb(c) * 255) for c in (low + high) / 2),
+            )
+            for x in range(4):
+                expected = low + (high - low) * (x / 3)
+                np.testing.assert_array_equal(
+                    tile[0, x], [*(round(paint.linear_to_srgb(c) * 255) for c in expected), 255]
+                )
+
     def test_cutout_decoding_and_skip_undecoded(self):
         bc4 = _bc4_dds(8, 8, 200)
         rgba = _rgba8_dds(8, 8, (128, 128, 255, 180))
@@ -475,6 +560,29 @@ class FH4CaliperReadAndPipelineTests(unittest.TestCase):
         scene = Obj(ordinal=100, part_wheels=Obj(models=wheel_mds), part_brakes=Obj(models=brake_mds))
         spec = Obj(media="TEST_CAR", ordinal=100, tyre=(260, 35, 20), rear_tyre=(300, 30, 20))
         return lib, scene, spec
+
+    def test_ch2_metal_uses_second_uv_channel_on_both_lods(self):
+        lib, scene, spec = self._build_scene_and_lib()
+        model = lib.model("cal_LF.modelbin")
+        model.materials[0] = _mat(
+            "steel",
+            "m_ch1norm_ch2gloss_sch1lerp",
+            {
+                2434032491: (0.1, 0.1, 0.1, 1.0),
+                237580586: (1.0, 1.0, 1.0, 1.0),
+                530277512: (0.4, 0.4, 0.4, 1.0),
+                2837404023: "logo_opac.swatchbin",
+                2675727233: 1.0,
+                3810360922: 1.0,
+            },
+        )
+        # CH1 alternates along a diagonal. CH2 varies only in V on the first edge.
+        model.uvs.append([(0.5, 0.25), (0.5, 0.75)] * (len(model.uvs[0]) // 2))
+        lf = fh4_calipers.read(lib, scene, spec).sections["LF"]
+        for pool in (lf.lod0_vertices, lf.lod_vertices):
+            self.assertEqual(pool[0].uv0[0], pool[1].uv0[0])
+            self.assertGreater(pool[0].uv0[1], pool[1].uv0[1])
+            self.assertEqual(pool[0].uv0, lf.lod_vertices[0].uv0)
 
     def test_transform_symmetry_scaling_winding_and_lods(self):
         lib, scene, spec = self._build_scene_and_lib(rf_scale=1.25, rf_flip_z=True)
