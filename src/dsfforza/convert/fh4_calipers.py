@@ -24,6 +24,7 @@ import os
 import sqlite3
 import struct
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -96,6 +97,7 @@ _TEX_GLOSS = 2837404023  # t17.r gloss/lerp mask
 _TEX_NRML = 4192733069  # badge_* normal map with alpha in .w
 
 _TILE_OPAC = 1334899531  # CH1 opacity tiling
+_TILE_GLOSS = 1711498804  # m_ch1normglossalphaemissive CBMP byte 120, [7].zw
 _TILE_NRML = 2485952580  # badge_* normal/alpha tiling
 _TILE_DIFF = 1972415244  # int_symbols / badge_ch1* diffuse tiling
 _CH2_BLEND = "m_ch1norm_ch2gloss_sch1lerp"
@@ -637,7 +639,33 @@ def _cutout_ch1_diff(ns, shader: str, fields: dict, finish, cache: dict):
     return ("cutout_solid", rgb, mask_path.casefold()), _solid_mask_tile(rgb, alpha), tiling
 
 
-def _cutout_ch1_metal(ns, fields: dict, finish, cache: dict):
+def _ch1_masks(alpha: np.ndarray, opacity_uv: tuple, gloss: np.ndarray, gloss_uv: tuple):
+    """Bake one common wrap period at the finer mip-zero spacing on each axis."""
+    from dsfforza.convert.fh4_badge_bake import _sample
+
+    # PS 193-194, 874-876: TEXCOORD0 * C7.zw and * C9.xy, both S1[1].
+    if opacity_uv != gloss_uv:
+        # Reduce the frequency ratio to whole repeats before wrapping mesh UVs.
+        ratios = tuple(Fraction(g) / Fraction(a) for a, g in zip(opacity_uv, gloss_uv, strict=True))
+        a_reps = tuple(r.denominator for r in reversed(ratios))  # array order (v, u)
+        g_reps = tuple(r.numerator for r in reversed(ratios))
+        # Nearly equal floats can require millions of repeats. Only expand
+        # distinct scales if their common period fits the atlas tile budget.
+        for mask, repeats in ((alpha, a_reps), (gloss, g_reps)):
+            if mask.shape[0] * repeats[0] > _MAX_TILE_H or mask.shape[1] * repeats[1] > _MAX_TILE_W:
+                return None
+        alpha = np.tile(alpha, a_reps)
+        gloss = np.tile(gloss, g_reps)
+        opacity_uv = tuple(a / r.denominator for a, r in zip(opacity_uv, ratios, strict=True))
+    shape = tuple(map(max, alpha.shape, gloss.shape))
+    if alpha.shape != shape:
+        coverage = _sample(alpha[:, :, None].astype(np.float64), shape, clamp=False)
+        alpha = np.rint(coverage[:, :, 0]).astype(np.uint8)
+    weight = _sample(gloss[:, :, None] / 255.0, shape, clamp=False)
+    return alpha, weight, opacity_uv
+
+
+def _cutout_ch1_metal(ns, shader: str, fields: dict, finish, cache: dict):
     tiling = _tiling(fields, _TILE_OPAC)
     mask_path = getattr(fields.get(_TEX_OPAC), "path", None)
     if tiling is None or not mask_path:
@@ -655,6 +683,18 @@ def _cutout_ch1_metal(ns, fields: dict, finish, cache: dict):
                 tiling,
             )
     f0 = _mul3(_vec3(fields, _F0_COLOR, (1.0, 1.0, 1.0)), _vec3(fields, _F0_SCALE, (0.5, 0.5, 0.5)))
+    if shader == "m_ch1normglossalphaemissive" and finish is None and getattr(fields.get(_SW_CH1_LERP), "value", False):
+        gloss_path = getattr(fields.get(_TEX_GLOSS), "path", None)
+        gloss_uv = _tiling(fields, _TILE_GLOSS)
+        gloss = _decode_mask_channel(ns, gloss_path, channel=0, cache=cache)
+        if gloss_uv is not None and gloss is not None and (masks := _ch1_masks(alpha, tiling, gloss, gloss_uv)):
+            # PS 186-198: C14.y off on every stock C14.z cutout. T17.r
+            # is linear BC4_UNORM and weights C1*C2 regardless of brightness.
+            first = _vec3(fields, _F0_FIRST, f0)
+            key = ("cutout_ch1_lerp", mask_path.casefold(), tiling, gloss_path.casefold(), gloss_uv, first, f0)
+            coverage, weight, common_uv = masks
+            metal = first + weight * (np.asarray(f0) - first)
+            return key, _compose_rgba_tile(metal, (0.0, 0.0, 0.0), coverage), common_uv
     rgb = finish or _reflectance_to_srgb((0.0, 0.0, 0.0), f0)
     return ("cutout_solid", rgb, mask_path.casefold()), _solid_mask_tile(rgb, alpha), tiling
 
@@ -800,7 +840,7 @@ def decode_cutout_tile(
         "m_ch1normglossalphaemissive_updated",
         "int_m_ch1normglossalphaemissive",
     ):
-        return _cutout_ch1_metal(ns, fields, finish, cache)
+        return _cutout_ch1_metal(ns, shader, fields, finish, cache)
     if shader in ("badge_simplemetal", "badge_ch1difnormglossao", "badge_metal_ch1normalglossopacitylocalao"):
         return _cutout_badge_nrml(ns, shader, fields, finish, cache)
     if shader in ("int_ch1_normdiffuseopacity", "int_ch1_dualsurface_diffuse"):

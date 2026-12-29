@@ -366,6 +366,72 @@ class FH4CaliperMathTests(unittest.TestCase):
                     tile[0, x], [*(round(paint.linear_to_srgb(c) * 255) for c in expected), 255]
                 )
 
+    def test_ch1_cutout_lerps_linear_f0_in_both_directions(self):
+        shader = "m_ch1normglossalphaemissive"
+        fields = _mat(
+            "screw",
+            shader,
+            {
+                1898331831: True,
+                2434032491: (0.04, 0.55, 0.5, 1.0),
+                237580586: (1.0, 0.4, 0.5, 1.0),
+                530277512: (0.91, 0.55, 1.0, 1.0),
+                1770825295: "opacity",
+                2837404023: "gloss",
+                1334899531: (2.0, 1.0),
+                1711498804: (1.0, 2.0),
+            },
+        ).params.parameters
+        # One period contains two T16 repeats across and two T17 repeats down.
+        # At the finer grid's first/last columns T17 filters across the seam.
+        row = bytes((0, 255, 0, 0, 255, 0, 0, 0))
+        cache = {
+            "opacity": _rgba8_dds(2, 2, (0, 0, 0, 0))[:-16] + row * 2,
+            "gloss": _rgba8_dds(2, 2, (0, 0, 0, 0))[:-16] + row + row[4:] + row[:4],
+        }
+        key, tile, tiling = fh4_calipers.decode_cutout_tile({}, shader, fields, tex_cache=cache)
+        self.assertEqual(tiling, (1.0, 1.0))
+        np.testing.assert_array_equal(tile[:, :, 3], [[0, 255, 0, 255]] * 4)
+        first = np.array([0.04, 0.55, 0.5])
+        second = np.array([0.91, 0.22, 0.5])
+        weights = np.array([[0.25, 0.25, 0.75, 0.75], [0.75, 0.75, 0.25, 0.25]] * 2)
+        expected = first + weights[:, :, None] * (second - first)
+        np.testing.assert_array_equal(tile[:, :, :3], np.rint(255 * paint.encode_srgb(expected)))
+        fields[1711498804].value = (2.0, 1.0)
+        other_key, tile, tiling = fh4_calipers.decode_cutout_tile({}, shader, fields, tex_cache=cache)
+        self.assertNotEqual(key, other_key)
+        self.assertEqual(tiling, (2.0, 1.0))
+        np.testing.assert_array_equal(tile[0, :, :3], np.rint(255 * paint.encode_srgb(np.stack([first, second]))))
+
+    def test_ch1_cutout_disabled_or_missing_gloss_keeps_solid_and_opacity(self):
+        shader = "m_ch1normglossalphaemissive"
+        fields = _mat(
+            "rivet",
+            shader,
+            {
+                1898331831: False,
+                2434032491: (0.55, 0.55, 0.55, 1.0),
+                237580586: (0.4, 0.4, 0.4, 1.0),
+                530277512: (0.55, 0.55, 0.55, 1.0),
+                1770825295: "opacity",
+                2837404023: "gloss",
+                1334899531: (0.5, 1.0),
+            },
+        ).params.parameters
+        cache = {"opacity": _bc4_dds(4, 4, 192), "gloss": _bc4_dds(8, 8, 0)}
+        key, tile, tiling = fh4_calipers.decode_cutout_tile({}, shader, fields, tex_cache=cache)
+        self.assertEqual(tiling, (0.5, 1.0))
+        self.assertEqual(key, ("cutout_solid", (129, 129, 129), "opacity"))
+        np.testing.assert_array_equal(tile, np.full((4, 4, 4), (129, 129, 129, 192)))
+        fields[1898331831].value = True
+        _, blended, _ = fh4_calipers.decode_cutout_tile({}, shader, fields, tex_cache=cache)
+        # Default gloss tiling (1,1) repeats twice across one (0.5,1) opacity period.
+        np.testing.assert_array_equal(blended, np.full((8, 16, 4), (196, 196, 196, 192)))
+        cache["gloss"] = None
+        missing_key, missing, uv = fh4_calipers.decode_cutout_tile({}, shader, fields, tex_cache=cache)
+        self.assertEqual((missing_key, uv), (key, tiling))
+        np.testing.assert_array_equal(missing, tile)
+
     def test_cutout_decoding_and_skip_undecoded(self):
         bc4 = _bc4_dds(8, 8, 200)
         rgba = _rgba8_dds(8, 8, (128, 128, 255, 180))

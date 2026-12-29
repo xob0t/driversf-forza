@@ -99,8 +99,8 @@ and 5,373 full draws were considered. 664 cars emitted calipers.
 The last shader has C15.z (200487307) off for all 521 draws, so its
 white C3 (3272132913) never contributes emission. The caliper decoder
 already ignores that colour. Of 495 cutouts, 56 on 15 cars have C14.z set
-(conditional CH1 gloss lerp). This separate cutout path remains open
-under #1240. The other 26 draws are opaque.
+(conditional CH1 gloss lerp, decoded below in PR 4b). The other 26 draws
+are opaque and all have C14.z off.
 
 Compared with `ed908298`, 70 draws and 12 packed atlases changed.
 
@@ -129,3 +129,77 @@ materials as `other` (reported as `added`). At 800×450 only that
 region crosses the threshold, on the Focus, ID.R, both 599XXs and M5.
 Isolating the packed caliper materials in a matched 400×400 physical
 day render shows changed pixels on all 12. These are offline checks.
+
+## Conditional CH1 cutout blend (PR 4b, confirmed-static)
+
+In `m_ch1normglossalphaemissive` PS 152–153, r6.yz tests C14.yz
+(CBMP bytes 228 and 232, hashes 259058124 and 1898331831).
+PS 186–192 selects T28 at v0.xy * C7.xy if C14.y, otherwise C1,
+and multiplies by C2. All 56 enabled stock cutouts select C1.
+PS 193–198 reads T17.r and conditionally replaces the product with
+two MADs. With no diffuse, the clean normal-incidence result is
+
+```
+uv = TEXCOORD0 = v0.xy
+w = T17.r(uv * C7.zw)
+F0 = C14.z ? C0 + w * (C1 * C2 - C0) : C1 * C2
+alpha = C16.y ? T16.r(uv * C9.xy) : 1
+```
+
+C0, C1 and C2 are CBMP bytes 0, 16 and 32 (2434032491, 237580586
+and 530277512). PS 869–879 tests C16.y (byte 260, 2797540840),
+on for all 56. The .w destination of T6[16].yzwx takes red.
+TXMP binds 1770825295 to slot 16 and 2837404023 to 17. CBMP byte
+144 (1334899531) supplies opacity scale and byte 120 (1711498804)
+supplies gloss scale. Both samples use S1[1], LinearWrap as identified
+in [wheel paint](fh4-paint.md). Both textures are DXGI 80 (BC4_UNORM)
+in every enabled draw. Neither input needs an sRGB transfer. Encode
+only the resulting linear RGB. Opacity never multiplies the weight.
+
+Use the existing CH1 UV route, undoing the reader's V flip once.
+Both scales are (1,1) on stock cars. For unequal scales, reduce
+gloss scale / opacity scale per axis to p/q. One atlas tile then
+holds p gloss repeats and q opacity repeats, with the mesh scaled by
+opacity scale / q. Bilinearly sample both at the finer mip-zero
+texel centres per axis. This retains the Cuda's 128×128 gloss map
+over its 32×32 opacity map. A missing T17 or an unequal-scale period
+too large for the caliper tile budget keeps the old solid product
+and T16 coverage. Neither fallback occurs on stock cars.
+
+### Stock replay and predictions
+
+Repeat the stock audit above against `b19f7def`. Compare per-LOD RGBA,
+UV scale and packed DDS digests before and after. Of 13,334 draws,
+only the 48 exterior and 8 full C14.z cutouts change. Exactly 15
+atlases change, with 744 cars identical. The table gives red before
+BC3 encoding, counting texels with alpha byte ≥128 for comparison.
+
+| T16 / T17 stems | Draws | Covered texels per tile | Old red → new range |
+| --- | ---: | ---: | ---: |
+| screw_003_opac / rivet_001_glos | 40 | 8,556 | 245 → 56–245 |
+| screw_043_opac / screw_043_lcao | 6 | 44,413 | 129 → 140–196 |
+| screw_042_opac / screw_042_glos | 6 | 37,689 | 129 → 129–196 |
+| screw_009_opac / same texture | 4 | 8,670 | 129 → 129–166 |
+
+For CHR_Cuda426_71, C0.r = 0.04 and (C1*C2).r = 0.913183 predict
+56 at w = 0 and 245 at w = 1. DOD_43_ViperFD_06, POR_906_66 and
+jag_xes_15 reverse the order, with 0.549585 and 0.22 predicting
+196 and 129. The Jaguar's shared mask means w = 1 in opaque centres,
+so only the edges change there. The Viper's covered texels exclude
+the darkest endpoint. Sorting by brightness would invert the pattern.
+
+The first row also includes FOR_14_FiestaGRC_17, FOR_FiestaSTRX43_15,
+FOR_FocusRSRXG10_16, FOR_FocusRSRXWP_16, FOR_FocusRSRX_16,
+FOR_HooniganFiestaWRC_17, FOR_MSportFiesta_17, LAM_DiabloGTR_99
+and PLY_HemiCudaBJ_70. The second also includes FOR_HooniganF150_77
+and the third HOT_RipRod_17. These last two have two draws each,
+all others four. Nine atlases grow by a combined 631,040 bytes.
+
+Paired host-free fleet builds of the four examples plus ACU_IntegraR_01
+and HUM_H1Alpha_06 passed `dsfcar.validate` on both sides. The controls
+match in every ZIP member. Only the Cuda's unpacked car chunk grows
+(36,864 bytes). With merge IDs 304–309 in sorted order and the same
+before-scene reference as above, `render_compare diff` finds the four
+changed cars but no region above threshold in five 800×450 exterior
+views. Matched 640×640 physical day renders of the isolated right front
+caliper show changed pixels on all four. These are offline renders.
