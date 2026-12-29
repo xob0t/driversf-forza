@@ -48,6 +48,26 @@ class PlateLocator:
 
 
 @dataclass(frozen=True)
+class ExhaustLocator:
+    """Forza-space stock exhaust tip locator from an FH4 archive's `Locators.xml`.
+
+    `position` and unit `direction` live in ForzaCar space (matching `car.body`
+    vertices, with stock rake pitch already applied when present; before `Placement`).
+    """
+
+    position: tuple[float, float, float]
+    direction: tuple[float, float, float]
+
+
+class BodySections(list):
+    """List of body sections optionally carrying authoritative stock exhaust locators."""
+
+    def __init__(self, iterable=(), *, exhaust_locators: tuple[ExhaustLocator, ...] = ()):
+        super().__init__(iterable)
+        self.exhaust_locators = tuple(exhaust_locators)
+
+
+@dataclass(frozen=True)
 class SceneCalipers:
     """Pre-transformed stock brake calipers from an FH4 scene (hub-relative Forza space).
 
@@ -81,6 +101,7 @@ class SceneInputs:
     right_spinners: dict[str, carbin.Section] = field(default_factory=dict)  # RF/RR, only the handed CH2 draws
     rake_pose: tuple[float, float, float] | None = None  # (y_pivot, mid_z, theta) applied by fh4._apply_rake_pitch
     plate_locators: tuple[PlateLocator, ...] = ()  # FH4 stock Plate base slabs (never in car.body)
+    exhaust_locators: tuple[ExhaustLocator, ...] = ()  # FH4 stock `carLocator_Exhaust_<N>` entries (Forza space)
     calipers: SceneCalipers | None = None  # FH4 stock non-spinning brake calipers
     forzavista: list = field(default_factory=list)  # FH4 SLOD for damage panels in the full entry
 

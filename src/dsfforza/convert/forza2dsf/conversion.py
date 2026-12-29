@@ -1654,7 +1654,7 @@ def convert(
         from dsfforza.convert import exhaust
 
         upvh = child(child(full, "NONR"), "UPVH")
-        tips = exhaust.find_tips(car.body, place)
+        tips = exhaust.find_tips(car.body, place, locators=getattr(scene, "exhaust_locators", None))
         # Without tips: the host body's box onto the Forza body's, as for the damage panels.
         boxes = (dmg.full_field.box, dmg.forza_box) if dmg is not None else None
         upvh.payload, report["exhaust"] = exhaust.patch_upvh(

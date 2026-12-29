@@ -6,9 +6,10 @@ import contextlib
 import zipfile
 
 from dsfforza.convert import fh4_aero, fh4_calipers, fh4_doors, fh4_gauges, fh4_needles
-from dsfforza.convert.forza2dsf.car import ForzaCar, SceneInputs, tyre_centre
+from dsfforza.convert.forza2dsf.car import BodySections, ForzaCar, SceneInputs, tyre_centre
 
 from .clips import _panel_groups_fn, dial_inputs, gauges, popups
+from .locators import exhaust_locators, pitch_exhaust_locators
 from .parts import read_parts
 from .plates import plate_locators
 from .scene import Library, member, palette, reader, scene_file
@@ -23,6 +24,13 @@ from .wheels import (
     dimensions,
     tyre_sources,
 )
+
+
+def _section_tyre_centre(sections, name: str, fallback: tuple[float, float, float]) -> tuple[float, float, float]:
+    sec = sections.get(name)
+    if sec is None or not any(sub.material == "tire" and sub.indices for sub in sec.subsections):
+        return fallback
+    return tyre_centre([sec])
 
 
 def read_car(cars, folder, spec, *, layout=None, database=None):
@@ -75,15 +83,10 @@ def read_car(cars, folder, spec, *, layout=None, database=None):
         door_hinges = fh4_doors.door_hinges(z, door_bones)
         right_spinners = fh4_spinners.read(lib, scene, spec, sections, hidden)
         locators = plate_locators(lib, scene)
+        exhaust_locs = exhaust_locators(z, scene)
 
-        def _tc(name: str, fallback: tuple[float, float, float]) -> tuple[float, float, float]:
-            sec = sections.get(name)
-            if sec is None or not any(sub.material == "tire" and sub.indices for sub in sec.subsections):
-                return fallback
-            return tyre_centre([sec])
-
-        front_tc = _tc("wheel", (0.0, 0.0, 0.0))
-        rear_tc = _tc("rear_wheel", front_tc)
+        front_tc = _section_tyre_centre(sections, "wheel", (0.0, 0.0, 0.0))
+        rear_tc = _section_tyre_centre(sections, "rear_wheel", front_tc)
         scene_calipers = fh4_calipers.read(
             lib,
             scene,
@@ -106,7 +109,7 @@ def read_car(cars, folder, spec, *, layout=None, database=None):
     sheets.finish()
     wheel = [sections.pop("wheel")]
     rear = sections.pop("rear_wheel", None)
-    body = list(sections.values())
+    body_list = list(sections.values())
     w_f, r_f = _nominal_tyre(spec.tyre)
     w_r, r_r = _nominal_tyre(spec.rear_tyre or spec.tyre)
     cabin_list = list(cabin.values())
@@ -114,7 +117,7 @@ def read_car(cars, folder, spec, *, layout=None, database=None):
     rake_pose = None
     if rake is not None and abs(rake[2]) > 1e-6:
         _apply_rake_pitch(
-            body,
+            body_list,
             cabin_list,
             [*backing, *forzavista],
             dials,
@@ -125,7 +128,9 @@ def read_car(cars, folder, spec, *, layout=None, database=None):
             door_hinges=door_hinges,
             plate_locators=locators,
         )
+        exhaust_locs = pitch_exhaust_locators(exhaust_locs, rake[0], rake[1], rake[2])
         rake_pose = (rake[0], rake[1], rake[2])
+    body = BodySections(body_list, exhaust_locators=tuple(exhaust_locs))
     inputs = SceneInputs(
         cabin_list,
         dials,
@@ -140,6 +145,7 @@ def read_car(cars, folder, spec, *, layout=None, database=None):
         right_spinners=right_spinners,
         rake_pose=rake_pose,
         plate_locators=tuple(locators),
+        exhaust_locators=tuple(exhaust_locs),
         calipers=scene_calipers,
     )
     separate_tyres = tyres[1] is not None
