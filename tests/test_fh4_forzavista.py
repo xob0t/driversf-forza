@@ -1,4 +1,4 @@
-"""FH4 opening-panel detail must never enter the driving views."""
+"""FH4 opening-panel detail in the full and player exterior entries."""
 
 import struct
 from dataclasses import replace
@@ -14,7 +14,7 @@ from dsfforza.convert import fh4_forzavista as vista
 from dsfforza.convert.damage.core import Box
 from dsfforza.convert.damage.mesh_fields import DECAL_CLEAN_UV1
 from dsfforza.convert.damage.plan import DamagePlan
-from dsfforza.convert.dsf_common import PAINT, Placement
+from dsfforza.convert.dsf_common import PAINT, PAINT_LOD1, Placement
 from dsfforza.convert.dsf_materials import PAINT_TEXEL_UV
 from dsfforza.convert.forza2dsf.builder import Builder
 from dsfforza.convert.forza2dsf.car import ForzaCar, SceneInputs
@@ -72,6 +72,14 @@ def test_visible_engine_even_in_separate_attachment_excludes_engine_and_bay():
     models = [_model("engine"), _model("enginebay"), _model("engine", mask=126, mesh_mask=2), _model("trunkbay")]
     assert [a for a, _, _ in vista.candidates(models)] == ["trunkbay"]
     assert not list(vista.candidates([_model("engine", mask=3, mesh_mask=3)]))
+    plan = _paint_plan((0, 0), host_free=True)
+    plan.car = _car(*(_draw(a) for a, _, _ in vista.candidates(models)))
+    full = vista.replacement(plan, 4, object())
+    exterior = vista.replacement(plan, 2, object(), full=full)
+    engine, bay, trunk = [SimpleNamespace(assembly=a) for a in ("engine", "enginebay", "trunkbay")]
+    triangles = {id(engine): 1, id(bay): 2, id(trunk): 3}
+    exterior.separate([SimpleNamespace(subsections=[engine, bay, trunk])], triangles)
+    assert triangles == {id(engine): 1, id(bay): 2}
 
 
 def _strut_scene():
@@ -295,7 +303,9 @@ def test_paint_and_fixed_share_an_owner_but_only_paint_gets_uv1_and_seam_copies(
         builder.layout[private] = (28, 5)
         panels = {}
         detail = vista.Replacement({"enginebay": pair}, [live, fixed])
-        with patch.object(vista, "_palette", return_value=(private, {fixed.rgb: (0.5, 0.5)}, 128)) as palette:
+        with patch.object(
+            vista, "_palette", return_value=(private, {fixed.rgb: (0.5, 0.5)}, vista._Texture(b"palette0", 128))
+        ) as palette:
             detail.install(plan, builder, panels, textures)
         assert palette.call_args.args[-1] == [fixed]
         assert [(s.material, s.stride) for s in panels[pair]] == [(private, 28), (PAINT, 32)]
@@ -346,7 +356,7 @@ def test_normal_incidence_swatches_use_linear_rgb_and_f0():
     assert vista.swatch({}, material) == (56, 56, 0)
 
 
-def test_full_mask_only_and_direct_owners():
+def test_exterior_requires_full_detail_and_uses_the_same_panel_owners():
     car = _car(*map(_draw, vista.BONES))
     pairs = {38: (0, 0), 4: (5, 6), 5: (7, 8)}
     plan = SimpleNamespace(
@@ -359,6 +369,11 @@ def test_full_mask_only_and_direct_owners():
         assert vista.replacement(plan, mask, object()) is None
     assert vista.replacement(plan, 4, None) is None
     picked = vista.replacement(plan, 4, object())
+    picked.coarse.add(b"fullonly")
+    exterior = vista.replacement(plan, 2, object(), full=picked)
+    assert exterior.owners == picked.owners and not exterior.coarse
+    assert vista.replacement(plan, 2, None, full=picked) is None
+    assert vista.replacement(plan, 8, object(), full=picked) is None
     assert picked.owners == {
         "engine": (0, 0),
         "enginebay": (0, 0),
@@ -419,7 +434,9 @@ def test_panel_and_merged_body_both_replace_the_coarse_draw():
     plan._merge = lambda b, p: DamagePlan._merge(plan, b, p)
     detail = vista.Replacement({"engine": pair}, [_draw("engine")], {coarse.uid})
     lods = {}
-    with patch.object(vista, "_palette", return_value=(mat, {(20, 40, 60): (0.5, 0.5)}, 128)):
+    with patch.object(
+        vista, "_palette", return_value=(mat, {(20, 40, 60): (0.5, 0.5)}, vista._Texture(b"palette0", 128))
+    ):
         DamagePlan.full_lod(plan, builder, lods, 4, 3, vista=detail, textures=object())
     assert lods[0][4] == [builder.subs[1]]
     assert lods[1][4] == [builder.subs[0]]
@@ -427,6 +444,45 @@ def test_panel_and_merged_body_both_replace_the_coarse_draw():
     assert coarse not in builder.subs
     assert plan._finish.call_args.kwargs == {"record_box": False}
     assert plan._finish.call_args.args[2] == pair
+
+
+def test_exterior_drops_bundled_photo_before_merge_and_finishes_live_paint():
+    pair = (2, 3)
+    plan = _paint_plan(pair, host_free=True)
+    plan.ext_field = SimpleNamespace(local=set(), uv1=None)
+    plan.car = _car(replace(_draw("engine"), rgb=None, bundled_bay=True, positions=np.eye(3)))
+    textures = SimpleNamespace(paint_uv=PAINT_TEXEL_UV)
+    full = vista.replacement(plan, 4, textures)
+    detail = vista.replacement(plan, 2, textures, full=full)
+    builder = Builder(b"play")
+    photo = SimpleNamespace(assembly="enginebay")
+    sections = [SimpleNamespace(subsections=[photo])]
+
+    def geometry(b, secs, lod, damage_field, *, vista, **kwargs):
+        assert lod == 1 and damage_field is plan.ext_field and vista is detail
+        assert kwargs["textures"] is textures
+        assert vista.separate(secs, {id(photo): 1})
+        coarse = b.add_flat(PAINT_LOD1, bytes(3 * 32), [0, 2, 1])
+        vista.coarse.add(coarse.uid)
+        return {pair: [coarse]}
+
+    plan._geometry = geometry
+    with patch.object(plan, "_finish", wraps=plan._finish) as finish:
+        merged = plan.exterior(builder, 1, sections, vista=detail, textures=textures)
+    assert finish.call_args.args[3] is plan.ext_field
+    assert merged == builder.subs and len(merged) == 1
+    assert merged[0].material == PAINT_LOD1 and merged[0].base_vertex == 3
+    assert builder.indices == [0, 1, 2]
+    buf = builder.buffers[32]
+    for i in range(3, 6):
+        offset = 32 * i
+        assert tuple(buf[offset + 16 : offset + 18]) == pair
+        np.testing.assert_array_equal(
+            np.frombuffer(buf, "<f2", 4, offset + 8), np.float16((*PAINT_TEXEL_UV, *DECAL_CLEAN_UV1))
+        )
+        pos = np.frombuffer(buf, "<i2", 3, offset) / 4096
+        np.testing.assert_array_equal(np.frombuffer(buf, "<f2", 3, offset + 24), pos + 0.25)
+    assert not full.coarse
 
 
 def test_budget_fallback_preserves_scene_and_driving_lods():
@@ -975,18 +1031,71 @@ def test_private_cutout_installs_matching_full_colour_and_depth_passes():
     assert vista._install_art(builder, plan, textures, [item]) == []
     assert drsp.children == [tex]
     textures._lights_template = _template()
-    [(mapped, uid, size)] = vista._install_art(builder, plan, textures, [item])
+    [(mapped, uid, page)] = vista._install_art(builder, plan, textures, [item])
     np.testing.assert_array_equal(mapped[0].uv, item.uv / 32)
     assert builder.layout[uid] == (32, 5)
     original, private, maco = drsp.children
     assert chnk.child(original, "DXTC").payload == b"source"
     blob = chnk.child(private, "DXTC").payload
-    assert len(blob) == size and blob[84:88] == b"DXT5"
+    assert len(blob) == page.size and blob[84:88] == b"DXT5"
+    assert chnk.child(private, "UIDC").payload == page.uid
     _, _, pixels = dds.decode_dds(blob)
     np.testing.assert_array_equal(np.frombuffer(pixels, np.uint8).reshape(tile.shape)[:, :, 3], tile[:, :, 3])
     name = PureWindowsPath(chnk.child(maco, "MATX").payload.decode().rstrip("\x00")).name
     programs = set(fx.UIDS.values())
     assert upvh._check_decal_maco(None, 0, name, maco, programs, programs) == ([], [])
+
+
+def test_exterior_reuses_full_palette_and_artwork_with_exterior_materials():
+    from tests.test_decals import _template
+    from tests.test_lamp_shaders import _container, _leaf
+
+    from dsfforza.convert import decal_shaders as fx
+    from dsfforza.convert import dsf_materials as dm
+    from dsfforza.convert import lamp_shaders as ls
+    from dsfforza.formats import chnk, upvh
+
+    def chassis(uid, path):
+        diffuse = _leaf("MARP", ls.marp_tex("g_texDiffuseMap", b"original"))
+        return _container("MACO", [_leaf("MAHE", uid), _leaf("MATX", path), _container("MARC", [diffuse])])
+
+    def entry(*children):
+        return _container("VEHC", [_container("MDXN", [_container("DRSP", list(children))])])
+
+    def binding(uid):
+        return SimpleNamespace(installed=dm.Installed({dm.CHASSIS: uid}, b"original", {}), _lights_template=_template())
+
+    tile = np.full((32, 32, 4), 255, np.uint8)
+    original = _container("TEXC", [_leaf("DXTC", dds.dds_file(tile, 32, 32, 1)), _leaf("UIDC", b"original")])
+    pair = (2, 3)
+    plan = _paint_plan(pair, host_free=True)
+    plan.ext_field = SimpleNamespace(local=set(), uv1=None)
+    fixed = _draw("engine")
+    art = replace(fixed, rgb=None, uv=np.array([[8, 8], [8, 12], [24, 16]]), tile=tile)
+    plan.car = _car(fixed, art)
+    full_entry = entry(original, chassis(b"chassis0", b"Chassis.matxml"))
+    ext_entry = entry()
+    # This host defines the exterior template in kind 1.
+    plan._entries = None, full_entry, ext_entry, entry(chassis(b"chassis2", b"Chassis_LOD1.matxml"))
+    full = vista.replacement(plan, 4, binding(b"chassis0"))
+    full.install(plan, Builder(b"full"), {}, binding(b"chassis0"))
+    ext = vista.replacement(plan, 2, binding(b"chassis2"), full=full)
+    panels = {}
+    with (
+        patch.object(vista, "_pages", side_effect=AssertionError),
+        patch.object(vista, "_palette", side_effect=AssertionError),
+    ):
+        ext.install(plan, Builder(b"play"), panels, binding(b"chassis2"))
+    art_maco, fixed_maco = chnk.child(chnk.child(ext_entry, "MDXN"), "DRSP").children
+    assert art_maco.tag == fixed_maco.tag == "MACO"
+    assert dm.material_info(None, fixed_maco)["path"] == "Chassis_LOD1.matxml"
+    assert dm.material_info(None, fixed_maco)["textures"] == {full.palette.uid}
+    assert dm.material_info(None, art_maco)["textures"] == {full.artwork[0][1].uid}
+    programs = set(fx.UIDS.values())
+    assert upvh._check_decal_maco(None, 2, "FORZA_Decal_badge.bay", art_maco, programs, programs) == ([], [])
+    assert [s.material for s in panels[pair]] == [dm.material_info(None, m)["uid"] for m in (fixed_maco, art_maco)]
+    assert plan.report["forzavista_exterior"]["texture_bytes"] == 0
+    assert plan.report["forzavista"]["parts"] == plan.report["forzavista_exterior"]["parts"]
 
 
 def test_uv_crop_preserves_wrapped_samples_gradients_and_reader_offset():
@@ -1023,7 +1132,7 @@ def test_artwork_gets_panel_binding_and_seam_reservation_in_both_modes():
         builder.layout[uid] = (32, 5)
         panels = {}
         with (
-            patch.object(vista, "_install_art", return_value=[([item], uid, 123)]),
+            patch.object(vista, "_install_art", return_value=[([item], uid, vista._Texture(b"artpage0", 123))]),
             patch.object(vista, "_palette") as palette,
         ):
             vista.Replacement({"engine": pair}, [item]).install(plan, builder, panels, object())

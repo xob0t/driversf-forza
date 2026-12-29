@@ -1158,6 +1158,7 @@ def convert(
         report.setdefault("suspension", {})["exterior" if exterior else "full"] = links
 
     variant_delta = 0
+    full_vista = None
     if not opts.skip_full:
         # Full entry: part 0 gets the body per LOD, the wheel part gets the wheel.
         builder = Builder(seed, layout=layout)
@@ -1179,6 +1180,8 @@ def convert(
                 }
                 original_count = vista.original_draw_count(dmg, builder, lod, panel_options) if vista else None
                 dmg.full_lod(builder, part_lods, mask, lod, vista=vista, **panel_options)
+                if vista:
+                    full_vista = vista
                 if original_count is not None:
                     # Compare both merges before the calipers append their own body draws.
                     variant_delta = fh4_forzavista.merged_count(part_lods, tex_full) - original_count
@@ -1347,6 +1350,9 @@ def convert(
                 ext_body = dmg.exterior(
                     ext_builder,
                     opts.exterior_lod,
+                    vista=fh4_forzavista.replacement(dmg, EXTERIOR_MASK, tex_ext, full=full_vista)
+                    if full_vista
+                    else None,
                     sections=body_sections,
                     partial_tris=partial,
                     textures=tex_ext,
@@ -1453,7 +1459,9 @@ def convert(
 
         drsp = child(child(exterior, "MDXN"), "DRSP")
         original = list(drsp.children)
-        body_cache: dict = {}
+        # Cabin retries restore the original DRSP. A body with Forzavista
+        # must reinstall its exterior MACOs along with its geometry.
+        body_cache = None if full_vista else {}
         tries = [
             ("whole cockpit cabin", lambda: chase.sections),
             ("chase ring", lambda: chase.ensure_culled(rear=False)),

@@ -1,5 +1,5 @@
-"""FH4 opening-panel detail in the full entry's mask 4 panel and merged
-draws. See research/fh4-forzavista.md.
+"""FH4 opening-panel detail in the full (mask 4) and player exterior
+(mask 2) draws. See research/fh4-forzavista.md.
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ class Draw:
     positions: np.ndarray
     normals: np.ndarray
     indices: np.ndarray
-    rgb: tuple[int, int, int] | None  # None uses the full entry's selectable body paint.
+    rgb: tuple[int, int, int] | None  # None without artwork uses selectable body paint.
     bundled_bay: bool = False
     uv: np.ndarray | None = None
     tile: np.ndarray | None = None
@@ -825,6 +825,12 @@ def _pages(draws):
             yield [replace(draw, tile=None)], draw.tile
 
 
+@dataclass(frozen=True)
+class _Texture:
+    uid: bytes
+    size: int
+
+
 def _install_art(builder, damage, textures, draws):
     if not draws or textures._lights_template is None:
         return []
@@ -832,22 +838,32 @@ def _install_art(builder, damage, textures, draws):
 
 
 def _install_page(builder, damage, textures, image):
-    from dsfforza.convert import decals
     from dsfforza.convert import dsf_materials as dm
     from dsfforza.formats.vehicle_mesh import child
 
-    stream, full, _, _ = damage._entries
+    _, full, _, _ = damage._entries
     drsp = child(child(full, "MDXN"), "DRSP")
-    tex, uid = builder.new_uid(), builder.new_uid()
+    tex = builder.new_uid()
     blob = bytes(em._srgb(image))
-    # Same full-entry cutout, unit ink, no palette blend, colour and both
-    # depth passes as the brake badges. Reflectance already includes F0,
-    # so use decals.spec's no-gloss vector. The full program consumes s9/s12.
+    drsp.children.append(dm.texture_entry(child(drsp, "TEXC"), blob, tex))
+    uid = _art_material(builder, damage, textures, tex, exterior=False)
+    return uid, _Texture(tex, len(blob))
+
+
+def _art_material(builder, damage, textures, tex, *, exterior):
+    from dsfforza.convert import decals
+    from dsfforza.formats.vehicle_mesh import child
+
+    stream, full, ext, _ = damage._entries
+    drsp = child(child(ext if exterior else full, "MDXN"), "DRSP")
+    uid = builder.new_uid()
+    # Same cutout and depth passes as the brake badges. Reflectance already
+    # includes F0, so use decals.spec's no-gloss vector.
     spec = replace(decals.spec("brake_badge", {}), gloss=(0.0, 1.0, 0.0, 0.0))
-    maco = decals._maco(stream, textures._lights_template, uid, "badge.bay", tex, spec, False)
-    drsp.children.extend((dm.texture_entry(child(drsp, "TEXC"), blob, tex), maco))
+    maco = decals._maco(stream, textures._lights_template, uid, "badge.bay", tex, spec, exterior)
+    drsp.children.append(maco)
     builder.layout[uid] = (32, 5)  # decals.install GPVD_STANDARD, opaque MODL
-    return uid, len(blob)
+    return uid
 
 
 def _strut_owner(skeleton, name, bone, tracked):
@@ -1099,11 +1115,6 @@ def _palette(builder, damage, textures, draws):
     source = next(
         e for e in drsp.children if e.tag == "TEXC" and payload(stream, child(e, "UIDC"))[:8] == installed.texture
     )
-    chassis = next(
-        e
-        for e in drsp.children
-        if e.tag == "MACO" and payload(stream, child(e, "MAHE"))[:8] == installed.materials[dm.CHASSIS]
-    )
     # Independent, block-aligned cells. Stop the mip chain before colours mix.
     colours = list(dict.fromkeys(d.rgb for d in draws))
     side = 1 << (((len(colours) - 1).bit_length() + 1) // 2)
@@ -1117,15 +1128,36 @@ def _palette(builder, damage, textures, draws):
     rgba = pixels.repeat(dm.SOLID_CELL, 0).repeat(dm.SOLID_CELL, 1)
     template = payload(stream, child(source, "DXTC"))
     blob = dm.dds_file(rgba, size, size, int(math.log2(dm.SOLID_CELL // 4)) + 1, template=template)
-    tex, material = builder.new_uid(), builder.new_uid()
-    drsp.children.extend(
-        (dm.texture_entry(source, blob, tex), dm.retarget_material(stream, chassis, {installed.texture: tex}, material))
+    tex = builder.new_uid()
+    drsp.children.append(dm.texture_entry(source, blob, tex))
+    material = _palette_material(builder, damage, textures, tex, exterior=False)
+    return material, cells, _Texture(tex, len(blob))
+
+
+def _palette_material(builder, damage, textures, tex, *, exterior):
+    from dsfforza.convert import dsf_materials as dm
+    from dsfforza.formats.vehicle_mesh import child, payload
+
+    stream, full, ext, interior = damage._entries
+    target = ext if exterior else full
+    installed = textures.installed
+    # Like install_exterior, follow the binding even on hosts that store
+    # Chassis_LOD1 in the interior or full DRSP.
+    chassis = next(
+        e
+        for entry in ((ext, interior, full) if exterior else (full,))
+        if entry is not None
+        for e in child(child(entry, "MDXN"), "DRSP").children
+        if e.tag == "MACO" and payload(stream, child(e, "MAHE"))[:8] == installed.materials[dm.CHASSIS]
     )
+    material = builder.new_uid()
+    drsp = child(child(target, "MDXN"), "DRSP")
+    drsp.children.append(dm.retarget_material(stream, chassis, {installed.texture: tex}, material))
     builder.layout[material] = dm.STRIDES[dm.CHASSIS]
-    return material, cells, len(blob)
+    return material
 
 
-def _emit(builder, damage, material, cells, draws, pair):
+def _emit(builder, damage, material, cells, draws, pair, damage_field):
     from dsfforza.convert.damage.exposed import exposed_sky
     from dsfforza.convert.forza2dsf import vertices
 
@@ -1157,7 +1189,7 @@ def _emit(builder, damage, material, cells, draws, pair):
         sky,
     )
     sub = builder.add_flat(material, raw, indices)
-    damage._finish(builder, [sub], pair, damage.full_field, record_box=False)
+    damage._finish(builder, [sub], pair, damage_field, record_box=False)
     return sub
 
 
@@ -1166,6 +1198,10 @@ class Replacement:
     owners: dict
     draws: list
     coarse: set = field(default_factory=set)
+    exterior: bool = False
+    palette: _Texture | None = None
+    cells: dict = field(default_factory=dict)
+    artwork: list[tuple[list[Draw], _Texture]] = field(default_factory=list)
 
     @staticmethod
     def original_draw_count(damage, builder, lod, kwargs):
@@ -1197,9 +1233,29 @@ class Replacement:
         old = {id(s) for sec in sections for s in sec.subsections if getattr(s, "assembly", None) in replaced}
         return {sid: triangles.pop(sid) for sid in old.intersection(triangles)}
 
+    def _materials(self, damage, builder, textures, fixed):
+        # Like decals.install, only kind 0 owns TEXCs. Carry the exact cell
+        # centres and page UVs forward with the UIDs, without repacking.
+        if self.exterior:
+            art = [
+                (mapped, _art_material(builder, damage, textures, tex.uid, exterior=True))
+                for mapped, tex in self.artwork
+            ]
+            mat = (
+                _palette_material(builder, damage, textures, self.palette.uid, exterior=True) if self.palette else None
+            )
+            return mat, art, 0, 0
+        pages = _install_art(builder, damage, textures, [d for d in self.draws if d.uv is not None])
+        self.artwork = [(mapped, tex) for mapped, _, tex in pages]
+        mat = None
+        if fixed:
+            mat, self.cells, self.palette = _palette(builder, damage, textures, fixed)
+        size = self.palette.size if self.palette else 0
+        return mat, [(mapped, uid) for mapped, uid, _ in pages], size, sum(tex.size for _, tex in self.artwork)
+
     def install(self, damage, builder, panels, textures):
         from dsfforza.convert.damage.tree import compact
-        from dsfforza.convert.dsf_common import PAINT
+        from dsfforza.convert.dsf_common import PAINT, PAINT_LOD1
 
         # DSF still draws part 0 after panel removal. Replace the coarse
         # ranges before merging so both paths use the same s9-bound vertices.
@@ -1208,22 +1264,22 @@ class Replacement:
         compact(builder, [s for s in builder.subs if s.uid not in self.coarse])
         fixed = [d for d in self.draws if d.rgb is not None]
         live = [d for d in self.draws if d.primary_paint]
-        pages = _install_art(builder, damage, textures, [d for d in self.draws if d.uv is not None])
-        art_size = sum(size for _, _, size in pages)
-        material, cells, size = _palette(builder, damage, textures, fixed) if fixed else (None, {}, 0)
+        material, art, size, art_size = self._materials(damage, builder, textures, fixed)
+        cells = self.cells.copy()
         if live:
             # Same plain UV0 as the outer skin. _finish supplies UV1, s9,
             # s12 and damage normals before the panel and part 0 share indices.
             cells[None] = textures.paint_uv
         report = {"texture_bytes": size + art_size, "artwork_bytes": art_size, "parts": {}}
-        groups = [(fixed, material), (live, PAINT)] + [(art, uid) for art, uid, _ in pages]
+        groups = [(fixed, material), (live, PAINT_LOD1 if self.exterior else PAINT), *art]
+        damage_field = damage.ext_field if self.exterior else damage.full_field
         for name, pair in self.owners.items():
             draws = []
             for group, uid in groups:
                 selected = [d for d in group if d.assembly == name]
                 draws.extend(selected)
                 for batch in batches(selected):
-                    panels.setdefault(pair, []).append(_emit(builder, damage, uid, cells, batch, pair))
+                    panels.setdefault(pair, []).append(_emit(builder, damage, uid, cells, batch, pair, damage_field))
             report["parts"][name] = {
                 "pair": pair,
                 "triangles": sum(d.indices.size // 3 for d in draws),
@@ -1231,7 +1287,7 @@ class Replacement:
                 "artwork_triangles": sum(d.indices.size // 3 for d in draws if d.uv is not None),
                 "vertices": sum(len(d.positions) for d in draws),
             }
-        damage.report["forzavista"] = report
+        damage.report["forzavista_exterior" if self.exterior else "forzavista"] = report
 
 
 def merged_count(parts, textures):
@@ -1242,7 +1298,11 @@ def merged_count(parts, textures):
     )
 
 
-def replacement(damage, mask, textures):
+def replacement(damage, mask, textures, *, full=None):
+    if mask == 2 and textures is not None and full is not None:
+        # Kind 2 has a merged body, no separate lid draws. Its s9 still
+        # indexes the same UPVH panels. Only the coarse draw UIDs differ.
+        return replace(full, coarse=set(), exterior=True)
     if mask != 4 or textures is None:
         return None
     draws = getattr(damage.car.scene, "forzavista", ())
