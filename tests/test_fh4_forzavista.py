@@ -1569,16 +1569,20 @@ def _mesh_entry(name, *, lod_mask, render_pass=0x11, mat_id=0, bone_index=0, ski
 
 
 def _section_with_tris(name, assembly, lod, tris_by_sub):
+    from dsfforza.convert.fh4.lids import LidSection
     from dsfforza.formats import carbin
 
     verts = []
     subs = []
-    for mat_name, pts in tris_by_sub:
+    for entry in tris_by_sub:
+        mat_name, pts = entry[0], entry[1]
+        lid_bind = entry[2] if len(entry) > 2 else None
         base = len(verts)
         for p in pts:
             verts.append(carbin.Vertex(position=tuple(p), normal=(0.0, 1.0, 0.0), uv0=(0.0, 0.0), uv1=(0.0, 0.0)))
+        args = (mat_name, lod, 4, (0.0, 1.0, 0.0, 1.0) * 2, list(range(base, len(verts))))
         subs.append(
-            vista.DrivingSection(mat_name, lod, 4, (0.0, 1.0, 0.0, 1.0) * 2, list(range(base, len(verts))), assembly)
+            LidSection(*args, lid_bind, assembly) if lid_bind is not None else vista.DrivingSection(*args, assembly)
         )
     sec = carbin.Section(name, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), verts if lod else [], [])
     sec.subsections = subs
@@ -1586,12 +1590,14 @@ def _section_with_tris(name, assembly, lod, tris_by_sub):
 
 
 def test_separate_preserves_shared_int_gauges_and_non_lid_bone_draws():
-    """#1345: keep shared LODS0 int_gauges faces and non-lid-bone draws across rake while stripping coarse/cutouts/struts."""
+    """#1345: keep shared LODS0 int_gauges faces and lid-bound non-lid-bone draws across rake while stripping coarse/cutouts/struts."""
     bones = [
         SimpleNamespace(name="root", parent_index=-1),
         SimpleNamespace(name="boneHood", parent_index=0),
         SimpleNamespace(name="boneTach", parent_index=1),
         SimpleNamespace(name="boneHoodStrutLowerL", parent_index=0),
+        SimpleNamespace(name="root_boneHood001", parent_index=1),
+        SimpleNamespace(name="boneHood001", parent_index=4),
     ]
     mats = [
         SimpleNamespace(
@@ -1611,12 +1617,13 @@ def test_separate_preserves_shared_int_gauges_and_non_lid_bone_draws():
     m_needle = _mesh_entry("tach_a_LODS0", lod_mask=0x3, render_pass=0x11, mat_id=2, bone_index=2)
     m_screw = _mesh_entry("hoodLiner_label_a_LODS0", lod_mask=0x3, render_pass=0x38, mat_id=3, bone_index=1)
     m_strut = _mesh_entry("strutLowerL_a_LODS0", lod_mask=0x3, render_pass=0x11, mat_id=0, bone_index=3)
+    m_subhood = _mesh_entry("hoodLinerCustom_a_LODS0", lod_mask=0x3, render_pass=0x11, mat_id=0, bone_index=5)
     model = SimpleNamespace(
         attachment=(0, r"Game:\Media\cars\amc_rebel_70\hoodliner_a.modelbin"),
         draw_groups=fh4.EXTERIOR,
         skeleton=SimpleNamespace(bones=bones),
         materials=mats,
-        meshes=[m_coarse, m_pod, m_face, m_needle, m_screw, m_strut],
+        meshes=[m_coarse, m_pod, m_face, m_needle, m_screw, m_strut, m_subhood],
     )
     coords = {
         id(m_coarse): np.array([[0.0, 0.5, 1.0], [0.1, 0.5, 1.0], [0.0, 0.5, 1.1]]),
@@ -1625,6 +1632,7 @@ def test_separate_preserves_shared_int_gauges_and_non_lid_bone_draws():
         id(m_needle): np.array([[0.22, 0.32, 1.42], [0.28, 0.32, 1.42], [0.25, 0.36, 1.42]]),
         id(m_screw): np.array([[0.4, 0.3, 1.4], [0.41, 0.3, 1.4], [0.4, 0.31, 1.4]]),
         id(m_strut): np.array([[0.5, 0.2, 1.2], [0.51, 0.2, 1.2], [0.5, 0.3, 1.2]]),
+        id(m_subhood): np.array([[-0.5, 0.45, 0.9], [-0.4, 0.45, 0.9], [-0.5, 0.55, 0.9]]),
     }
 
     def decode(_model, mesh):
@@ -1639,20 +1647,25 @@ def test_separate_preserves_shared_int_gauges_and_non_lid_bone_draws():
         patch.object(fh4, "decode", side_effect=decode),
         patch.object(vista, "swatch", return_value=(40, 40, 40)),
         patch.object(fh4_aero, "_read_clip", return_value=clip),
+        patch.object(fh4_needles, "_scene", side_effect=ValueError("no gr2")),
     ):
         vista.collect(lib, [("Hood", model, 0x3F, 0, False)], draws)
 
+    hood_bind = ("hood", "bonehood", ())
     sec = _section_with_tris(
         "body",
         "hoodliner",
         1,
         [
             ("dsf_trim_art", coords[id(m_coarse)]),
-            ("dsf_trim_art", coords[id(m_pod)]),
-            ("gauge_emissive", coords[id(m_face)]),
-            ("dsf_trim_art", coords[id(m_needle)]),
-            ("dsf_trim_art", coords[id(m_screw)]),
+            ("dsf_trim_art", coords[id(m_pod)], hood_bind),
+            ("gauge_emissive", coords[id(m_face)], hood_bind),
+            ("dsf_trim_art", coords[id(m_needle)], hood_bind),
+            ("dsf_trim_art", coords[id(m_screw)], hood_bind),
             ("dsf_trim_art", coords[id(m_strut)]),
+            # Descendant of boneHood (boneHood001 -> root_boneHood001 -> boneHood) with NO lid_bind on body:
+            # must NEVER be preserved onto chassis (TVR_TuscanS_01 regression).
+            ("dsf_trim_art", coords[id(m_subhood)]),
         ],
     )
     # Apply rake pitch to both body section and forzavista items in lockstep.
@@ -1665,14 +1678,14 @@ def test_separate_preserves_shared_int_gauges_and_non_lid_bone_draws():
     )
     full = vista.replacement(plan, 4, object())
     assert len(full.draws) == 1 and isinstance(full.draws[0], vista.Draw)
-    assert len(full.preserved) == 2
+    assert all(p.lid_bone == "bonehood" for p in full.preserved)
     exterior = vista.replacement(plan, 2, object(), full=full)
     triangles = {id(sub): (np.array([0]), sub.tri_array()) for sub in sec.subsections}
     coarse = exterior.separate([sec], triangles)
 
-    s_coarse, s_pod, s_face, s_needle, s_screw, s_strut = sec.subsections
+    s_coarse, s_pod, s_face, s_needle, s_screw, s_strut, s_subhood = sec.subsections
     assert set(triangles) == {id(s_face), id(s_needle)}
-    assert set(coarse) == {id(s_coarse), id(s_pod), id(s_screw), id(s_strut)}
+    assert set(coarse) == {id(s_coarse), id(s_pod), id(s_screw), id(s_strut), id(s_subhood)}
     assert not vista.without_detail(plan.car).scene.forzavista
 
 
@@ -1762,3 +1775,56 @@ def test_separate_splits_mixed_subsection_preserving_only_matching_triangles():
     coarse = rep.separate([sec], tris)
     np.testing.assert_array_equal(tris[id(sub)][0], [0])
     np.testing.assert_array_equal(coarse[id(sub)][0], [1])
+
+
+def test_separate_matching_handles_half_rounding_boundary_winding_and_1um_offset():
+    """Spatial-hash + 1 nm cyclic matching survives float64 rake drift at .5 boundaries while rejecting reversed or 1 um-shifted tris."""
+    # Exact .5 at 10 um quantization (75003.5) with 1e-13 m float64 drift that would split rint().
+    p_base = np.array(
+        [[0.750035, 0.250005, -1.900005], [0.760035, 0.250005, -1.900005], [0.750035, 0.260005, -1.900005]]
+    )
+    p_drift = p_base.copy()
+    p_drift[0, 0] -= 1e-13
+    p_reversed = p_base[[0, 2, 1]]
+    p_offset_1um = p_base + np.array([1e-6, 0.0, 0.0])
+
+    sec = _section_with_tris(
+        "body",
+        "trunkliner",
+        1,
+        [
+            ("dsf_trim_art", p_drift),
+            ("dsf_trim_art", p_reversed),
+            ("dsf_trim_art", p_offset_1um),
+        ],
+    )
+    preserved = vista._Preserved("trunkliner", p_base, np.zeros_like(p_base), np.array([1, 2, 0]))
+    rep = vista.Replacement({"trunkliner": (20, 23)}, [], preserved=(preserved,))
+    tris = {id(s): (np.array([0]), s.tri_array()) for s in sec.subsections}
+    coarse = rep.separate([sec], tris)
+    s_drift, s_rev, s_off = sec.subsections
+    assert set(tris) == {id(s_drift)}
+    assert set(coarse) == {id(s_rev), id(s_off)}
+
+
+def test_separate_checks_gr2_lid_ancestry_when_modelbin_parent_is_flattened():
+    """GR2 parent chain (boneHood001 -> root_boneHood001 -> boneHood) blocks chassis preservation even if modelbin flattens parent to root."""
+    bones = [
+        SimpleNamespace(name="root", parent_index=-1),
+        SimpleNamespace(name="boneHood", parent_index=0),
+        SimpleNamespace(name="boneHood001", parent_index=0),  # flattened in modelbin
+    ]
+    gr2 = SimpleNamespace(
+        name="GrannyRootBone",
+        bones={
+            "GrannyRootBone": SimpleNamespace(parent=None),
+            "root": SimpleNamespace(parent="GrannyRootBone"),
+            "root_boneHood": SimpleNamespace(parent="root"),
+            "boneHood": SimpleNamespace(parent="root_boneHood"),
+            "root_boneHood001": SimpleNamespace(parent="boneHood"),
+            "boneHood001": SimpleNamespace(parent="root_boneHood001"),
+        },
+        basis=np.eye(4),
+    )
+    assert vista._lid_ancestor(bones, 2, gr2) == "bonehood"
+    assert vista._lid_ancestor(bones, 2, None) is None
