@@ -129,6 +129,29 @@ def test_coarse_unanimous_panes_follow_finest_glass_across_sections():
         assert assigned.box_votes[sid][front].tolist() == [0, 1, 2, 3]
 
 
+def test_opaque_back_sheet_follows_the_window_surround_across_lods():
+    plan = _lid_glass_plan({BODY: 38, DOOR: 54})
+    plan._hf_panel_boxes = {54: BOX}
+    plan.swinging = {DOOR}
+    clear, border = _quad(-0.5), _quad(-0.3)
+    fine = _section_from_tris("lexanLR", [("window", clear), ("black_glass", border)])
+    coarse = _section_from_tris("lexanLR", [("black_glass", border - [0.002, 0, 0])])
+    sub = coarse.subsections[0]
+    sub.lod = 5
+    sections = [fine, coarse]
+    base = _AssignMap()
+    for draw in fine.subsections:
+        base.set_sub_uniform(id(draw), DOOR, 2)
+    plan._assign[id(sections), 1] = base
+    for swinging in (set(), {DOOR}):
+        plan.swinging = swinging
+        assigned = _AssignMap()
+        assigned.set_sub_uniform(id(sub), BODY, 2)
+        counts = {coarse.name: Counter({BODY: 2})}
+        bind_panes(plan, sections, 5, {}, assigned, counts, finest=1)
+        assert counts[coarse.name] == {DOOR if swinging else BODY: 2}
+
+
 def _resolve(draws):
     plan = SimpleNamespace(
         _hf_panel_boxes={31: BOX},

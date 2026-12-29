@@ -96,9 +96,10 @@ def _projected_owner(tris, surfaces):
     section can contain both moving and fixed lights. Only interior hits count.
     """
     centres = tris[_areas(tris) > 0].mean(axis=1)
+    x = tris[:, :, 0].mean()
     owner = None
     for fine, pair in surfaces:
-        if tris[:, :, 0].mean() * fine[:, :, 0].mean() <= 0:
+        if x * fine[:, :, 0].mean() <= 0:
             continue
         yz = fine[:, :, 1:]
         edges = np.roll(yz, -1, axis=1) - yz
@@ -112,24 +113,27 @@ def _projected_owner(tris, surfaces):
 
 
 def _finest_surfaces(plan, windows, finest, pool_cache, assigned):
-    # The finest assignment already unified each edge-connected assembly.
-    # Only its clear faces locate the opening, never a black surround.
-    return [
-        (tris, assigned[refs[0]])
-        for section in windows
-        for clear, tris, _, refs, _ in _windows(plan, section, finest, pool_cache, {})
-        if clear
-    ]
+    # Clear glass locates an opening. A coarse opaque sheet may replace
+    # an entire window (Leaf) or back its ceramic surround (787B), so
+    # compare those sheets with the complete finest assemblies.
+    openings, assemblies = [], []
+    for section in windows:
+        for clear, tris, whole, refs, _ in _windows(plan, section, finest, pool_cache, {}):
+            pair = assigned[refs[0]]
+            assemblies.append((whole, pair))
+            if clear:
+                openings.append((tris, pair))
+    return openings, assemblies
 
 
 def bind_panes(plan, sections, lod, pool_cache, out, per_section, *, finest=None):
     """Keep pane ownership across LODs, preserving the original box votes."""
     independent = plan.independent.sections if getattr(plan, "independent", None) else ()
     windows = [s for s in sections if fm.glass_name(s.name) in _SIDE_SECTIONS and s.name not in independent]
-    surfaces = []
+    openings, assemblies = [], []
     if finest is not None and lod != finest:
-        surfaces = _finest_surfaces(plan, windows, finest, pool_cache, plan._assign[id(sections), finest])
-    if not surfaces and not any(len(per_section.get(s.name, {})) > 1 for s in windows):
+        openings, assemblies = _finest_surfaces(plan, windows, finest, pool_cache, plan._assign[id(sections), finest])
+    if not assemblies and not any(len(per_section.get(s.name, {})) > 1 for s in windows):
         return
     boxes = {
         pair: plan._hf_panel_boxes[panel.role]
@@ -154,13 +158,13 @@ def bind_panes(plan, sections, lod, pool_cache, out, per_section, *, finest=None
                         supported[door] = max(supported[door], area)
                         lo, hi = carried[door]
                         carried[door] = (min(lo, whole[:, :, 2].min()), max(hi, whole[:, :, 2].max()))
-                # Coarse body components can lose a shut line or shrink to
-                # one triangle. Even unanimous span votes then fail (#1327).
-                if surfaces:
-                    owner = _projected_owner(tris, surfaces)
-                    if owner == plan.chassis or owner in boxes:
-                        _bind(out, refs, sizes, owner, per_section[section.name])
-                        continue
+            # Coarse body components can lose a shut line or shrink to
+            # one triangle. Even unanimous span votes then fail (#1327).
+            if assemblies:
+                owner = _projected_owner(tris, openings if has_clear else assemblies)
+                if owner == plan.chassis or owner in boxes:
+                    _bind(out, refs, sizes, owner, per_section[section.name])
+                    continue
             if len({out[ref] for ref in refs}) > 1:
                 pending.append((section.name, pair, tris, labels, refs, area))
 
