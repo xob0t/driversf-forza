@@ -835,6 +835,49 @@ def _gamedb_tables(path: Path) -> tuple[dict[str, dict], dict[int, dict]]:
     return hit
 
 
+def _fh4_rear_doors(car, dims) -> bool:
+    """Require both moving side doors and exclude split tailgates."""
+    scene = getattr(car, "scene", None)
+    if scene is None:
+        return False
+    from dsfforza.convert import fh4_doors, fh4_glass
+
+    # door_bindings proves rigid exterior meshes and a rotating GR2 track on
+    # each bone. A skeleton name alone is insufficient (research/hosts.md, #937).
+    rear = fh4_doors.REAR_GLASS_ROLES
+    if not rear.keys() <= scene.door_bones:
+        return False
+    # The Mini Traveller's two rear leaves open across the tail. Where
+    # InteriorWindows retains the bind transform, its origin is the door
+    # pivot (modelbin +z forward). Side doors pivot ahead of the rear axle.
+    pivots = (
+        -sub.origin.transform[3][2]
+        for section in scene.cockpit
+        for sub in section.subsections
+        if isinstance(sub, fh4_glass.DoorSection) and sub.origin.bone in rear
+    )
+    return all(dims is not None and z < dims.mid_z + dims.wheelbase / 2 for z in pivots)
+
+
+def _door_info(media, body, folder, doors_memo, *, car, dims, game, has_row):
+    # Host-free hierarchy generation also calls forza_info without the PC
+    # database. The loaded scene still proves doors even on an identity miss.
+    if game == "FH4" and body in DOOR_RULE_BODIES and _fh4_rear_doors(car, dims):
+        return 4, ["4 doors from FH4 rigid rear doors and opening clips"]
+    if not has_row:
+        return DEFAULT_DOORS.get(body), ["not in gamedb.slt: identity only"]
+    doors = None
+    if car is not None:
+        doors = _carbin_doors_from_car(car, body, dims=dims)
+    elif folder is not None and doors_memo is not None and body in DOOR_RULE_BODIES:
+        doors = doors_memo.get(door_key(folder, media, body), lambda: _carbin_doors(folder, media, body))
+    elif folder is not None:
+        doors = _carbin_doors(folder, media, body)
+    if doors is not None:
+        return doors, [f"{doors} doors from the carbin's side glass"]
+    return DEFAULT_DOORS.get(body), []
+
+
 def forza_info(
     media: str,
     gamedbs: dict[str, Path] | None = None,
@@ -870,6 +913,7 @@ def forza_info(
     make = MAKE_NAMES.get(make_code, make_code.lower())
     if row is None:
         b = _forza_body(None, model, make_code=make_code)
+        doors, notes = _door_info(media, b, folder, doors_memo, car=car, dims=dims, game=game, has_row=False)
         return ForzaInfo(
             media,
             game or "?",
@@ -879,13 +923,13 @@ def forza_info(
             Engine(None, None, "na", None),
             None,
             b,
-            DEFAULT_DOORS.get(b),
+            doors,
             None,
             None,
             None,
             None,
             None,
-            ["not in gamedb.slt: identity only"],
+            notes,
         )
     config = {1: "V", 2: "W", 3: "I", 4: "R", 5: "F", 6: "E"}.get(row.get("EngineConfigID"))
     cylinders = row.get("CylNumber")
@@ -914,18 +958,7 @@ def forza_info(
     b = _forza_body(fb, model, make_code=make_code, mass=mass, length=length, fh4_bucket=row.get("CarBucket"))
     if b in ("bus", "truck") and engine.aspiration == "turbo":  # Forza has no fuel field; trucks and buses are diesel
         engine.aspiration = "diesel"
-    doors = None
-    if car is not None:
-        doors = _carbin_doors_from_car(car, b, dims=dims)
-    elif folder is not None and doors_memo is not None and b in DOOR_RULE_BODIES:
-        doors = doors_memo.get(door_key(folder, media, b), lambda: _carbin_doors(folder, media, b))
-    elif folder is not None:
-        doors = _carbin_doors(folder, media, b)
-    notes = []
-    if doors is not None:
-        notes.append(f"{doors} doors from the carbin's side glass")
-    else:
-        doors = DEFAULT_DOORS.get(b)
+    doors, notes = _door_info(media, b, folder, doors_memo, car=car, dims=dims, game=game or used, has_row=True)
     return ForzaInfo(
         media, str(used), year, make, model, engine, drive, b, doors, mass, wheelbase, track, length, height, notes
     )
