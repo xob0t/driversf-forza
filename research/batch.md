@@ -135,7 +135,10 @@ How a build runs:
 - The merge reads the vanilla archive and every car file as one `MultiStream` address space,
   registers clones (`SSLP`, `VSCT`), checks `--root-limit` (default 1100; 3003 with
   `dsfcars.asi`) and UID clashes, and writes `dngvehicles.sp` (if under 4 GiB and without
-  `--no-archive`, else `dngvehicles.plan.json`).
+  `--no-archive`, else `dngvehicles.plan.json`). `MultiStream` records paths and byte ranges,
+  mapping only the vanilla archive and the current car. Each Unix map can hold a file
+  descriptor of its own. This keeps descriptor use bounded even for plan-only merges
+  and lint on a full roster (#1310).
 - Lint runs in `upvh lint-many` processes that each read the archive/plan shallowly (depth=0
   VEHC stubs, coalesced UID scans, per-car `.children` release): up to `--jobs` processes,
   capped by `free_ram // LINT_RAM` (`LINT_RAM` = 400 MiB, `lint_jobs`).
