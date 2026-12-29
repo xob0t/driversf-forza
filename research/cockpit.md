@@ -3833,3 +3833,96 @@ bonnet accessories on the chassis `(0, 0)`.
     (unchanged). `render_compare diff` (`out/rc/xbox-1303`): `2 changed (0
     drawn differently, 2 alike), 1 unchanged` (`CHE_Chevelle_70` `0.999 ->
     0.999`, `FOR_MustangBOSS429_70` `3.458 -> 3.458`).
+
+### DriverEye live-paint body artwork (#1356, confirmed-static)
+
+Forza's Xbox 360 paint shaders (`body`, `body_2`, `body_3`, `cockpit_body`,
+`headlight_paint`, `lights_body`; `forza-decal-re.md` §3.3 & §10, FM4 PS
+`0x16600` / FH1 PS `0x7a3e8`) always sample `baseSampler` (`nodamage_LOD0.xds`
+on LOD-0 cockpit sections, `nodamage.xds` on the retained main-carbin shell and
+promoted swap sections, `lights_LOD0.xds` / `Lights.xds` for `lights_body`) and
+blend `A = lerp(PaintColor * PaintScale, T.rgb, T.a)` underneath the live clear
+coat. On non-`factory_livery` cars (`HasRaceLivery == 0` or multi-variant
+`Combo_Colors.BaseTexture`, such as `fm4/PON_TransAm_73` with `nodamageredb`,
+`fh1/PON_FirebirdTransAm_77`, `fh1/FOR_GT_05`, `fm4/CHE_CamaroZ28_69`,
+`fh1/DOD_ChallengerSRT8392_12`, `fm4/SHE_Cobra427_65`), exterior kind 0/2
+(`decals.plan`) routes every triangle whose conservative D3D9 bilinear footprint
+touches `alpha > 0` (or whose `PaintScale != 1.0`) to `FORZA_Decal_Full` /
+`FORZA_Decal_LOD1`, keeping strictly `alpha == 0` triangles on shared `PAINT`.
+Previously `decals.plan_cockpit` routed `STOCK_PAINT` surfaces only when
+`factory_livery=True`, sending all non-`factory_livery` kind-1 painted sections
+(`hooda`, `a_pillar`, `mirrorL/R`, cabin `body`, and retained shell panels) to
+flat `INTERIOR_PAINT` (`GLOBAL_Chassis_LOD1`) and dropping their hood birds,
+racing stripes, woodgrain trim, and contrasting mirror/pillar/wing artwork.
+
+- **721-car Xbox (`FM4` + `FH1`) offline audit (`ocean`, `0` errors; `148`
+  `factory_livery=True`, `573` `factory_livery=False`):**
+  - On `ocean`'s pre-#1358 cache, **237/573** non-`factory_livery` cars
+    (**208** with `alpha >= 128`) gain body artwork in kind 1 (**150,218**
+    selected triangles after head-view visibility culling):
+    - Cockpit LOD-0 exterior sections (`a_pillar`, `hooda`, `mirrorL/R`,
+      `hooda_vent`, `lexanLF/RF`): **158** cars, **132,004** triangles
+      (`125,519` `alpha >= 128`).
+    - Culled LOD-1 outer shell (`body`, `winga`, `trunk`, `bumperFa`, ...):
+      **167** cars, **16,973** triangles (`15,855` `alpha >= 128`).
+    - Cockpit LOD-0 cabin sections (`interior`/`seatL`/`seatR` `body` ->
+      `cockpit_body`): **4** cars (`FOR_F350SuperDuty_08`, `GMC_YukonXL_01`,
+      `VIP_Viper_13`, `SHE_Cobra427_65`), **1,241** triangles (`1,241`
+      `alpha >= 128`).
+    - Non-unit `PaintScale != 1.0` on non-`factory_livery` cars: **4** cars
+      (`CHR_300_12` `body_3 0.5`, `FOR_Mustang_95` `hooda/body_3 0.27`,
+      `HON_33_Lola_11` `body/body_2 0.3`, `WIE_GTMF5_11` `body_3 0.4`).
+  - With #1358's sequence-1 factory sheets cached locally, `fm4/PON_TransAm_73`
+    (`nodamageredb`, **393** culled cockpit + **3** shell tris) and
+    `fh1/DOD_ChallengerSRT8392_12` (**389** cockpit + **118** shell tris) also
+    gain factory hood/body artwork (**239** cars total).
+  - Packed body-art DXT5 size across the 237 affected cars: median **8 KiB**,
+    p90 **344 KiB**, max **5,440 KiB** (`fm4/CAD_CTSV_04`, 4 wrapping mirror
+    triangles), only **4** cars above `1 MiB`.
+  - **FH4:** Unaffected (**0/759** cars). FH4 primary paint uses `body_fh4`
+    (solid colour without an Xbox `nodamage` alpha-blended decal sheet) and
+    liveries/badges are separate draws; `plan_cockpit_decals` gates the Xbox
+    body-art pass on `fm.decoded_atlas(folder) is None`.
+- **Derived implementation (`cockpit/body_art.py`, `cockpit/interior.py`,
+  `cockpit/chase.py`):**
+  1. `body_art.plan_cockpit_decals` calls `decals.plan_cockpit(..., encode=False)`
+     and, for non-`factory_livery` Xbox cars, adds `STOCK_PAINT` subsections on
+     LOD-0 cockpit sections (exterior `STOCK_PAINT` plus cabin `body`/
+     `cockpit_body`, matching FH1 `0x82da03d0` / FM4 `0x828f9c30`) and the
+     retained main-carbin shell (`MAIN_NODAMAGE` kept separate from `NODAMAGE`),
+     selecting triangles via `decals.paint_mask` (`alpha > 0` bilinear support)
+     or all triangles when `PaintScale != 1.0`, with `decals.spec(...,
+     factory_livery=False)` (`clip = -1.0`, live paint blend + live clear coat +
+     `#804` ink transmission + `StripeColor`), then encodes every family once
+     into 1:1 block-aligned DXT5 via `decals._pack_cockpit_family`.
+  2. `CockpitBinding.sub_tri_materials` splits opaque (`clip < 0`) partial
+     routes per triangle between `FORZA_Decal_LOD1` (`route.selected`) and
+     `INTERIOR_PAINT` (`~route.selected`), keeping plain-paint triangles off
+     kind 1's DXT5 texture while preserving `uv1` and `bonnet_skin` (`s9`) on
+     both halves. `ChaseBinding` forwards `sub_tri_materials` (computing exact
+     masks for lazily-culled `ring_sections`/`rear_sections` copies).
+- **Paired verification (`origin/master` `14635561` vs branch):**
+  - 8-car paired build (`out/before-8` vs `out/after-8`, `8/8` `upvh lint: ok`,
+    `0 mm` decimation, `0` mips shed):
+    - Unchanged controls `BMW_M5_12` and `FOR_SVTRaptor_12` are SHA-256
+      byte-identical across all three VEHC entries (`k0`/`k1`/`k2`).
+    - `PON_TransAm_73`, `PON_FirebirdTransAm_77`, `FOR_GT_05`,
+      `CHE_CamaroZ28_69`, `DOD_ChallengerSRT8392_12` modify only `k1` (`k0`/`k2`
+      byte-identical); `SHE_Cobra427_65` updates `k1` and `k2` (`ChaseCabin`
+      `interior/body`).
+    - `render_compare diff` (`out/rc/1356-diff`): **6 changed (6 drawn
+      differently, 0 alike), 2 unchanged**:
+      - `PON_TransAm_73`: score **`0.932 -> 0`** (`cockpit.day.body` contrast
+        `2.15 -> 3.89` vs ref `6.03`, structure `0.057 -> 0.821`, `0` flags).
+      - `PON_FirebirdTransAm_77`: score **`1.152 -> 0.523`** (eliminated
+        cockpit body detail-loss flag; `body cockpit day 15%`, `dark 13%`).
+      - `DOD_ChallengerSRT8392_12`: `body cockpit day 42%`, `dark 27%`.
+      - `CHE_CamaroZ28_69`: `body cockpit day 42%` (`contrast 1.46 -> 1.77`).
+      - `SHE_Cobra427_65`: `body cockpit day 27%`, `dark 26%` (twin white cowl
+        and scoop stripes + rear chase cabin interior body).
+      - `FOR_GT_05`: `body cockpit day 4%`, `dark 4%`.
+  - Heaviest 4 roster cars (`out/heavy`: `CAD_CTSV_04`, `ACU_NSX_97`,
+    `LOT_2Eleven_09`, `HON_33_Lola_11`): `4/4` `upvh lint: ok`, `0 mm`
+    decimation, `0` mips shed; peak kind-1 `NONR` `0x2F0` (`<= 0x1000`), peak
+    `MDXN` `0xA58800` / `VEHC` read `0xA5C000` (`10.36 MiB <= 32 MiB`, `0`
+    budget overflows).
