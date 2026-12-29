@@ -407,6 +407,83 @@ def _closed_returns(kind, model, meshes, body, first, lod, xyz, pieces, contacts
             yield np.vstack(missing), votes
 
 
+def _fender_shell_bounds(model, meshes, lod):
+    """Axis-aligned bounds of non-backing fenders_a_LOD* draws at this LOD."""
+    from dsfforza.convert import fh4
+
+    prefix = PREFIX["fenders"]
+    lo = hi = None
+    for mesh, _, mat, lods, _ in meshes:
+        if (
+            lod not in lods
+            or mesh.render_pass != 0x11
+            or not mesh.name.lower().startswith(prefix)
+            or "|" in mesh.name
+            or mat.name.casefold() == "backfacinggeo"
+        ):
+            continue
+        xyz, _, _, indices = fh4.decode(model, mesh)
+        if not len(indices):
+            continue
+        pts = xyz[np.unique(indices)]
+        p_lo, p_hi = pts.min(axis=0), pts.max(axis=0)
+        lo = p_lo if lo is None else np.minimum(lo, p_lo)
+        hi = p_hi if hi is None else np.maximum(hi, p_hi)
+    return None if lo is None else (lo, hi)
+
+
+def _free_fender_screens(model, meshes, lod, xyz, pieces):
+    """Disconnected, centreline-straddling interior screens contained within fenders_a."""
+    from dsfforza.convert.damage.parts import part_components
+
+    if not pieces:
+        return
+    keys = [[frozenset(edge) for edge in edges] for _, edges in pieces]
+    groups = defaultdict(list)
+    for i, group in enumerate(part_components(keys)):
+        groups[group].append(i)
+    centred = []
+    for group in sorted(groups.values(), key=lambda members: members[-1]):
+        tris = np.vstack([pieces[i][0] for i in group])
+        pts = xyz[np.unique(tris)]
+        lo, hi = pts.min(axis=0), pts.max(axis=0)
+        if lo[0] < 0.0 < hi[0]:
+            centred.append((group, tris, lo, hi))
+    if not centred:
+        return
+    shell = _fender_shell_bounds(model, meshes, lod)
+    if shell is None:
+        return
+    shell_lo, shell_hi = shell
+    contained = [(g, t) for g, t, lo, hi in centred if np.all(lo >= shell_lo) and np.all(hi <= shell_hi)]
+    if not contained:
+        return
+    all_edges = {
+        i: [edge for tri in xyz[pieces[i][0]].tolist() for edge in _edges(tuple(map(tuple, tri)))]
+        for group, _ in contained
+        for i in group
+    }
+    wanted = {e for values in all_edges.values() for e in values}
+    wanted |= {(b, a) for a, b in wanted}
+    counts = Counter()
+    non_backing = set()
+    for edge, _, mat, _ in _source_edges(model, meshes, lod, wanted):
+        counts[edge] += 1
+        if mat.name.casefold() != "backfacinggeo":
+            non_backing.add(edge)
+    for group, tris in contained:
+        boundary = Counter(edge for i in group for edge in pieces[i][1])
+        if any(n != 1 or (b, a) in non_backing for (a, b), n in boundary.items()):
+            continue
+        group_edges = [edge for i in group for edge in all_edges[i]]
+        if any(
+            counts[a, b] != 1 or counts[b, a] != (0 if boundary[a, b] and not boundary[b, a] else 1)
+            for a, b in group_edges
+        ):
+            continue
+        yield tris
+
+
 def bumper_panel(panels, role):
     """Require a single bumper with its own transform and detached part."""
     matches = [p for p in panels.values() if p.role == role]
@@ -427,6 +504,28 @@ def bumper_panel(panels, role):
         if other.part == panel.part or other.pair[0] == r.slot or other.pair[1] == r.model:
             return None
     return panel.pair
+
+
+def _collect_lod(kind, model, meshes, body, first, lod, xyz, normals, pieces, colour, *, platform, bumper):
+    contacts = dict(_contacts(body, body.subsections[first:], lod, pieces))
+    painted = set()
+    if not bumper:
+        for i, hits in contacts.items():
+            direct = [hit for hit in hits if hit]
+            materials = {sub.material for sub, _ in direct}
+            if materials == {"body_fh4"} or (platform and "body_fh4" in materials):
+                painted.add(i)
+                yield Backing(lod, xyz, normals, pieces[i][0], colour, direct, CHASSIS if platform else None)
+    if platform:
+        for tris, hits in _platform_trim(model, meshes, lod, xyz, pieces, contacts, painted):
+            yield Backing(lod, xyz, normals, tris, colour, hits, CHASSIS)
+        return
+    role = BUMPER_ROLES.get(kind, FRONT_STRUCTURE)
+    for tris, hits in _closed_returns(kind, model, meshes, body, first, lod, xyz, pieces, contacts, painted):
+        yield Backing(lod, xyz, normals, tris, colour, hits, role)
+    if not bumper:
+        for tris in _free_fender_screens(model, meshes, lod, xyz, pieces):
+            yield Backing(lod, xyz, normals, tris, colour, [], FRONT_STRUCTURE)
 
 
 def collect(kind, model, mask, body, first):
@@ -468,24 +567,18 @@ def collect(kind, model, mask, body, first):
         xyz, normals, _, indices = fh4.decode(model, mesh)
         pieces = list(_pieces(xyz, indices))
         for lod in lods:
-            contacts = dict(_contacts(body, body.subsections[first:], lod, pieces))
-            painted = set()
-            if not bumper:
-                for i, hits in contacts.items():
-                    direct = [hit for hit in hits if hit]
-                    materials = {sub.material for sub, _ in direct}
-                    if materials == {"body_fh4"} or (platform and "body_fh4" in materials):
-                        painted.add(i)
-                        yield Backing(lod, xyz, normals, pieces[i][0], colour, direct, CHASSIS if platform else None)
-            if platform:
-                for tris, hits in _platform_trim(model, meshes, lod, xyz, pieces, contacts, painted):
-                    yield Backing(lod, xyz, normals, tris, colour, hits, CHASSIS)
-            else:
-                role = BUMPER_ROLES.get(kind, FRONT_STRUCTURE)
-                for tris, hits in _closed_returns(
-                    kind, model, meshes, body, first, lod, xyz, pieces, contacts, painted
-                ):
-                    yield Backing(lod, xyz, normals, tris, colour, hits, role)
+            yield from _collect_lod(
+                kind, model, meshes, body, first, lod, xyz, normals, pieces, colour, platform=platform, bumper=bumper
+            )
+
+
+def _resolve_owner(piece, assign, roles):
+    if piece.contacts:
+        return piece.owner(assign)
+    if piece.required_role is None:
+        return None
+    matches = [pair for pair, role in roles.items() if role == piece.required_role]
+    return matches[0] if len(matches) == 1 else None
 
 
 def draw(backing, lod, sections, assign, builder, place, textures, roles):
@@ -499,7 +592,7 @@ def draw(backing, lod, sections, assign, builder, place, textures, roles):
         return
     groups = defaultdict(list)
     for piece in backing:
-        if piece.lod != lod or (pair := piece.owner(assign)) not in roles:
+        if piece.lod != lod or (pair := _resolve_owner(piece, assign, roles)) not in roles:
             continue
         role = roles[pair]
         if piece.required_role is not None and piece.required_role != role:
