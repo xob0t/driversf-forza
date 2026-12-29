@@ -137,6 +137,69 @@ def test_door_count_c_pillar_handles_and_controls():
     assert hs.door_count(*veloster, 2.651, "hatch", pillar_handles=[(1.10, 0.95)], glass_y=(0.789, 1.109)) == 2
 
 
+def test_fh4_rear_doors_require_both_rigid_meshes_and_rotating_tracks():
+    import numpy as np
+    from tests.test_fh4_doors import _part
+
+    from dsfforza.convert import fh4, fh4_doors
+
+    # Use the scene reader's binding proof. The skeleton alone may have a
+    # spare bone (355), or the car may have only a right rear door (Veloster).
+    left, right = [
+        _part("Doors", "door" + side.lower(), "carpaint_standard", bone="boneDoor" + side) for side in ("LR", "RR")
+    ]
+    track = mock.Mock()
+    track.orientation.sample.side_effect = lambda t: np.array([0, t, 0, 1 - t])
+
+    def doors(parts):
+        bindings = fh4_doors.door_bindings(parts, set(), object())
+        scene = SimpleNamespace(door_bones=frozenset(bindings), cockpit=[])
+        car = SimpleNamespace(scene=scene)
+        return hs.forza_info("ALF_Giulia_16", {}, "FH4", car=car)
+
+    with mock.patch.object(fh4, "motion", return_value=(1.0, track, None)):
+        info = doors([left, right])
+        assert info.doors == 4 and "opening clips" in info.notes[0]
+        assert doors([right]).doors == 2
+        with mock.patch.object(left[1], "meshes", []):
+            assert doors([left, right]).doors == 2
+        track.orientation.sample.side_effect = lambda t: np.array([0, 0, 0, 1 - 2 * t])
+        assert doors([left, right]).doors == 2  # q and -q are the same orientation
+
+
+def test_fh4_rear_doors_override_glass_only_for_fh4():
+    scene = SimpleNamespace(door_bones=frozenset({"boneDoorLR", "boneDoorRR"}), cockpit=[])
+    car = SimpleNamespace(scene=scene)
+    media = "ZZZ_Test_08"
+    with tempfile.TemporaryDirectory() as folder, mock.patch.object(hs, "_carbin_doors_from_car", return_value=2):
+        db = _gamedb(Path(folder) / "gamedb.slt", media)
+        for game, expected in (("FH4", 4), ("FM4", 2), ("FH1", 2)):
+            info = hs.forza_info(media, {game: db}, game, car=car)
+            assert info.doors == expected
+        scene.door_bones = frozenset({"boneDoorLF", "boneDoorRF"})
+        assert hs.forza_info(media, {"FH4": db}, "FH4", car=car).doors == 2
+
+
+def test_fh4_rear_doors_exclude_cargo_leaves():
+    from dsfforza.convert import fh4_glass
+
+    scene = SimpleNamespace(door_bones=frozenset({"boneDoorLR", "boneDoorRR"}), cockpit=[])
+    car = SimpleNamespace(scene=scene)
+    dims = SimpleNamespace(mid_z=0.0, wheelbase=2.14)
+    assert hs.forza_info("FOR_Transit_65", {}, "FH4", car=car, dims=dims).doors is None
+    # Mini Traveller rear glass pivots 1.562 m aft, behind the rear axle at 1.07 m.
+    transform = ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (-0.512, 0.582, -1.562, 1))
+    origin = fh4_glass.DoorDraw(
+        0, "glass", 0, "InteriorWindows", "glasslrint", "car_window_interior", "boneDoorLR", transform
+    )
+    pane = fh4_glass.DoorSection("window", 1, 0, (), [0, 1, 2], origin)
+    scene.cockpit = [SimpleNamespace(subsections=[pane])]
+    assert hs.forza_info("MIN_Traveller_65", {}, "FH4", car=car, dims=dims).doors == 2
+    # Same transform between the axles on a longer wheelbase.
+    dims.wheelbase = 3.5
+    assert hs.forza_info("ZZZ_Test_08", {}, "FH4", car=car, dims=dims).doors == 4
+
+
 def test_welded_side_handles_reassembles_crease_split_chrome_bar():
     """Sharp-edged chrome bar handles split along 90-degree creases into < 12-triangle faces
     (FOR_CountrySquire_66) weld by position within one material, while trim above the beltline
