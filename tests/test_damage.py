@@ -1955,5 +1955,227 @@ class Uv1DecalProtection(unittest.TestCase):
         self.assertEqual(plan._paint_mat(full_field), plan.f2d.PAINT)
 
 
+class CoarsePartSpans(unittest.TestCase):
+    """Issue #1389: coarse-LOD part_spans inherit finest-LOD physical spans and
+    single-proved FH4 rear doors qualify via ALL_DOOR_ROLES."""
+
+    def test_part_spans_ref_preserves_finest_span_against_backing_quad(self):
+        import numpy as np
+
+        from dsfforza.convert.damage.parts import part_spans, part_trim
+
+        wing, absent, chassis = (13, 15), (14, 16), (0, 0)
+        # Finest LOD: one continuous wing component spanning z in [0.8, 2.0] on +x.
+        fine_tris = [(1, 0, (0.8, 0.0, 0.85)), (1, 1, (0.8, 0.0, 1.95))]
+        fine_span = part_spans([(fine_tris, [0.25, 0.25], [0, 0], [wing, wing])], {wing})
+        self.assertAlmostEqual(fine_span[wing][0], 0.85)
+        self.assertAlmostEqual(fine_span[wing][1], 1.95)
+
+        # Coarse LOD: 0.43 m2 backing quad at z in [0.2, 0.5] out-areas two split
+        # painted wing pieces (0.24 m2 and 0.12 m2) at z in [0.85, 2.0].
+        coarse_cents = np.array(
+            [
+                [0.72, -0.1, 0.20],
+                [0.72, -0.1, 0.48],
+                [0.80, 0.0, 0.95],
+                [0.80, 0.0, 2.00],
+                [0.78, 0.0, 0.85],
+                [0.78, 0.0, 1.95],
+            ]
+        )
+        coarse_arr = ("arr", [(2, 2), (3, 4)], coarse_cents)
+        coarse_areas = [0.215, 0.215, 0.12, 0.12, 0.06, 0.06]
+        coarse_comps = [0, 0, 1, 1, 2, 2]
+        coarse_labels = [wing] * 6
+
+        # Without ref: backing quad hijacks span and trims all 4 wing triangles to chassis.
+        hijacked = part_spans([(coarse_arr, coarse_areas, coarse_comps, coarse_labels)], {wing, absent})
+        self.assertAlmostEqual(hijacked[wing][1], 0.48)
+        self.assertEqual(
+            part_trim(coarse_arr, coarse_areas, coarse_comps, coarse_labels, hijacked, chassis),
+            [wing, wing, chassis, chassis, chassis, chassis],
+        )
+
+        # With ref=fine_span: present wing inherits finest span (absent part omitted),
+        # trimming the backing quad to chassis and keeping all 4 wing triangles.
+        ref = {wing: fine_span[wing], absent: (-1.0, 0.0, -1.0, 0.7, -0.2, 0.2)}
+        anchored = part_spans([(coarse_arr, coarse_areas, coarse_comps, coarse_labels)], {wing, absent}, ref=ref)
+        self.assertEqual(anchored, {wing: fine_span[wing]})
+        self.assertEqual(
+            part_trim(coarse_arr, coarse_areas, coarse_comps, coarse_labels, anchored, chassis),
+            [chassis, chassis, wing, wing, wing, wing],
+        )
+
+    @staticmethod
+    def _side_quad(x, y0, y1, z0, z1):
+        """A vertical quad in Forza space (x and z negated in DSF)."""
+        return [(-x, y0, -z0), (-x, y0, -z1), (-x, y1, -z1), (-x, y1, -z0)]
+
+    @staticmethod
+    def _connected_strip_sub(verts: list, mat: str, lod: int, x, y0, y1, z0, z1) -> carbin.SubSection:
+        """Append a single vertex-connected 3-segment strip spanning z0..z1."""
+        zs = (z0, z0 + 0.05, z1 - 0.05, z1)
+        base = len(verts)
+        for z in zs:
+            verts.append(carbin.Vertex((-x, y0, -z), (0.5, 0.5), (0.0, 0.0), (1.0, 0.0, 0.0)))
+            verts.append(carbin.Vertex((-x, y1, -z), (0.5, 0.5), (0.0, 0.0), (1.0, 0.0, 0.0)))
+        idx: list[int] = []
+        for i in range(len(zs) - 1):
+            a, b, c, d = base + 2 * i, base + 2 * i + 2, base + 2 * i + 3, base + 2 * i + 1
+            idx.extend([a, b, c, a, c, d])
+        return carbin.SubSection(mat, lod, 4, (0.0, 1.0, 0.0, 1.0), idx)
+
+    def test_coarse_lod_assignment_inherits_finest_spans_and_cache(self):
+        # HOL_CommodoreVK_85 pattern: LOD 1 painted wings on +x/-x (33/34) span z in [0.8, 2.05].
+        # At LOD 2 each wing splits into two smaller painted pieces (0.28 + 0.15 m2) while a
+        # 0.45 m2 root-owned dsf_trim_art inner door-backing quad sits at z in [0.15, 0.65].
+        wing_l, wing_r, chassis = (14, 16), (13, 15), (0, 0)
+        verts: list[carbin.Vertex] = []
+        subs = [
+            self._connected_strip_sub(verts, "body_fh4", 1, 0.80, -0.20, 0.25, 0.80, 2.05),
+            self._connected_strip_sub(verts, "body_fh4", 1, -0.80, -0.20, 0.25, 0.80, 2.05),
+        ]
+        # Add LOD 2 vertices and subsections: 2 split paint pieces + 1 oversized backing quad per side.
+        l2_quads = [
+            ("dsf_trim_art", self._side_quad(0.72, -0.45, 0.45, 0.15, 0.65)),  # +x backing (0.45 m2)
+            ("dsf_trim_art", self._side_quad(-0.72, -0.45, 0.45, 0.15, 0.65)),  # -x backing (0.45 m2)
+            ("body_fh4", self._side_quad(0.80, -0.20, 0.20, 1.35, 2.05)),  # +x front wing piece (0.28 m2)
+            ("body_fh4", self._side_quad(0.80, -0.20, 0.10, 0.82, 1.32)),  # +x rear wing piece (0.15 m2)
+            ("body_fh4", self._side_quad(-0.80, -0.20, 0.20, 1.35, 2.05)),  # -x front wing piece (0.28 m2)
+            ("body_fh4", self._side_quad(-0.80, -0.20, 0.10, 0.82, 1.32)),  # -x rear wing piece (0.15 m2)
+        ]
+        l2_subs = []
+        for mat, corners in l2_quads:
+            base = len(verts)
+            verts.extend(carbin.Vertex(p, (0.5, 0.5), (0.0, 0.0), (1.0, 0.0, 0.0)) for p in corners)
+            sub = carbin.SubSection(
+                mat, 2, 4, (0.0, 1.0, 0.0, 1.0), [base, base + 1, base + 2, base, base + 2, base + 3]
+            )
+            subs.append(sub)
+            l2_subs.append(sub)
+        body = carbin.Section("body", (0, 0, 0), (0, 0, 0), (1, 1, 1), verts, [], subs)
+
+        def _make_plan(host_cache):
+            plan = _plan(
+                {chassis: [(0.0, 0.0, -1.0)], wing_l: [(0.8, 0.0, 1.4)], wing_r: [(-0.8, 0.0, 1.4)]},
+                {chassis: 38, wing_l: 33, wing_r: 34},
+            )
+            plan._assign, plan._members, plan._finest_spans, plan.report = {}, {}, {}, {}
+            plan._host_cache = host_cache
+            plan.independent = None
+            plan.place = SimpleNamespace(dy=0.0, dz=0.0)
+            plan.car = SimpleNamespace(body=[body], scene=None)
+            plan._nearest_pairs = lambda pts, allowed, *_: [
+                (wing_l if pt[0] > 0 else wing_r) if (wing_l in allowed or wing_r in allowed) else chassis for pt in pts
+            ]
+            return plan
+
+        shared_cache: dict = {}
+        plan1 = _make_plan(shared_cache)
+        a1 = plan1.assignment([body], 1)
+        self.assertEqual(plan1.swinging, {wing_l, wing_r})
+        self.assertEqual(a1[id(body.subsections[0]), 0], wing_l)
+        a2 = plan1.assignment([body], 2)
+        # Backing quads trimmed to chassis; all 4 painted wing pieces stay on 33/34.
+        self.assertEqual([a2[id(l2_subs[0]), k] for k in range(2)], [chassis, chassis])
+        self.assertEqual([a2[id(l2_subs[1]), k] for k in range(2)], [chassis, chassis])
+        self.assertEqual([a2[id(l2_subs[2]), k] for k in range(2)], [wing_l, wing_l])
+        self.assertEqual([a2[id(l2_subs[3]), k] for k in range(2)], [wing_l, wing_l])
+        self.assertEqual([a2[id(l2_subs[4]), k] for k in range(2)], [wing_r, wing_r])
+        self.assertEqual([a2[id(l2_subs[5]), k] for k in range(2)], [wing_r, wing_r])
+
+        # Second DamagePlan reusing shared_cache where only LOD 1 is cached still inherits
+        # the cached finest spans on LOD 2.
+        l2_keys = [k for k in list(shared_cache) if isinstance(k, tuple) and k[0] == "dmg_assign" and k[3] == 2]
+        for k in l2_keys:
+            del shared_cache[k]
+        plan2 = _make_plan(shared_cache)
+        a2_cached = plan2.assignment([body], 2)
+        self.assertEqual([a2_cached[id(l2_subs[0]), k] for k in range(2)], [chassis, chassis])
+        self.assertEqual([a2_cached[id(l2_subs[2]), k] for k in range(2)], [wing_l, wing_l])
+        self.assertEqual([a2_cached[id(l2_subs[5]), k] for k in range(2)], [wing_r, wing_r])
+
+    def test_single_proved_fh4_rear_door_stays_swinging_without_partner(self):
+        from dsfforza.convert import fh4_glass
+
+        rear_l, rear_r, chassis = (10, 12), (9, 11), (0, 0)
+        # Proved boneDoorLR (+x, role 54) has 0.54 m2 (> PART_MIN_AREA); unproved partner
+        # role 55 is present in UPVH (_partner is not None) but has only 0.04 m2 (< PART_MIN_AREA).
+        body = _quad_section(
+            "body",
+            [
+                ("body_fh4", self._side_quad(0.85, -0.20, 0.40, -1.10, -0.20)),  # +x rear door (0.54 m2)
+                ("body_fh4", self._side_quad(-0.85, -0.20, 0.00, -0.80, -0.60)),  # -x small patch (0.04 m2)
+            ],
+        )
+        origin_lr = fh4_glass.DoorDraw(0, "p", 0, "Doors", "doorlr", "carpaint_standard", "boneDoorLR", ())
+        s0 = body.subsections[0]
+        body.subsections[0] = fh4_glass.DoorSection(
+            s0.material, s0.lod, s0.index_type, s0.uv_transform, s0.indices, origin_lr
+        )
+
+        plan = _plan(
+            {chassis: [(0.0, 0.0, 0.0)], rear_l: [(0.85, 0.1, -0.65)], rear_r: [(-0.85, -0.1, -0.70)]},
+            {chassis: 38, rear_l: 54, rear_r: 55},
+        )
+        for p in plan.panels.values():
+            p.part = 1
+            p.records = [SimpleNamespace(hinge=0)]
+        plan._host_free_mesh = True
+        plan._assign, plan._members, plan._finest_spans, plan.report = {}, {}, {}, {}
+        plan._host_cache = plan.independent = None
+        plan.place = SimpleNamespace(dy=0.0, dz=0.0)
+        plan.car = SimpleNamespace(
+            body=[body],
+            scene=SimpleNamespace(door_bones=("boneDoorLR",), door_panes=(), exterior_backing=()),
+        )
+        plan._nearest_pairs = lambda pts, allowed, *_: [
+            rear_l if (pt[0] > 0 and rear_l in allowed) else rear_r if (pt[0] < 0 and rear_r in allowed) else chassis
+            for pt in pts
+        ]
+        plan.assignment([body], 1)
+        self.assertIn(rear_l, plan.swinging)
+        self.assertNotIn(rear_r, plan.swinging)
+
+    def test_majority_side_glass_prefers_section_majority_door_in_overlap(self):
+        # When rear door (54) and front door (31) spans overlap by PART_MARGIN at the B-pillar,
+        # a glassLF triangle inside both stays on its section's majority door (31) even if 54
+        # appears earlier in span order.
+        front_l, rear_l, chassis = (8, 10), (10, 12), (0, 0)
+        verts: list[carbin.Vertex] = []
+        subs = [
+            self._connected_strip_sub(verts, "body_fh4", 1, 0.85, -0.20, 0.30, -1.10, -0.12),  # rear 54 first
+            self._connected_strip_sub(verts, "body_fh4", 1, 0.85, -0.20, 0.30, -0.10, 0.90),  # front 31 second
+        ]
+        body = carbin.Section("body", (0, 0, 0), (0, 0, 0), (1, 1, 1), verts, [], subs)
+        # glassLF has a main front pane (z in [0.10, 0.70]) and a B-pillar-edge pane
+        # (z in [-0.11, -0.09]) inside BOTH rear_l [-1.13, -0.09] and front_l [-0.13, 0.93].
+        glass_lf = _quad_section(
+            "glassLF",
+            [
+                ("window", self._side_quad(0.80, 0.25, 0.55, 0.10, 0.70)),
+                ("window", self._side_quad(0.80, 0.25, 0.55, -0.11, -0.09)),
+            ],
+        )
+        plan = _plan(
+            {chassis: [(0.0, 0.0, 0.0)], front_l: [(0.85, 0.0, 0.40)], rear_l: [(0.85, 0.0, -0.60)]},
+            {chassis: 38, front_l: 31, rear_l: 54},
+        )
+        plan._assign, plan._members, plan._finest_spans, plan.report = {}, {}, {}, {}
+        plan._host_cache = plan.independent = None
+        plan.place = SimpleNamespace(dy=0.0, dz=0.0)
+        plan.car = SimpleNamespace(
+            body=[body, glass_lf], scene=SimpleNamespace(door_bones=(), door_panes=(), exterior_backing=())
+        )
+        plan._nearest_pairs = lambda pts, allowed, *_: [
+            front_l if (pt[2] >= -0.11 and front_l in allowed) else rear_l if rear_l in allowed else chassis
+            for pt in pts
+        ]
+        assigned = plan.assignment([body, glass_lf], 1)
+        self.assertEqual(plan.swinging, {front_l, rear_l})
+        for sub in glass_lf.subsections:
+            self.assertEqual([assigned[id(sub), k] for k in range(2)], [front_l, front_l])
+
+
 if __name__ == "__main__":
     unittest.main()

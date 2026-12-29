@@ -149,6 +149,7 @@ class DamagePlan(
         self.chassis = (0, 0) if (0, 0) in self.panels else min(self.panels)
         self._assign: dict[tuple, dict] = {}
         self._members: dict[tuple, dict] = {}
+        self._finest_spans: dict[tuple, dict] = {}
         self.boxes: dict[tuple, list] = defaultdict(list)  # pair -> placed points (finest LOD built)
         self.drawn: set = set()  # pairs given geometry in any LOD built so far
         self._boxes_lod: int | None = None
@@ -376,6 +377,10 @@ class DamagePlan(
                         members[pair].add(sub_owner[sid])
                 self._assign[key] = out
                 self._members[key] = members
+                fspans = self.__dict__.setdefault("_finest_spans", {})
+                body_span = fspans.get((_field_token(self.full_field), id(self.car.body)))
+                if body_span is not None:
+                    fspans[(_field_token(self.full_field), id(sections))] = body_span
                 return out
         f = self.full_field
         finest = min(sub.lod for s in sections for sub in s.subsections if sub.lod > 0)
@@ -612,7 +617,7 @@ class DamagePlan(
                 if self._host_free_mesh and door_bones:
                     from dsfforza.convert import fh4_doors
 
-                    proved_roles = {role for bone, role in fh4_doors.DOOR_ROLES if bone in door_bones}
+                    proved_roles = {role for bone, role in fh4_doors.ALL_DOOR_ROLES if bone in door_bones}
                     proved_doors = {p for p in found if self.panels[p].role in proved_roles}
                 self.swinging = {
                     p for p in found if p in proved_doors or self._partner(p) is None or self._partner(p) in found
@@ -639,7 +644,7 @@ class DamagePlan(
             relabelled = [
                 part_relabel(labels, areas, comps, rem_swing, self.chassis) for _, _, areas, comps, labels in pending
             ]
-            span = part_spans([(t, a, c, lab) for (_, t, a, c, _), lab in zip(pending, relabelled)], rem_swing)
+            span = self._resolve_part_spans(sections, lod, finest, pending, relabelled, rem_swing)
             swings = {p.pair for p in self.panels_with(SWINGS)} - active_pairs
             for (name, tris, areas, comps, before), labels in zip(pending, relabelled):
                 labels = part_trim(tris, areas, comps, labels, span, self.chassis)
@@ -702,7 +707,7 @@ class DamagePlan(
                     side = normal is not None and abs(normal[0]) >= 0.5  # not a sunroof or T-top
                     inside = [d for d in doors if side and within_span(c, span[d])]
                     if inside:
-                        out[(sid, k)] = inside[0]
+                        out[(sid, k)] = pair if pair in inside else inside[0]
                     elif pair in span and not (side and within_span(c, span[pair])):
                         out[(sid, k)] = self.chassis
                     else:
@@ -732,6 +737,25 @@ class DamagePlan(
         self.report.setdefault("sections", {})[str(lod)] = sec_rep
         self._assign_cache_put(sections, lod, out, members, sec_rep)
         return out
+
+    def _resolve_part_spans(self, sections, lod: int, finest: int, pending: list, relabelled: list, rem_swing: set):
+        """Measure part_spans at the finest LOD and reuse those physical spans at coarser LODs (#1389)."""
+        items = [(t, a, c, lab) for (_, t, a, c, _), lab in zip(pending, relabelled)]
+        ftok = _field_token(self.full_field)
+        fspans = self.__dict__.setdefault("_finest_spans", {})
+        skey = (ftok, id(sections))
+        hc = self.__dict__.get("_host_cache")
+        ckey = ("dmg_finest_spans", ftok, tuple(id(s) for s in sections)) if hc is not None else None
+        if lod == finest:
+            span = part_spans(items, rem_swing)
+            fspans[skey] = dict(span)
+            if ckey is not None:
+                hc[ckey] = dict(span)
+            return span
+        ref = fspans.get(skey)
+        if ref is None and ckey is not None:
+            ref = hc.get(ckey)
+        return part_spans(items, rem_swing, ref=ref)
 
     def label(self, pair) -> str:
         p = self.panels.get(pair)

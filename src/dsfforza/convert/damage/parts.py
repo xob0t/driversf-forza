@@ -232,10 +232,16 @@ def tear_length(labels, keys, swings, *, edges: list | None = None) -> float:
 PART_MARGIN = 0.05  # m; along z, beyond a part's largest component, that still belongs to it
 
 
-def part_spans(items, parts: set) -> dict:
-    """Part -> (z min, z max, side): the length and side (sign of x) of its
-    largest component. items: (tris (sub id, index, centroid) or ndarray (N,3),
-    areas, components, labels) per section."""
+def part_spans(items, parts: set, *, ref: dict | None = None) -> dict:
+    """Part -> (z min, z max, side, x inner min, y min, y max): the physical
+    span of each part present in `items`.
+
+    At the finest LOD (`ref=None`), each part's span comes from its largest
+    index-connected component. At coarser LODs (`ref` from the finest LOD),
+    every part present in `items` inherits its finest-LOD physical span so
+    mesh fragmentation, shut-line merges, or oversized non-paint backing quads
+    cannot hijack or shrink the panel's bounds (#1389).
+    """
     best = {}
     for n, (_tris, areas, comps, labels) in enumerate(items):
         size = Counter()
@@ -247,6 +253,9 @@ def part_spans(items, parts: set) -> dict:
                 best[lab] = (area, (n, c))
     span = {}
     for lab, (_, (n, c)) in best.items():
+        if ref is not None and lab in ref:
+            span[lab] = ref[lab]
+            continue
         tris, _, comps, _ = items[n]
         if isinstance(tris, tuple) and len(tris) == 3 and tris[0] == "arr":
             import numpy as np

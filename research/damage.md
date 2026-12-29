@@ -1496,3 +1496,103 @@ painted area) straight across `v = 0.12..0.40` where `001251560b05e528` has
   (0 drawn differently, 5 alike)`** (`0.000` score delta across all 5 cars at
   rest: `0 -> 0`, `1.936 -> 1.936`, `0.825 -> 0.825`, `3.679 -> 3.679`,
   `2.119 -> 2.119`).
+
+## Coarse-LOD `part_spans` inheritance and single-proved rear doors (#1389)
+
+*December 2026, confirmed-static across all 1,481 cars (`759` stock FH4 + `722`
+cached Xbox FH1/FM4) and paired `--host-free` FH4 package builds.*
+
+### Cause
+
+`DamagePlan.assignment` decides which swinging doors and front wings qualify as
+Forza shut-line parts (`self.swinging`) once at the finest LOD (`lod == finest`),
+where the un-decimated mesh preserves shut lines and intact connected
+components. Previously, however, `part_spans` recomputed each `rem_swing`
+panel's bounding span from the single largest index-connected component at the
+**current** coarse LOD (`lod != finest`).
+
+Auditing all `1,481` cars across LODs `1–5` showed **`0` hijacks at LOD 1**
+(all `72` FH4 and `15` Xbox LOD 1 non-paint winners are genuinely unpainted
+carbon/trim/flare wings or doors dropping `0` paint triangles), while coarse
+LODs `2–5` suffered three systemic failure modes:
+
+1. **Oversized non-paint backing quads hijacking split coarse-LOD wings (`20`
+   FH4 cars, `245` Xbox cars):** On `fh4/HOL_CommodoreVK_85` (host-free), at
+   LODs `2–4` each painted front wing (`body_fh4`, `0.48 m²` intact at LOD 1,
+   `z = [0.812, 2.099]`) splits into multiple components (`0.242 + 0.120 +
+   0.055 m²`), so two root-owned `dsf_trim_art` inner door-backing quads
+   (`0.427 m²` each, `2` tris at `z = [0.178, 0.494]`, `0%` overlap with LOD 1)
+   win `part_spans` for roles `33`/`34` and cause `part_trim` to drop all
+   painted wing triangles to chassis `38` (`2/2` at L2/L3, `2/56` at L4). Same
+   pattern on `fh4/FOR_FocusRS_09` L2 `r=34` (`0.915 m²` `dsf_trim_art` at
+   `z = [-0.290, 0.928]` drops `127/127` wing paint tris), `fh4/TVR_TuscanS_01`
+   L2–L3 `r=33/34` (`dsf_trim_art` drops `88/89` and `71/77` paint tris), and
+   `fh4/FER_117_599FD_18` L5 `r=33` (`0.258 m²` `cockpit_badge` drops `27/27`).
+2. **Coarse-LOD component fragmentation & centroid shrinkage (`226` FH4 cars,
+   `691` Xbox cars):** In Xbox LOD 2 carbin meshes (and LODs 3–5), decimation
+   splits doors/wings into 1-triangle or narrow components, collapsing
+   `part_spans` to a point (`0.03–0.05 m²`) and causing `part_trim` to discard
+   up to `95%` of the door/wing skin (`fm4/FER_612_04` L2: `-1,725` paint tris;
+   `fm4/SUB_LegacyB4GT_05` L2: `-1,260`; `fm4/LAM_MiuraP400_67` L2: right door
+   collapsed to `6/139` paint tris; `fh4/MER_Unimog_17` L2–L4 wings).
+3. **Coarse-LOD wrong-panel hijacks & whole-side shut-line merges:** A leaked
+   front-door component hijacked rear door `55` on `fh4/AUD_RS6_09` L3–L4
+   (`z = [-0.079, 0.739]` vs LOD 1 `[-1.129, -0.086]`), and L4–L5 decimation
+   merged doors/wings into full-side shells (`z = [-2.09, +1.93]` on
+   `fh4/MER_190E_90` L5, `z = [-1.98, +0.87]` on `fh4/SUB_WRXSTi_11` L5,
+   `z = [-1.29, +1.53]` on `fm4/TOY_YarisS_08` L5) that previously set their own
+   oversized `part_spans` and escaped `part_trim`.
+
+### Derived rule (`parts.py`, `plan.py`)
+
+Zero fitted constants and zero per-car exceptions:
+
+- **`parts.part_spans(items, parts, *, ref=None)` & `DamagePlan._resolve_part_spans`:**
+  Measure each `rem_swing` panel's physical bounding span once at `lod == finest`
+  and cache it by `(_field_token(self.full_field), id(sections))` (and in
+  `_host_cache` when shared across `DamagePlan` instances, plus copying on the
+  fixed-section subset shortcut). At every coarser LOD (`lod != finest`), every
+  `rem_swing` panel present in `items` inherits its finest-LOD physical span
+  (`ref[lab]`) instead of recomputing from a decimated coarse component.
+- **`plan.py` majority side-glass overlap tie-break:** When a side-glass
+  triangle lies within `PART_MARGIN` of two adjacent doors at the B-pillar
+  (`len(inside) > 1`), prefer the section's own majority panel
+  (`pair if pair in inside else inside[0]`), preventing rear-door span overlap
+  from stealing `glassLF`/`glassRF` triangles (fixes `fh4/BMW_X5M_11` LOD 1
+  `12 -> 0` glass cross-role edges and keeps `fh4/BMW_M5E39_03` L3–L4 at `0`).
+- **`plan.py` single-proved door exemption:** Update `proved_doors` from
+  `fh4_doors.DOOR_ROLES` to `fh4_doors.ALL_DOOR_ROLES` so single-proved rear
+  doors (`54`/`55`) match `hierarchy_gen` (`#1388`) when an unproved UPVH
+  partner fails `found` (`0` diffs on the stock 759-car FH4 roster, verified on
+  `AUD_RS7_13` and synthetic unit tests).
+
+### Roster replay (`842f4034` vs after, 1,481 cars, LODs 1–5)
+
+`0` errors, `0` UPVH invariant failures, `0` `door_tears_m` increases, and `0`
+`swinging_roles` changes across all `1,481` cars (`759` FH4 + `721` Xbox on
+`ocean` + `fm4/LAM_MiuraP400_67` locally):
+
+- **FH4 (`759` stock cars):** `493` changed (`L1: 1`, `L2: 324`, `L3: 342`,
+  `L4: 325`, `L5: 301`), `266` completely unchanged across all LODs. Net
+  swinging paint triangles recovered: **`+15,039`** (`L2: +6,174`, `L3: +4,287`,
+  `L4: +3,023`, `L5: +1,555`). `HOL_CommodoreVK_85` wings `33`/`34` recover:
+  L1 unchanged (`2,747 / 2,377`), L2 `2/2 -> 227/166` (paint `0/0 -> 122/114`),
+  L3 `2/2 -> 166/108` (paint `0/0 -> 91/73`), L4 `2/56 -> 69/81` (paint
+  `0/44 -> 55/60`), L5 unchanged (`15/15`), `0.0 m` tears throughout.
+- **Xbox (`722` cached cars):** `712` changed (`L1: 0`, `L2: 704`, `L3: 562`,
+  `L4: 589`, `L5: 357`), `10` unchanged across all LODs. Net swinging paint
+  triangles recovered: **`+242,803`** (`L2: +237,890`, `L3: +3,186`,
+  `L4: +3,258`, `L5: -1,531` from trimming full-side merged L5 shells back to
+  chassis `38`). `0` LOD 1 changes and `0` packed side-glass cross-role edge
+  increases.
+- **Paired `--host-free` FH4 packages (`/tmp/fix1389/paired_{before,after}`,
+  `6` cars):** All `12` `.dsfcar` packages pass `dsfcar.validate` (`0` errors)
+  with `0` mixed-pair triangles across masks `2, 4, 8, 16`. Both controls
+  (`ACU_NSX_16`, `AUD_R8Plus_13`) have byte-identical `.chnk`, `car.sp`,
+  `UPVH`, and `VO3D`. `HOL_CommodoreVK_85` recovers full mask 4 (`33/34`:
+  `2/2 -> 175/108`) and full mask 8 (`2/56 -> 75/81`) with matching detached
+  parts; `TVR_TuscanS_01` recovers full mask 4 (`12/9 -> 93/94`), mask 8
+  (`4/6 -> 8/14`), and mask 16 (`4/4 -> 9/24`); `AUD_RS6_09` cleans rear door
+  `55` on full mask 4 (`52 -> 77`) and mask 8 (`48 -> 55`); `FOR_FocusRS_09`
+  recovers masks 4/8/16 (`134/138 -> 137/140`, `99/93 -> 102/95`,
+  `18/14 -> 22/18`). No in-game test.
