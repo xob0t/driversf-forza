@@ -667,5 +667,179 @@ class TwoWayAssignmentAndUpvh(unittest.TestCase):
         self.assertNotIn("hinge_source", rep_held["record 1"])
 
 
+class RearSideDoorGating(unittest.TestCase):
+    """Gate rear bones/hinges/donors to side doors ahead of the rear axle (#1394)."""
+
+    @staticmethod
+    def _upvh_with_hinges(hinge_pivots, wheel_zs=(1.2, 1.2, -1.2, -1.2)):
+        """Build a minimal UPVH byte buffer + mock parse result with wheel hubs and hinge pivots."""
+        hinge_buf = bytearray()
+        for px, py, pz in hinge_pivots:
+            entry = bytearray(0x30)
+            struct.pack_into("<4f", entry, 0x00, px, py, pz, 1.0)
+            struct.pack_into("<4f", entry, 0x10, 0.0, -1.0, 0.0, 0.0)
+            hinge_buf.extend(entry)
+        raw = bytes(hinge_buf)
+        wheels = [(0.8, 0.0, z, 1.0) for z in wheel_zs]
+        fake_h = SimpleNamespace(
+            offsets={"hinges": 0},
+            counts={"hinges": len(hinge_pivots)},
+            vec4s=lambda name: wheels if name == "wheels" else [],
+        )
+        return raw, fake_h
+
+    def test_door_bindings_rejects_behind_axle_tailgate_and_canopy_keeps_side_doors(self):
+        track = Mock()
+        track.orientation.sample.side_effect = lambda t: np.array([0, 1, 0, 0]) if t else np.array([0, 0, 0, 1])
+
+        def part_at(name, bone, piv_x, piv_z_forza):
+            # Modelbin row-vector transform stores (piv_x, piv_y, -piv_z_forza).
+            xf = np.eye(4)
+            xf[3, 0], xf[3, 1], xf[3, 2] = piv_x, 0.58, -piv_z_forza
+            return _part("Doors", name, "carpaint_standard", bone=bone, transform=xf)
+
+        # MIN_Traveller_65 pattern: front side doors ahead of axle + rear split cargo leaves behind axle (1.562 > 1.067).
+        lf = part_at("doorlf", "boneDoorLF", -0.678, -0.690)
+        rf = part_at("doorrf", "boneDoorRF", 0.678, -0.690)
+        lr_tail = part_at("doorlr", "boneDoorLR", -0.512, 1.562)
+        rr_tail = part_at("doorrr", "boneDoorRR", 0.512, 1.562)
+        with (
+            patch.object(fh4, "motion", return_value=(1.0, track, None)),
+            patch.object(fh4_doors, "_rear_axle_z", return_value=1.067),
+        ):
+            bindings = fh4_doors.door_bindings(
+                [lf, rf, lr_tail, rr_tail], set(), FakeArchive(["MIN_Traveller_65.carbin"])
+            )
+        self.assertEqual(set(bindings), {"boneDoorLF", "boneDoorRF"})
+
+        # Side rear doors ahead of rear axle (JAG_IPACE_18 / VW_Type2_63 / AUD_RS7_13 pattern) stay bound.
+        lr_side = part_at("doorlr", "boneDoorLR", -0.878, 0.212)
+        rr_side = part_at("doorrr", "boneDoorRR", 0.817, 0.444)
+        with (
+            patch.object(fh4, "motion", return_value=(1.0, track, None)),
+            patch.object(fh4_doors, "_rear_axle_z", return_value=1.201),
+        ):
+            bindings_side = fh4_doors.door_bindings([lr_side, rr_side], set(), FakeArchive(["car.carbin"]))
+        self.assertEqual(set(bindings_side), {"boneDoorLR", "boneDoorRR"})
+
+        # HOT_2JetZ_18 pattern: centred canopy ahead of axle whose mesh vertices straddle x = 0 -> rejected.
+        canopy = part_at("doorlr", "boneDoorLR", -0.050, 0.413)
+        canopy[1].vertex_layouts = []
+        canopy[1].index_buffer = object()
+        canopy[1].transform = np.eye(4)
+        canopy_xyz = np.array([[-0.25, 0.9, 0.0], [0.25, 0.9, 0.0], [0.0, 1.0, 0.4]], dtype=float)
+        with (
+            patch.object(fh4, "motion", return_value=(1.0, track, None)),
+            patch.object(fh4_doors, "_rear_axle_z", return_value=1.435),
+            patch(
+                "dsfforza.convert.fh4.mesh._decode_buffers",
+                return_value=((canopy_xyz, np.zeros_like(canopy_xyz), 0, np.array([0, 1, 2])), [], None),
+            ),
+        ):
+            self.assertEqual(fh4_doors.door_bindings([canopy], set(), FakeArchive(["HOT_2JetZ_18.carbin"])), {})
+
+    def test_door_hinges_rejects_behind_rear_axle_and_wrong_side_pivots(self):
+        archive = FakeArchive(["scene/car_skeleton.gr2", "MIN_Traveller_65.carbin"])
+        b = np.diag([1.0, 1.0, -1.0, 1.0])
+        # Traveller art-space pivots (Forza z = -art_z = +1.562 > rear_axle 1.067).
+        piv_lr = (-0.512, 0.582, -1.562)
+        piv_rr = (0.512, 0.582, -1.562)
+        loc_lr, loc_rr = np.eye(4), np.eye(4)
+        loc_lr[:3, 3], loc_rr[:3, 3] = piv_lr, piv_rr
+        bones = {
+            "GrannyRootBone": fh4_skeleton.Bone(None, np.eye(4), np.eye(4), np.eye(4)),
+            "root": fh4_skeleton.Bone("GrannyRootBone", np.eye(4), np.eye(4), np.eye(4)),
+            "boneDoorLR": fh4_skeleton.Bone("root", np.eye(4), loc_lr, np.linalg.inv(loc_lr)),
+            "boneDoorRR": fh4_skeleton.Bone("root", np.eye(4), loc_rr, np.linalg.inv(loc_rr)),
+        }
+        sk = fh4_skeleton.Skeleton("GrannyRootBone", b, np.eye(4), bones)
+        tracks = {
+            "boneDoorLR": _make_track(1.0, (0.0, 1.0, 0.0), 90.0, pivot_local=piv_lr),
+            "boneDoorRR": _make_track(1.0, (0.0, -1.0, 0.0), 90.0, pivot_local=piv_rr),
+        }
+        with (
+            patch.object(fh4_skeleton, "read_skeleton", return_value=sk),
+            patch.object(fh4_doors, "_clip_track_names", side_effect=lambda _a, c: {"boneDoor" + c[4:6]}),
+            patch.object(fh4, "motion", side_effect=lambda _a, _c, bn: (1.0, tracks[bn], b)),
+            patch.object(fh4_doors, "_rear_axle_z", return_value=1.067),
+        ):
+            self.assertEqual(fh4_doors.door_hinges(archive, {"boneDoorLR", "boneDoorRR"}), {})
+
+        # Same archive with VW_Type2_63 right-side cargo door ahead of rear axle (Forza z = +0.444 < 1.201) -> accepted.
+        piv_vw = (0.817, 0.757, -0.444)
+        loc_vw = np.eye(4)
+        loc_vw[:3, 3] = piv_vw
+        sk_vw = _make_skeleton("boneDoorRR", local=loc_vw)
+        tr_vw = _make_track(1.0, (0.0, 1.0, 0.0), 90.0, pivot_local=piv_vw)
+        with (
+            patch.object(fh4_skeleton, "read_skeleton", return_value=sk_vw),
+            patch.object(fh4_doors, "_clip_track_names", return_value={"boneDoorRR"}),
+            patch.object(fh4, "motion", return_value=(1.0, tr_vw, b)),
+            patch.object(fh4_doors, "_rear_axle_z", return_value=1.201),
+        ):
+            hinges = fh4_doors.door_hinges(archive, {"boneDoorRR"})
+        self.assertEqual(set(hinges), {55})
+        np.testing.assert_allclose(hinges[55].pivot, (0.817, 0.757, 0.444), atol=1e-6)
+
+    def test_swinging_doors_checks_donor_side_donor_rear_axle_and_one_sided_body(self):
+        # Donor 259 (VW_Camper_1965) puts both role 54 and role 55 on the -x (right) side:
+        # role 54 must reject boneDoorLR (+x left), while role 55 accepts boneDoorRR (-x right).
+        raw_259, h_259 = self._upvh_with_hinges([(-0.836, 0.554, 0.768), (-0.836, 0.554, -0.451)])
+        p54 = SimpleNamespace(pair=(17, 23), part=23, record=SimpleNamespace(hinge=0))
+        p55 = SimpleNamespace(pair=(14, 19), part=19, record=SimpleNamespace(hinge=1))
+        dmg_259 = SimpleNamespace(
+            upvh=raw_259,
+            panels_with=lambda roles: [p54] if 54 in roles else [p55] if 55 in roles else [],
+            swinging={(17, 23), (14, 19)},
+        )
+        with patch.object(upvh, "parse", return_value=h_259):
+            res_259 = fh4_doors.swinging_doors(dmg_259, {"boneDoorLR", "boneDoorRR"})
+        self.assertEqual(res_259, {"boneDoorRR": (14, 19)})
+
+        # Donor 198 (GMC_Savana_2005) puts rear barn doors behind the rear axle (z = -2.696 < -1.64):
+        # neither role 54 nor role 55 accepts side rear bones.
+        raw_198, h_198 = self._upvh_with_hinges(
+            [(0.782, -0.018, -2.696), (-0.782, -0.018, -2.696)], wheel_zs=(1.79, 1.79, -1.64, -1.64)
+        )
+        dmg_198 = SimpleNamespace(
+            upvh=raw_198,
+            panels_with=lambda roles: [p54] if 54 in roles else [p55] if 55 in roles else [],
+            swinging={(17, 23), (14, 19)},
+        )
+        with patch.object(upvh, "parse", return_value=h_198):
+            self.assertEqual(fh4_doors.swinging_doors(dmg_198, {"boneDoorLR", "boneDoorRR"}), {})
+
+        # Donor 266 (standard side doors ahead of rear axle) accepts one-sided rear doors
+        # but rejects rear DoorSection geometry touching/crossing x = 0.
+        raw_266, h_266 = self._upvh_with_hinges(
+            [(0.922, -0.052, -0.108), (-0.922, -0.052, -0.108)], wheel_zs=(1.58, 1.58, -1.35, -1.35)
+        )
+        tail_verts = [
+            carbin.Vertex((-0.54, 0.2, 1.5), (0, 0), (0, 0), (0, 0, 1)),
+            carbin.Vertex((0.01, 0.2, 1.5), (1, 0), (1, 0), (0, 0, 1)),
+            carbin.Vertex((0.01, 0.9, 1.5), (1, 1), (1, 1), (0, 0, 1)),
+        ]
+        tail_sub = fh4_glass.DoorSection(
+            "body_fh4",
+            1,
+            4,
+            (0, 1, 0, 1) * 2,
+            [0, 1, 2],
+            fh4_glass.DoorDraw(0, "door.modelbin", 0, "Doors", "doorlr", "carpaint_standard", "boneDoorLR", ()),
+        )
+        tail_sec = carbin.Section(
+            "body", (0, 0, 0), (0, 0, 0), (0, 0, 0), lod_vertices=tail_verts, subsections=[tail_sub]
+        )
+        dmg_266 = SimpleNamespace(
+            upvh=raw_266,
+            car=SimpleNamespace(body=[tail_sec]),
+            panels_with=lambda roles: [p54] if 54 in roles else [p55] if 55 in roles else [],
+            swinging={(17, 23), (14, 19)},
+        )
+        with patch.object(upvh, "parse", return_value=h_266):
+            res_266 = fh4_doors.swinging_doors(dmg_266, {"boneDoorLR", "boneDoorRR"})
+        self.assertEqual(res_266, {"boneDoorRR": (14, 19)})
+
+
 if __name__ == "__main__":
     unittest.main()
