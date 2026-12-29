@@ -1555,3 +1555,210 @@ def test_mismatched_resolution_gloss_uses_wrapped_bilinear_sampling():
     assert tuple(rgba[0, 7]) == (*vista.reflectance((0, 0, 0), (0.75, 0, 0)), 255)
     assert tuple(rgba[0, 5]) == (*vista.reflectance((0, 0, 0), (0.25, 0, 0)), 255)
     assert tuple(rgba[0, 6]) == (*vista.reflectance((0, 0, 0), (0.75, 0, 0)), 255)
+
+
+def _mesh_entry(name, *, lod_mask, render_pass=0x11, mat_id=0, bone_index=0, skin=0):
+    return SimpleNamespace(
+        name=name,
+        levels_of_detail=lod_mask,
+        render_pass=render_pass,
+        skinning_elements_count=skin,
+        material_id=mat_id,
+        bone_index=bone_index,
+    )
+
+
+def _section_with_tris(name, assembly, lod, tris_by_sub):
+    from dsfforza.formats import carbin
+
+    verts = []
+    subs = []
+    for mat_name, pts in tris_by_sub:
+        base = len(verts)
+        for p in pts:
+            verts.append(carbin.Vertex(position=tuple(p), normal=(0.0, 1.0, 0.0), uv0=(0.0, 0.0), uv1=(0.0, 0.0)))
+        subs.append(
+            vista.DrivingSection(mat_name, lod, 4, (0.0, 1.0, 0.0, 1.0) * 2, list(range(base, len(verts))), assembly)
+        )
+    sec = carbin.Section(name, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), verts if lod else [], [])
+    sec.subsections = subs
+    return sec
+
+
+def test_separate_preserves_shared_int_gauges_and_non_lid_bone_draws():
+    """#1345: keep shared LODS0 int_gauges faces and non-lid-bone draws across rake while stripping coarse/cutouts/struts."""
+    bones = [
+        SimpleNamespace(name="root", parent_index=-1),
+        SimpleNamespace(name="boneHood", parent_index=0),
+        SimpleNamespace(name="boneTach", parent_index=1),
+        SimpleNamespace(name="boneHoodStrutLowerL", parent_index=0),
+    ]
+    mats = [
+        SimpleNamespace(
+            name="blkPlastic_lgl", params=SimpleNamespace(shader_name="int_ch2_simple_glossvar_001", parameters={})
+        ),
+        SimpleNamespace(name="int_gauges", params=SimpleNamespace(shader_name="int_gauges", parameters={})),
+        SimpleNamespace(name="needle_orange", params=SimpleNamespace(shader_name="ch1emissive_difnorm", parameters={})),
+        SimpleNamespace(
+            name="screw_001", params=SimpleNamespace(shader_name="int_ch1_normdiffuseopacity", parameters={})
+        ),
+    ]
+    m_coarse = _mesh_entry("hoodLiner_a_LOD0", lod_mask=0x2, render_pass=0x11, mat_id=0, bone_index=1)
+    m_pod = _mesh_entry("TachPod_a_LODS0", lod_mask=0x3, render_pass=0x11, mat_id=0, bone_index=1)
+    m_face = _mesh_entry(
+        "TachPod_a_LODS0|TachPod_label_a_LODS0", lod_mask=0x3, render_pass=0x38, mat_id=1, bone_index=1
+    )
+    m_needle = _mesh_entry("tach_a_LODS0", lod_mask=0x3, render_pass=0x11, mat_id=2, bone_index=2)
+    m_screw = _mesh_entry("hoodLiner_label_a_LODS0", lod_mask=0x3, render_pass=0x38, mat_id=3, bone_index=1)
+    m_strut = _mesh_entry("strutLowerL_a_LODS0", lod_mask=0x3, render_pass=0x11, mat_id=0, bone_index=3)
+    model = SimpleNamespace(
+        attachment=(0, r"Game:\Media\cars\amc_rebel_70\hoodliner_a.modelbin"),
+        draw_groups=fh4.EXTERIOR,
+        skeleton=SimpleNamespace(bones=bones),
+        materials=mats,
+        meshes=[m_coarse, m_pod, m_face, m_needle, m_screw, m_strut],
+    )
+    coords = {
+        id(m_coarse): np.array([[0.0, 0.5, 1.0], [0.1, 0.5, 1.0], [0.0, 0.5, 1.1]]),
+        id(m_pod): np.array([[0.2, 0.3, 1.4], [0.3, 0.3, 1.4], [0.2, 0.4, 1.4]]),
+        id(m_face): np.array([[0.21, 0.31, 1.41], [0.29, 0.31, 1.41], [0.25, 0.35, 1.41]]),
+        id(m_needle): np.array([[0.22, 0.32, 1.42], [0.28, 0.32, 1.42], [0.25, 0.36, 1.42]]),
+        id(m_screw): np.array([[0.4, 0.3, 1.4], [0.41, 0.3, 1.4], [0.4, 0.31, 1.4]]),
+        id(m_strut): np.array([[0.5, 0.2, 1.2], [0.51, 0.2, 1.2], [0.5, 0.3, 1.2]]),
+    }
+
+    def decode(_model, mesh):
+        xyz = coords[id(mesh)].copy()
+        return xyz, np.tile([0.0, 1.0, 0.0], (3, 1)), 0, np.arange(3)
+
+    archive = object()
+    lib = SimpleNamespace(ns={}, index={model.attachment[1]: (archive, "model")}, resolve=str)
+    clip = _lid_clip("boneHood", "boneHoodStrutLowerL")
+    draws = []
+    with (
+        patch.object(fh4, "decode", side_effect=decode),
+        patch.object(vista, "swatch", return_value=(40, 40, 40)),
+        patch.object(fh4_aero, "_read_clip", return_value=clip),
+    ):
+        vista.collect(lib, [("Hood", model, 0x3F, 0, False)], draws)
+
+    sec = _section_with_tris(
+        "body",
+        "hoodliner",
+        1,
+        [
+            ("dsf_trim_art", coords[id(m_coarse)]),
+            ("dsf_trim_art", coords[id(m_pod)]),
+            ("gauge_emissive", coords[id(m_face)]),
+            ("dsf_trim_art", coords[id(m_needle)]),
+            ("dsf_trim_art", coords[id(m_screw)]),
+            ("dsf_trim_art", coords[id(m_strut)]),
+        ],
+    )
+    # Apply rake pitch to both body section and forzavista items in lockstep.
+    fh4._apply_rake_pitch([sec], [], draws, {}, {}, 0.25, -0.4, 0.035)
+    plan = SimpleNamespace(
+        car=_car(*draws),
+        chassis=(0, 0),
+        panels={(0, 0): SimpleNamespace(part=1), (15, 17): SimpleNamespace(part=2)},
+        _first=lambda roles: (15, 17) if roles == (4,) else None,
+    )
+    full = vista.replacement(plan, 4, object())
+    assert len(full.draws) == 1 and isinstance(full.draws[0], vista.Draw)
+    assert len(full.preserved) == 2
+    exterior = vista.replacement(plan, 2, object(), full=full)
+    triangles = {id(sub): (np.array([0]), sub.tri_array()) for sub in sec.subsections}
+    coarse = exterior.separate([sec], triangles)
+
+    s_coarse, s_pod, s_face, s_needle, s_screw, s_strut = sec.subsections
+    assert set(triangles) == {id(s_face), id(s_needle)}
+    assert set(coarse) == {id(s_coarse), id(s_pod), id(s_screw), id(s_strut)}
+    assert not vista.without_detail(plan.car).scene.forzavista
+
+
+def test_separate_preserves_coarser_lod_of_independent_non_lid_bone_only():
+    """Coarser LODs of a preserved non-lid bone (e.g. LEX_ISF_09 wipers at LOD3) stay kept; LOD0-only bones stay stripped."""
+    bones = [
+        SimpleNamespace(name="root", parent_index=-1),
+        SimpleNamespace(name="boneWiperL", parent_index=0),
+        SimpleNamespace(name="boneCoarseOnly", parent_index=0),
+    ]
+    mats = [
+        SimpleNamespace(name="blk", params=SimpleNamespace(shader_name="ch2diffnormglossalphaemissive", parameters={}))
+    ]
+    m_bay_s0 = _mesh_entry("engineBay_a_LODS0", lod_mask=0x3, mat_id=0, bone_index=0)
+    m_bay_l3 = _mesh_entry("engineBay_a_LOD3", lod_mask=0x10, mat_id=0, bone_index=0)
+    m_wiper_s0 = _mesh_entry("wiperL_a_LODS0", lod_mask=0x3, mat_id=0, bone_index=1)
+    m_wiper_l3 = _mesh_entry("wiperL_a_LOD3", lod_mask=0x10, mat_id=0, bone_index=1)
+    m_coarse_only = _mesh_entry("coarse_a_LOD0", lod_mask=0x2, mat_id=0, bone_index=2)
+    model = SimpleNamespace(
+        attachment=(0, r"Game:\Media\cars\lex_isf_09\enginebay_a.modelbin"),
+        draw_groups=fh4.EXTERIOR,
+        skeleton=SimpleNamespace(bones=bones),
+        materials=mats,
+        meshes=[m_bay_s0, m_bay_l3, m_wiper_s0, m_wiper_l3, m_coarse_only],
+    )
+    coords = {
+        id(m_bay_s0): np.array([[0.0, 0.1, 1.0], [0.1, 0.1, 1.0], [0.0, 0.2, 1.0]]),
+        id(m_bay_l3): np.array([[0.0, 0.1, 1.5], [0.1, 0.1, 1.5], [0.0, 0.2, 1.5]]),
+        id(m_wiper_s0): np.array([[0.2, 0.8, 0.5], [0.6, 0.8, 0.5], [0.2, 0.82, 0.5]]),
+        id(m_wiper_l3): np.array([[0.2, 0.8, 0.52], [0.6, 0.8, 0.52], [0.2, 0.82, 0.52]]),
+        id(m_coarse_only): np.array([[-0.3, 0.2, 1.1], [-0.2, 0.2, 1.1], [-0.3, 0.3, 1.1]]),
+    }
+
+    def decode(_model, mesh):
+        xyz = coords[id(mesh)].copy()
+        return xyz, np.tile([0.0, 1.0, 0.0], (3, 1)), 0, np.arange(3)
+
+    lib = SimpleNamespace(ns={})
+    draws = []
+    with (
+        patch.object(fh4, "decode", side_effect=decode),
+        patch.object(vista, "swatch", return_value=(30, 30, 30)),
+    ):
+        vista.collect(lib, [("Engine", model, 0x3F, 0, False)], draws)
+
+    plan = SimpleNamespace(
+        car=_car(*draws), chassis=(0, 0), panels={(0, 0): SimpleNamespace(part=1)}, _first=lambda _: None
+    )
+    full = vista.replacement(plan, 4, object())
+    exterior = vista.replacement(plan, 2, object(), full=full)
+
+    sec_l1 = _section_with_tris(
+        "body",
+        "enginebay",
+        1,
+        [
+            ("dsf_trim_art", coords[id(m_bay_s0)]),
+            ("dsf_trim_art", coords[id(m_wiper_s0)]),
+            ("dsf_trim_art", coords[id(m_coarse_only)]),
+        ],
+    )
+    tris_l1 = {id(s): (np.array([0]), s.tri_array()) for s in sec_l1.subsections}
+    coarse_l1 = exterior.separate([sec_l1], tris_l1)
+    assert set(tris_l1) == {id(sec_l1.subsections[1])}
+    assert set(coarse_l1) == {id(sec_l1.subsections[0]), id(sec_l1.subsections[2])}
+
+    sec_l3 = _section_with_tris(
+        "body",
+        "enginebay",
+        3,
+        [("dsf_trim_art", coords[id(m_bay_l3)]), ("dsf_trim_art", coords[id(m_wiper_l3)])],
+    )
+    tris_l3 = {id(s): (np.array([0]), s.tri_array()) for s in sec_l3.subsections}
+    coarse_l3 = full.separate([sec_l3], tris_l3)
+    assert set(tris_l3) == {id(sec_l3.subsections[1])}
+    assert set(coarse_l3) == {id(sec_l3.subsections[0])}
+
+
+def test_separate_splits_mixed_subsection_preserving_only_matching_triangles():
+    p_keep = np.array([[0.1, 0.2, 0.3], [0.2, 0.2, 0.3], [0.1, 0.3, 0.3]])
+    p_drop = np.array([[0.5, 0.6, 0.7], [0.6, 0.6, 0.7], [0.5, 0.7, 0.7]])
+    sec = _section_with_tris("body", "hoodliner", 1, [("dsf_trim_art", np.vstack((p_keep, p_drop)))])
+    sub = sec.subsections[0]
+    preserved = vista._Preserved("hoodliner", p_keep, np.zeros_like(p_keep), np.array([2, 0, 1]))
+    rep = vista.Replacement({"hoodliner": (15, 17)}, [], preserved=(preserved,))
+    tris = {id(sub): (np.array([0, 1]), sub.tri_array())}
+    coarse = rep.separate([sec], tris)
+    np.testing.assert_array_equal(tris[id(sub)][0], [0])
+    np.testing.assert_array_equal(coarse[id(sub)][0], [1])

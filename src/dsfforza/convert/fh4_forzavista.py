@@ -60,6 +60,27 @@ class Draw:
         return self.rgb is None and self.uv is None
 
 
+@dataclass
+class _Preserved:
+    """Non-replaced driving geometry in a Forzavista modelbin kept across separate().
+
+    Carries `positions` and `normals` so `fh4._apply_rake_pitch` pitches it in
+    lockstep with `body` and `Draw` entries (#1345).
+    """
+
+    assembly: str
+    positions: np.ndarray
+    normals: np.ndarray
+    indices: np.ndarray
+
+
+# 10 um quantization (24x finer than DSF's 1/4096 m vertex encoding) for matching
+# preserved driving triangles across float64 rake transforms in separate().
+_TRI_QUANT = 100_000.0
+_LID_OPEN_CLIPS = ("hood_open", "hood_close", "trunk_open", "trunk_close")
+_LID_STOP_BONES = frozenset({"root", "<root>", "bonehood", "bonetrunk"})
+
+
 def model_assembly(model):
     if not hasattr(model, "attachment"):
         return None
@@ -1005,12 +1026,148 @@ def candidates(parts, *, render_pass=0x11, strut_owner=None):
                     yield owner, model, mesh
 
 
+def _lid_tracks(lib, model, cache):
+    """Casefolded bone names animated by this car's hood/trunk open/close GR2 clips."""
+    from dsfforza.convert import fh4_aero
+
+    index = getattr(lib, "index", None)
+    if not index:
+        return frozenset()
+    archives = []
+    key = lib.resolve(model.attachment[1]) if hasattr(lib, "resolve") else model.attachment[1]
+    if entry := index.get(key):
+        archives.append(entry[0])
+    primary = next(iter(index.values()))[0]
+    if primary not in archives:
+        archives.append(primary)
+    tracks = set()
+    for archive in archives:
+        if archive not in cache:
+            found = set()
+            for clip_name in _LID_OPEN_CLIPS:
+                try:
+                    clip = fh4_aero._read_clip(archive, clip_name)
+                except (KeyError, ValueError, IndexError, OSError, struct.error, zipfile.BadZipFile, zlib.error):
+                    clip = None
+                if clip:
+                    found.update(bone.casefold() for bone in clip.tracks)
+            cache[archive] = frozenset(found)
+        tracks.update(cache[archive])
+    return frozenset(tracks)
+
+
+def _animated_by_lid(bones, index, lid_tracks):
+    """True if `index` or any ancestor below root/boneHood/boneTrunk is in a lid clip."""
+    cur = index
+    seen = set()
+    while 0 <= cur < len(bones) and cur not in seen:
+        seen.add(cur)
+        name = bones[cur].name.casefold()
+        if name in _LID_STOP_BONES:
+            return False
+        if name in lid_tracks:
+            return True
+        cur = getattr(bones[cur], "parent_index", -1)
+    return False
+
+
+def _preserved_bones(lib, model, mask, assembly, collected_meshes, collected_bones, track_cache):
+    """Non-assembly bones on shared LODS0 opaque draws outside lid open/close clips."""
+    if not (mask & SLOD and mask & ~SLOD):
+        return set()
+    bones = model.skeleton.bones
+    model_id = id(model)
+    taken = collected_bones.get(model_id, ())
+    expected = BONES[assembly][0]
+    tracks = None
+    kept = set()
+    for mesh in model.meshes:
+        if (
+            mesh.material_id < 0
+            or mesh.render_pass != 0x11
+            or mesh.skinning_elements_count
+            or not (0 <= mesh.bone_index < len(bones))
+            or not (mesh.levels_of_detail & SLOD and mesh.levels_of_detail & ~SLOD)
+            or (model_id, id(mesh)) in collected_meshes
+        ):
+            continue
+        if model.materials[mesh.material_id].name.lower().split("|")[0] == "backfacinggeo":
+            continue
+        bone_name = bones[mesh.bone_index].name.casefold()
+        if (
+            bone_name == expected
+            or bone_name in taken
+            or bone_name in ("root", "<root>")
+            or bone_name.startswith("root_")
+        ):
+            continue
+        if tracks is None:
+            tracks = _lid_tracks(lib, model, track_cache)
+        if not _animated_by_lid(bones, mesh.bone_index, tracks):
+            kept.add(bone_name)
+    return kept
+
+
+def _collect_preserved(lib, parts, draws, replaced, collected_meshes, collected_bones):
+    """Record non-replaced driving draws inside replaced Forzavista assemblies (#1345).
+
+    Preserves two data-derived classes that `collect` intentionally skips:
+    1. Shared LODS0 `int_gauges` draws on pass 0x38 (non-cutout printed dial/label faces).
+    2. Opaque 0x11 draws on independent non-assembly bones outside hood/trunk open/close
+       GR2 clips (e.g. `boneTach` hood tach needle, `boneWiper*`/`boneBlade*` wipers),
+       across both shared LODS0 and coarser driving LODs of that bone.
+    """
+    from dsfforza.convert import fh4
+
+    if not replaced:
+        return
+    track_cache = {}
+    for _, model, mask, _, _ in parts:
+        if not getattr(model, "draw_groups", 0) & fh4.EXTERIOR:
+            continue
+        assembly = model_assembly(model)
+        if assembly not in replaced:
+            continue
+        bones = model.skeleton.bones
+        model_id = id(model)
+        kept_bones = _preserved_bones(lib, model, mask, assembly, collected_meshes, collected_bones, track_cache)
+        for mesh in model.meshes:
+            if (
+                mesh.material_id < 0
+                or not (mask & mesh.levels_of_detail & ~SLOD)
+                or (model_id, id(mesh)) in collected_meshes
+            ):
+                continue
+            mat = model.materials[mesh.material_id]
+            shader = getattr(getattr(mat, "params", None), "shader_name", None)
+            shared_gauge = bool(
+                (mask & SLOD)
+                and (mesh.levels_of_detail & SLOD)
+                and mesh.render_pass == ART_PASS
+                and shader == "int_gauges"
+            )
+            independent_bone = bool(
+                kept_bones
+                and mesh.render_pass == 0x11
+                and not mesh.skinning_elements_count
+                and 0 <= mesh.bone_index < len(bones)
+                and bones[mesh.bone_index].name.casefold() in kept_bones
+                and mat.name.lower().split("|")[0] != "backfacinggeo"
+            )
+            if shared_gauge or independent_bone:
+                xyz, nrm, _, indices = fh4.decode(model, mesh)
+                used, local = np.unique(indices, return_inverse=True)
+                draws.append(_Preserved(assembly, xyz[used], nrm[used], local))
+
+
 def collect(lib, parts, draws):
     from dsfforza.convert import fh4
 
     if draws is None:
         return
     opaque = set()
+    collected_meshes = set()
+    collected_bones = defaultdict(set)
     cache = {}
     resolve = _strut_resolver(lib)
     for name, model, mesh in candidates(parts, strut_owner=resolve):
@@ -1021,6 +1178,8 @@ def collect(lib, parts, draws):
         # suffix identifies the source assembly, e.g. frame|enginebay_a.
         bundled_bay = name == "engine" and mat.name.lower().endswith("|enginebay_a")
         opaque.add(name)
+        collected_meshes.add((id(model), id(mesh)))
+        collected_bones[id(model)].add(model.skeleton.bones[mesh.bone_index].name.casefold())
         # A shared LODS0 photo (MX-5) would replace the textured driving
         # bay with a white SLOD swatch. Keep its original UVs in the full entry.
         shader = getattr(getattr(mat, "params", None), "shader_name", None)
@@ -1061,7 +1220,13 @@ def collect(lib, parts, draws):
             # Neither bilinear filtering nor box mips can lift an entire
             # source draw below decals.spec's 0.5 cutout past that threshold.
             if any(d.tile[:, :, 3].max() >= 128 for d in regions):
+                collected_meshes.add((id(model), id(mesh)))
                 draws.extend(regions)
+
+    replaced = set(opaque)
+    if any(isinstance(d, Draw) and d.bundled_bay for d in draws):
+        replaced.add("enginebay")
+    _collect_preserved(lib, parts, draws, replaced, collected_meshes, collected_bones)
 
 
 def _span(draw):
@@ -1193,6 +1358,30 @@ def _emit(builder, damage, material, cells, draws, pair, damage_field):
     return sub
 
 
+def _tri_keys(positions: np.ndarray, tris: np.ndarray) -> list[bytes]:
+    """Canonical quantized vertex-triple keys, invariant to corner permutation."""
+    if not len(tris):
+        return []
+    pts = np.rint(np.asarray(positions, dtype=np.float64)[tris] * _TRI_QUANT).astype(np.int64)
+    for a, b in ((0, 1), (1, 2), (0, 1)):
+        pa, pb = pts[:, a], pts[:, b]
+        swap = (pa[:, 0] > pb[:, 0]) | (
+            (pa[:, 0] == pb[:, 0]) & ((pa[:, 1] > pb[:, 1]) | ((pa[:, 1] == pb[:, 1]) & (pa[:, 2] > pb[:, 2])))
+        )
+        if swap.any():
+            pts[swap, a], pts[swap, b] = pb[swap], pa[swap]
+    raw = np.ascontiguousarray(pts).view(np.uint8).reshape(len(tris), 9 * 8)
+    return [row.tobytes() for row in raw]
+
+
+def _preserved_keys(preserved: tuple[_Preserved, ...], replaced: set[str]) -> dict[str, set[bytes]]:
+    by_asm: dict[str, set[bytes]] = {}
+    for item in preserved:
+        if item.assembly in replaced and item.indices.size:
+            by_asm.setdefault(item.assembly, set()).update(_tri_keys(item.positions, item.indices.reshape(-1, 3)))
+    return by_asm
+
+
 @dataclass
 class Replacement:
     owners: dict
@@ -1202,6 +1391,7 @@ class Replacement:
     palette: _Texture | None = None
     cells: dict = field(default_factory=dict)
     artwork: list[tuple[list[Draw], _Texture]] = field(default_factory=list)
+    preserved: tuple[_Preserved, ...] = ()
 
     @staticmethod
     def original_draw_count(damage, builder, lod, kwargs):
@@ -1230,8 +1420,36 @@ class Replacement:
         replaced = set(self.owners)
         if any(d.bundled_bay for d in self.draws):
             replaced.add("enginebay")
-        old = {id(s) for sec in sections for s in sec.subsections if getattr(s, "assembly", None) in replaced}
-        return {sid: triangles.pop(sid) for sid in old.intersection(triangles)}
+        kept = _preserved_keys(self.preserved, replaced) if self.preserved else {}
+        if not kept:
+            old = {id(s) for sec in sections for s in sec.subsections if getattr(s, "assembly", None) in replaced}
+            return {sid: triangles.pop(sid) for sid in old.intersection(triangles)}
+        coarse = {}
+        xyz_cache = {}
+        for sec in sections:
+            for sub in sec.subsections:
+                sid = id(sub)
+                assembly = getattr(sub, "assembly", None)
+                if sid not in triangles or assembly not in replaced:
+                    continue
+                keys = kept.get(assembly)
+                if not keys:
+                    coarse[sid] = triangles.pop(sid)
+                    continue
+                k_arr, tri_arr = triangles[sid]
+                pool = sec.vertices_for(sub)
+                pid = id(pool)
+                if pid not in xyz_cache:
+                    xyz_cache[pid] = carbin.pool_arrays(pool)[0]
+                keep_mask = np.fromiter((k in keys for k in _tri_keys(xyz_cache[pid], tri_arr)), bool, len(tri_arr))
+                if keep_mask.all():
+                    continue
+                if not keep_mask.any():
+                    coarse[sid] = triangles.pop(sid)
+                    continue
+                triangles[sid] = (k_arr[keep_mask], tri_arr[keep_mask])
+                coarse[sid] = (k_arr[~keep_mask], tri_arr[~keep_mask])
+        return coarse
 
     def _materials(self, damage, builder, textures, fixed):
         # Like decals.install, only kind 0 owns TEXCs. Carry the exact cell
@@ -1305,7 +1523,8 @@ def replacement(damage, mask, textures, *, full=None):
         return replace(full, coarse=set(), exterior=True)
     if mask != 4 or textures is None:
         return None
-    draws = getattr(damage.car.scene, "forzavista", ())
+    items = getattr(damage.car.scene, "forzavista", ())
+    draws = [d for d in items if isinstance(d, Draw)]
     owners = {}
     for name in dict.fromkeys(d.assembly for d in draws):
         role = 38 if name in ("hoodmount", "trunkmount") else BONES[name][1]
@@ -1314,4 +1533,9 @@ def replacement(damage, mask, textures, *, full=None):
             owners[name] = pair
     if not owners:
         return None
-    return Replacement(owners, [d for d in draws if d.assembly in owners])
+    owned = [d for d in draws if d.assembly in owners]
+    active = set(owners)
+    if any(d.bundled_bay for d in owned):
+        active.add("enginebay")
+    preserved = tuple(d for d in items if isinstance(d, _Preserved) and d.assembly in active)
+    return Replacement(owners, owned, preserved=preserved)
