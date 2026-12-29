@@ -253,8 +253,11 @@ class FontSettingsFallbackTests(unittest.TestCase):
             'Foreground="White" TextAlignment="Center" Canvas.Left="595" Canvas.Top="381" Width="90" FontSize="60"/>'
         )
         far_accent = near_accent.replace('Canvas.Top="381"', 'Canvas.Top="390"')
-        self.assertIsNone(_run_find(_page(gear + near_accent), sub, uv, ix, fonts={"DG1_Arial": ha_acc}))
-        self.assertIsNotNone(_run_find(_page(gear + far_accent), sub, uv, ix, fonts={"DG1_Arial": ha_acc}))
+        near = _run_find(_page(gear + near_accent), sub, uv, ix, fonts={"DG1_Arial": ha_acc})
+        far = _run_find(_page(gear + far_accent), sub, uv, ix, fonts={"DG1_Arial": ha_acc})
+        # Part 9D paints both glyphs. Only the near accents reach the bottom of the crop.
+        self.assertTrue(near.gear.tiles[0][-3:].any())
+        self.assertFalse(far.gear.tiles[0][-3:].any())
 
 
 class TransparentCanvasZeroInitTests(unittest.TestCase):

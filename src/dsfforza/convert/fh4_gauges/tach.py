@@ -20,9 +20,9 @@ from dsfforza.convert.fh4_gauges.canvas import (
     _canvas_transform_matrix,
     _compose_canvas_frame,
     _eval_needle_image,
+    _eval_text_binding,
     _GearEvalState,
     _image_resolved_dims,
-    _is_centre_origin,
     _is_empty_path,
     _make_eval_state,
     _node_name,
@@ -34,8 +34,8 @@ from dsfforza.convert.fh4_gauges.canvas import (
     _sort_children_zindex,
     _subtree_has_target,
     _subtree_outside_crop,
+    _text_layout,
     _text_node_outside_crop,
-    _text_transform,
 )
 from dsfforza.convert.fh4_gauges.geometry import (
     _elem_transformed_bounds,
@@ -63,12 +63,12 @@ from dsfforza.convert.fh4_gauges.resources import (
     _edram_premul_from_srgb_premul,
     _encode_tach_tile,
     _Font,
+    _literal_supported,
     _mask,
     _sample_dx11_affine_image,
     _sample_dx11_image,
     _sample_dx11_rect,
     _sample_dx11_stroked_rect,
-    _speed_font_metrics,
     _valid_image_stretch,
     _vfont_coverage,
     _xaml_colour,
@@ -577,35 +577,6 @@ def _eval_tach_image(
     return _emit_tach_image_op(resolved, vis, op, chain, tst, is_live=is_live)
 
 
-def _eval_tach_text_composite_binding(
-    text: str,
-    font: _Font,
-    left: float,
-    top: float,
-    w: float,
-    sz: float,
-    align: str,
-    sx: float,
-    st: _GearEvalState,
-    parent_m: np.ndarray | None = None,
-) -> bool:
-    if text == "{Binding Speed}":
-        if parent_m is not None or st.speed_slot is None or align != "Right" or _speed_font_metrics(font) is None:
-            return False
-        assert st.speed_blocks is not None
-        st.speed_blocks.append((font, left, top, w, sz, sx))
-        st.speed_z = st.next_z()
-        return True
-    if text == "{Binding Gear}":
-        if not st.skip_gear or st.analog_gear is not None:
-            return False
-        assert st.gear_blocks is not None
-        st.gear_blocks.append((font, left, top, w, sz, align, sx, parent_m))
-        st.gear_z = st.next_z()
-        return True
-    return False
-
-
 def _eval_tach_text(
     node: ET.Element,
     px: float,
@@ -644,27 +615,18 @@ def _eval_tach_text(
         assert st.skipped_texts is not None
         st.skipped_texts.append((node, px, py, parent_m))
         return True
-    ff = node.get("FontFamily") or st_props.get("FontFamily")
-    align = node.get("TextAlignment") or st_props.get("TextAlignment") or "Left"
-    fg = _xaml_colour(node.get("Foreground") or st_props.get("Foreground"))
-    rto = node.get("RenderTransformOrigin") or st_props.get("RenderTransformOrigin")
-    left = float(node.get("Canvas.Left", 0)) if parent_m is not None else px + float(node.get("Canvas.Left", 0))
-    top = float(node.get("Canvas.Top", 0)) if parent_m is not None else py + float(node.get("Canvas.Top", 0))
-    w = float(node.get("Width", 0))
-    sz = float(node.get("FontSize", st_props.get("FontSize", 0)))
-    sx, sy, skew_x, other = _text_transform(node)
-    if not all(math.isfinite(v) for v in (left, top, w, sz, sx, sy, skew_x)) or w <= 0 or sz <= 0 or sx <= 0:
+    layout = _text_layout(node, px, py, st, st_props, parent_m)
+    if layout is None or not tst.has_base:
         return False
-    if name in st.all_targets or other or sy != 1.0 or skew_x != 0.0 or (sx != 1.0 and not _is_centre_origin(rto)):
-        return False
-    font = st.fonts.get(ff or "")
-    if font is None or fg is None or not tst.has_base or align not in ("Center", "Right"):
-        return False
+    font, left, top, w, sz, align, sx, transform, fg = layout
     if tst.composite and text in {"{Binding Speed}", "{Binding Gear}"}:
-        return _eval_tach_text_composite_binding(text, font, left, top, w, sz, align, sx, st, parent_m)
-    if len(text) != 1 or text not in font.glyphs:
+        if text == "{Binding Gear}" and not st.skip_gear:
+            return False
+        ok, _, _ = _eval_text_binding(text, font, left, top, w, sz, align, sx, st, transform)
+        return ok
+    if not _literal_supported(font, text):
         return False
-    tst.ops.append(_TachOp("static", ("text", font, text, left, top, w, sz, align, sx, fg, op, parent_m)))
+    tst.ops.append(_TachOp("static", ("text", font, text, left, top, w, sz, align, sx, fg, op, transform)))
     return True
 
 

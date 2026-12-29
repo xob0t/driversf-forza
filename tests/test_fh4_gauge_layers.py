@@ -573,12 +573,21 @@ class LiveGearIslandTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gauges.read_vfont(bad_hdr, bad_page)
 
-    def test_rejects_storyboard_canvas_non_centre_rto_missing_style_visibility_and_fadein(self):
+    def test_gear_origin_storyboard_canvas_missing_style_visibility_and_fadein(self):
         # Storyboard targeting ancestor Canvas
         self.assertIsNone(self._find(self._build_xaml(include_static=False, target_canvas=True), with_capture=False))
-        # Non-centre or omitted RenderTransformOrigin when ScaleX != 1.0
-        self.assertIsNone(self._find(self._build_xaml(include_static=False, rto=None), with_capture=False))
-        self.assertIsNone(self._find(self._build_xaml(include_static=False, rto="0,0"), with_capture=False))
+        # Default origin is (0,0). At ScaleX=1.2, moving the pivot from 50 to 0
+        # moves the glyph right by (1.2 - 1) * 50 = 10 Canvas pixels.
+        centred, default, zero = (
+            self._find(self._build_xaml(include_static=False, rto=rto), with_capture=False).gear
+            for rto in ("0.5,0.5", None, "0,0")
+        )
+        np.testing.assert_array_equal(default.tiles[0], zero.tiles[0])
+
+        def first_ink(gear):
+            return np.nonzero(gear.tiles[0][..., 0] > 28)[1].min()
+
+        self.assertEqual(first_ink(default) - first_ink(centred), 10 * centred.scale)
         # Missing StaticResource style key
         self.assertIsNone(
             self._find(

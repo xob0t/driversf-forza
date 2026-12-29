@@ -11,7 +11,9 @@ import numpy as np
 from dsfforza.convert import digital_dash
 from dsfforza.convert.fh4_gauge_layers import _over
 from dsfforza.convert.fh4_gauges.geometry import (
+    _ALLOWED_TRANSFORM_ATTRS,
     _IDENT_2D,
+    _TRANSFORM_ORDER,
     _animated_outside,
     _elem_local_matrix,
     _elem_transformed_bounds,
@@ -46,7 +48,10 @@ from dsfforza.convert.fh4_gauges.resources import (
     _composite_dx11_stroked_rect,
     _Font,
     _Glyph,
+    _literal_supported,
     _speed_font_metrics,
+    _SpeedFontMetrics,
+    _transform_xy,
     _valid_image_stretch,
     _vfont_coverage,
     _vfont_glyph_xy,
@@ -315,18 +320,28 @@ def _text_node_params(node: ET.Element, px: float, py: float, st: _GearEvalState
     top = py + float(node.get("Canvas.Top", 0))
     w = float(node.get("Width", 0))
     sz = float(node.get("FontSize", st_props.get("FontSize", 0)))
-    h_decl = float(node.get("Height", st_props.get("Height", 0)))
-    sx, sy, skew_x, other = _text_transform(node)
+    height = node.get("Height", st_props.get("Height"))
+    h_decl = float(height) if height is not None else None
+    transform = _text_transform(node)
+    if transform is None:
+        return None
+    sx, sy, skew_x, tx, ty = transform
+    left += tx
+    top += ty
     if (
-        other
-        or not all(math.isfinite(v) for v in (left, top, w, sz, h_decl, sx, sy, skew_x))
+        not all(math.isfinite(v) for v in (left, top, w, sz, sx, sy, skew_x))
         or w < 0
         or sz <= 0
-        or h_decl < 0
+        or (h_decl is not None and (not math.isfinite(h_decl) or h_decl < 0))
         or sx <= 0
         or sy <= 0
     ):
         return None
+    if height is None and (sy != 1 or skew_x != 0):
+        font = st.fonts.get(ff or "")
+        if font is not None and font.auto_height_em is not None:
+            # Include the pivot in crop / needle bounds even when it lies beyond the ink.
+            h_decl = sz * font.auto_height_em
     return ff, align, rto, left, top, w, sz, h_decl, sx, sy, skew_x
 
 
@@ -353,7 +368,7 @@ def _text_node_outside_box(
     max_bot_em = font_max_bot if use_font_y_bounds else _DG_MAX_BOT_EM
     g_top = sz * min_top_em
     g_max = sz * max_bot_em
-    h_max = max(h_decl, g_max)
+    h_max = max(h_decl or 0.0, g_max)
     if w == 0.0:
         _, ny0, _, ny1 = box_n
         if ff not in _DG_ALL_FAMILIES or sy != 1.0 or skew_x != 0.0:
@@ -371,7 +386,7 @@ def _text_node_outside_box(
             0.0,
             box_n,
             rto_centre=_is_centre_origin(rto),
-            vert_extent=h_max,
+            vert_extent=h_max - min(0.0, g_top),
         )
     rto_c = _is_centre_origin(rto)
     if sy != 1.0:
@@ -397,7 +412,7 @@ def _text_node_outside_box(
             skew_x,
             box_n,
             rto_centre=rto_c,
-            vert_extent=max(h_max, sy * h_max),
+            vert_extent=sy * (h_max - min(0.0, g_top)),
         )
     if _text_outside_crop(
         ff,
@@ -410,7 +425,7 @@ def _text_node_outside_box(
         skew_x,
         box_n,
         rto_centre=rto_c,
-        vert_extent=h_max,
+        vert_extent=h_max - min(0.0, g_top),
         min_top_em=min_top_em,
         max_bot_em=max_bot_em,
     ):
@@ -426,7 +441,7 @@ def _text_node_outside_box(
         skew_x,
         box_n,
         rto_centre=rto_c,
-        vert_extent=h_max,
+        vert_extent=h_max - min(0.0, g_top),
     )
 
 
@@ -444,16 +459,16 @@ def _text_node_bounds(
     text = node.get("Text", "")
     min_top_em, max_bot_em = _font_y_bounds_em(font, text)
     g_top, g_max = sz * min_top_em, sz * max_bot_em
-    h_max = max(h_decl, g_max)
+    h_max = max(h_decl or 0.0, g_max)
     if sy != 1.0:
         rto_pt = _parse_rto_str(rto)
         if rto_pt is None or not (0.0 <= rto_pt[1] <= 1.0):
             return None
         y0 = top + sy * g_top - (sy - 1.0) * h_max if sy > 1.0 else top + sy * g_top
         y1 = top + sy * g_max if sy > 1.0 else top + h_max
-        vert_extent = max(h_max, sy * h_max)
+        vert_extent = sy * (h_max - min(0.0, g_top))
     else:
-        y0, y1, vert_extent = top + g_top, top + g_max, h_max
+        y0, y1, vert_extent = top + g_top, top + g_max, h_max - min(0.0, g_top)
     xb = _bounded_text_x_bounds(
         node.get("Text", ""),
         font,
@@ -497,7 +512,7 @@ def _text_node_outside_box_transformed(
     min_top_em = font_min_top if use_font_y_bounds else min(0.0, font_min_top)
     max_bot_em = font_max_bot if use_font_y_bounds else _DG_MAX_BOT_EM
     g_top, g_max = sz * min_top_em, sz * max_bot_em
-    h_max = max(h_decl, g_max)
+    h_max = max(h_decl or 0.0, g_max)
     if sy != 1.0:
         rto_pt = _parse_rto_str(rto)
         if rto_pt is None or not (0.0 <= rto_pt[1] <= 1.0):
@@ -656,47 +671,36 @@ def _resolve_text_style(node: ET.Element, st: _GearEvalState) -> dict[str, str] 
     return st.styles.get(key)
 
 
-def _text_transform(node: ET.Element) -> tuple[float, float, float, bool]:
-    """Return (scale_x, scale_y, skew_x, has_other_transform) for a FastTextBlock."""
-    sx, sy, skew_x, other, saw_skew = 1.0, 1.0, 0.0, False, False
-    rt_tag = f"{_LOCAL}FastTextBlock.RenderTransform"
-    rt = None
-    for child in node:
-        if child.tag == rt_tag and rt is None:
-            rt = child
-        else:
-            return sx, sy, skew_x, True
-    if rt is None:
-        return sx, sy, skew_x, other
-    items = _iter_transforms(rt)
+def _text_transform(node: ET.Element) -> tuple[float, float, float, float, float] | None:
+    """Static Scale -> SkewX -> Translate. Explicit centres and rotation remain unsupported."""
+    if not len(node):
+        return 1.0, 1.0, 0.0, 0.0, 0.0
+    if len(node) != 1 or node[0].tag != f"{_LOCAL}FastTextBlock.RenderTransform":
+        return None
+    items = _iter_transforms(node[0])
     if items is None:
-        return sx, sy, skew_x, True
+        return None
+    values = {}
+    last = -1
     for el in items:
         tag = el.tag.split("}")[-1]
-        if tag == "ScaleTransform":
-            if saw_skew or float(el.get("CenterX", 0.0)) != 0.0 or float(el.get("CenterY", 0.0)) != 0.0:
-                other = True
-            sx *= float(el.get("ScaleX", 1.0))
-            sy *= float(el.get("ScaleY", 1.0))
-        elif tag == "SkewTransform":
-            ax = float(el.get("AngleX", 0.0))
-            if (
-                float(el.get("AngleY", 0.0)) != 0.0
-                or float(el.get("CenterX", 0.0)) != 0.0
-                or float(el.get("CenterY", 0.0)) != 0.0
-            ):
-                other = True
-            if ax != 0.0:
-                if saw_skew:
-                    other = True
-                skew_x = ax
-                saw_skew = True
-        elif tag in ("RotateTransform", "TranslateTransform"):
-            if any(float(v) != 0.0 for v in el.attrib.values()):
-                other = True
-        else:
-            other = True
-    return sx, sy, skew_x, other
+        rank = _TRANSFORM_ORDER.get(tag)
+        if rank is None or rank <= last or el.attrib.keys() - _ALLOWED_TRANSFORM_ATTRS[tag] - {_NAME, "Name"}:
+            return None
+        last = rank
+        values.update({k: float(v) for k, v in el.items() if k not in {_NAME, "Name"}})
+        if any(values.get(k, 0) != 0 for k in ("CenterX", "CenterY", "AngleY", "Angle")):
+            return None
+    return (
+        values.get("ScaleX", 1.0),
+        values.get("ScaleY", 1.0),
+        values.get("AngleX", 0.0),
+        values.get("X", 0.0),
+        values.get("Y", 0.0),
+    )
+
+
+_SpeedBlock = tuple[_Font, float, float, float, float, float, np.ndarray | None]
 
 
 @dataclass
@@ -717,7 +721,7 @@ class _GearEvalState:
     gear_blocks: list[tuple[_Font, float, float, float, float, str, float, np.ndarray | None]] | None = None
     speed_slot: int | None = None  # None: gear mode, -1: speed complement, 0..2: digit slot
     speed_char: str = ""
-    speed_blocks: list[tuple[_Font, float, float, float, float, float]] | None = None
+    speed_blocks: list[_SpeedBlock] | None = None
     used_image: bool = False
     analog_gear: _AnalogGearPlan | None = None
     analog_t: float | None = None
@@ -1273,6 +1277,39 @@ def _eval_image(
     return _paint_resolved_image(node, st, img, tot_m, rw, rh, bounds, op)
 
 
+def _text_layout(node, px, py, st, props, parent_m):
+    """Resolve the same single-line layout for canvas, static tach ops and live cutouts."""
+    if (
+        _subtree_has_target(node, st.all_targets)
+        or "LineHeight" in node.attrib
+        or "LineHeight" in props
+        or (parent_m is not None and node.get("Text") == "{Binding Speed}")
+    ):
+        return None
+    params = _text_node_params(node, px if parent_m is None else 0, py if parent_m is None else 0, st)
+    if params is None:
+        return None
+    ff, align, rto, left, top, w, sz, h, sx, sy, angle = params
+    font = st.fonts.get(ff or "")
+    fg = _xaml_colour(node.get("Foreground") or props.get("Foreground"))
+    origin = _parse_rto_str(rto)
+    if font is None or fg is None or w <= 0 or origin is None or align not in ("Left", "Center", "Right"):
+        return None
+    # _vfont_glyph_xy applies ScaleX about W/2. Shift its anchor for other origins.
+    left += (1 - sx) * (origin[0] - 0.5) * w
+    if sy != 1 or angle != 0:
+        if origin[1] != 0 and h is None:
+            return None
+        if abs(math.remainder(angle, 180)) == 90:
+            return None
+        # Translation is already in (left, top), so it also shifts the pivot.
+        pivot = top + origin[1] * (h or 0.0)
+        shear = math.tan(math.radians(angle)) * sy
+        local = np.array(((1, shear, -shear * pivot), (0, sy, (1 - sy) * pivot), (0, 0, 1)))
+        parent_m = local if parent_m is None else parent_m @ local
+    return font, left, top, w, sz, align, sx, parent_m, fg
+
+
 def _eval_text_binding(
     text: str,
     font: _Font,
@@ -1283,14 +1320,14 @@ def _eval_text_binding(
     align: str,
     sx: float,
     st: _GearEvalState,
-    parent_m: np.ndarray | None = None,
+    transform: np.ndarray | None = None,
 ) -> tuple[bool, str | None, float | None]:
-    """Resolve live binding or single-char literal text. Returns `(ok, char_or_None_to_skip, pen)`."""
+    """Resolve a live binding or literal run. None skips drawing the binding into the base."""
     if text == "{Binding Speed}":
-        if parent_m is not None or st.speed_slot is None or align != "Right" or _speed_font_metrics(font) is None:
+        if st.speed_slot is None or align != "Right" or _speed_font_metrics(font) is None:
             return False, None, None
         assert st.speed_blocks is not None
-        st.speed_blocks.append((font, left, top, w, sz, sx))
+        st.speed_blocks.append((font, left, top, w, sz, sx, transform))
         st.speed_z = st.next_z()
         if st.speed_slot < 0 or not st.speed_char:
             return True, None, None
@@ -1300,10 +1337,10 @@ def _eval_text_binding(
         if st.analog_gear is not None or (st.speed_slot is not None and st.speed_slot >= 0 and not st.skip_gear):
             return False, None, None
         assert st.gear_blocks is not None
-        st.gear_blocks.append((font, left, top, w, sz, align, sx, parent_m))
+        st.gear_blocks.append((font, left, top, w, sz, align, sx, transform))
         st.gear_z = st.next_z()
         return (True, None, None) if st.skip_gear else (True, st.gear_char, None)
-    if len(text) == 1 and text in font.glyphs:
+    if _literal_supported(font, text):
         return True, text, None
     return False, None, None
 
@@ -1329,29 +1366,11 @@ def _eval_text(
         assert st.skipped_texts is not None
         st.skipped_texts.append((node, px, py, parent_m))
         return True
-    ff = node.get("FontFamily") or st_props.get("FontFamily")
-    align = node.get("TextAlignment") or st_props.get("TextAlignment") or "Left"
-    fg = _xaml_colour(node.get("Foreground") or st_props.get("Foreground"))
-    rto = node.get("RenderTransformOrigin") or st_props.get("RenderTransformOrigin")
-    left = float(node.get("Canvas.Left", 0)) if parent_m is not None else px + float(node.get("Canvas.Left", 0))
-    top = float(node.get("Canvas.Top", 0)) if parent_m is not None else py + float(node.get("Canvas.Top", 0))
-    w = float(node.get("Width", 0))
-    sz = float(node.get("FontSize", st_props.get("FontSize", 0)))
-    sx, sy, skew_x, other = _text_transform(node)
-    if not all(math.isfinite(v) for v in (left, top, w, sz, sx, sy, skew_x)) or w <= 0 or sz <= 0 or sx <= 0:
+    layout = _text_layout(node, px, py, st, st_props, parent_m)
+    if layout is None or st.rgb is None:
         return False
-    if (
-        _subtree_has_target(node, st.all_targets)
-        or other
-        or sy != 1.0
-        or skew_x != 0.0
-        or (sx != 1.0 and not _is_centre_origin(rto))
-    ):
-        return False
-    font = st.fonts.get(ff or "")
-    if font is None or fg is None or st.rgb is None or align not in ("Center", "Right"):
-        return False
-    ok, ch, pen = _eval_text_binding(text, font, left, top, w, sz, align, sx, st, parent_m)
+    font, left, top, w, sz, align, sx, transform, fg = layout
+    ok, ch, pen = _eval_text_binding(text, font, left, top, w, sz, align, sx, st, transform)
     if not ok or ch is None:
         return ok
     cov = _vfont_coverage(
@@ -1367,7 +1386,7 @@ def _eval_text(
         opacity=op,
         scale=st.scale,
         pen=pen,
-        transform=parent_m,
+        transform=transform,
     )
     st.rgb[:] = np.rint(st.rgb * (1.0 - cov[..., None]) + np.array(fg, float) * cov[..., None]).astype(np.uint8)
     if st.post_needle_painted and op > 0.0:
@@ -1459,26 +1478,31 @@ def _gear_block_box(
     return min(xs_lo), min(ys_lo), max(xs_hi), max(ys_hi)
 
 
-def _speed_block_box(
-    block: tuple[_Font, float, float, float, float, float],
-) -> tuple[float, float, float, float] | None:
-    font, left, top, w, sz, sx = block
-    metrics = _speed_font_metrics(font)
+def _speed_geometry(block: _SpeedBlock, metrics: _SpeedFontMetrics):
+    """Map the shared digit hull to screen stripes s = x + slope*y, before AA padding."""
+    font, left, top, w, sz, sx, transform = block
+    step = sz * metrics.advance
+    centre = w / 2.0
+    x = left + centre + sx * (round(w - step) - centre)
+    x, baseline = _transform_xy(x, top + sz * font.ascent, transform)
+    # With x' = x + shear*y + tx, y' = sy*y + ty, cancelling the glyph's
+    # intrinsic slant requires shear + slope*sy = sx*slant_em.
+    sy = 1.0 if transform is None else transform[1, 1]
+    shear = 0.0 if transform is None else transform[0, 1]
+    slope = (sx * metrics.slant_em - shear) / sy
+    origin = x + slope * baseline
+    lo = origin + sx * sz * (metrics.u_min - metrics.gap_em / 2.0)
+    hi = origin + sx * sz * (metrics.u_max + metrics.gap_em / 2.0)
+    edges = (lo - 2.0 * sx * step, lo - sx * step, lo, hi)
+    return baseline - sy * sz * metrics.y_max, baseline - sy * sz * metrics.y_min, slope, edges
+
+
+def _speed_block_box(block: _SpeedBlock) -> tuple[float, float, float, float] | None:
+    metrics = _speed_font_metrics(block[0])
     if metrics is None:
         return None
-    baseline = top + sz * font.ascent
-    s_slope = sx * metrics.slant_em
-    step_local = sz * metrics.advance
-    pen_0 = round(w - step_local)
-    centre = w / 2.0
-    s_orig_0 = left + centre + sx * (pen_0 - centre) + s_slope * baseline
-    s_slot_w = sx * step_local
-    s_0_lo = s_orig_0 + sx * sz * (metrics.u_min - metrics.gap_em / 2.0)
-    s_0_hi = s_orig_0 + sx * sz * (metrics.u_max + metrics.gap_em / 2.0)
-    s_2_lo = s_0_lo - 2.0 * s_slot_w
-    y_top = baseline - sz * metrics.y_max
-    y_bot = baseline - sz * metrics.y_min
-    xs = (s_2_lo - s_slope * y_top, s_0_hi - s_slope * y_top, s_2_lo - s_slope * y_bot, s_0_hi - s_slope * y_bot)
+    y_top, y_bot, slope, edges = _speed_geometry(block, metrics)
+    xs = [s - slope * y for s in (edges[0], edges[3]) for y in (y_top, y_bot)]
     return min(xs), y_top, max(xs), y_bot
 
 

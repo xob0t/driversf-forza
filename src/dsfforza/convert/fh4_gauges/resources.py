@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import itertools
 import math
 import re
 import struct
@@ -151,6 +152,19 @@ class _Font:
     pairs: set[str]
     max_pos_kern: float = 0.0
     fallback: _Font | None = None
+    auto_height_em: float | None = None
+
+
+def _auto_height_em(header: bytes, family: str) -> float | None:
+    # Single-line pivot heights distinguished by shipped red planes, #935 Part 9D.
+    # +156 is positive descent. The line gap at +160 does not enter ActualHeight.
+    if family not in {"DG2_LCD", "DG5_QuartzMS", "Moire"}:
+        return None
+    ascent, descent = struct.unpack_from("<ii", header, 152)
+    (units,) = struct.unpack_from("<i", header, 188)
+    if ascent <= 0 or descent < 0 or units <= 0:
+        return None
+    return (ascent + descent) / units
 
 
 @dataclass(frozen=True)
@@ -347,7 +361,7 @@ def read_vfont(header: bytes, page: bytes) -> _Font:
         raise ValueError("Invalid kerning value")
     kern = {chr(a) + chr(b) for a, b, _ in kern_records}
     max_pos_kern = max((val for _, _, val in kern_records if val > 0.0), default=0.0)
-    return _Font(family, ascent, glyphs, kern, max_pos_kern)
+    return _Font(family, ascent, glyphs, kern, max_pos_kern, auto_height_em=_auto_height_em(header, family))
 
 
 def _parse_fontsettings(
@@ -476,6 +490,25 @@ def _load_dg_fonts(fonts_zip: Path) -> tuple[dict[str, _Font], dict[str, _Font]]
     return renderable, all_fonts
 
 
+def _literal_supported(font: _Font, text: str) -> bool:
+    # No markup extensions, fallback shaping, multiline layout or kerning replay.
+    return (
+        bool(text)
+        and not text.startswith("{")
+        and all(ch in font.glyphs and ch not in "\r\n\t" for ch in text)
+        and not any(a + b in font.pairs for a, b in itertools.pairwise(text))
+    )
+
+
+def _transform_xy(x, y, transform):
+    if transform is None:
+        return x, y
+    return (
+        transform[0, 0] * x + transform[0, 1] * y + transform[0, 2],
+        transform[1, 0] * x + transform[1, 1] * y + transform[1, 2],
+    )
+
+
 def _vfont_glyph_xy(
     font: _Font,
     char: str,
@@ -489,26 +522,32 @@ def _vfont_glyph_xy(
     pen: float | None = None,
     transform: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return (canvas_x, canvas_y, u, v, sign) per triangle for one FH4 .vfont glyph (VS 0x5b0fbc0)."""
+    """Return (canvas_x, canvas_y, u, v, sign) per triangle for a single-line FH4 .vfont run (VS 0x5b0fbc0)."""
     if (
         font.family not in _RENDER_VFONTS
-        or len(char) != 1
-        or char not in font.glyphs
+        or not _literal_supported(font, char)
         or not all(math.isfinite(val) for val in (left, top, width, size, scale_x))
         or width <= 0
         or size <= 0
         or scale_x <= 0
     ):
-        raise ValueError("Expected one supported DG glyph and finite positive metrics")
-    glyph = font.glyphs[char]
+        raise ValueError("Expected supported DG glyphs and finite positive metrics")
+    glyphs = [font.glyphs[ch] for ch in char]
     if pen is None:
-        remaining = width - size * glyph.advance
+        remaining = width - size * sum(g.advance for g in glyphs)
         # Local Canvas pen rounding verified to 1 byte on Center (DG2, DG4, DG5, Moire)
         # and Right (FER_F430Scuderia_07, MAS_MC12_04, MAS_MC12_HE_04, TOY_GT86_13, MAZ_RX8R3_11).
-        pen = {"Center": round(remaining / 2.0), "Right": round(remaining)}[align]
+        pen = {"Left": 0, "Center": round(remaining / 2.0), "Right": round(remaining)}[align]
+    # Round once for the run. Live Speed supplies its own slot pen.
+    if len(glyphs) == 1:
+        triangles = glyphs[0].triangles
+    else:
+        triangles = np.concatenate([g.triangles for g in glyphs])
+        offsets = np.cumsum([0.0, *(size * g.advance for g in glyphs[:-1])])
+        pen = pen + np.repeat(offsets, [len(g.triangles) for g in glyphs])[:, None]
     centre = width / 2.0
     baseline = top + size * font.ascent
-    x, y, u, v = np.moveaxis(glyph.triangles, -1, 0)
+    x, y, u, v = np.moveaxis(triangles, -1, 0)
     # VS 0x5b0fbc0: abs(x) for position, sign(x) (+1 for x>0, -1 for x<0, 0 for x==0) in o1.z.
     sign = np.where(x > 0, 1.0, np.where(x < 0, -1.0, 0.0))
     if np.any(sign == 0):
@@ -516,10 +555,7 @@ def _vfont_glyph_xy(
     # Origin (-0.5, 0) from 0x5c8f520; local pen rounded before ScaleX about block centre.
     canvas_x = left + centre + scale_x * (pen - centre + size * (np.abs(x) - 0.5))
     canvas_y = baseline - size * y
-    if transform is not None:
-        rx = transform[0, 0] * canvas_x + transform[0, 1] * canvas_y + transform[0, 2]
-        ry = transform[1, 0] * canvas_x + transform[1, 1] * canvas_y + transform[1, 2]
-        return rx, ry, u, v, sign
+    canvas_x, canvas_y = _transform_xy(canvas_x, canvas_y, transform)
     return canvas_x, canvas_y, u, v, sign
 
 
