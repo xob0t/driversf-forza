@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from dsfforza import _accel
+from dsfforza.game.game_data import EMBLEM_SOURCES, emblem_cache_path
 
 from .image import Image
 
@@ -36,6 +37,17 @@ def _forza_ui_cache_key(iso: Path | None, fallback: Path | None, packs: list) ->
 
 
 # --- Forza images -------------------------------------------------------------------
+
+
+def _cached_emblem(game: str, name: str) -> tuple[int, int, bytearray] | None:
+    if name.lower() != EMBLEM_SOURCES[game][1].lower():
+        return None
+    path = emblem_cache_path(game)
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    return read_xds_rgba(data)
 
 
 def untile32(data: bytes) -> tuple[int, int, bytearray]:
@@ -94,7 +106,7 @@ class ForzaUI:
     """FH1's media/ui/Textures.zip on the disc image; maker logos FH1 lacks
     (Renault) come from FM4's (DVD 1, Media/UI/Textures.zip, same layout),
     opened on first need, then from the FM4 DLC `packs` (the build's: `of`). Without the FH1 image FM4's alone (no thumbnails),
-    without either nothing: logo() is None, and makers get text badges. `of`
+    without either only the prepared game emblems are available. `of`
     finds the images by their content (forza_roster.game_discs)."""
 
     def __init__(self, iso: Path | None = None, fallback: Path | None = None, packs: list | None = None):
@@ -132,19 +144,18 @@ class ForzaUI:
         return read_xds_rgba(self.zip.read(info)) if info else None
 
     def read_horizon(self, name: str) -> tuple[int, int, bytearray] | None:
-        """Read an XDS from FH1's media/ui/textures/Horizon.zip on the already-open FH1 disc."""
+        """Read an XDS from FH1's Horizon.zip or the prepared title mark without the disc."""
+        if self.image is None:
+            return _cached_emblem("FH1", name)
         if self.horizon is None:
-            if self.image is None:
-                self.horizon = False
-            else:
-                from dsfforza.formats.forzazip import ForzaZip
+            from dsfforza.formats.forzazip import ForzaZip
 
-                try:
-                    entry = self.image.find("media/ui/textures/Horizon.zip")
-                    hz = ForzaZip(self.image.open(entry))
-                    self.horizon = (hz, {i.filename.lower(): i for i in hz.entries()})
-                except (KeyError, OSError, ValueError):
-                    self.horizon = False
+            try:
+                entry = self.image.find(EMBLEM_SOURCES["FH1"][0])
+                hz = ForzaZip(self.image.open(entry))
+                self.horizon = (hz, {i.filename.lower(): i for i in hz.entries()})
+            except (KeyError, OSError, ValueError):
+                self.horizon = False
         if not self.horizon:
             return None
         hz, names = self.horizon
@@ -154,8 +165,8 @@ class ForzaUI:
     def _read_fallback(self, name: str):
         if self.fallback is None:
             if not self.fallback_path or not Path(self.fallback_path).exists():
-                return None
-            self.fallback = self._open(Path(self.fallback_path), "Media/UI/Textures.zip")
+                return _cached_emblem("FM4", name)
+            self.fallback = self._open(Path(self.fallback_path), EMBLEM_SOURCES["FM4"][0])
         _, z, names = self.fallback
         info = names.get(name.lower())
         return read_xds_rgba(z.read(info)) if info else None

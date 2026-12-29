@@ -11,6 +11,7 @@ things that came from earlier research steps on the developer's machine:
   (byte-identical to unluac's output for the vanilla file).
 - out/db/fh1_gamedb.slt, out/db/fm4_gamedb.slt and out/cache/<game>/gamedb.slt:
   each game's Media/db/gamedb.slt from its disc.
+- out/db/{fh1,fm4}_emblem.xds: the original garage title marks for cache-only builds.
 
     uv run dsff game_data prepare --game "<game folder>" [--iso a.iso ...]
     uv run dsff game_data vehiclestats "<game>/media/ScriptsLuaScripts.fchunk" out/vs.lua
@@ -25,6 +26,7 @@ from __future__ import annotations
 import argparse
 import struct
 import sys
+from contextlib import closing
 from pathlib import Path
 
 from dsfforza import REPO
@@ -267,6 +269,48 @@ def vehiclestats_text(scripts_package: Path) -> str:
 # --- prepare ----------------------------------------------------------------------------
 
 
+# Preserve just the title marks from the UI archive survey in research/gui-assets.md.
+EMBLEM_SOURCES = {
+    "FM4": ("Media/UI/Textures.zip", "UI4/Logos/Forza/FM4_Logo.xds"),
+    "FH1": ("media/ui/textures/Horizon.zip", "E3/E3LargeLogo.xds"),
+}
+
+
+def emblem_cache_path(game: str) -> Path:
+    return REPO / "out" / "db" / f"{game.lower()}_emblem.xds"
+
+
+def _disc_emblem(iso: Path, archive: str, member: str) -> bytes:
+    from dsfforza.formats.forzazip import ForzaZip
+    from dsfforza.formats.xiso import XIso
+
+    with closing(XIso(iso)) as image, image.open(image.find(archive)) as stream:
+        ui = ForzaZip(stream)
+        names = {entry.filename.lower(): entry for entry in ui.entries()}
+        return ui.read(names[member.lower()])
+
+
+def _prepare_emblems(isos: list[Path], log, *, force: bool) -> dict[str, Path]:
+    from dsfforza.build import _fs, forza_roster
+
+    discs = forza_roster.game_discs(isos)
+    done = {}
+    for game, (archive, member) in EMBLEM_SOURCES.items():
+        target = emblem_cache_path(game)
+        iso = discs.get(game)
+        if iso and (force or not target.is_file()):
+            try:
+                data = _disc_emblem(iso, archive, member)
+            except KeyError:
+                log(f"warning: missing {game} emblem {archive}/{member} on {iso.name}")
+                continue
+            _fs.write_atomic(target, data, keep_if_locked=True)
+            log(f"wrote {target} from {member}")
+        if target.is_file():
+            done[f"emblem {game}"] = target
+    return done
+
+
 def prepare(game: Path, isos: list[Path], log=print, force: bool = False) -> dict:
     """Write the derived files the build tools expect under out/ (only missing
     ones unless force). Returns {name: path}. Each file is written under a
@@ -288,11 +332,16 @@ def prepare(game: Path, isos: list[Path], log=print, force: bool = False) -> dic
         _fs.write_atomic(target, text.replace("\n", "\r\n").encode("utf-8"), keep_if_locked=True)  # unluac's line ends
         log(f"wrote {target} from {package.name}")
         done[f"vehiclestats ({variant})"] = target
+    done.update(_prepare_emblems(isos, log, force=force))
     for name in ("FH1", "FM4"):
         cached = port_car.extract_gamedb(isos, name, REPO / "out" / "cache")
         if cached is None:
             log(f"no {name} disc among the images; {name} cars can't be ported")
             continue
+        if not isos and f"emblem {name}" not in done:
+            log(
+                f"warning: cache-only {name} packages need {emblem_cache_path(name)} from game_data prepare with the disc"
+            )
         db = REPO / "out" / "db" / f"{name.lower()}_gamedb.slt"
         # Another size than the cache's: cut short by a copy from before these writes were atomic.
         if force or not db.exists() or db.stat().st_size != cached.stat().st_size:
