@@ -294,12 +294,17 @@ class _DriverMeshes:
         self.cabin = cabin
         self.pods = []
         self.clusters = []
+        self.root_links = []
 
-    def add(self, section, material, model, mesh, vertices, indices, *, origin=None, dial=None):
+    def add(
+        self, section, material, model, mesh, vertices, indices, *, origin=None, dial=None, lid_bind=None, root_ext=None
+    ):
         if section == "glassgaugepod_fh4":
             self.pods.append(GaugeCover.read(model, mesh, vertices, indices))
             return
-        _add_mesh(self.cabin, section, 0, material, vertices, indices, origin=origin, dial=dial)
+        _add_mesh(self.cabin, section, 0, material, vertices, indices, origin=origin, dial=dial, lid_bind=lid_bind)
+        if root_ext is not None and lid_bind is None and origin is None and dial is None:
+            self.root_links.append((*root_ext, section, len(self.cabin[section].subsections) - 1))
         if section == "glassgaugecluster_fh4":
             self.clusters.append(GaugeCover.read(model, mesh, vertices, indices))
 
@@ -309,6 +314,25 @@ class _DriverMeshes:
         for pod in self.pods:
             if not any(pod.duplicates(cluster) for cluster in self.clusters):
                 _add_mesh(self.cabin, "glassgaugepod_fh4", 0, "glass", pod.vertices, pod.indices)
+
+    def sync_root_lids(self, sections):
+        """Mirror RootLidTracker's exterior Voronoi promotions onto their paired DriverEye draws (#1303)."""
+        for ext_name, ext_idx, drv_name, drv_idx in self.root_links:
+            ext_sub = sections[ext_name].subsections[ext_idx]
+            if not isinstance(ext_sub, LidSection):
+                continue
+            drv_sec = self.cabin[drv_name]
+            drv_sub = drv_sec.subsections[drv_idx]
+            if type(drv_sub) is carbin.SubSection:
+                drv_sec.subsections[drv_idx] = LidSection(
+                    drv_sub.material,
+                    drv_sub.lod,
+                    drv_sub.index_type,
+                    drv_sub.uv_transform,
+                    drv_sub.indices,
+                    ext_sub.lid_bind,
+                    None,
+                )
 
 
 def _fork_rear_wheel(sections, *, shared, kind):
@@ -414,6 +438,8 @@ def _emit_exterior_lods(
             dial=dial,
         )
     if lods:
+        subs = sections[ext_name].subsections
+        ext_idx = len(subs) - len(lods)
         root_lids.record(
             kind,
             ext_name,
@@ -422,8 +448,11 @@ def _emit_exterior_lods(
             mesh,
             part,
             lid_bind,
-            sections[ext_name].subsections[-len(lods) :],
+            subs[ext_idx:],
         )
+        root_ext = (ext_name, ext_idx) if lid_bind is None and kind.casefold() in ("hood", "trunk") else None
+        return lid_bind, root_ext
+    return lid_bind, None
 
 
 def read_parts(
@@ -526,7 +555,7 @@ def read_parts(
             if tech.startswith("indicator_") and "|" in mesh.name:
                 _add_indicators(sections, ext_name, lods, xyz, vertices, indices, origin)
                 continue
-            _emit_exterior_lods(
+            lid_bind, root_ext = _emit_exterior_lods(
                 sections,
                 root_lids,
                 kind=kind,
@@ -553,7 +582,18 @@ def read_parts(
                 section, material = driver_binding(
                     kind, part, mat, name, tech, render_pass=mesh.render_pass, source=(model, mesh)
                 )
-                driver_meshes.add(section, material, model, mesh, vertices, indices, origin=origin, dial=dial)
+                driver_meshes.add(
+                    section,
+                    material,
+                    model,
+                    mesh,
+                    vertices,
+                    indices,
+                    origin=origin,
+                    dial=dial,
+                    lid_bind=lid_bind,
+                    root_ext=root_ext,
+                )
                 if digital and (kind == "Gauges" or (section == "interior" and origin is None)):
                     start = decoded[2]
                     uv = np.asarray(model.uvs[0][start : start + len(xyz)])
@@ -563,4 +603,5 @@ def read_parts(
     driver_meshes.finish()
     _finish_sections((*sections.values(), *cabin.values()))
     root_lids.bind(sections)
+    driver_meshes.sync_root_lids(sections)
     return displays
