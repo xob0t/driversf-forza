@@ -573,7 +573,7 @@ class _RenderAssetsCache:
                 texture.deserialize()
             image = Image.open(io.BytesIO(texture.buffer)).convert("RGBA")
             logo = gui_assets.Image(*image.size, image.tobytes())
-            self.fh4_emblem = gui_assets.picture_dds(gui_assets.forza_emblem_image(logo), template)
+            self.fh4_emblem = gui_assets.picture_dds(gui_assets.forza_emblem_tile(logo), template)
             self.fh4_emblem_key = key
         return self.fh4_emblem
 
