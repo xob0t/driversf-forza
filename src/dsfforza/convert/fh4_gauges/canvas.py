@@ -11,13 +11,20 @@ import numpy as np
 from dsfforza.convert import digital_dash
 from dsfforza.convert.fh4_gauge_layers import _over
 from dsfforza.convert.fh4_gauges.geometry import (
+    _IDENT_2D,
     _animated_outside,
+    _elem_local_matrix,
     _elem_transformed_bounds,
+    _element_affine_matrix,
     _element_transform,
+    _is_axis_aligned_pos,
+    _is_pure_translation,
     _iter_transforms,
+    _parse_affine_rt,
     _parse_rto,
     _parse_rto_str,
-    _parse_transform_group,
+    _trans_2d,
+    _transform_box_aabb,
 )
 from dsfforza.convert.fh4_gauges.resources import (
     _BINDING_SPECS,
@@ -32,8 +39,10 @@ from dsfforza.convert.fh4_gauges.resources import (
     _NON_DSF_TEXT_BINDINGS,
     _STYLE_REF,
     _UI,
+    _composite_dx11_affine_image,
     _composite_dx11_image,
     _composite_dx11_rect,
+    _composite_dx11_stroked_rect,
     _Font,
     _Glyph,
     _speed_font_metrics,
@@ -328,7 +337,10 @@ def _text_node_outside_box(
     box_n: tuple[float, float, float, float],
     *,
     use_font_y_bounds: bool = False,
+    parent_m: np.ndarray | None = None,
 ) -> bool:
+    if parent_m is not None:
+        return _text_node_outside_box_transformed(node, st, box_n, parent_m, use_font_y_bounds=use_font_y_bounds)
     params = _text_node_params(node, px, py, st)
     if params is None:
         return False
@@ -458,8 +470,58 @@ def _text_node_bounds(
     return xb[0], y0, xb[1], y1
 
 
-def _text_node_outside_crop(node: ET.Element, px: float, py: float, st: _GearEvalState) -> bool:
-    return _text_node_outside_box(node, px, py, st, st.box_n)
+def _text_node_outside_box_transformed(
+    node: ET.Element,
+    st: _GearEvalState,
+    box_n: tuple[float, float, float, float],
+    parent_m: np.ndarray,
+    *,
+    use_font_y_bounds: bool = False,
+) -> bool:
+    nx0, ny0, nx1, ny1 = box_n
+    lb = _text_node_bounds(node, 0.0, 0.0, st)
+    if lb is not None:
+        rx0, ry0, rx1, ry1 = _transform_box_aabb(parent_m, *lb)
+        if rx1 <= nx0 or rx0 >= nx1 or ry1 <= ny0 or ry0 >= ny1:
+            return True
+    params = _text_node_params(node, 0.0, 0.0, st)
+    if params is None:
+        return False
+    ff, _, rto, _, top, _, sz, h_decl, _, sy, _ = params
+    if ff not in _DG_ALL_FAMILIES:
+        return False
+    font = st.all_fonts.get(ff or "")
+    text = node.get("Text", "")
+    font_min_top, font_max_bot = _font_y_bounds_em(font, text)
+    min_top_em = font_min_top if use_font_y_bounds else min(0.0, font_min_top)
+    max_bot_em = font_max_bot if use_font_y_bounds else _DG_MAX_BOT_EM
+    g_top, g_max = sz * min_top_em, sz * max_bot_em
+    h_max = max(h_decl, g_max)
+    if sy != 1.0:
+        rto_pt = _parse_rto_str(rto)
+        if rto_pt is None or not (0.0 <= rto_pt[1] <= 1.0):
+            return False
+        y0 = top + sy * g_top - (sy - 1.0) * h_max if sy > 1.0 else top + sy * g_top
+        y1 = top + sy * g_max if sy > 1.0 else top + h_max
+    else:
+        y0, y1 = top + g_top, top + g_max
+    if abs(float(parent_m[0, 0])) <= 1e-12 and abs(float(parent_m[1, 1])) <= 1e-12:
+        # Exact +/-90 deg rotated Canvas: local Y band maps solely to root X band.
+        a = float(parent_m[0, 1]) * y0 + float(parent_m[0, 2])
+        b = float(parent_m[0, 1]) * y1 + float(parent_m[0, 2])
+        return max(a, b) <= nx0 or min(a, b) >= nx1
+    if abs(float(parent_m[0, 1])) <= 1e-12 and abs(float(parent_m[1, 0])) <= 1e-12:
+        # Exact axis-aligned scaled/flipped Canvas: local Y band maps solely to root Y band.
+        a = float(parent_m[1, 1]) * y0 + float(parent_m[1, 2])
+        b = float(parent_m[1, 1]) * y1 + float(parent_m[1, 2])
+        return max(a, b) <= ny0 or min(a, b) >= ny1
+    return False
+
+
+def _text_node_outside_crop(
+    node: ET.Element, px: float, py: float, st: _GearEvalState, parent_m: np.ndarray | None = None
+) -> bool:
+    return _text_node_outside_box(node, px, py, st, st.box_n, parent_m=parent_m)
 
 
 def _is_empty_path(node: ET.Element, name: str, st: _GearEvalState) -> bool:
@@ -475,19 +537,26 @@ def _is_empty_path(node: ET.Element, name: str, st: _GearEvalState) -> bool:
     )
 
 
-def _rect_or_image_outside(node: ET.Element, tag: str, px: float, py: float, name: str, st: _GearEvalState) -> bool:
+def _rect_or_image_outside(
+    node: ET.Element,
+    tag: str,
+    px: float,
+    py: float,
+    name: str,
+    st: _GearEvalState,
+    parent_m: np.ndarray | None = None,
+) -> bool:
     if node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
         return False
-    rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
+    rx = float(node.get("Canvas.Left", 0)) if parent_m is not None else px + float(node.get("Canvas.Left", 0))
+    ry = float(node.get("Canvas.Top", 0)) if parent_m is not None else py + float(node.get("Canvas.Top", 0))
     rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
     if not all(math.isfinite(v) for v in (rx, ry, rw, rh)) or rw < 0 or rh < 0:
         return False
-    stroke_pad = 0.0
     if tag == "Rectangle" and "Stroke" in node.attrib:
         sw = float(node.get("StrokeThickness", 1.0))
         if not math.isfinite(sw) or sw < 0:
             return False
-        stroke_pad = sw / 2.0
     if tag == "Image" and (rw <= 0 or rh <= 0):
         if "Width" in node.attrib and "Height" in node.attrib:
             return False
@@ -499,13 +568,51 @@ def _rect_or_image_outside(node: ET.Element, tag: str, px: float, py: float, nam
             return False
         rw, rh = dims
     rto = _parse_rto(node)
-    tg = _element_transform(node, tag)
-    if rto is None or tg is None:
+    if rto is None:
         return False
-    return _animated_outside(rx, ry, rw, rh, tg, rto, st.anim_map.get(name), st.box_n, stroke_pad=stroke_pad)
+    tg = _element_transform(node, tag)
+    if tg is not None:
+        # WPF Rectangle.Stroke is strictly inset inside [0, W] x [0, H] (stroke_pad = 0.0).
+        return _animated_outside(
+            rx, ry, rw, rh, tg, rto, st.anim_map.get(name), st.box_n, stroke_pad=0.0, parent_m=parent_m
+        )
+    if name in st.anim_map or name in st.geom_targets:
+        return False
+    local_m = _element_affine_matrix(node, tag, rx, ry, rw, rh)
+    if local_m is None:
+        return False
+    tot_m = (parent_m @ local_m) if parent_m is not None else local_m
+    x0, y0, x1, y1 = _transform_box_aabb(tot_m, 0.0, 0.0, rw, rh)
+    nx0, ny0, nx1, ny1 = st.box_n
+    return x1 <= nx0 or x0 >= nx1 or y1 <= ny0 or y0 >= ny1
 
 
-def _subtree_outside_crop(node: ET.Element, px: float, py: float, st: _GearEvalState) -> bool:
+def _canvas_bg_outside(
+    node: ET.Element,
+    next_px: float,
+    next_py: float,
+    next_m: np.ndarray | None,
+    box_n: tuple[int, int, int, int],
+) -> bool:
+    if node.get("Background", "Transparent") in {"Transparent", "#00000000"}:
+        return True
+    cw, ch = float(node.get("Width", 0)), float(node.get("Height", 0))
+    if not (math.isfinite(cw) and math.isfinite(ch)) or cw < 0 or ch < 0:
+        return False
+    nx0, ny0, nx1, ny1 = box_n
+    if next_m is None:
+        return next_px >= nx1 or next_px + cw <= nx0 or next_py >= ny1 or next_py + ch <= ny0
+    x0, y0, x1, y1 = _transform_box_aabb(next_m, 0.0, 0.0, cw, ch)
+    return x1 <= nx0 or x0 >= nx1 or y1 <= ny0 or y0 >= ny1
+
+
+def _subtree_outside_crop(
+    node: ET.Element,
+    px: float,
+    py: float,
+    st: _GearEvalState,
+    parent_m: np.ndarray | None = None,
+) -> bool:
     """True if every drawable element in `node`'s subtree is strictly outside `st.box_n`."""
     tag = node.tag.split("}")[-1]
     name = _node_name(node, tag)
@@ -514,32 +621,28 @@ def _subtree_outside_crop(node: ET.Element, px: float, py: float, st: _GearEvalS
     if tag == "Path":
         return _is_empty_path(node, name, st)
     if tag == "Canvas":
+        if node.get("Visibility", "Visible") in {"Hidden", "Collapsed"} and name not in st.all_targets:
+            return True
         if (
             name in st.geom_targets
             or node.get("ClipToBounds", "False") == "True"
             or node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS
         ):
             return False
-        if not _canvas_children_ok(node, name, st):
+        local_m = _canvas_transform_matrix(node, name, st)
+        if local_m is None:
             return False
-        cx, cy = float(node.get("Canvas.Left", 0)), float(node.get("Canvas.Top", 0))
-        if not (math.isfinite(cx) and math.isfinite(cy)):
+        next_px, next_py, next_m = _compose_canvas_frame(px, py, parent_m, local_m)
+        if not _canvas_bg_outside(node, next_px, next_py, next_m, st.box_n):
             return False
-        if node.get("Background", "Transparent") != "Transparent":
-            cw, ch = float(node.get("Width", 0)), float(node.get("Height", 0))
-            nx0, ny0, nx1, ny1 = st.box_n
-            if not (math.isfinite(cw) and math.isfinite(ch)) or (
-                px + cx < nx1 and px + cx + cw > nx0 and py + cy < ny1 and py + cy + ch > ny0
-            ):
-                return False
         return all(
-            _subtree_outside_crop(child, px + cx, py + cy, st)
+            _subtree_outside_crop(child, next_px, next_py, st, next_m)
             for child in node
             if child.tag != f"{_UI}Canvas.RenderTransform"
         )
     if tag in ("Rectangle", "Image"):
-        return _rect_or_image_outside(node, tag, px, py, name, st)
-    return tag == "FastTextBlock" and _text_node_outside_crop(node, px, py, st)
+        return _rect_or_image_outside(node, tag, px, py, name, st, parent_m)
+    return tag == "FastTextBlock" and _text_node_outside_crop(node, px, py, st, parent_m)
 
 
 def _resolve_text_style(node: ET.Element, st: _GearEvalState) -> dict[str, str] | None:
@@ -610,7 +713,7 @@ class _GearEvalState:
     resolve: object
     gear_char: str
     rgb: np.ndarray | None = None
-    gear_blocks: list[tuple[_Font, float, float, float, float, str, float]] | None = None
+    gear_blocks: list[tuple[_Font, float, float, float, float, str, float, np.ndarray | None]] | None = None
     speed_slot: int | None = None  # None: gear mode, -1: speed complement, 0..2: digit slot
     speed_char: str = ""
     speed_blocks: list[tuple[_Font, float, float, float, float, float]] | None = None
@@ -627,7 +730,7 @@ class _GearEvalState:
     post_needle_rgb: np.ndarray | None = None
     post_needle_rgbs: dict[str, np.ndarray] | None = None
     post_needle_painted: dict[str, np.ndarray] | None = None
-    skipped_texts: list[tuple[ET.Element, float, float]] | None = None
+    skipped_texts: list[tuple[ET.Element, float, float, np.ndarray | None]] | None = None
     skip_gear: bool = False
     defer_skip_check: bool = False
     z_seq: int = 0
@@ -758,13 +861,177 @@ def _fill_rect_pixels(
     return True
 
 
-def _eval_rect(node: ET.Element, px: float, py: float, name: str, op: float, st: _GearEvalState) -> bool:
+def _parse_rect_paint(
+    node: ET.Element,
+) -> tuple[tuple[int, int, int] | None, tuple[int, int, int] | None, float] | None:
+    """Parse Rectangle Fill, Stroke and StrokeThickness (WPF default 1.0 when Stroke is declared)."""
+    if any("Stroke" in k and k not in {"Stroke", "StrokeThickness"} for k in node.attrib):
+        return None
+    fill_raw = node.get("Fill")
+    if fill_raw is None or fill_raw in {"Transparent", "#00000000"}:
+        fill_col = None
+    else:
+        fill_col = _xaml_colour(fill_raw)
+        if fill_col is None:
+            return None
+    if "Stroke" not in node.attrib:
+        return fill_col, None, 0.0
+    sw = float(node.get("StrokeThickness", 1.0))
+    if not math.isfinite(sw) or sw < 0.0:
+        return None
+    stroke_raw = node.get("Stroke")
+    if stroke_raw in {"Transparent", "#00000000"}:
+        return fill_col, None, 0.0
+    stroke_col = _xaml_colour(stroke_raw)
+    if stroke_col is None:
+        return None
+    return fill_col, stroke_col, sw
+
+
+def _rect_covers_box_interior(
+    m: np.ndarray,
+    rw: float,
+    rh: float,
+    sw: float,
+    *,
+    has_stroke: bool,
+    box_n: tuple[int, int, int, int],
+) -> bool:
+    """True when the stroke-clear fill interior [t, rw-t] x [t, rh-t] mapped by `m` covers `box_n`."""
+    t = sw if has_stroke else 0.0
+    if rw - 2.0 * t <= 0.0 or rh - 2.0 * t <= 0.0:
+        return False
+    det = float(m[0, 0] * m[1, 1] - m[0, 1] * m[1, 0])
+    if abs(det) <= 1e-12:
+        return False
+    inv = np.linalg.inv(m)
+    nx0, ny0, nx1, ny1 = box_n
+    for x in (nx0, nx1):
+        for y in (ny0, ny1):
+            lx = float(inv[0, 0] * x + inv[0, 1] * y + inv[0, 2])
+            ly = float(inv[1, 0] * x + inv[1, 1] * y + inv[1, 2])
+            if lx < t - 1e-9 or lx > rw - t + 1e-9 or ly < t - 1e-9 or ly > rh - t + 1e-9:
+                return False
+    return True
+
+
+def _mark_same_colour_post_needle(
+    st: _GearEvalState,
+    fill_col: tuple[int, int, int],
+    stroke_col: tuple[int, int, int] | None,
+    sw: float,
+    tot_m: np.ndarray,
+    rw: float,
+    rh: float,
+    bounds: tuple[float, float, float, float],
+    clipped: tuple[float, float, float, float],
+    op: float,
+    *,
+    has_active_stroke: bool,
+    rad_x: float,
+    rad_y: float,
+) -> bool:
+    if not st.post_needle_painted or op <= 0.0:
+        return True
+    if rad_x != 0.0 or rad_y != 0.0:
+        return False
+    if _is_axis_aligned_pos(tot_m) and not has_active_stroke:
+        _mark_post_needle_rect(st, bounds, clipped, op)
+        return True
+    assert st.rgb is not None
+    tmp = np.zeros_like(st.rgb)
+    mask = _composite_dx11_stroked_rect(
+        tmp, fill_col, stroke_col if has_active_stroke else None, sw, tot_m, rw, rh, st.crop_s, st.scale, op
+    )
+    if mask is not None:
+        _mark_post_needle_mask(st, mask)
+    return True
+
+
+def _paint_rect_on_crop(
+    st: _GearEvalState,
+    fill_col: tuple[int, int, int] | None,
+    stroke_col: tuple[int, int, int] | None,
+    sw: float,
+    tot_m: np.ndarray,
+    rw: float,
+    rh: float,
+    bounds: tuple[float, float, float, float],
+    clipped: tuple[float, float, float, float],
+    op: float,
+    *,
+    rad_x: float,
+    rad_y: float,
+) -> bool:
+    has_active_stroke = stroke_col is not None and sw > 0.0
+    if fill_col is None and not has_active_stroke:
+        return st.rgb is not None
+    # Identical colour over an already-uniform buffer is an exact no-op on backing RGB,
+    # unless a live 2D needle was already recorded in painter order or a contrasting stroke is present.
+    same_colour = (
+        fill_col is not None
+        and (not has_active_stroke or stroke_col == fill_col)
+        and st.rgb is not None
+        and (st.rgb == np.array(fill_col, np.uint8)).all()
+    )
+    if same_colour:
+        return _mark_same_colour_post_needle(
+            st,
+            fill_col,
+            stroke_col,
+            sw,
+            tot_m,
+            rw,
+            rh,
+            bounds,
+            clipped,
+            op,
+            has_active_stroke=has_active_stroke,
+            rad_x=rad_x,
+            rad_y=rad_y,
+        )
+    if rad_x != 0.0 or rad_y != 0.0:
+        return False
+    if (
+        op == 1.0
+        and fill_col is not None
+        and _rect_covers_box_interior(
+            tot_m, rw, rh, sw, has_stroke=has_active_stroke and stroke_col != fill_col, box_n=st.box_n
+        )
+    ):
+        ox, oy, x_end, y_end = st.crop_s
+        st.rgb = np.full((y_end - oy, x_end - ox, 3), fill_col, np.uint8)
+        _mark_post_needle_mask(st, np.ones((y_end - oy, x_end - ox), dtype=bool))
+        return True
+    if not has_active_stroke and _is_axis_aligned_pos(tot_m):
+        assert fill_col is not None
+        return _fill_rect_pixels(st, fill_col, bounds, clipped, op)
+    if st.rgb is None:
+        return False
+    mask = _composite_dx11_stroked_rect(
+        st.rgb, fill_col, stroke_col if has_active_stroke else None, sw, tot_m, rw, rh, st.crop_s, st.scale, op
+    )
+    if mask is not None:
+        _mark_post_needle_mask(st, mask)
+    return True
+
+
+def _eval_rect(
+    node: ET.Element,
+    px: float,
+    py: float,
+    name: str,
+    op: float,
+    st: _GearEvalState,
+    parent_m: np.ndarray | None = None,
+) -> bool:
     if node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
         return False
-    if _rect_or_image_outside(node, "Rectangle", px, py, name, st):
+    if _rect_or_image_outside(node, "Rectangle", px, py, name, st, parent_m):
         return True
     is_ag = st.is_analog_target(name)
-    rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
+    rx = float(node.get("Canvas.Left", 0)) if parent_m is not None else px + float(node.get("Canvas.Left", 0))
+    ry = float(node.get("Canvas.Top", 0)) if parent_m is not None else py + float(node.get("Canvas.Top", 0))
     rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
     rad_x, rad_y = float(node.get("RadiusX", 0)), float(node.get("RadiusY", 0))
     if (
@@ -774,39 +1041,25 @@ def _eval_rect(node: ET.Element, px: float, py: float, name: str, op: float, st:
         or (name in st.all_targets and not is_ag)
     ):
         return False
-    has_stroke = "Stroke" in node.attrib
-    if has_stroke and node.get("Stroke") != node.get("Fill"):
+    paint = _parse_rect_paint(node)
+    if paint is None:
         return False
+    fill_col, stroke_col, sw = paint
     ov_tx, ov_ty = _analog_tx_ty(name, st, node, "Rectangle")
-    bounds = _elem_transformed_bounds(node, "Rectangle", rx, ry, rw, rh, override_tx=ov_tx, override_ty=ov_ty)
-    col = _xaml_colour(node.get("Fill"))
-    if bounds is None or col is None:
+    local_m = _element_affine_matrix(node, "Rectangle", rx, ry, rw, rh, override_tx=ov_tx, override_ty=ov_ty)
+    if local_m is None:
         return False
+    tot_m = (parent_m @ local_m) if parent_m is not None else local_m
     if is_ag:
         st.record_analog_hit()
     nx0, ny0, nx1, ny1 = st.box_n
+    bounds = _transform_box_aabb(tot_m, 0.0, 0.0, rw, rh)
     clipped = (max(nx0, bounds[0]), max(ny0, bounds[1]), min(nx1, bounds[2]), min(ny1, bounds[3]))
     if clipped[2] <= clipped[0] or clipped[3] <= clipped[1]:
-        return is_ag and not has_stroke
-    # Identical colour over an already-uniform buffer is an exact no-op on backing RGB,
-    # unless a live 2D needle was already recorded in painter order (an overlay matching the
-    # backing colour still occludes the needle in WPF).
-    if st.rgb is not None and (st.rgb == np.array(col, np.uint8)).all():
-        if st.post_needle_painted and op > 0.0:
-            if rad_x != 0.0 or rad_y != 0.0:
-                return False
-            _mark_post_needle_rect(st, bounds, clipped, op)
-        return True
-    if rad_x != 0.0 or rad_y != 0.0:
-        return False
-    if op == 1.0 and clipped == st.box_n:
-        ox, oy, x_end, y_end = st.crop_s
-        st.rgb = np.full((y_end - oy, x_end - ox, 3), col, np.uint8)
-        _mark_post_needle_rect(st, bounds, clipped, op)
-        return True
-    if has_stroke and (not math.isfinite(sw := float(node.get("StrokeThickness", 1.0))) or sw != 0.0):
-        return False
-    return _fill_rect_pixels(st, col, bounds, clipped, op)
+        return is_ag
+    return _paint_rect_on_crop(
+        st, fill_col, stroke_col, sw, tot_m, rw, rh, bounds, clipped, op, rad_x=rad_x, rad_y=rad_y
+    )
 
 
 def _eval_needle_image(node: ET.Element, name: str, px: float, py: float, op: float, st: _GearEvalState) -> bool:
@@ -887,47 +1140,24 @@ def _mark_post_needle_image_dx11(
     _mark_post_needle_mask(st, tmp[..., 0] > 0)
 
 
-def _eval_image(node: ET.Element, px: float, py: float, name: str, op: float, st: _GearEvalState) -> bool:
-    if node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
-        return False
-    if name in st.needle_targets:
-        if _rect_or_image_outside(node, "Image", px, py, name, st):
-            return True
-        return _eval_needle_image(node, name, px, py, op, st)
-    if _rect_or_image_outside(node, "Image", px, py, name, st):
-        return True
-    is_ag = st.is_analog_target(name)
+def _resolve_image_size(node: ET.Element, st: _GearEvalState) -> tuple[float, float, np.ndarray | None] | None:
+    if "Width" in node.attrib and "Height" in node.attrib:
+        rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
+        return (rw, rh, None) if (math.isfinite(rw) and math.isfinite(rh) and rw > 0 and rh > 0) else None
+    img = _resolve_rgba8(node, st)
+    if img is None:
+        return None
+    dims = _image_resolved_dims(node, img.shape[1], img.shape[0])
+    return (dims[0], dims[1], img) if dims is not None else None
+
+
+def _blit_axis_image(st: _GearEvalState, img: np.ndarray, bounds: tuple[float, float, float, float], op: float) -> bool:
+    assert st.rgb is not None
     nx0, ny0, nx1, ny1 = st.box_n
     ox, oy, x_end, y_end = st.crop_s
-    rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
-    rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
-    if (
-        not all(math.isfinite(v) for v in (rx, ry, rw, rh))
-        or rw <= 0
-        or rh <= 0
-        or (name in st.all_targets and not is_ag)
-        or st.rgb is None
-    ):
-        return False
-    ov_tx, ov_ty = _analog_tx_ty(name, st, node, "Image")
-    bounds = _elem_transformed_bounds(node, "Image", rx, ry, rw, rh, override_tx=ov_tx, override_ty=ov_ty)
-    if bounds is None:
-        return False
     bx0, by0, bx1, by1 = bounds
     bw, bh = bx1 - bx0, by1 - by0
-    if bw <= 0 or bh <= 0:
-        return False
-    if is_ag:
-        st.record_analog_hit()
-    if bx1 <= nx0 or bx0 >= nx1 or by1 <= ny0 or by0 >= ny1:
-        return True
-    img = st.resolve(node.attrib["Source"])
-    if img.dtype != np.uint8 or img.ndim != 3 or img.shape[2] != 4:
-        return False
     sh, sw = img.shape[:2]
-    if not _valid_image_stretch(node, rw, rh, sw, sh):
-        return False
-    st.used_image = True
     # Keep exact screen-aligned native-size images (1.0 integer or 0.5 even-aligned) byte-identical.
     exact_aligned = (
         (sh, sw) == (bh, bw)
@@ -953,6 +1183,95 @@ def _eval_image(node: ET.Element, px: float, py: float, name: str, op: float, st
     return ok
 
 
+def _resolve_image_placement(
+    node: ET.Element,
+    rx: float,
+    ry: float,
+    rw: float,
+    rh: float,
+    ov_tx: float | None,
+    ov_ty: float | None,
+    parent_m: np.ndarray | None,
+) -> tuple[np.ndarray | None, tuple[float, float, float, float]] | None:
+    if parent_m is None:
+        axis_bounds = _elem_transformed_bounds(node, "Image", rx, ry, rw, rh, override_tx=ov_tx, override_ty=ov_ty)
+        if axis_bounds is not None:
+            return None, axis_bounds
+    local_m = _element_affine_matrix(node, "Image", rx, ry, rw, rh, override_tx=ov_tx, override_ty=ov_ty)
+    if local_m is None:
+        return None
+    tot_m = (parent_m @ local_m) if parent_m is not None else local_m
+    bounds = _transform_box_aabb(tot_m, 0.0, 0.0, rw, rh)
+    return (None, bounds) if _is_axis_aligned_pos(tot_m) else (tot_m, bounds)
+
+
+def _paint_resolved_image(
+    node: ET.Element,
+    st: _GearEvalState,
+    img: np.ndarray | None,
+    tot_m: np.ndarray | None,
+    rw: float,
+    rh: float,
+    bounds: tuple[float, float, float, float],
+    op: float,
+) -> bool:
+    assert st.rgb is not None
+    if img is None:
+        img = _resolve_rgba8(node, st)
+        if img is None:
+            return False
+    if not _valid_image_stretch(node, rw, rh, img.shape[1], img.shape[0]):
+        return False
+    st.used_image = True
+    if tot_m is None:
+        return _blit_axis_image(st, img, bounds, op)
+    ok, mask = _composite_dx11_affine_image(st.rgb, img, tot_m, rw, rh, st.crop_s, st.scale, op)
+    if ok and mask is not None:
+        _mark_post_needle_mask(st, mask)
+    return ok
+
+
+def _eval_image(
+    node: ET.Element,
+    px: float,
+    py: float,
+    name: str,
+    op: float,
+    st: _GearEvalState,
+    parent_m: np.ndarray | None = None,
+) -> bool:
+    if node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
+        return False
+    if name in st.needle_targets:
+        if _rect_or_image_outside(node, "Image", px, py, name, st, parent_m):
+            return True
+        return False if parent_m is not None else _eval_needle_image(node, name, px, py, op, st)
+    if _rect_or_image_outside(node, "Image", px, py, name, st, parent_m):
+        return True
+    is_ag = st.is_analog_target(name)
+    rx = float(node.get("Canvas.Left", 0)) if parent_m is not None else px + float(node.get("Canvas.Left", 0))
+    ry = float(node.get("Canvas.Top", 0)) if parent_m is not None else py + float(node.get("Canvas.Top", 0))
+    if not (math.isfinite(rx) and math.isfinite(ry)) or (name in st.all_targets and not is_ag) or st.rgb is None:
+        return False
+    sized = _resolve_image_size(node, st)
+    if sized is None:
+        return False
+    rw, rh, img = sized
+    ov_tx, ov_ty = _analog_tx_ty(name, st, node, "Image")
+    placed = _resolve_image_placement(node, rx, ry, rw, rh, ov_tx, ov_ty, parent_m)
+    if placed is None:
+        return False
+    tot_m, bounds = placed
+    if bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
+        return False
+    if is_ag:
+        st.record_analog_hit()
+    nx0, ny0, nx1, ny1 = st.box_n
+    if bounds[2] <= nx0 or bounds[0] >= nx1 or bounds[3] <= ny0 or bounds[1] >= ny1:
+        return True
+    return _paint_resolved_image(node, st, img, tot_m, rw, rh, bounds, op)
+
+
 def _eval_text_binding(
     text: str,
     font: _Font,
@@ -963,10 +1282,11 @@ def _eval_text_binding(
     align: str,
     sx: float,
     st: _GearEvalState,
+    parent_m: np.ndarray | None = None,
 ) -> tuple[bool, str | None, float | None]:
     """Resolve live binding or single-char literal text. Returns `(ok, char_or_None_to_skip, pen)`."""
     if text == "{Binding Speed}":
-        if st.speed_slot is None or align != "Right" or _speed_font_metrics(font) is None:
+        if parent_m is not None or st.speed_slot is None or align != "Right" or _speed_font_metrics(font) is None:
             return False, None, None
         assert st.speed_blocks is not None
         st.speed_blocks.append((font, left, top, w, sz, sx))
@@ -979,7 +1299,7 @@ def _eval_text_binding(
         if st.analog_gear is not None or (st.speed_slot is not None and st.speed_slot >= 0 and not st.skip_gear):
             return False, None, None
         assert st.gear_blocks is not None
-        st.gear_blocks.append((font, left, top, w, sz, align, sx))
+        st.gear_blocks.append((font, left, top, w, sz, align, sx, parent_m))
         st.gear_z = st.next_z()
         return (True, None, None) if st.skip_gear else (True, st.gear_char, None)
     if len(text) == 1 and text in font.glyphs:
@@ -987,7 +1307,9 @@ def _eval_text_binding(
     return False, None, None
 
 
-def _eval_text(node: ET.Element, px: float, py: float, op: float, st: _GearEvalState) -> bool:
+def _eval_text(
+    node: ET.Element, px: float, py: float, op: float, st: _GearEvalState, parent_m: np.ndarray | None = None
+) -> bool:
     if node.attrib.keys() & _UNSUPPORTED_TEXT_ATTRS:
         return False
     st_props = _resolve_text_style(node, st)
@@ -997,21 +1319,21 @@ def _eval_text(node: ET.Element, px: float, py: float, op: float, st: _GearEvalS
         or st_props.keys() & _UNSUPPORTED_TEXT_ATTRS
     ):
         return False
-    if _text_node_outside_crop(node, px, py, st):
+    if _text_node_outside_crop(node, px, py, st, parent_m):
         return True
     text = node.get("Text", "")
     if text in _NON_DSF_TEXT_BINDINGS:
         if _subtree_has_target(node, st.all_targets) or (st.speed_slot is not None and st.speed_slot >= 0):
             return False
         assert st.skipped_texts is not None
-        st.skipped_texts.append((node, px, py))
+        st.skipped_texts.append((node, px, py, parent_m))
         return True
     ff = node.get("FontFamily") or st_props.get("FontFamily")
     align = node.get("TextAlignment") or st_props.get("TextAlignment") or "Left"
     fg = _xaml_colour(node.get("Foreground") or st_props.get("Foreground"))
     rto = node.get("RenderTransformOrigin") or st_props.get("RenderTransformOrigin")
-    left = px + float(node.get("Canvas.Left", 0))
-    top = py + float(node.get("Canvas.Top", 0))
+    left = float(node.get("Canvas.Left", 0)) if parent_m is not None else px + float(node.get("Canvas.Left", 0))
+    top = float(node.get("Canvas.Top", 0)) if parent_m is not None else py + float(node.get("Canvas.Top", 0))
     w = float(node.get("Width", 0))
     sz = float(node.get("FontSize", st_props.get("FontSize", 0)))
     sx, sy, skew_x, other = _text_transform(node)
@@ -1028,7 +1350,7 @@ def _eval_text(node: ET.Element, px: float, py: float, op: float, st: _GearEvalS
     font = st.fonts.get(ff or "")
     if font is None or fg is None or st.rgb is None or align not in ("Center", "Right"):
         return False
-    ok, ch, pen = _eval_text_binding(text, font, left, top, w, sz, align, sx, st)
+    ok, ch, pen = _eval_text_binding(text, font, left, top, w, sz, align, sx, st, parent_m)
     if not ok or ch is None:
         return ok
     cov = _vfont_coverage(
@@ -1044,6 +1366,7 @@ def _eval_text(node: ET.Element, px: float, py: float, op: float, st: _GearEvalS
         opacity=op,
         scale=st.scale,
         pen=pen,
+        transform=parent_m,
     )
     st.rgb[:] = np.rint(st.rgb * (1.0 - cov[..., None]) + np.array(fg, float) * cov[..., None]).astype(np.uint8)
     if st.post_needle_painted and op > 0.0:
@@ -1052,7 +1375,13 @@ def _eval_text(node: ET.Element, px: float, py: float, op: float, st: _GearEvalS
 
 
 def _eval_leaf_visibility(
-    node: ET.Element, tag: str, px: float, py: float, name: str, st: _GearEvalState
+    node: ET.Element,
+    tag: str,
+    px: float,
+    py: float,
+    name: str,
+    st: _GearEvalState,
+    parent_m: np.ndarray | None = None,
 ) -> tuple[bool, float | None]:
     """Resolve leaf visibility/opacity. Returns `(ok, opacity_or_None_if_skipped)`."""
     vis = node.get("Visibility", "Visible")
@@ -1066,20 +1395,27 @@ def _eval_leaf_visibility(
         if not (math.isfinite(op) and 0 <= op <= 1):
             return False, None
         if vis != "Visible" or op == 0.0:
-            if not _rect_or_image_outside(node, tag, px, py, name, st):
+            if not _rect_or_image_outside(node, tag, px, py, name, st, parent_m):
                 st.record_analog_hit()
             return True, None
         return True, op
     if name in st.startup_hidden:
         return True, None
     if vis != "Visible":
-        return _subtree_outside_crop(node, px, py, st), None
+        return _subtree_outside_crop(node, px, py, st, parent_m), None
     if op == 0.0 and name not in st.controlled_targets:
         return True, None
     return True, op
 
 
-def _eval_node(node: ET.Element, root: ET.Element, px: float, py: float, st: _GearEvalState) -> bool:
+def _eval_node(
+    node: ET.Element,
+    root: ET.Element,
+    px: float,
+    py: float,
+    st: _GearEvalState,
+    parent_m: np.ndarray | None = None,
+) -> bool:
     tag = node.tag.split("}")[-1]
     name = _node_name(node, tag)
     if tag == "StoryboardController":
@@ -1093,24 +1429,28 @@ def _eval_node(node: ET.Element, root: ET.Element, px: float, py: float, st: _Ge
     if tag == "Path":
         return _is_empty_path(node, name, st)
     if tag == "Canvas":
-        return _eval_canvas(node, root, px, py, name, st)
-    ok, op = _eval_leaf_visibility(node, tag, px, py, name, st)
+        return _eval_canvas(node, root, px, py, name, st, parent_m)
+    ok, op = _eval_leaf_visibility(node, tag, px, py, name, st, parent_m)
     if not ok or op is None:
         return ok
     if tag == "Rectangle":
-        return _eval_rect(node, px, py, name, op, st)
+        return _eval_rect(node, px, py, name, op, st, parent_m)
     if tag == "Image":
-        return _eval_image(node, px, py, name, op, st)
+        return _eval_image(node, px, py, name, op, st, parent_m)
     if tag == "FastTextBlock":
-        return _eval_text(node, px, py, op, st)
+        return _eval_text(node, px, py, op, st, parent_m)
     return False
 
 
-def _gear_block_box(block: tuple[_Font, float, float, float, float, str, float]) -> tuple[float, float, float, float]:
-    font, left, top, w, sz, align, sx = block
+def _gear_block_box(
+    block: tuple[_Font, float, float, float, float, str, float, np.ndarray | None],
+) -> tuple[float, float, float, float]:
+    font, left, top, w, sz, align, sx, transform = block
     xs_lo, ys_lo, xs_hi, ys_hi = [], [], [], []
     for ch in _GEAR_CHARS:
-        cx, cy, _, _, _ = _vfont_glyph_xy(font, ch, left=left, top=top, width=w, size=sz, align=align, scale_x=sx)
+        cx, cy, _, _, _ = _vfont_glyph_xy(
+            font, ch, left=left, top=top, width=w, size=sz, align=align, scale_x=sx, transform=transform
+        )
         xs_lo.append(float(cx.min()))
         ys_lo.append(float(cy.min()))
         xs_hi.append(float(cx.max()))
@@ -1171,21 +1511,23 @@ def _pad_box_bc3(box: tuple[float, float, float, float], scale: float) -> tuple[
     return x0 - pad, y0 - pad, x1 + pad, y1 + pad
 
 
-def _text_clear_of_needle(node: ET.Element, px: float, py: float, st: _GearEvalState, hit: tuple) -> bool:
+def _text_clear_of_needle(
+    node: ET.Element, px: float, py: float, st: _GearEvalState, hit: tuple, parent_m: np.ndarray | None = None
+) -> bool:
     ann = _needle_swept_annulus(hit)
     if ann is None:
         return False
     piv_x, piv_y, r_min, r_max = ann
     pad = 4.0 / st.scale
     outer_box = (piv_x - r_max - pad, piv_y - r_max - pad, piv_x + r_max + pad, piv_y + r_max + pad)
-    if _text_node_outside_box(node, px, py, st, outer_box, use_font_y_bounds=True):
+    if _text_node_outside_box(node, px, py, st, outer_box, use_font_y_bounds=True, parent_m=parent_m):
         return True
     if r_min - pad <= 0.0:
         return False
-    tb = _text_node_bounds(node, px, py, st)
+    tb = _text_node_bounds(node, 0.0 if parent_m is not None else px, 0.0 if parent_m is not None else py, st)
     if tb is None:
         return False
-    x0, y0, x1, y1 = tb
+    x0, y0, x1, y1 = _transform_box_aabb(parent_m, *tb) if parent_m is not None else tb
     return max(math.hypot(cx - piv_x, cy - piv_y) for cx in (x0, x1) for cy in (y0, y1)) <= r_min - pad
 
 
@@ -1196,7 +1538,8 @@ def _skipped_texts_clear_live(st: _GearEvalState) -> bool:
     for block in st.gear_blocks or ():
         gbox = _pad_box_bc3(_gear_block_box(block), st.scale)
         if not all(
-            _text_node_outside_box(tn, tpx, tpy, st, gbox, use_font_y_bounds=True) for tn, tpx, tpy in st.skipped_texts
+            _text_node_outside_box(tn, tpx, tpy, st, gbox, use_font_y_bounds=True, parent_m=tm)
+            for tn, tpx, tpy, tm in st.skipped_texts
         ):
             return False
     if st.speed_slot == -1:
@@ -1206,17 +1549,24 @@ def _skipped_texts_clear_live(st: _GearEvalState) -> bool:
                 return False
             sbox = _pad_box_bc3(sbox, st.scale)
             if not all(
-                _text_node_outside_box(tn, tpx, tpy, st, sbox, use_font_y_bounds=True)
-                for tn, tpx, tpy in st.skipped_texts
+                _text_node_outside_box(tn, tpx, tpy, st, sbox, use_font_y_bounds=True, parent_m=tm)
+                for tn, tpx, tpy, tm in st.skipped_texts
             ):
                 return False
     for hit in st.needle_hits or ():
-        if not all(_text_clear_of_needle(tn, tpx, tpy, st, hit) for tn, tpx, tpy in st.skipped_texts):
+        if not all(_text_clear_of_needle(tn, tpx, tpy, st, hit, tm) for tn, tpx, tpy, tm in st.skipped_texts):
             return False
     return True
 
 
-def _eval_canvas_bg(node: ET.Element, root: ET.Element, px: float, py: float, cx: float, cy: float, st) -> bool:
+def _eval_canvas_bg(
+    node: ET.Element,
+    root: ET.Element,
+    next_px: float,
+    next_py: float,
+    next_m: np.ndarray | None,
+    st: _GearEvalState,
+) -> bool:
     bg = node.get("Background", "Transparent")
     if bg in {"Transparent", "#00000000"}:
         if node is root and st.rgb is None:
@@ -1233,19 +1583,36 @@ def _eval_canvas_bg(node: ET.Element, root: ET.Element, px: float, py: float, cx
         st.rgb = np.full((y_end - oy, x_end - ox, 3), col, np.uint8)
         return True
     cw, ch = float(node.get("Width", 0)), float(node.get("Height", 0))
-    if not (math.isfinite(cw) and math.isfinite(ch)):
+    if not (math.isfinite(cw) and math.isfinite(ch)) or cw < 0 or ch < 0:
         return False
     nx0, ny0, nx1, ny1 = st.box_n
-    if px + cx < nx1 and px + cx + cw > nx0 and py + cy < ny1 and py + cy + ch > ny0:
-        if px + cx <= nx0 and px + cx + cw >= nx1 and py + cy <= ny0 and py + cy + ch >= ny1:
-            st.rgb = np.full((y_end - oy, x_end - ox, 3), col, np.uint8)
-            _mark_post_needle_mask(st, np.ones((y_end - oy, x_end - ox), dtype=bool))
-            return True
-        return False
-    return True
+    if next_m is None:
+        if next_px < nx1 and next_px + cw > nx0 and next_py < ny1 and next_py + ch > ny0:
+            if next_px <= nx0 and next_px + cw >= nx1 and next_py <= ny0 and next_py + ch >= ny1:
+                st.rgb = np.full((y_end - oy, x_end - ox, 3), col, np.uint8)
+                _mark_post_needle_mask(st, np.ones((y_end - oy, x_end - ox), dtype=bool))
+                return True
+            return False
+        return True
+    bx0, by0, bx1, by1 = _transform_box_aabb(next_m, 0.0, 0.0, cw, ch)
+    if bx1 <= nx0 or bx0 >= nx1 or by1 <= ny0 or by0 >= ny1:
+        return True
+    if _rect_covers_box_interior(next_m, cw, ch, 0.0, has_stroke=False, box_n=st.box_n):
+        st.rgb = np.full((y_end - oy, x_end - ox, 3), col, np.uint8)
+        _mark_post_needle_mask(st, np.ones((y_end - oy, x_end - ox), dtype=bool))
+        return True
+    return False
 
 
-def _eval_canvas(node: ET.Element, root: ET.Element, px: float, py: float, name: str, st: _GearEvalState) -> bool:
+def _eval_canvas(
+    node: ET.Element,
+    root: ET.Element,
+    px: float,
+    py: float,
+    name: str,
+    st: _GearEvalState,
+    parent_m: np.ndarray | None = None,
+) -> bool:
     op = float(node.get("Opacity", 1))
     if not (math.isfinite(op) and 0 <= op <= 1):
         return False
@@ -1256,26 +1623,31 @@ def _eval_canvas(node: ET.Element, root: ET.Element, px: float, py: float, name:
             return False
         vis = st.analog_gear.eval_visibility(name, st.analog_t, vis)
         if vis != "Visible":
-            if not _subtree_outside_crop(node, px, py, st):
+            if not _subtree_outside_crop(node, px, py, st, parent_m):
                 st.record_analog_hit()
             return True
         st.record_analog_hit()
     else:
         if name in st.startup_hidden or (op == 0.0 and name not in st.controlled_targets):
             return True
+        # In WPF, a Canvas with static Visibility="Hidden"/"Collapsed" and no storyboard targeting it
+        # hides its entire subtree regardless of any descendant's Visibility.
+        if vis in {"Hidden", "Collapsed"} and name not in st.all_targets:
+            return True
         if name in st.startup_visible and op == 1.0:
             vis = "Visible"
         elif name in st.all_targets or vis != "Visible" or op != 1.0:
-            return name not in st.geom_targets and _subtree_outside_crop(node, px, py, st)
+            return name not in st.geom_targets and _subtree_outside_crop(node, px, py, st, parent_m)
     if node.get("ClipToBounds", "False") == "True" or node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
         return False
-    if not _canvas_children_ok(node, name, st):
+    local_m = _canvas_transform_matrix(node, name, st)
+    if local_m is None:
         return False
-    cx, cy = float(node.get("Canvas.Left", 0)), float(node.get("Canvas.Top", 0))
-    if not (math.isfinite(cx) and math.isfinite(cy)) or not _eval_canvas_bg(node, root, px, py, cx, cy, st):
+    next_px, next_py, next_m = _compose_canvas_frame(px, py, parent_m, local_m)
+    if not _eval_canvas_bg(node, root, next_px, next_py, next_m, st):
         return False
     if not all(
-        _eval_node(child, root, px + cx, py + cy, st)
+        _eval_node(child, root, next_px, next_py, st, next_m)
         for child in _sort_children_zindex(node)
         if child.tag != f"{_UI}Canvas.RenderTransform"
     ):
@@ -1313,23 +1685,51 @@ def _image_resolved_dims(node: ET.Element, sw: int, sh: int) -> tuple[float, flo
     return (rw, rh) if (rw > 0 and rh > 0) else None
 
 
-def _canvas_children_ok(node: ET.Element, name: str, st: _GearEvalState) -> bool:
-    """Allow VisualStateGroups and exact identity Canvas.RenderTransform (Blend boilerplate) when not geom-animated."""
+def _compose_canvas_frame(
+    px: float, py: float, parent_m: np.ndarray | None, local_m: np.ndarray
+) -> tuple[float, float, np.ndarray | None]:
+    if parent_m is None and _is_pure_translation(local_m):
+        return px + float(local_m[0, 2]), py + float(local_m[1, 2]), None
+    cur = parent_m if parent_m is not None else _trans_2d(px, py)
+    tot = cur @ local_m
+    if _is_pure_translation(tot):
+        return float(tot[0, 2]), float(tot[1, 2]), None
+    return 0.0, 0.0, tot
+
+
+def _canvas_transform_matrix(node: ET.Element, name: str, st: _GearEvalState) -> np.ndarray | None:
+    """Validate Canvas property children and return its local-to-parent 3x3 affine matrix."""
     rt_tag = f"{_UI}Canvas.RenderTransform"
-    saw_rt = False
+    rt_node: ET.Element | None = None
     for c in node:
         ctag = c.tag.split("}")[-1]
         if "." not in ctag or c.tag.endswith("VisualStateGroups"):
             continue
         if (
             c.tag == rt_tag
-            and not saw_rt
+            and rt_node is None
             and name not in st.geom_targets
             and not _subtree_has_target(c, st.all_targets)
         ):
-            saw_rt = True
-            if _parse_transform_group(c) != (1.0, 1.0, 0.0, 0.0, False):
-                return False
+            rt_node = c
             continue
-        return False
-    return True
+        return None
+    cx, cy = float(node.get("Canvas.Left", 0)), float(node.get("Canvas.Top", 0))
+    if not (math.isfinite(cx) and math.isfinite(cy)):
+        return None
+    rt_m = _IDENT_2D if rt_node is None else _parse_affine_rt(rt_node)
+    if rt_m is None:
+        return None
+    if _is_pure_translation(rt_m):
+        return _trans_2d(cx + float(rt_m[0, 2]), cy + float(rt_m[1, 2]))
+    if abs(float(rt_m[0, 0] * rt_m[1, 1] - rt_m[0, 1] * rt_m[1, 0])) <= 1e-12:
+        return None
+    rto = _parse_rto(node)
+    if rto is None:
+        return None
+    if rto != (0.0, 0.0) and ("Width" not in node.attrib or "Height" not in node.attrib):
+        return None
+    cw, ch = float(node.get("Width", 0)), float(node.get("Height", 0))
+    if not (math.isfinite(cw) and math.isfinite(ch)) or cw < 0 or ch < 0:
+        return None
+    return _elem_local_matrix(cx, cy, cw, ch, rto, rt_m)

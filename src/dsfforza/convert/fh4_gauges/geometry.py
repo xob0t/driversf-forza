@@ -79,6 +79,204 @@ _TRANSFORM_ORDER = {
     "TranslateTransform": 3,
 }
 
+_IDENT_2D = np.eye(3, dtype=float)
+_ALLOWED_TRANSFORM_ATTRS = {
+    "TranslateTransform": frozenset({"X", "Y"}),
+    "ScaleTransform": frozenset({"ScaleX", "ScaleY", "CenterX", "CenterY"}),
+    "SkewTransform": frozenset({"AngleX", "AngleY", "CenterX", "CenterY"}),
+    "RotateTransform": frozenset({"Angle", "CenterX", "CenterY"}),
+    "MatrixTransform": frozenset({"Matrix"}),
+}
+_MATRIX_ELEM_ATTRS = frozenset({"M11", "M12", "M21", "M22", "OffsetX", "OffsetY"})
+
+
+def _trans_2d(tx: float, ty: float) -> np.ndarray:
+    return np.array(((1.0, 0.0, tx), (0.0, 1.0, ty), (0.0, 0.0, 1.0)), dtype=float)
+
+
+def _is_pure_translation(m: np.ndarray) -> bool:
+    return (
+        abs(float(m[0, 0]) - 1.0) <= 1e-12
+        and abs(float(m[0, 1])) <= 1e-12
+        and abs(float(m[1, 0])) <= 1e-12
+        and abs(float(m[1, 1]) - 1.0) <= 1e-12
+    )
+
+
+def _is_axis_aligned_pos(m: np.ndarray) -> bool:
+    return (
+        abs(float(m[0, 1])) <= 1e-12 and abs(float(m[1, 0])) <= 1e-12 and float(m[0, 0]) > 0.0 and float(m[1, 1]) > 0.0
+    )
+
+
+def _rot_cos_sin(angle_deg: float) -> tuple[float, float]:
+    axes = ((1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0))
+    rem = math.remainder(angle_deg, 360.0)
+    if rem % 90.0 == 0.0:
+        return axes[int(rem / 90.0) % 4]
+    rad = math.radians(rem)
+    return math.cos(rad), math.sin(rad)
+
+
+def _parse_matrix_str(raw: str) -> np.ndarray | None:
+    s = raw.strip()
+    if s == "Identity":
+        return _IDENT_2D.copy()
+    parts = [p for p in s.replace(",", " ").split() if p]
+    if len(parts) != 6:
+        return None
+    try:
+        m11, m12, m21, m22, ox, oy = (float(p) for p in parts)
+    except ValueError:
+        return None
+    if not all(math.isfinite(v) for v in (m11, m12, m21, m22, ox, oy)):
+        return None
+    return np.array(((m11, m21, ox), (m12, m22, oy), (0.0, 0.0, 1.0)), dtype=float)
+
+
+def _parse_matrix_transform(el: ET.Element) -> np.ndarray | None:
+    if "Matrix" in el.attrib:
+        return None if len(el) else _parse_matrix_str(el.attrib["Matrix"])
+    if not len(el):
+        return _IDENT_2D.copy()
+    if len(el) != 1 or not el[0].tag.endswith("MatrixTransform.Matrix") or len(el[0]) != 1:
+        return None
+    mat = el[0][0]
+    if mat.tag.split("}")[-1] != "Matrix" or len(mat) or (mat.attrib.keys() - _MATRIX_ELEM_ATTRS):
+        return None
+    try:
+        m11 = float(mat.get("M11", 1.0))
+        m12 = float(mat.get("M12", 0.0))
+        m21 = float(mat.get("M21", 0.0))
+        m22 = float(mat.get("M22", 1.0))
+        ox = float(mat.get("OffsetX", 0.0))
+        oy = float(mat.get("OffsetY", 0.0))
+    except ValueError:
+        return None
+    if not all(math.isfinite(v) for v in (m11, m12, m21, m22, ox, oy)):
+        return None
+    return np.array(((m11, m21, ox), (m12, m22, oy), (0.0, 0.0, 1.0)), dtype=float)
+
+
+def _parse_affine_leaf(el: ET.Element, tag: str) -> np.ndarray | None:
+    allowed = _ALLOWED_TRANSFORM_ATTRS.get(tag)
+    if allowed is None or (el.attrib.keys() - allowed):
+        return None
+    if tag == "MatrixTransform":
+        return _parse_matrix_transform(el)
+    if len(el):
+        return None
+    try:
+        if tag == "TranslateTransform":
+            tx, ty = float(el.get("X", 0.0)), float(el.get("Y", 0.0))
+            return _trans_2d(tx, ty) if (math.isfinite(tx) and math.isfinite(ty)) else None
+        cx, cy = float(el.get("CenterX", 0.0)), float(el.get("CenterY", 0.0))
+        if not (math.isfinite(cx) and math.isfinite(cy)):
+            return None
+        if tag == "ScaleTransform":
+            sx, sy = float(el.get("ScaleX", 1.0)), float(el.get("ScaleY", 1.0))
+            if not (math.isfinite(sx) and math.isfinite(sy)):
+                return None
+            lin = np.array(((sx, 0.0, 0.0), (0.0, sy, 0.0), (0.0, 0.0, 1.0)), dtype=float)
+        elif tag == "RotateTransform":
+            ang = float(el.get("Angle", 0.0))
+            if not math.isfinite(ang):
+                return None
+            c, s = _rot_cos_sin(ang)
+            lin = np.array(((c, -s, 0.0), (s, c, 0.0), (0.0, 0.0, 1.0)), dtype=float)
+        else:
+            ax, ay = float(el.get("AngleX", 0.0)), float(el.get("AngleY", 0.0))
+            if not (math.isfinite(ax) and math.isfinite(ay)):
+                return None
+            if abs(math.remainder(ax, 180.0)) >= 89.999 or abs(math.remainder(ay, 180.0)) >= 89.999:
+                return None
+            tx_s, ty_s = math.tan(math.radians(ax)), math.tan(math.radians(ay))
+            lin = np.array(((1.0, tx_s, 0.0), (ty_s, 1.0, 0.0), (0.0, 0.0, 1.0)), dtype=float)
+    except ValueError:
+        return None
+    return lin if (cx == 0.0 and cy == 0.0) else (_trans_2d(cx, cy) @ lin @ _trans_2d(-cx, -cy))
+
+
+def _parse_affine_item(el: ET.Element) -> np.ndarray | None:
+    """Parse any static WPF 2D Transform (or nested TransformGroup) into a 3x3 column-vector matrix."""
+    if el.get(_NAME) or el.get("Name"):
+        return None
+    tag = el.tag.split("}")[-1]
+    if tag == "TransformGroup":
+        if el.attrib:
+            return None
+        acc = _IDENT_2D.copy()
+        for child in el:
+            cm = _parse_affine_item(child)
+            if cm is None:
+                return None
+            acc = cm @ acc
+        return acc
+    return _parse_affine_leaf(el, tag)
+
+
+def _parse_affine_rt(rt: ET.Element) -> np.ndarray | None:
+    if len(rt) != 1 or any(e.get(_NAME) or e.get("Name") for e in rt.iter()):
+        return None
+    return _parse_affine_item(rt[0])
+
+
+def _elem_local_matrix(
+    rx: float, ry: float, rw: float, rh: float, rto: tuple[float, float], rt_m: np.ndarray
+) -> np.ndarray:
+    """Compose WPF element placement `(rx, ry)` with `RenderTransform` `rt_m` about `rto * (rw, rh)`."""
+    if _is_pure_translation(rt_m):
+        return _trans_2d(rx + float(rt_m[0, 2]), ry + float(rt_m[1, 2]))
+    px, py = rto[0] * rw, rto[1] * rh
+    if px == 0.0 and py == 0.0:
+        return _trans_2d(rx, ry) @ rt_m
+    return _trans_2d(rx + px, ry + py) @ rt_m @ _trans_2d(-px, -py)
+
+
+def _transform_box_aabb(m: np.ndarray, x0: float, y0: float, x1: float, y1: float) -> tuple[float, float, float, float]:
+    xs = [float(m[0, 0] * x + m[0, 1] * y + m[0, 2]) for x in (x0, x1) for y in (y0, y1)]
+    ys = [float(m[1, 0] * x + m[1, 1] * y + m[1, 2]) for x in (x0, x1) for y in (y0, y1)]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _element_affine_matrix(
+    node: ET.Element,
+    tag: str,
+    rx: float,
+    ry: float,
+    rw: float,
+    rh: float,
+    *,
+    override_tx: float | None = None,
+    override_ty: float | None = None,
+) -> np.ndarray | None:
+    """Exact local-to-parent 3x3 affine matrix for a Rectangle/Image element."""
+    if not len(node):
+        if override_tx is not None or override_ty is not None:
+            return None
+        return _trans_2d(rx, ry)
+    rt = node.find(f"{_UI}{tag}.RenderTransform")
+    if rt is None or len(node) != 1:
+        return None
+    if override_tx is not None or override_ty is not None:
+        tg = _parse_transform_group(rt)
+        if tg is None or tg[4] or tg[0] <= 0 or tg[1] <= 0:
+            return None
+        sx, sy, tx, ty, _ = tg
+        tx = override_tx if override_tx is not None else tx
+        ty = override_ty if override_ty is not None else ty
+        rt_m = np.array(((sx, 0.0, tx), (0.0, sy, ty), (0.0, 0.0, 1.0)), dtype=float)
+    else:
+        rt_m = _parse_affine_rt(rt)
+        if rt_m is None:
+            return None
+    if abs(float(rt_m[0, 0] * rt_m[1, 1] - rt_m[0, 1] * rt_m[1, 0])) <= 1e-12:
+        return None
+    rto = _parse_rto(node)
+    if rto is None:
+        return None
+    return _elem_local_matrix(rx, ry, rw, rh, rto, rt_m)
+
 
 def _iter_transforms(rt: ET.Element) -> list[ET.Element] | None:
     if len(rt) != 1:
@@ -212,6 +410,7 @@ def _animated_outside(
     box_n: tuple[int, int, int, int],
     *,
     stroke_pad: float = 0.0,
+    parent_m: np.ndarray | None = None,
 ) -> bool:
     """True when an element stays strictly outside `box_n` over its base transform and all storyboard keyframes."""
     if anim and "other" in anim:
@@ -241,6 +440,8 @@ def _animated_outside(
     y0 = min(b[1] for b in hulls) + min(ty_vals)
     x1 = max(b[2] for b in hulls) + max(tx_vals)
     y1 = max(b[3] for b in hulls) + max(ty_vals)
+    if parent_m is not None:
+        x0, y0, x1, y1 = _transform_box_aabb(parent_m, x0, y0, x1, y1)
     nx0, ny0, nx1, ny1 = box_n
     return x1 <= nx0 or x0 >= nx1 or y1 <= ny0 or y0 >= ny1
 
