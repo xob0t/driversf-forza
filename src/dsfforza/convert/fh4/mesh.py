@@ -450,7 +450,8 @@ def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False, chrome=
     opacity = mat.params.parameters.get(OPACITY)
     heater = False
     samples = None
-    mask = lamp_lens and masked_lens(mat)
+    planned_passive = lamp_lens and sheets.has_passive_lens(model, mesh)
+    mask = lamp_lens and not planned_passive and masked_lens(mat)
     cutout = cutout_heater(part, mesh, mat)
     if cutout or heater_mask(part, mat):
         xyz, nrm, indices, samples = heater_geometry(

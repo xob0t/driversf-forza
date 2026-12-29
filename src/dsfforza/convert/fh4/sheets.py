@@ -22,7 +22,13 @@ from dsfforza.convert import (
     paint,
 )
 from dsfforza.convert import forza_materials as fm
-from dsfforza.convert.fh4_dials import PrivateGauge, black_mask, joint_gauge_window
+from dsfforza.convert.fh4_dials import (
+    PrivateGauge,
+    _mark_triangle,
+    _padded_bounds,
+    black_mask,
+    joint_gauge_window,
+)
 from dsfforza.formats import dds
 
 from .materials import (
@@ -42,11 +48,17 @@ from .materials import (
     ROTOR_SHADERS,
     RTNT_SW,
     SIZE,
+    SRGB_MASK_FORMATS,
+    UNORM_MASK_FORMATS,
+    _passive_lamp_assembly,
     _pre_lens_role,
+    _sample_wrap,
     _slot_role,
+    _valid_lens_opacity,
     atlas_uv,
     backing_pbr,
     backing_technique,
+    constant_transmission,
     gauge_art,
     inset_lens_uv,
     lamp_cover,
@@ -54,11 +66,17 @@ from .materials import (
     lens_key,
     lens_tint,
     masked_lens,
+    part_type,
     role,
     rotor_swatch,
     section_name,
+    srgb_tint_rgb,
     swatch,
+    valid_lens_min,
+    valid_lens_tiling,
+    valid_lens_tint,
     zero_emission_cover,
+    zero_emission_lens,
 )
 from .selection import heater_mask, interior_label_binding, selected_meshes, shift_pattern_path
 
@@ -438,6 +456,169 @@ def _lamp_image(window, rgb, maps, colour, draws):
     return image
 
 
+def _decode_lens_mask_red(ns, path: str, cache: dict[str, np.ndarray | None]) -> np.ndarray | None:
+    """Decode an UNORM DX10 DDS mask red channel to hardware-linear float64 (H, W).
+
+    Honors D3D11 sRGB decode on DXGI 29/72/75/78/99 and linear UNORM on
+    DXGI 28/71/74/77/80/98. Fails closed (None) on float/signed/corrupt payloads.
+    """
+    if not isinstance(ns, dict) or "Texture" not in ns or not isinstance(path, str) or not path:
+        return None
+    key = path.replace("\\", "/").casefold()
+    if key in cache:
+        return cache[key]
+    data = fh4_calipers._load_dds_bytes(ns, path, {})
+    plane = _decode_lens_mask_bytes(data)
+    cache[key] = plane
+    return plane
+
+
+def _decode_lens_mask_bytes(data: bytes | None) -> np.ndarray | None:
+    if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) < 148:
+        return None
+    if bytes(data[:4]) != b"DDS " or bytes(data[84:88]) != b"DX10":
+        return None
+    fmt = struct.unpack_from("<I", data, 128)[0]
+    if fmt not in UNORM_MASK_FORMATS:
+        return None
+    h, w = struct.unpack_from("<II", data, 12)
+    if w <= 0 or h <= 0:
+        return None
+    if fmt in (28, 29):
+        if len(data) < 148 + w * h * 4:
+            return None
+        red_u8 = np.frombuffer(data, np.uint8, w * h * 4, 148).reshape(h, w, 4)[:, :, 0]
+    else:
+        block_bytes = 8 if fmt in (71, 72, 80) else 16
+        if len(data) < 148 + ((w + 3) // 4) * ((h + 3) // 4) * block_bytes:
+            return None
+        decoded = fh4_calipers._decode_dds_rgba(bytes(data))
+        if decoded is None or decoded[0].shape[:2] != (h, w):
+            return None
+        red_u8 = decoded[0][:, :, 0]
+    if fmt in SRGB_MASK_FORMATS:
+        return fh4_emblems._SRGB_TO_LINEAR[red_u8]
+    return red_u8.astype(np.float64) / 255.0
+
+
+def _mask_region_stats(
+    model,
+    mesh,
+    red_lin: np.ndarray,
+    tiling: tuple[float, float],
+    tint: tuple[float, float, float],
+    lmin: float,
+) -> tuple[int, float] | None:
+    """Return (max_srgb_spread, effective_linear_mean) across a draw's bilinear tap support."""
+    if tiling == (0.0, 0.0):
+        sample = float(_sample_wrap(red_lin, np.array([0.0]), np.array([0.0]))[0])
+        return 0, max(sample, lmin)
+    if lmin >= 1.0:
+        return 0, lmin
+    g_lo = srgb_tint_rgb(tint, max(float(red_lin.min()), lmin))
+    g_hi = srgb_tint_rgb(tint, max(float(red_lin.max()), lmin))
+    g_spread = max(g_hi[i] - g_lo[i] for i in range(3))
+    if g_spread <= 1:
+        return g_spread, max(float(red_lin.mean()), lmin)
+    from .mesh import decode
+
+    try:
+        xyz, _, start, indices = decode(model, mesh)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, StopIteration, FloatingPointError):
+        return None
+    if not len(indices) or len(indices) % 3 or not getattr(model, "uvs", None):
+        return None
+    if start < 0 or start + len(xyz) > len(model.uvs[0]):
+        return None
+    uv = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=np.float64)
+    if uv.ndim != 2 or uv.shape[1] != 2 or not np.isfinite(uv).all():
+        return None
+    h, w = red_lin.shape
+    with np.errstate(over="ignore", invalid="ignore"):
+        xy = np.column_stack((uv[:, 0] * tiling[0] * w, (1.0 - uv[:, 1]) * tiling[1] * h))
+    if not np.isfinite(xy).all():
+        return None
+    hit = np.zeros((h, w), dtype=bool)
+    for a, b, c in xy[indices.reshape(-1, 3)]:
+        _mark_triangle(hit, a, b, c, 1.0)
+        if hit.all():
+            break
+    if not hit.any():
+        return None
+    vals = red_lin[hit]
+    r_lo = srgb_tint_rgb(tint, max(float(vals.min()), lmin))
+    r_hi = srgb_tint_rgb(tint, max(float(vals.max()), lmin))
+    return max(r_hi[i] - r_lo[i] for i in range(3)), max(float(vals.mean()), lmin)
+
+
+def _cluster_passive_draws(draws, eff_size):
+    """Split draws of one mask binding so wide-repeat outliers never bloat sibling cells."""
+    clusters = []
+    for model, mesh in draws:
+        bounds = _padded_bounds(model, mesh, eff_size)
+        if bounds is None:
+            clusters.append(([(model, mesh)], None))
+            continue
+        lo, hi = bounds
+        size = hi - lo
+        area = int(size[0]) * int(size[1])
+        placed = False
+        for idx, (group, box) in enumerate(clusters):
+            if box is None:
+                continue
+            clo, chi = box
+            mlo, mhi = np.minimum(clo, lo), np.maximum(chi, hi)
+            csize = chi - clo
+            msize = mhi - mlo
+            carea = int(csize[0]) * int(csize[1])
+            marea = int(msize[0]) * int(msize[1])
+            if marea <= 2 * min(carea, area) and int(msize.max()) <= 2 * min(int(csize.max()), int(size.max())):
+                group.append((model, mesh))
+                clusters[idx] = (group, (mlo, mhi))
+                placed = True
+                break
+        if not placed:
+            clusters.append(([(model, mesh)], (lo, hi)))
+    return [group for group, _ in clusters]
+
+
+def _passive_lens_image(
+    window,
+    red_lin: np.ndarray,
+    tiling: tuple[float, float],
+    tint: tuple[float, float, float],
+    minimum: float,
+) -> Image.Image:
+    """Bake periodic LinearWrap max(T_mask.r, minimum) * tint into a Lights cell."""
+    x, y = (
+        (np.arange(n) + off + 0.5) / scale
+        for n, off, scale in zip(window.size, window.origin, window.source_size, strict=True)
+    )
+    plane = red_lin
+    for axis, (scale, rep) in enumerate(zip(window.source_size, tiling, strict=True)):
+        target = abs(scale / rep) if rep else plane.shape[1 - axis]
+        while True:
+            dim = plane.shape[1 - axis]
+            if dim < 2 or dim % 2 or dim < 2 * target:
+                break
+            plane = 0.5 * (plane[:, 0::2] + plane[:, 1::2]) if axis == 0 else 0.5 * (plane[0::2, :] + plane[1::2, :])
+    samples = _sample_wrap(plane, x[None, :] * tiling[0], y[:, None] * tiling[1])
+    linear = np.clip(np.maximum(samples, minimum)[:, :, None] * tint, 0.0, 1.0)
+    encoded = np.rint(paint.encode_srgb(linear) * 255.0).astype(np.uint8)
+    return Image.fromarray(encoded).convert("RGBA")
+
+
+def _collect_passive_candidate(out, kind, part, model, mesh, mat, lods):
+    if (
+        lods
+        and mesh.render_pass == 0x3C
+        and getattr(mat.params, "shader_name", None) in ILLUMINATING_GLASS
+        and _passive_lamp_assembly(kind, part)
+        and getattr(mat.params.parameters.get(LENS_MASK_ENABLED), "value", None) is True
+    ):
+        out.append((kind, part, model, mesh, mat))
+
+
 def _collect_lamp(lamps, kind, part, mat, model, mesh, sheets):
     if getattr(mat.params, "shader_name", "") not in fh4_lamps.GLASS_EMISSIVE_SHADERS and not backing_pbr(mat.params):
         return
@@ -484,6 +665,8 @@ class Sheets:
         self.lens_cells = {}
         self.wrapped_lenses = set()
         self.variable_lenses = set()
+        self.passive_lens_solids = {}
+        self.passive_lens_cells = {}
         self.images = {}
         self.paths = {}
         self.counts = defaultdict(int)
@@ -509,23 +692,16 @@ class Sheets:
         # Count actual source images before allocating any UVs. A family owns
         # its ART rectangle, divided into independent cells when needed.
         paths = defaultdict(set)
-        existing = set()
-        trim_filters = set()
-        black_filters = set()
-        candidates = defaultdict(list)
-        lamps = defaultdict(list)
-        gauges = []
-        auxiliary = []
-        doors = []
-        patterns = defaultdict(list)
-        interior_labels = []
-        label_cache = {}
-        surfaces = defaultdict(list)
-        rotors = []
-        cabin_badges = []
-        cabin_emboss = []
-        other_gayge = False
-        other_mats = set()
+        existing, trim_filters, black_filters = set(), set(), set()
+        candidates, lamps, patterns, surfaces = (
+            defaultdict(list),
+            defaultdict(list),
+            defaultdict(list),
+            defaultdict(list),
+        )
+        gauges, auxiliary, doors, passive_candidates = [], [], [], []
+        interior_labels, rotors, cabin_badges, cabin_emboss = [], [], [], []
+        label_cache, other_gayge, other_mats = {}, False, set()
         for kind, model, mask, *_ in parts:
             for mesh, part, mat, lods, driver in selected_meshes(kind, model, mask, panes):
                 _collect_badges(badge_draws, cabin_badges, cabin_emboss, kind, part, model, mesh, mat, lods, driver)
@@ -548,6 +724,7 @@ class Sheets:
                 _collect_lamp(lamps, kind, part, mat, model, mesh, self)
                 if lamp_cover(kind, part) and masked_lens(mat):
                     _collect_lens(kind, part, mat, model, mesh, existing, candidates, trim_filters, black_filters)
+                _collect_passive_candidate(passive_candidates, kind, part, model, mesh, mat, lods)
                 slot_name = mat.name.lower().split("|")[0]
                 name = "gayge_001" if gauge_art(mat) else slot_name
                 if name == "gayge_001" and (slot_name == "gayge_001" or not (driver and (cluster or aux))):
@@ -572,7 +749,7 @@ class Sheets:
         cabin_labels = self.plan_interior_labels(interior_labels, remaining_cells)
         self.plan_rotors(rotors)
         self.plan_lenses(existing, candidates, trim_filters, black_filters)
-        self.plan_lamps(lamps)
+        self.plan_lamps(lamps, self.plan_passive_lenses(passive_candidates))
         self.plan_cabin_badges(cabin_badges, cabin_labels)
         self.plan_cabin_emboss(cabin_emboss)
 
@@ -673,14 +850,89 @@ class Sheets:
             colour_map = (*texture, scale, None)
         return maps, colour_map
 
-    def plan_lamps(self, lamps):
+    def has_passive_lens(self, model, mesh) -> bool:
+        key = (id(model), id(mesh))
+        return key in self.passive_lens_solids or key in self.passive_lens_cells
+
+    def _eligible_passive_mask(self, kind, part, mat):
+        k = part_type(kind)
+        name = mat.name.lower().split("|")[0]
+        if _pre_lens_role(k, part, name, mat, self) is not CHECK_LENS:
+            return None
+        fields = mat.params.parameters
+        if fh4_lamps.LIGHT_OFFSET in fields or not fh4_lamps.glass_emission_zero(fields):
+            return None
+        if not _valid_lens_opacity(mat.params.shader_name, fields):
+            return None
+        if zero_emission_lens(k, part, mat, self) or constant_transmission(fields, self):
+            return None
+        if not lamp_cover(k, part):
+            fallback = _slot_role(k, part, name, mat)
+            if fallback != "dsf_trim_art" and not (
+                fallback == "black_glass" and k in ("PrimaryLights", "SecondaryLights") and name == "blackglass"
+            ):
+                return None
+        tint = valid_lens_tint(getattr(fields.get(GLASS_TINT), "value", None))
+        lmin = valid_lens_min(fields)
+        tiling = valid_lens_tiling(fields)
+        path = getattr(fields.get(LENS_MASK), "path", None)
+        if tint is None or lmin is None or tiling is None or not isinstance(path, str) or not path:
+            return None
+        return path, tint, lmin, tiling
+
+    def plan_passive_lenses(self, candidates):
+        """Classify masked zero-emission ILLUMINATING_GLASS draws into B1a solids and B1b+c Lights cells."""
+        if not candidates:
+            return []
+        mask_cache: dict[str, np.ndarray | None] = {}
+        varying = defaultdict(list)
+        for kind, part, model, mesh, mat in candidates:
+            spec = self._eligible_passive_mask(kind, part, mat)
+            if spec is None:
+                continue
+            path, tint, lmin, tiling = spec
+            red_lin = _decode_lens_mask_red(self.ns, path, mask_cache)
+            if red_lin is None:
+                continue
+            stats = _mask_region_stats(model, mesh, red_lin, tiling, tint, lmin)
+            if stats is None:
+                continue
+            spread, mean_scale = stats
+            if spread <= 1:
+                self.passive_lens_solids[id(model), id(mesh)] = srgb_tint_rgb(tint, mean_scale)
+            else:
+                key = (path.replace("\\", "/").casefold(), tint, lmin, tiling)
+                varying[key].append((model, mesh, red_lin))
+        groups = []
+        for (_, tint, lmin, tiling), items in varying.items():
+            red_lin = items[0][2]
+            src_size = (red_lin.shape[1], red_lin.shape[0])
+            eff_size = np.maximum(np.ceil(np.asarray(src_size) * np.abs(tiling)), 1)
+            for cluster in _cluster_passive_draws([(m, mesh) for m, mesh, _ in items], eff_size):
+                groups.append((cluster, red_lin, tiling, tint, lmin))
+        return groups
+
+    def _fit_passive_group(self, draws, red_lin, tiling, tint, lmin, pos, cell_size):
+        src_size = (red_lin.shape[1], red_lin.shape[0])
+        eff_size = np.maximum(np.ceil(np.asarray(src_size) * np.abs(tiling)), 1)
+        fit = _surface_window(draws, eff_size, (1, 1), cell_size) or _uv_window(draws, eff_size, (1, 1), cell_size)
+        if fit is None:
+            return
+        window = fit[0]
+        image = _passive_lens_image(window, red_lin, tiling, tint, lmin)
+        self.lamp_images[pos] = image
+        for model, mesh in draws:
+            self.passive_lens_cells[id(model), id(mesh)] = window, pos, image.size
+
+    def plan_lamps(self, lamps, passive_groups=()):
         # The lights sheet can reuse the 2048 x 1024 gauge rectangle. Keep
         # source repeats and padding in each cell, including across UV seams.
-        if not lamps:
+        total = len(lamps) + len(passive_groups)
+        if not total:
             return
         _, _, _, w, h = ART["gayge_001"]
-        columns = math.ceil(math.sqrt(len(lamps) * w / h))
-        cw, ch = w // columns, h // math.ceil(len(lamps) / columns)
+        columns = math.ceil(math.sqrt(total * w / h))
+        cw, ch = w // columns, h // math.ceil(total / columns)
         for i, (key, group) in enumerate(lamps.items()):
             _, _, mat, lens = group[0]
             x, y = (i % columns) * cw, (i // columns) * ch
@@ -708,6 +960,10 @@ class Sheets:
             self.lamp_images[x, y] = image
             if not lens:
                 self.backings.append((x / SIZE, y / SIZE, (x + cw) / SIZE, (y + ch) / SIZE, backing_pbr(mat.params)))
+        for offset, (draws, red_lin, tiling, tint, lmin) in enumerate(passive_groups):
+            idx = len(lamps) + offset
+            pos = (idx % columns) * cw, (idx // columns) * ch
+            self._fit_passive_group(draws, red_lin, tiling, tint, lmin, pos, (cw, ch))
 
     def _collect_art(self, model, mesh, mat, driver, name, labels, paths, surfaces, cache) -> None:
         if self._collect_interior_label(model, mesh, mat, driver, name, labels, paths, cache):
@@ -1107,6 +1363,23 @@ class Sheets:
                 admitted, periodic = proposed, borders
         self.variable_lenses, self.wrapped_lenses = admitted, periodic
 
+    def unorm_mask_size(self, path):
+        if not isinstance(self.ns, dict) or "Texture" not in self.ns:
+            return None
+        try:
+            tex = self.ns["Texture"].from_path(path)
+        except (KeyError, OSError, ValueError):
+            return None
+        if tex is None or not getattr(tex, "buffer", None):
+            return None
+        data = tex.buffer
+        if len(data) < 132 or data[84:88] != b"DX10":
+            return None
+        if struct.unpack_from("<I", data, 128)[0] not in UNORM_MASK_FORMATS:
+            return None
+        height, width = struct.unpack_from("<II", data, 12)
+        return width, height
+
     def bc4_size(self, path):
         try:
             dds = self.ns["Texture"].from_path(path)
@@ -1160,12 +1433,16 @@ class Sheets:
             samples = (samples + 1) / 3
         return atlas_uv(samples, *pos, *self.images[pos].size)
 
-    def lamp_uv(self, mat, model, start, count):
-        window, pos, size = self.lamp_cells[id(mat)]
+    @staticmethod
+    def _cell_uv(cell, model, start, count):
+        window, pos, size = cell
         if window is None:
             return [tuple((np.asarray(size) / 2 + pos) / SIZE)] * count
         uv = np.asarray(model.uvs[0][start : start + count], dtype=float)
         return [tuple(p) for p in (window.pixels(uv) + pos) / SIZE]
+
+    def lamp_uv(self, mat, model, start, count):
+        return self._cell_uv(self.lamp_cells[id(mat)], model, start, count)
 
     def _swatch_rgb(self, mat, model, start: int, count: int, mesh=None):
         if self.rotors and model is not None:
@@ -1228,6 +1505,11 @@ class Sheets:
         if lamp_lens:
             # The native filter multiplies by the sampled RGB. Encode the
             # linear tint once for the Lights sRGB sampler.
+            draw_id = (id(model), id(mesh)) if model is not None and mesh is not None else None
+            if draw_id is not None and (rgb := self.passive_lens_solids.get(draw_id)) is not None:
+                return self._solid_fallback(rgb, count)
+            if draw_id is not None and (cell := self.passive_lens_cells.get(draw_id)) is not None:
+                return self._cell_uv(cell, model, start, count)
             if masked_lens(mat):
                 return self.lens_uv(mat.params.parameters, samples)
             tint = lens_tint(mat)

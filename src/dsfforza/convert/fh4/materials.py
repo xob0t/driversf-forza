@@ -314,6 +314,82 @@ PASSIVE_GLASS = {
 }
 PASSIVE_EMISSIVE_GLASS = ILLUMINATING_GLASS | {"gls_ch1glossopacityemissive"}
 MARKER_ASSEMBLIES = SIDEMARKER_COVER_KINDS | {"hood", "roof", "trunk"}
+# DXGI UNORM formats whose red channel is bounded in [0, 1] (excluding float
+# formats like BC6H_UF16=95 and signed formats like BC4_SNORM=81).
+UNORM_MASK_FORMATS = frozenset({28, 29, 71, 72, 74, 75, 77, 78, 80, 98, 99})
+SRGB_MASK_FORMATS = frozenset({29, 72, 75, 78, 99})
+
+
+def _finite_nonbool(value) -> float | None:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+        return None
+    num = float(value)
+    return num if math.isfinite(num) else None
+
+
+def _valid_lens_opacity(shader, fields) -> bool:
+    opacity_key = RIDGED_OPACITY if shader in (RIDGED_GLASS, RAD_RIDGED_GLASS) else GLASS_OPACITY
+    if opacity_key not in fields:
+        return True
+    opacity = _finite_nonbool(getattr(fields[opacity_key], "value", None))
+    return opacity is not None and opacity < 1.0
+
+
+def valid_lens_tint(tint) -> tuple[float, float, float] | None:
+    """Validate a 4-component non-negative finite linear lens tint."""
+    if isinstance(tint, np.ndarray):
+        if tint.ndim != 1 or len(tint) != 4 or tint.dtype == np.bool_:
+            return None
+        items = tint.tolist()
+    elif isinstance(tint, (tuple, list)) and len(tint) == 4:
+        items = tint
+    else:
+        return None
+    nums = [_finite_nonbool(x) for x in items]
+    if any(x is None for x in nums) or any(x < 0.0 for x in nums[:3]):
+        return None
+    return nums[0], nums[1], nums[2]
+
+
+def valid_lens_min(fields) -> float | None:
+    """Validate LENS_MIN as a finite non-negative non-bool float."""
+    num = _finite_nonbool(getattr(fields.get(LENS_MIN), "value", None))
+    return num if num is not None and num >= 0.0 else None
+
+
+def valid_lens_tiling(fields) -> tuple[float, float] | None:
+    """Validate LENS_TILING as a finite non-bool 2-component scale (including (0, 0))."""
+    val = getattr(fields.get(LENS_TILING), "value", None)
+    if isinstance(val, np.ndarray):
+        if val.ndim != 1 or len(val) != 2 or val.dtype == np.bool_:
+            return None
+        items = val.tolist()
+    elif isinstance(val, (tuple, list)) and len(val) == 2:
+        items = val
+    else:
+        return None
+    sx, sy = _finite_nonbool(items[0]), _finite_nonbool(items[1])
+    return (sx, sy) if sx is not None and sy is not None else None
+
+
+def srgb_tint_rgb(tint: tuple[float, float, float], scale: float = 1.0) -> tuple[int, int, int]:
+    """Encode scaled linear RGB tint to sRGB bytes, matching D3D9 Lights sampler."""
+    return tuple(round(paint.linear_to_srgb(min(max(c * scale, 0.0), 1.0)) * 255) for c in tint[:3])
+
+
+def _passive_lamp_assembly(kind, part) -> bool:
+    kind = part_type(kind)
+    part_low = part.casefold()
+    if part_low.startswith("damage"):
+        return False
+    if kind in ("PrimaryLights", "SecondaryLights"):
+        return True
+    klow = kind.casefold()
+    if klow in ("bumperf", "bumperr") and part_low.startswith(("glass", "lens")):
+        return True
+    return klow in MARKER_ASSEMBLIES and (
+        "sidemarker" in part_low or "sidemaker" in part_low or bool(fh4_lamps.SIDED.fullmatch(part_low))
+    )
 
 
 def lens_tint(mat):
@@ -332,12 +408,9 @@ def lens_tint(mat):
     return getattr(fields.get(key), "value", None)
 
 
-def _passive_transmission(shader, fields, sheets):
-    opacity_key = RIDGED_OPACITY if shader in (RIDGED_GLASS, RAD_RIDGED_GLASS) else GLASS_OPACITY
-    if opacity_key in fields:
-        opacity = getattr(fields[opacity_key], "value", None)
-        if isinstance(opacity, bool) or not isinstance(opacity, (int, float)) or not (opacity < 1.0):
-            return False
+def _passive_transmission(shader, fields, sheets, *, source=None):
+    if not _valid_lens_opacity(shader, fields):
+        return False
     if shader in PASSIVE_GLASS:
         # None of these programs binds a controller. Leave unexpected bindings
         # (including the unresolved Offset_MarkerLight) on their previous route.
@@ -353,24 +426,18 @@ def _passive_transmission(shader, fields, sheets):
     # swatches never touch unplanned lens strip cells.
     if shader == "gls_ch1glossopacityemissive":
         return getattr(fields.get(LENS_MASK_ENABLED), "value", None) is False
-    return constant_transmission(fields, sheets)
+    if constant_transmission(fields, sheets):
+        return True
+    return sheets is not None and source is not None and sheets.has_passive_lens(*source)
 
 
-def passive_lamp_lens(kind, part, mat, *, sheets=None):
+def passive_lamp_lens(kind, part, mat, *, sheets=None, source=None):
     shader = mat.params.shader_name
-    if (shader not in PASSIVE_GLASS and shader not in PASSIVE_EMISSIVE_GLASS) or part.startswith("damage"):
+    if (shader not in PASSIVE_GLASS and shader not in PASSIVE_EMISSIVE_GLASS) or not _passive_lamp_assembly(kind, part):
         return False
-    # Outside light groups require an explicit assembly on the mesh,
-    # including the stock sidemaker spelling. Slot names are ambiguous.
-    if kind not in ("PrimaryLights", "SecondaryLights") and not (
-        kind.casefold() in MARKER_ASSEMBLIES
-        and ("sidemarker" in part or "sidemaker" in part or fh4_lamps.SIDED.fullmatch(part))
-    ):
+    if not _passive_transmission(shader, mat.params.parameters, sheets, source=source):
         return False
-    if not _passive_transmission(shader, mat.params.parameters, sheets):
-        return False
-    tint = lens_tint(mat)
-    return isinstance(tint, tuple) and len(tint) == 4
+    return valid_lens_tint(lens_tint(mat)) is not None
 
 
 def lamp_cover(kind, part):
@@ -398,12 +465,12 @@ def constant_transmission(fields, sheets):
     switch = getattr(fields.get(LENS_MASK_ENABLED), "value", None)
     if switch is False:
         return True
-    # max(T9.r, 1) is constant for the stock BC4_UNORM masks. Float
-    # textures can exceed one, so check the actual binding.
-    if switch is not True or getattr(fields.get(LENS_MIN), "value", None) != 1.0:
+    # max(T9.r, 1) is constant 1.0 for every UNORM mask format (DXGI 28/29/71-78/80/98/99).
+    # Float textures (e.g. BC6H_UF16=95) can exceed one, so check the actual binding.
+    if switch is not True or valid_lens_min(fields) != 1.0:
         return False
     path = getattr(fields.get(LENS_MASK), "path", None)
-    return bool(path and sheets is not None and sheets.bc4_size(path) is not None)
+    return bool(path and sheets is not None and sheets.unorm_mask_size(path) is not None)
 
 
 def zero_emission_cover(kind, part, mat):
@@ -446,13 +513,19 @@ def variable_transmission(fields):
     )
 
 
-def zero_emission_lens(kind, part, mat, sheets):
+def zero_emission_lens(kind, part, mat, sheets, *, source=None):
     if not zero_emission_cover(kind, part, mat):
         return False
     fields = mat.params.parameters
-    return constant_transmission(fields, sheets) or (
-        sheets is not None and variable_transmission(fields) and lens_key(fields) in sheets.variable_lenses
-    )
+    if not _valid_lens_opacity(mat.params.shader_name, fields):
+        return False
+    if constant_transmission(fields, sheets):
+        return True
+    if sheets is None:
+        return False
+    if variable_transmission(fields) and lens_key(fields) in sheets.variable_lenses:
+        return True
+    return source is not None and sheets.has_passive_lens(*source)
 
 
 def masked_lens(mat):
@@ -616,13 +689,13 @@ def _slot_role(kind, part, name, mat):
     return ROLES.get(name) or fallback_role(kind, part, mat)
 
 
-def role(kind, part, mat, *, sheets=None):
+def role(kind, part, mat, *, sheets=None, source=None):
     kind = part_type(kind)
     name = mat.name.lower().split("|")[0]
     tech = _pre_lens_role(kind, part, name, mat, sheets)
     if tech is not CHECK_LENS:
         return tech
-    if zero_emission_lens(kind, part, mat, sheets):
+    if zero_emission_lens(kind, part, mat, sheets, source=source):
         return "detail_glass_fh4"
     return _slot_role(kind, part, name, mat)
 
@@ -680,15 +753,23 @@ def hood_gauge_cover(kind, part, mat, render_pass):
     return kind == "Hood" and not part.startswith("damage") and clear_simple_gauge_glass(mat, render_pass)
 
 
-def _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets):
+def _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets, *, model=None):
+    source = (model, mesh) if model is not None else None
     insert = lods and kind == "Windows" and part in inserts and mat.params.shader_name == "int_simpleglass"
-    tech = "window" if insert else role(kind, part, mat, sheets=sheets)
-    if (
-        tech == "dsf_trim_art"
-        and lods
-        and (
-            hood_gauge_cover(kind, part, mat, mesh.render_pass)
-            or (mesh.render_pass == 0x3C and passive_lamp_lens(kind, part, mat, sheets=sheets))
+    tech = "window" if insert else role(kind, part, mat, sheets=sheets, source=source)
+    if lods and (
+        (tech == "dsf_trim_art" and hood_gauge_cover(kind, part, mat, mesh.render_pass))
+        or (
+            mesh.render_pass == 0x3C
+            and (
+                tech == "dsf_trim_art"
+                or (
+                    tech == "black_glass"
+                    and part_type(kind) in ("PrimaryLights", "SecondaryLights")
+                    and mat.name.lower().split("|")[0] == "blackglass"
+                )
+            )
+            and passive_lamp_lens(kind, part, mat, sheets=sheets, source=source)
         )
     ):
         tech = "detail_glass_fh4"
