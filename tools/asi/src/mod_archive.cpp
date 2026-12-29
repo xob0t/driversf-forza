@@ -5549,9 +5549,19 @@ int mod_archive_dsfz_check_file(const char* dsfz_path, const char* plain_path)
             LARGE_INTEGER t0, t1;
             QueryPerformanceCounter(&t0);
             uint32_t g = 0;
-            pkg_read_dsfz(&dsfz, k, g_vehicle_buffer, sizeof g_vehicle_buffer, &g);
+            bool ok = pkg_read_dsfz(&dsfz, k, g_vehicle_buffer, sizeof g_vehicle_buffer, &g);
             QueryPerformanceCounter(&t1);
+            if (!ok || g != span) {
+                printf("FAIL dsfz_check: timed run %d failed for kind %u (codec %u, got %u/%u)\n", run, k,
+                       dsfz.dsfz_codec, g, span);
+                err = 1;
+                break;
+            }
             times[run] = qpc_us(t0, t1);
+        }
+        if (err) {
+            VirtualFree(ref, 0, MEM_RELEASE);
+            break;
         }
         for (int a = 0; a < 5; a++)
             for (int b = a + 1; b < 5; b++)

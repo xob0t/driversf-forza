@@ -167,11 +167,12 @@ reach depth 5):
   `build/single_file_libs/combine.py -r ../../lib -x legacy/zstd_legacy.h -o zstddeclib.c zstddeclib-in.c`
   with `ZSTD_LEGACY_SUPPORT=0`, `ZSTD_STRIP_ERROR_STRINGS`, `ZSTD_DISABLE_ASM=1`). Compiled
   with `/Gy /O2 /Oy- /MT /GS-` so `/OPT:REF` strips unused streaming/dictionary entry points.
-- **Zero extra peak RAM:** `g_zstd_dctx` (~96 KiB) is lazily allocated once and reused across
-  reads under `g_comp_lock`. Once `ZSTD_decompressDCtx` finishes writing into the caller's
-  spool buffer, `g_comp_buf` is immediately reused as the `F1` unfilter leaf scratch buffer
-  (`ensure_comp_buf`), growing only if a single filtered leaf exceeds the largest compressed
-  VEHC seen so far (at most ~5.3 MiB for a 2048×2048 DXT5 mip chain).
+- **Memory footprint & scratch reuse:** `g_zstd_dctx` takes ~96 KiB (lazily allocated once and
+  reused across reads under `g_comp_lock`). Once `ZSTD_decompressDCtx` finishes writing into the
+  caller's spool buffer, `g_comp_buf` (which already stages the compressed VEHC input) is reused
+  immediately as the `F1` unfilter leaf scratch buffer (`ensure_comp_buf`), growing only if a
+  single filtered leaf exceeds the largest compressed VEHC seen so far (up to ~5.3 MiB for a
+  2048×2048 DXT5 mip chain) instead of keeping a second leaf-scratch buffer resident.
 - **Slicing-by-8 CRC-32:** `tools/asi/src/deflate.cpp` replaces the byte-at-a-time loop with a
   thread-safe, lazily initialized 8×256 slicing-by-8 table (`8 KiB` in `.bss`, `0 B` on disk).
 
