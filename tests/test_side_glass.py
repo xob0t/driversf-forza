@@ -355,3 +355,100 @@ def test_roof_glazing_stays_on_chassis_while_side_door_glass_follows_doors():
     for sub in glass_t.subsections:
         got = [assigned_ind[id(sub), k] for k in range(len(sub.tri_array()))]
         assert got == [custom] * len(got)
+
+
+def _flat_quad(x0, x1, y, z0, z1):
+    a, b, c, d = (x0, y, z0), (x1, y, z0), (x0, y, z1), (x1, y, z1)
+    return np.array([[a, b, c], [c, b, d]])
+
+
+def _lid_glass_plan(panels, *, host_free: bool = True):
+    from dsfforza.convert import damage
+
+    plan = object.__new__(damage.DamagePlan)
+    plan.panels = {pair: damage.Panel(pair, [], None, role) for pair, role in panels.items()}
+    plan.chassis = BODY
+    plan.swinging = set()
+    plan.drawn = set()
+    plan._assign, plan._members, plan.report = {}, {}, {}
+    plan._host_cache = plan.independent = None
+    plan._host_free_mesh = host_free
+    plan._hf_panel_boxes = {}
+    plan.place = SimpleNamespace(dy=0.0, dz=0.0)
+    box = Box((-1.0, -0.4, -2.0), (1.0, 1.0, 2.0))
+    pairs = list(panels)
+    pts = [(0.0, 0.5, 0.0)] * len(pairs)
+    f = damage.HostField(pts, [(0.0, 0.0, 0.0)] * len(pairs), pairs, box)
+    for i, pair in enumerate(pairs):
+        f.by_pair[pair] = damage.Grid([f.normalise(pts[i])], [i])
+    f.all_grid = damage.Grid([f.normalise(pt) for pt in pts], list(range(len(pairs))))
+    plan.full_field = plan.ext_field = f
+    plan.forza_box = box
+    plan.opts = damage.DamageOptions()
+    plan._nearest_pairs = lambda points, *_args: [BODY] * len(points)
+    return plan
+
+
+def test_lid_embedded_glass_t_binds_to_hood_and_trunk_while_shared_and_roof_stay_chassis():
+    """`glassT`/`lexanT` components sharing packed 4096-grid edges solely with an opening lid
+    (`hood*` role 4 or `trunk*` role 5) bind to that lid in both host-free and donor-host modes,
+    while roof glazing and cabin windows that also share edges with `body`/`interior` stay on
+    chassis 38 (#1342)."""
+    from dsfforza.convert.forza2dsf.vertices import interior_glass_skin
+
+    bonnet = (3, 4)
+    boot = (5, 6)
+    # Hood surrounds a supercharger window cutout along shared edge z = 1.0.
+    hood_tris = _flat_quad(-0.2, 0.2, 0.7, 0.6, 1.0)
+    hood_win = _flat_quad(-0.2, 0.2, 0.7, 1.0, 1.4)
+    # Roof sunroof sits on body along shared edge z = 0.0 (no lid edges).
+    roof_body = _flat_quad(-0.4, 0.4, 1.0, -0.4, 0.0)
+    roof_win = _flat_quad(-0.4, 0.4, 1.0, 0.0, 0.3)
+    # Rear cabin window shares z = -0.8 with trunk AND z = -0.4 with body (Agera-like).
+    trunk_tris = _flat_quad(-0.2, 0.2, 0.8, -1.2, -0.8)
+    rear_win = _flat_quad(-0.2, 0.2, 0.8, -0.8, -0.4)
+    bulkhead_body = _flat_quad(-0.2, 0.2, 0.8, -0.4, -0.2)
+    # Pure trunk-embedded window shares z = -1.2 solely with trunk.
+    trunk_only_win = _flat_quad(-0.2, 0.2, 0.8, -1.6, -1.2)
+
+    hood_sec = _section_from_tris("hooda", [("body", hood_tris)])
+    trunk_sec = _section_from_tris("trunk", [("body", trunk_tris)])
+    body_sec = _section_from_tris("body", [("body", np.vstack((roof_body, bulkhead_body)))])
+    # Single glassT section holding a hood-embedded pane, a roof pane, and a trunk+body cabin pane.
+    glass_t = _section_from_tris("glassT", [("glass", np.vstack((hood_win, roof_win, rear_win)))])
+    lexan_t = _section_from_tris("lexanT", [("glass", trunk_only_win)])
+    sections = [body_sec, hood_sec, trunk_sec, glass_t, lexan_t]
+
+    for host_free in (True, False):
+        plan = _lid_glass_plan({BODY: 38, bonnet: 4, boot: 5}, host_free=host_free)
+        plan.car = SimpleNamespace(body=sections, scene=None)
+        assigned = plan.assignment(sections, 1)
+        gt_sub = glass_t.subsections[0]
+        lt_sub = lexan_t.subsections[0]
+        # tris 0..1: hood window -> bonnet; 2..3: roof -> chassis; 4..5: trunk+body -> chassis.
+        assert [assigned[id(gt_sub), k] for k in range(6)] == [bonnet, bonnet, BODY, BODY, BODY, BODY]
+        assert [assigned[id(lt_sub), k] for k in range(2)] == [boot, boot]
+        # Original chassis box_votes are preserved on rebound subsections.
+        assert assigned.box_votes[id(gt_sub)][BODY].tolist() == [0, 1, 2, 3, 4, 5]
+        # DriverEye interior_glass_skin automatically picks up the lid binding.
+        skin = interior_glass_skin(
+            plan, SimpleNamespace(body=[body_sec, hood_sec, lexan_t]), SimpleNamespace(lods={4: 1})
+        )
+        assert skin["lexanT"] == bytes((*boot, 0, 1))
+
+    # A hood falling back to non-opening front structure (role 37) must not capture glassT.
+    front_struct = (2, 3)
+    plan_no_bonnet = _lid_glass_plan({BODY: 38, front_struct: 37}, host_free=False)
+    hood_only_gt = _section_from_tris("glassT", [("glass", hood_win)])
+    secs_no_bonnet = [body_sec, hood_sec, hood_only_gt]
+    plan_no_bonnet.car = SimpleNamespace(body=secs_no_bonnet, scene=None)
+    assigned_nb = plan_no_bonnet.assignment(secs_no_bonnet, 1)
+    assert [assigned_nb[id(hood_only_gt.subsections[0]), k] for k in range(2)] == [BODY, BODY]
+
+    # An explicit independent binding on glassT wins over bind_lid_glass.
+    custom = (18, 22)
+    plan_ind = _lid_glass_plan({BODY: 38, bonnet: 4, custom: 0}, host_free=True)
+    plan_ind.independent = SimpleNamespace(sections={"glassT": custom}, groups={}, reserved_owners=())
+    plan_ind.car = SimpleNamespace(body=secs_no_bonnet, scene=None)
+    assigned_ind = plan_ind.assignment(secs_no_bonnet, 1)
+    assert [assigned_ind[id(hood_only_gt.subsections[0]), k] for k in range(2)] == [custom, custom]

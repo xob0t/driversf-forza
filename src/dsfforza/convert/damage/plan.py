@@ -710,10 +710,12 @@ class DamagePlan(
                 per_section.setdefault(name, Counter()).update(out[(sid, k)] for sid, k, *_ in picks)
         if mixed_front:
             self._assign_mixed_front(mixed_front, mixed_lamps, lod, sections, out, per_section)
-        if self._host_free_mesh and getattr(self.car, "scene", None) is None:
+        if getattr(self.car, "scene", None) is None:
             from dsfforza.convert.damage import side_glass
 
-            side_glass.bind_panes(self, sections, lod, pool_cache, out, per_section)
+            if self._host_free_mesh:
+                side_glass.bind_panes(self, sections, lod, pool_cache, out, per_section)
+            side_glass.bind_lid_glass(self, sections, lod, pool_cache, out, per_section)
         # Keep the original body votes for shut lines, door spans and majorities.
         # Only an existing lid can take its rigid accessories (#1161). Never use
         # the skin's fallback role or change the sections that define the hinges.

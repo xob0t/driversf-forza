@@ -301,6 +301,9 @@ def section_rule(name: str) -> tuple[str, tuple]:
     # Roof glazing (glassT / lexanT: sunroofs, T-tops, cabin partitions) stays on
     # the chassis like vanilla DSF sunroofs (147, 196, 224, 239) rather than voting
     # against opening doors, whose Z-span steals steep perimeter bevels (#1328).
+    # Components embedded solely in an opening lid (hood* role 4 / trunk* role 5,
+    # e.g. fh1/CHE_CorvetteZR1_09's supercharger hood window) are rebound to that
+    # lid by side_glass.bind_lid_glass (#1342).
     if n == "glasst":
         return "fixed", (38,)
     if n.startswith("taillight") or n in ("glassltl", "glassrtl"):

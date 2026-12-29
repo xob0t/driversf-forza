@@ -564,6 +564,66 @@ normal crossed `|nx| >= 0.5` inside the front doors' Z-span was still bound to d
   `PON_FieroGT_88` ext m2 `84` tris; controls `0` diffs, byte-identical UPVH/VO3D).
   `render_compare diff` reports `4 changed (0 drawn differently, 4 alike), 2 unchanged`.
 
+### Lid-embedded `glassT` / `lexanT` (#1342)
+
+Confirmed-static. While `section_rule` (`src/dsfforza/convert/damage/host.py`) keeps roof glazing
+(`glassT` / `lexanT`) fixed on chassis `38` (#1328), `fh1/CHE_CorvetteZR1_09` places its
+polycarbonate supercharger hood window in `glassT` (`glass`, LOD1: `94` tris, LOD2: `10`, LOD3: `8`,
+LOD4: `8`, LOD5: `2`), sitting wholly inside `hooda` (role `4`) and sharing packed 4096-grid edges
+with `hooda` across every LOD. Leaving it on chassis `38` left the hood window floating on the
+chassis whenever `hooda` buckled, hinged open, or detached, in both exterior/full entries and
+DriverEye (`kind 1`, where `glassT` is drawn in the exterior shell).
+
+- **Xbox roster audit (all 722 cached FH1 + FM4 cars, LODs 1–5; 87 `glassT`/`lexanT` cars, note FM4
+  has no `CHE_CorvetteZR1_09`):**
+  - **Exclusively lid-embedded (`1` car):** `fh1/CHE_CorvetteZR1_09` `glassT` is a single
+    packed-edge connected component sharing `26 / 12 / 10 / 10 / 4` packed 4096-grid edges (and
+    `26 / 12 / 10 / 10 / 4` packed vertices) with `hooda` across LODs 1–5 and **zero** packed edges
+    or vertices with `body`, `interior`, or any other non-lid section at every LOD.
+  - **Rear cabin window abutting both fixed bulkhead and rear clamshell (`1` car):**
+    `fh1/KOE_Agera_11` `glassT` has two components: a targa roof skylight (`c1`, `0` lid edges) and
+    a rear cabin window behind the seats (`c0`, directly in front of `interior/tail_light` CHMSL and
+    `body/frame` cabin bulkhead), which shares `14 / 8 / 6 / 4 / 0` packed edges with `trunk` AND
+    `8 / 8 / 6 / 4 / 2` packed edges with `body` (plus `6` with `interior` at LOD1). Because it
+    shares packed edges with non-lid chassis sections, it stays on chassis `38`.
+  - **All other 85 `glassT`/`lexanT` cars** (79 roof/sunroof/T-top/cabin-partition cars including
+    `fh1/PAG_Huayra_12`, `fm4/LAM_DiabloGTR_99`, `fm4/MAZ_RX7_85`, `fm4/HYU_TuscaniElisa_03`,
+    `fm4/PON_FieroGT_88`, `fm4/SPY_C8LM85_10` + 6 FH1 placeholder cubes): `0` shared packed edges or
+    vertices with any `hood*` or `trunk*` across all 5 LODs.
+  - **`glassR`/`lexanR` check:** rear-window / decklid glass (246 lid-interacting cars, e.g.
+    `fm4/aud_r8v10_10`, `fh1/CHE_CorvetteZR1_09`, hatchbacks) already routes to DSF's dedicated
+    rear-glass record (`section_rule` -> `("glass", ("rear",))`), outside `#1342` scope.
+- **Rule (`side_glass.bind_lid_glass`, called from `DamagePlan.assignment` for non-FH4 cars in both
+  host-free and donor-host modes):**
+  - For each packed-edge connected component (`POSITION_UNITS = 4096`) of a `glassT`/`lexanT`
+    section (skipping sections explicitly bound in `plan.independent.sections`), if the component
+    shares at least one packed 4096-grid edge with **exactly one** opening lid panel (`hood*`
+    assigned to role `4` or `trunk*` assigned to role `5`, never a fallback role `37` front
+    structure) and shares **zero** packed 4096-grid edges with any non-lid section (`body`,
+    `interior`, etc.), rebind every triangle of that component to that lid panel via `_bind`
+    (preserving `box_votes` so UPVH collision boxes and hinges are unchanged).
+  - DriverEye (`kind 1`) follows automatically: `interior_glass_skin` reads
+    `DamagePlan.assignment(car.body, lod)` for all `glass*`/`lexan*` sections and passes `glassT`'s
+    bonnet `s9` into `shell_skin` and `InteriorGlass`.
+- **Full 722-car before/after replay (LODs 1–5; 721 on `ocean` + `fm4/LAM_MiuraP400_67` locally):**
+  - Host-free: **1 / 722 cars** change (`fh1/CHE_CorvetteZR1_09`: `glassT` `glass`, `122` tris total
+    `38 -> 4`: LOD1 `94`, LOD2 `10`, LOD3 `8`, LOD4 `8`, LOD5 `2`). All 80 roof/sunroof/T-top/
+    cabin-partition cars (including `fh1/KOE_Agera_11`) and 6 placeholder cubes stay 100% on
+    chassis `38`.
+  - Donor-host (`266` Desanne, all 87 `glassT`/`lexanT` cars): **1 / 87 cars** change (exact same
+    `fh1/CHE_CorvetteZR1_09` `122` tris `38 -> 4` across LODs 1–5).
+- **Paired build + `render_compare diff` (`out/before`, `out/after`, `out/rc/lid-glass-1342`):**
+  5 cars (`CHE_CorvetteZR1_09@fh1` plus controls `KOE_Agera_11@fh1`, `MAZ_RX7_85@fm4`,
+  `PAG_Huayra_12@fh1`, `NIS_370Z_10@fh1`) built with `--vehicle-buffer --damage --no-forza-sound`
+  pass `upvh lint` (`5/5 ok`). `UPVH` and `VO3D` are byte-identical on all 5 cars; all 4 controls
+  have byte-identical `.chnk` outputs; `CHE_CorvetteZR1_09` `.chnk` size delta is `0 B`. Packed
+  `dngvehicles.sp` matches the replay across all three VEHC kinds: `full` part 0 masks `4/8/16`
+  move `8/8/2` tris `(0, 0) -> (15, 17)` bonnet (and move those `8/8/2` tris from detached chassis
+  part `1` into detached bonnet part `18`), `exterior` part 0 mask `2` moves `94` tris
+  `(0, 0) -> (15, 17)`, and DriverEye `interior` (`kind 1`) part 0 mask `64` (`glasst/side_front`)
+  moves `94` tris `(0, 0) -> (15, 17)`. `render_compare diff` reports
+  `1 changed (0 drawn differently, 1 alike), 4 unchanged`.
+
 The first seven cars at `1d875dce` and `b83cbf19` in `out/before` and
 `out/review-after` used the same IDs and options
 `--damage --vehicle-buffer --no-forza-sound`. The four packed masks (full 4, 8, 16 and exterior 2)

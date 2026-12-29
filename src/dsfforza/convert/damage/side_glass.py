@@ -1,4 +1,5 @@
-"""Keep each Xbox side pane on one DSF transform and crack state (#1323)."""
+"""Keep each Xbox side pane on one DSF transform and crack state (#1323), and bind
+lid-embedded `glassT`/`lexanT` components to their opening lid panel (#1342)."""
 
 from __future__ import annotations
 
@@ -12,17 +13,24 @@ from dsfforza.convert.damage.core import DOORS, POSITION_UNITS
 from dsfforza.convert.damage.parts import part_components
 from dsfforza.convert.glass import _SIDE_SECTIONS
 
+_LID_ROLES = (("hood", 4), ("trunk", 5))
+
+
+def _packed_tri_edges(triangles):
+    """Undirected packed 4096-grid edge lists per triangle; degenerate triangles yield []."""
+    keys = []
+    for triangle in np.rint(triangles * POSITION_UNITS).astype(np.int64).tolist():
+        corners = sorted(set(map(tuple, triangle)))
+        keys.append(list(combinations(corners, 2)) if len(corners) == 3 else [])
+    return keys
+
 
 def _panes(triangles):
     """A shared edge joins a pane, a shared corner does not. DSF projects one UV frame
     per named section, so a duplicate Forza index at a texture seam is immaterial.
     """
-    keys = []
-    for triangle in np.rint(triangles * POSITION_UNITS).astype(np.int64).tolist():
-        corners = sorted(set(map(tuple, triangle)))
-        keys.append(list(combinations(corners, 2)) if len(corners) == 3 else [])
     panes = defaultdict(list)
-    for i, group in enumerate(part_components(keys)):
+    for i, group in enumerate(part_components(_packed_tri_edges(triangles))):
         panes[group].append(i)
     return panes.values()
 
@@ -134,3 +142,98 @@ def _bind(out, refs, sizes, pair, counts):
         if not counts[old]:
             del counts[old]
         counts[pair] += 1
+
+
+def _lid_role(name: str) -> int | None:
+    low = name.lower()
+    for prefix, role in _LID_ROLES:
+        if low.startswith(prefix):
+            return role
+    return None
+
+
+def _section_edges(plan, section, lod, pool_cache):
+    """All undirected packed 4096-grid edges of `section` at `lod`."""
+    edges = set()
+    for sub in section.subsections:
+        if sub.lod != lod:
+            continue
+        indices = sub.tri_array()
+        if not len(indices):
+            continue
+        _, pool = plan._get_placed_pool(section, sub, pool_cache, plan.place.dy, plan.place.dz)
+        for tri_edges in _packed_tri_edges(pool[1][indices]):
+            edges.update(tri_edges)
+    return edges
+
+
+def _lid_panels(plan, sections, per_section):
+    """Opening-lid sections (`hood*` on role 4, `trunk*` on role 5) mapped by section id."""
+    lids = {}
+    for section in sections:
+        role = _lid_role(section.name)
+        if role is None:
+            continue
+        counts = per_section.get(section.name)
+        if not counts or len(counts) != 1:
+            continue
+        pair = next(iter(counts))
+        panel = plan.panels.get(pair)
+        if panel is not None and panel.role == role:
+            lids[id(section)] = (section, pair)
+    return lids
+
+
+def _glass_t_components(plan, section, lod, pool_cache, sizes):
+    """Yield `(edge_set, refs)` per packed-edge connected component of a `glassT`/`lexanT` section."""
+    refs, chunks = [], []
+    for sub in section.subsections:
+        if sub.lod != lod:
+            continue
+        indices = sub.tri_array()
+        if not len(indices):
+            continue
+        _, pool = plan._get_placed_pool(section, sub, pool_cache, plan.place.dy, plan.place.dz)
+        chunks.append(pool[1][indices])
+        sizes[id(sub)] = len(indices)
+        refs.extend((id(sub), k) for k in range(len(indices)))
+    if not refs:
+        return
+    edge_keys = _packed_tri_edges(np.concatenate(chunks))
+    comps = defaultdict(list)
+    for i, group in enumerate(part_components(edge_keys)):
+        comps[group].append(i)
+    for indices in comps.values():
+        yield {edge for i in indices for edge in edge_keys[i]}, [refs[i] for i in indices]
+
+
+def bind_lid_glass(plan, sections, lod, pool_cache, out, per_section):
+    """Bind `glassT`/`lexanT` components sharing packed 4096-grid edges exclusively with one
+    opening lid (`hood*` role 4 or `trunk*` role 5) to that lid panel instead of chassis 38 (#1342)."""
+    independent = plan.independent.sections if plan.independent else ()
+    targets = [s for s in sections if fm.glass_name(s.name) == "glasst" and s.name not in independent]
+    if not targets:
+        return
+    lids = _lid_panels(plan, sections, per_section)
+    if not lids:
+        return
+    lid_edges: dict[tuple, set] = defaultdict(set)
+    for section, pair in lids.values():
+        lid_edges[pair].update(_section_edges(plan, section, lod, pool_cache))
+    sizes, candidates = {}, []
+    for section in targets:
+        for comp_edges, refs in _glass_t_components(plan, section, lod, pool_cache, sizes):
+            hits = [pair for pair, edges in lid_edges.items() if comp_edges & edges]
+            if len(hits) == 1:
+                candidates.append((section.name, hits[0], comp_edges, refs))
+    if not candidates:
+        return
+    target_ids = {id(s) for s in targets}
+    other_edges = set()
+    for section in sections:
+        if id(section) in target_ids or id(section) in lids:
+            continue
+        other_edges.update(_section_edges(plan, section, lod, pool_cache))
+    for name, pair, comp_edges, refs in candidates:
+        if not (comp_edges & other_edges):
+            _bind(out, refs, sizes, pair, per_section[name])
