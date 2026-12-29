@@ -687,6 +687,37 @@ class _AssignmentMixin:
         keys_of[section.name] = ("arr", tri_vids, q2000_verts)
         return True
 
+    def _assign_split_rear_door_sub(
+        self, sub, pair: tuple, cents: np.ndarray, split, out, counts: Counter, by_pair: dict
+    ) -> bool:
+        """Assign a bilateral coarse-LOD rear DoorSection per side across x = 0."""
+        own_mask, opp_mask, partner_pair = split
+        if not own_mask.any() and partner_pair is None:
+            return False
+        pair_table = [self.chassis]
+        pair_ids = np.zeros(len(cents), dtype=np.int16)
+
+        def _claim(mask: np.ndarray, target: tuple) -> None:
+            if not mask.any():
+                return
+            if target in pair_table:
+                pid = pair_table.index(target)
+            else:
+                pid = len(pair_table)
+                pair_table.append(target)
+            pair_ids[mask] = pid
+            by_pair[target].append(cents[mask])
+
+        _claim(own_mask, pair)
+        if partner_pair is not None:
+            _claim(opp_mask, partner_pair)
+        out.set_sub_array(id(sub), pair_ids, pair_table)
+        for pid, pr in enumerate(pair_table):
+            cnt = int((pair_ids == pid).sum())
+            if cnt:
+                counts[pr] += cnt
+        return True
+
     def _assign_fh4_body_doors(
         self, sections, lod: int, dy: float, dz: float, pool_cache: dict, active_doors: dict, out, per_section: dict
     ) -> tuple[set[int], dict, dict[str, Counter]]:
@@ -703,21 +734,25 @@ class _AssignmentMixin:
             for sub in section.subsections:
                 if sub.lod != lod or not isinstance(sub, fh4_glass.DoorSection):
                     continue
-                pair = active_doors.get(sub.origin.bone)
+                bone = sub.origin.bone
+                pair = active_doors.get(bone)
                 if pair is None:
                     continue
                 t_arr = sub.tri_array()
                 n_t = len(t_arr)
                 if not n_t:
                     continue
-                skip_subs.add(id(sub))
-                out.set_sub_uniform(id(sub), pair, n_t)
-                counts[pair] += n_t
                 _, cached = self._get_placed_pool(section, sub, pool_cache, dy, dz)
                 placed_arr = cached[1]
-                by_pair[pair].append(
-                    (placed_arr[t_arr[:, 0]] + placed_arr[t_arr[:, 1]] + placed_arr[t_arr[:, 2]]) / 3.0
-                )
+                cents = (placed_arr[t_arr[:, 0]] + placed_arr[t_arr[:, 1]] + placed_arr[t_arr[:, 2]]) / 3.0
+                split = fh4_doors.split_rear_side_tris(bone, placed_arr[t_arr, 0], active_doors, dsf_space=True)
+                if split is None:
+                    skip_subs.add(id(sub))
+                    out.set_sub_uniform(id(sub), pair, n_t)
+                    counts[pair] += n_t
+                    by_pair[pair].append(cents)
+                elif self._assign_split_rear_door_sub(sub, pair, cents, split, out, counts, by_pair):
+                    skip_subs.add(id(sub))
             if counts:
                 door_counts[section.name] = counts
                 per_section[section.name] = counts.copy()

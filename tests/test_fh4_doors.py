@@ -980,6 +980,320 @@ class RearSideDoorGating(unittest.TestCase):
         np.testing.assert_allclose(struct.unpack_from("<3f", patched_198, 0)[2], -2.60, atol=0.15)
         np.testing.assert_allclose(struct.unpack_from("<3f", patched_198, 0x30)[2], -2.60, atol=0.15)
 
+    def test_coarse_lod_bilateral_companion_keeps_rear_door_active_while_finest_lod_rejects(self):
+        """Reproduce ALF_Giulia_16 / BMW_M5_09 / dod_chargersrthellcat_15 (#937):
+        coarse LOD >= 2 bilateral meshes on boneDoorLR must not reject a rear door whose
+        finest LOD (LOD 1 / LODS0) stays strictly on its side, while finest-LOD x=0 crossings
+        still fail closed."""
+        raw_266, h_266 = self._upvh_with_hinges(
+            [(0.922, -0.052, -0.108), (-0.922, -0.052, -0.108)], wheel_zs=(1.58, 1.58, -1.35, -1.35)
+        )
+        p54 = SimpleNamespace(pair=(21, 24), part=24, record=SimpleNamespace(hinge=0, role=54))
+        p55 = SimpleNamespace(pair=(19, 22), part=22, record=SimpleNamespace(hinge=1, role=55))
+        verts = [
+            carbin.Vertex((-0.85, 0.5, 0.4), (0, 0), (0, 0), (-1, 0, 0)),
+            carbin.Vertex((-0.70, 0.5, 0.9), (1, 0), (1, 0), (-1, 0, 0)),
+            carbin.Vertex((-0.70, 1.0, 0.9), (1, 1), (1, 1), (-1, 0, 0)),
+            carbin.Vertex((0.75, 0.9, 1.0), (0, 0), (0, 0), (1, 0, 0)),
+            carbin.Vertex((0.65, 1.0, 1.2), (1, 0), (1, 0), (1, 0, 0)),
+            carbin.Vertex((0.72, 1.1, 1.2), (1, 1), (1, 1), (1, 0, 0)),
+        ]
+        # LOD 1 hero door stays strictly on -x; LOD 4 merged quarter glass spans -x and +x.
+        lod1_lr = fh4_glass.DoorSection(
+            "body_fh4",
+            1,
+            4,
+            (0, 1, 0, 1) * 2,
+            [0, 1, 2],
+            fh4_glass.DoorDraw(0, "doorlr_a.modelbin", 0, "Doors", "doorlr", "carpaint_standard", "boneDoorLR", ()),
+        )
+        lod4_bilateral = fh4_glass.DoorSection(
+            "window",
+            4,
+            4,
+            (0, 1, 0, 1) * 2,
+            [0, 1, 2, 3, 4, 5],
+            fh4_glass.DoorDraw(0, "glasslr_a.modelbin", 8, "Windows", "glasslrsmall", "car_window", "boneDoorLR", ()),
+        )
+        body_sec = carbin.Section(
+            "body", (0, 0, 0), (0, 0, 0), (0, 0, 0), lod_vertices=verts, subsections=[lod1_lr, lod4_bilateral]
+        )
+        cockpit_lr = SimpleNamespace(
+            name="glassLR",
+            subsections=[
+                fh4_glass.DoorSection(
+                    "window",
+                    0,
+                    4,
+                    (0, 1, 0, 1) * 2,
+                    [0, 1, 2],
+                    fh4_glass.DoorDraw(
+                        0,
+                        "glasslrint_a.modelbin",
+                        0,
+                        "InteriorWindows",
+                        "glasslrint",
+                        "car_window_interior",
+                        "boneDoorLR",
+                        (),
+                    ),
+                )
+            ],
+        )
+        hinge_54 = fh4_doors.DoorHinge((-0.87, 0.47, 0.34), (0.0, -1.0, 0.0))
+        car = SimpleNamespace(
+            body=[body_sec],
+            scene=SceneInputs(
+                [cockpit_lr],
+                {},
+                [],
+                door_bones=frozenset({"boneDoorLR", "boneDoorRR"}),
+                door_hinges={54: hinge_54},
+            ),
+        )
+        dmg = SimpleNamespace(
+            upvh=raw_266,
+            car=car,
+            panels_with=lambda roles: [p54] if 54 in roles else [p55] if 55 in roles else [],
+            swinging={(21, 24), (19, 22)},
+        )
+        with patch.object(upvh, "parse", return_value=h_266):
+            self.assertEqual(
+                fh4_doors.swinging_doors(dmg, car.scene.door_bones), {"boneDoorLR": (21, 24), "boneDoorRR": (19, 22)}
+            )
+            self.assertEqual(fh4_doors.active_door_hinge(dmg, p54.record, (21, 24)), hinge_54)
+            skin = {}
+            fh4_doors.cabin_door_glass(dmg, car, skin)
+            self.assertEqual(skin, {"glassLR": bytes((21, 24, 0, 1))})
+
+        # Without the LOD 1 hero mesh, LOD 4 is the finest present LOD and must still reject.
+        body_sec.subsections = [lod4_bilateral]
+        with patch.object(upvh, "parse", return_value=h_266):
+            self.assertEqual(fh4_doors.swinging_doors(dmg, car.scene.door_bones), {"boneDoorRR": (19, 22)})
+            self.assertIsNone(fh4_doors.active_door_hinge(dmg, p54.record, (21, 24)))
+            skin_bad = {}
+            fh4_doors.cabin_door_glass(dmg, car, skin_bad)
+            self.assertEqual(skin_bad, {})
+
+    def test_active_door_hinge_prefers_unpatched_donor_upvh_and_requires_unique_panel(self):
+        # Unpatched donor 198 has rear hinge at z=-2.696 behind donor rear axle z=-1.64.
+        # After patch_hubs rewrites wheel Zs in `raw` to -3.0, _donor_upvh_rear_info must
+        # still consult unpatched `damage.upvh` (and fall back to `raw` when absent).
+        donor_raw, donor_h = self._upvh_with_hinges([(0.782, -0.018, -2.696)], wheel_zs=(1.79, 1.79, -1.64, -1.64))
+        patched_raw, patched_h = self._upvh_with_hinges([(0.782, -0.018, -2.696)], wheel_zs=(1.79, 1.79, -3.00, -3.00))
+        rec_54 = SimpleNamespace(role=54, hinge=0)
+        p54 = SimpleNamespace(pair=(21, 24), part=24, record=rec_54)
+        hinge_54 = fh4_doors.DoorHinge((-0.83, 0.45, 0.30), (0.0, -1.0, 0.0))
+        hinge_31 = fh4_doors.DoorHinge((-0.83, 0.45, -0.70), (0.0, -1.0, 0.0))
+        car = SimpleNamespace(
+            body=[],
+            scene=SceneInputs(
+                [],
+                {},
+                [],
+                door_bones=frozenset({"boneDoorLF", "boneDoorLR"}),
+                door_hinges={31: hinge_31, 54: hinge_54},
+            ),
+        )
+        dmg = SimpleNamespace(
+            upvh=donor_raw,
+            car=car,
+            panels_with=lambda roles: [p54] if 54 in roles else [],
+            swinging={(21, 24)},
+        )
+        with patch.object(upvh, "parse", side_effect=lambda b: donor_h if b is donor_raw else patched_h):
+            # Uses unpatched donor_raw (rear_axle=-1.64 -> -2.696 <= -1.64 -> rejected).
+            self.assertIsNone(fh4_doors.active_door_hinge(dmg, rec_54, (21, 24), raw=patched_raw, hierarchy=patched_h))
+            # Falls back to raw + hierarchy when damage.upvh is None or empty b"" (-2.696 > -3.00 -> accepted).
+            for empty_upvh in (None, b""):
+                dmg.upvh = empty_upvh
+                self.assertEqual(
+                    fh4_doors.active_door_hinge(dmg, rec_54, (21, 24), raw=patched_raw, hierarchy=patched_h), hinge_54
+                )
+
+        # Duplicate role records (e.g. bus host 167) or pair mismatch must return None,
+        # matching swinging_doors()'s len(panels) == 1 check for both front and rear roles.
+        good_raw, good_h = self._upvh_with_hinges([(0.92, -0.05, -0.10)], wheel_zs=(1.58, 1.58, -1.35, -1.35))
+        rec_31 = SimpleNamespace(role=31, hinge=0)
+        p31_a = SimpleNamespace(pair=(10, 11), part=11, record=rec_31)
+        p31_b = SimpleNamespace(pair=(12, 13), part=13, record=rec_31)
+        p54_b = SimpleNamespace(pair=(23, 26), part=26, record=rec_54)
+        dmg_dup = SimpleNamespace(
+            upvh=good_raw,
+            car=car,
+            panels_with=lambda roles: [p31_a, p31_b] if 31 in roles else [p54, p54_b] if 54 in roles else [],
+            swinging={(10, 11), (12, 13), (21, 24), (23, 26)},
+        )
+        with patch.object(upvh, "parse", return_value=good_h):
+            self.assertIsNone(fh4_doors.active_door_hinge(dmg_dup, rec_31, (10, 11)))
+            self.assertIsNone(fh4_doors.active_door_hinge(dmg_dup, rec_54, (21, 24)))
+            # Single panel for role 31, but queried with a different pair -> rejected.
+            dmg_dup.panels_with = lambda roles: [p31_a] if 31 in roles else []
+            self.assertIsNone(fh4_doors.active_door_hinge(dmg_dup, rec_31, (12, 13)))
+            self.assertEqual(fh4_doors.active_door_hinge(dmg_dup, rec_31, (10, 11)), hinge_31)
+
+    @staticmethod
+    def _bilateral_rear_fixture():
+        # Vertices in Forza space: 0..2 on left (-x, DSF +x), 3..5 on right (+x, DSF -x).
+        # Area 0.5 * 0.8 * 0.6 = 0.24 m^2 >= PART_MIN_AREA (0.15 m^2) so doors swing.
+        verts = [
+            carbin.Vertex((-0.90, 0.40, 0.40), (0, 0), (0, 0), (-1, 0, 0)),
+            carbin.Vertex((-0.85, 0.40, 1.20), (1, 0), (1, 0), (-1, 0, 0)),
+            carbin.Vertex((-0.85, 1.00, 1.20), (1, 1), (1, 1), (-1, 0, 0)),
+            carbin.Vertex((0.90, 0.40, 0.40), (0, 0), (0, 0), (1, 0, 0)),
+            carbin.Vertex((0.85, 0.40, 1.20), (1, 0), (1, 0), (1, 0, 0)),
+            carbin.Vertex((0.85, 1.00, 1.20), (1, 1), (1, 1), (1, 0, 0)),
+        ]
+        l1_lr = fh4_glass.DoorSection(
+            "body_fh4",
+            1,
+            4,
+            (0, 1, 0, 1) * 2,
+            [0, 1, 2],
+            fh4_glass.DoorDraw(0, "doorlr_a.modelbin", 0, "Doors", "doorlr", "carpaint_standard", "boneDoorLR", ()),
+        )
+        l1_rr = fh4_glass.DoorSection(
+            "body_fh4",
+            1,
+            4,
+            (0, 1, 0, 1) * 2,
+            [3, 4, 5],
+            fh4_glass.DoorDraw(0, "doorrr_a.modelbin", 1, "Doors", "doorrr", "carpaint_standard", "boneDoorRR", ()),
+        )
+        l3_bilat = fh4_glass.DoorSection(
+            "body_fh4",
+            3,
+            4,
+            (0, 1, 0, 1) * 2,
+            [0, 1, 2, 3, 4, 5],
+            fh4_glass.DoorDraw(
+                0, "doorhandlelr_a.modelbin", 24, "Doors", "doorhandlelr", "carpaint_standard", "boneDoorLR", ()
+            ),
+        )
+        l3_opp_only = fh4_glass.DoorSection(
+            "body_fh4",
+            3,
+            4,
+            (0, 1, 0, 1) * 2,
+            [3, 4, 5],
+            fh4_glass.DoorDraw(
+                0, "doorhandlelr_a.modelbin", 25, "Doors", "doorhandlelr", "carpaint_standard", "boneDoorLR", ()
+            ),
+        )
+        return verts, l1_lr, l1_rr, l3_bilat, l3_opp_only
+
+    def test_coarse_lod_bilateral_rear_door_splits_per_side_without_opposite_leakage(self):
+        """Reproduce BMW_M5_09 LOD 3 doorhandlelr / ALF_Giulia_16 LOD 4 glasslrsmall (#937):
+        at coarse LODs, opposite-side triangles in a bilateral boneDoorLR DoorSection must
+        move to boneDoorRR when active or fall back to chassis/nearest when inactive — never
+        onto boneDoorLR."""
+        from tests.test_damage import _plan
+
+        chassis, door_lr, door_rr = (0, 0), (21, 24), (19, 22)
+        verts, l1_lr, l1_rr, l3_bilat, l3_opp_only = self._bilateral_rear_fixture()
+        body = carbin.Section(
+            "body",
+            (0, 0, 0),
+            (0, 0, 0),
+            (0, 0, 0),
+            lod_vertices=verts,
+            subsections=[l1_lr, l1_rr, l3_bilat, l3_opp_only],
+        )
+        raw_266, h_266 = self._upvh_with_hinges(
+            [(0.922, -0.052, -0.108), (-0.922, -0.052, -0.108)], wheel_zs=(1.58, 1.58, -1.35, -1.35)
+        )
+
+        # Case 1: Both boneDoorLR and boneDoorRR active -> tri 0 stays on LR, tri 1 moves to RR.
+        plan_both = _plan(
+            {chassis: [(0, 0, 0)], door_lr: [(0.88, 0.7, -0.9)], door_rr: [(-0.88, 0.7, -0.9)]},
+            {chassis: 38, door_lr: 54, door_rr: 55},
+        )
+        plan_both.upvh = raw_266
+        plan_both.panels[door_lr].part = 24
+        plan_both.panels[door_lr].records = [SimpleNamespace(hinge=0, role=54)]
+        plan_both.panels[door_rr].part = 22
+        plan_both.panels[door_rr].records = [SimpleNamespace(hinge=1, role=55)]
+        plan_both.place = SimpleNamespace(dy=0.0, dz=0.0)
+        plan_both.car = SimpleNamespace(
+            body=[body], scene=SceneInputs([], {}, [], door_bones=frozenset({"boneDoorLR", "boneDoorRR"}))
+        )
+        plan_both._nearest_pairs = lambda points, allowed, *_: [
+            (door_lr if p[0] > 0 else door_rr) if (door_lr if p[0] > 0 else door_rr) in allowed else chassis
+            for p in points
+        ]
+        plan_both._assign, plan_both._members, plan_both.report, plan_both.swinging, plan_both._host_cache = (
+            {},
+            {},
+            {},
+            set(),
+            None,
+        )
+        with patch.object(upvh, "parse", return_value=h_266):
+            plan_both.assignment(plan_both.car.body, 1)
+            l3 = plan_both.assignment(plan_both.car.body, 3)
+        self.assertEqual(plan_both.swinging, {door_lr, door_rr})
+        self.assertEqual(l3[id(l3_bilat), 0], door_lr)
+        self.assertEqual(l3[id(l3_bilat), 1], door_rr)
+        self.assertEqual(l3[id(l3_opp_only), 0], door_rr)
+
+        # Case 2: Only boneDoorLR active (no role 55) -> tri 0 stays on LR, opposite-side tris fall back to chassis.
+        plan_lr_only = _plan({chassis: [(0, 0, 0)], door_lr: [(0.88, 0.7, -0.9)]}, {chassis: 38, door_lr: 54})
+        plan_lr_only.upvh = raw_266
+        plan_lr_only.panels[door_lr].part = 24
+        plan_lr_only.panels[door_lr].records = [SimpleNamespace(hinge=0, role=54)]
+        plan_lr_only.place = SimpleNamespace(dy=0.0, dz=0.0)
+        plan_lr_only.car = SimpleNamespace(
+            body=[body], scene=SceneInputs([], {}, [], door_bones=frozenset({"boneDoorLR"}))
+        )
+        plan_lr_only._nearest_pairs = lambda points, allowed, *_: [
+            door_lr if p[0] > 0 and door_lr in allowed else chassis for p in points
+        ]
+        (
+            plan_lr_only._assign,
+            plan_lr_only._members,
+            plan_lr_only.report,
+            plan_lr_only.swinging,
+            plan_lr_only._host_cache,
+        ) = ({}, {}, {}, set(), None)
+        with patch.object(upvh, "parse", return_value=h_266):
+            plan_lr_only.assignment(plan_lr_only.car.body, 1)
+            l3_lr = plan_lr_only.assignment(plan_lr_only.car.body, 3)
+        self.assertEqual(plan_lr_only.swinging, {door_lr})
+        self.assertEqual(l3_lr[id(l3_bilat), 0], door_lr)
+        self.assertEqual(l3_lr[id(l3_bilat), 1], chassis)
+        self.assertEqual(l3_lr[id(l3_opp_only), 0], chassis)
+
+    def test_bilateral_rear_door_interior_and_majority_helpers(self):
+        from dsfforza.convert.damage.assign_map import _AssignMap
+
+        chassis, door_lr, door_rr = (0, 0), (21, 24), (19, 22)
+        verts, l1_lr, _l1_rr, l3_bilat, _l3_opp_only = self._bilateral_rear_fixture()
+        int_sec = carbin.Section(
+            "interior", (0, 0, 0), (0, 0, 0), (0, 0, 0), lod_vertices=verts, subsections=[l3_bilat]
+        )
+
+        out_both = _AssignMap()
+        out_both.set_sub_uniform(id(l3_bilat), chassis, 2)
+        per_sec = {}
+        fh4_doors.assign_interior_doors([int_sec], 3, {"boneDoorLR": door_lr, "boneDoorRR": door_rr}, out_both, per_sec)
+        self.assertEqual(out_both[id(l3_bilat), 0], door_lr)
+        self.assertEqual(out_both[id(l3_bilat), 1], door_rr)
+        self.assertEqual(per_sec["interior"], {door_lr: 1, door_rr: 1})
+
+        out_lr = _AssignMap()
+        out_lr.set_sub_uniform(id(l3_bilat), chassis, 2)
+        per_sec_lr = {}
+        fh4_doors.assign_interior_doors([int_sec], 3, {"boneDoorLR": door_lr}, out_lr, per_sec_lr)
+        self.assertEqual(out_lr[id(l3_bilat), 0], door_lr)
+        self.assertEqual(out_lr[id(l3_bilat), 1], chassis)
+        self.assertEqual(per_sec_lr["interior"], {door_lr: 1, chassis: 1})
+
+        glass_sec = carbin.Section(
+            "glassLR", (0, 0, 0), (0, 0, 0), (0, 0, 0), lod_vertices=verts, subsections=[l1_lr, l3_bilat]
+        )
+        self.assertEqual(fh4_doors.majority_door_subs([glass_sec], 1, {"boneDoorLR": door_lr}), {id(l1_lr): door_lr})
+        self.assertEqual(fh4_doors.majority_door_subs([glass_sec], 3, {"boneDoorLR": door_lr}), {})
+
 
 if __name__ == "__main__":
     unittest.main()
