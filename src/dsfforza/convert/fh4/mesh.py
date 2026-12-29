@@ -289,9 +289,39 @@ def indicator_faces(xyz, indices):
             yield "indicator_" + side, used, local
 
 
+_LID_BONE_PREFIX = {"hooda": "bonehood", "trunk": "bonetrunk"}
+
+
+def _collapsed_lid_pipe(model, mesh, section):
+    """Reject root-bound pipe merges inside a lid modelbin rigged to a lid bone.
+
+    When Forza's LOD baker merges parts from different bones (e.g. boneTrunk +
+    boneTrunk_latch on AST_DBR1_58 or boneTrunk + boneTrunkArm1/2 on
+    for_f100_56), the unskinned pipe-joined draw drops its bone_index to root
+    while sibling draws in the same modelbin keep the lid bone. Promoting such
+    a draw onto the single DSF lid hinge would move independently articulated
+    or chassis-anchored geometry with the lid (#1148, #1318).
+    """
+    prefix = _LID_BONE_PREFIX.get(section)
+    if not prefix:
+        return False
+    bones = model.skeleton.bones
+    if bones[mesh.bone_index].name not in ("root", "<root>"):
+        return False
+    return any(
+        getattr(other, "render_pass", 0) != 0x9
+        and 0 <= other.bone_index < len(bones)
+        and bones[other.bone_index].name.lower().startswith(prefix)
+        for other in getattr(model, "meshes", ())
+    )
+
+
 def section_for_mesh(kind, part, model, mesh, pivots, *, articulated):
     if part == "steering" and model.skeleton.bones[mesh.bone_index].name == "boneSteeringWheelSpindle":
         return "steering_wheel"
+    attachment = getattr(model, "attachment", None)
+    attachment_path = attachment[1] if attachment else None
+    mesh_name = getattr(mesh, "name", None)
     if kind == "PrimaryLights":
         bone = model.skeleton.bones[mesh.bone_index].name
         if bone.split("_")[0] in ("boneHeadlightL", "boneHeadlightR"):
@@ -301,9 +331,20 @@ def section_for_mesh(kind, part, model, mesh, pivots, *, articulated):
                 if pivots.setdefault(name, hinge) != hinge:
                     raise ValueError(f"Conflicting {bone} pivots")
             return name
-        if articulated and section_name(kind, part) in ("headlightL", "headlightR"):
+        if articulated and section_name(kind, part, mesh_name=mesh_name, attachment_path=attachment_path) in (
+            "headlightL",
+            "headlightR",
+        ):
             return "body"
-    return section_name(kind, part)
+    section = section_name(kind, part, mesh_name=mesh_name, attachment_path=attachment_path)
+    if (
+        mesh_name
+        and "|" in mesh_name
+        and section != section_name(kind, part)
+        and _collapsed_lid_pipe(model, mesh, section)
+    ):
+        return section_name(kind, part)
+    return section
 
 
 def heater_geometry(xyz, normals, indices, uv, mask, tiling, *, cutout=False):

@@ -112,7 +112,9 @@ def driver_binding(kind, part, mat, name, tech, *, render_pass=None, source=None
     if tech == "detail_glass_fh4" or tech.startswith(fh4_lamps.EMITTING_LENS):
         # The native lens passes exist only outside. DSF's cockpit glass
         # recognises lamp covers by technique, glass_link by section name.
-        return ("light_cover" if name == "body" else name), "glass"
+        # Keep mirror side-marker lenses on light_cover so glass_link never
+        # links them to the windscreen (#1318).
+        return ("light_cover" if name in ("body", "mirrorL", "mirrorR") else name), "glass"
     if kind in ("Windows", "InteriorWindows"):
         if name.endswith("_fh4"):
             return name, tech
