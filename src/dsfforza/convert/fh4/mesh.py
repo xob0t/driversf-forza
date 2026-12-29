@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from pathlib import PureWindowsPath
 
 import numpy as np
 
@@ -10,7 +11,7 @@ from dsfforza.convert import fh4_emblems
 from dsfforza.formats import carbin
 
 from .clips import pivot
-from .materials import LENS_TILING, OPACITY, SIZE, WINDSCREEN_LIVERY, lens_key, masked_lens, section_name
+from .materials import LENS_TILING, OPACITY, SIZE, WINDSCREEN_LIVERY, lens_key, masked_lens, part_type, section_name
 from .selection import HEATER_TILING, banner_colour, cutout_heater, heater_mask, opaque_banner
 
 # ForzaTech d126767b, carbin_importer.py: Modelbin.process_mesh and BinaryStream.read_*.
@@ -290,6 +291,43 @@ def indicator_faces(xyz, indices):
 
 
 _LID_BONE_PREFIX = {"hooda": "bonehood", "trunk": "bonetrunk"}
+_STEERING_MODEL_STEMS = frozenset({"steeringwheel", "steeringwheelcustom", "steeringcolumn"})
+
+
+def _steering_wheel_draw(kind, part, model, mesh, attachment_path) -> bool:
+    """True for rigid steering-assembly draws bound to boneSteeringWheelSpindle.
+
+    Forza binds every rotating steering-wheel sub-mesh (rim, spokes, hub
+    badges, custom trim, wheel-mounted paddles, wheel-hub displays, and
+    pipe-joined merges such as paddleShifterL|steeringWheel or
+    nav|steeringWheel) rigidly to boneSteeringWheelSpindle. Requiring a
+    steering-assembly .modelbin stem (or a pipe-joined steeringWheel/steering
+    token) keeps KOE_Jesko_20's separate gaugepod_a / gaugecluster_a
+    SmartCluster out of steering_wheel (research/fh4-import.md, #1332).
+    """
+    is_dash = part_type(kind) == "Dash"
+    if part != "steering" and not is_dash:
+        return False
+    skeleton = getattr(model, "skeleton", None)
+    bones = getattr(skeleton, "bones", ())
+    bone_index = getattr(mesh, "bone_index", -1)
+    if (
+        not (0 <= bone_index < len(bones))
+        or bones[bone_index].name != "boneSteeringWheelSpindle"
+        or getattr(mesh, "skinning_elements_count", 0)
+        or getattr(mesh, "morph_weights_count", 0)
+    ):
+        return False
+    if part == "steering":
+        return True
+    if attachment_path and PureWindowsPath(attachment_path).stem.lower().split("_")[0] in _STEERING_MODEL_STEMS:
+        return True
+    mesh_name = getattr(mesh, "name", None)
+    return bool(
+        mesh_name
+        and "|" in mesh_name
+        and any(seg.split("_")[0].strip().lower() in ("steeringwheel", "steering") for seg in mesh_name.split("|"))
+    )
 
 
 def _collapsed_lid_pipe(model, mesh, section):
@@ -317,10 +355,10 @@ def _collapsed_lid_pipe(model, mesh, section):
 
 
 def section_for_mesh(kind, part, model, mesh, pivots, *, articulated):
-    if part == "steering" and model.skeleton.bones[mesh.bone_index].name == "boneSteeringWheelSpindle":
-        return "steering_wheel"
     attachment = getattr(model, "attachment", None)
     attachment_path = attachment[1] if attachment else None
+    if _steering_wheel_draw(kind, part, model, mesh, attachment_path):
+        return "steering_wheel"
     mesh_name = getattr(mesh, "name", None)
     if kind == "PrimaryLights":
         bone = model.skeleton.bones[mesh.bone_index].name

@@ -900,3 +900,90 @@ byte-identical garage cards; `TAL_SunbeamLotus_79`, `HOL_SandmanHQ_74`,
 | `MAZ_RX7_97` (control) | — | byte-identical | byte-identical | — | 0 |
 | `CHE_NovaSS_69` (control) | — (`trunkbay_a`) | byte-identical | byte-identical | — | 0 |
 | `LEG_F40_19` (control) | — (`glasslhl_a`) | byte-identical | byte-identical | — | 0 |
+
+## Steering-wheel bone routing (#1332, confirmed-static)
+
+Auditing all 759 stock player scenes on `ocean` found `7,205` selected
+draws bound rigidly (`skinning_elements_count == 0`,
+`morph_weights_count == 0`) to `boneSteeringWheelSpindle` (and `0`
+selected pipe-joined `steeringWheel`/`steering` draws on any other bone).
+`7,159` already routed to `steering_wheel` via `PANELS["steeringwheel"]`
+or `part == "steering"` (`JAG_XK120_54`). The remaining `46` selected
+draws across `22` cars fell through to stationary `interior`:
+
+- **Pipe-joined `*|steeringWheel*` merges (`8` cars, `12` draws,
+  `15,717` LOD1/DriverEye tris):**
+  - `CHE_Camaro1LE_18`, `CHE_CamaroZL1_RETAIL_17`, `che_camarozl1_17`:
+    `steeringwheel_a.modelbin`, `paddleShifterL|...|steeringWheel`
+    (`1,607` tris each).
+  - `BAC_Mono_14`: `steeringwheel_a.modelbin`,
+    `paddleShifterL|steeringWheel` + label (`1,990` tris across 3 draws,
+    including the carbon outer rim).
+  - `QUA_Regalia_23`, `QUA_RegaliaTypeD_23`: `steeringwheel_a.modelbin`,
+    `paddleShiftDown|paddleShiftUp|steeringWheel` (`2,664` tris each).
+  - `MER_SSK_29`: `steeringwheel_a.modelbin`,
+    `paddleShifterL|paddleShifterR|steeringWheel` (`2,944` tris across
+    2 draws).
+  - `RAE_Tachyon_19`: `steeringcolumn_a.modelbin`,
+    `nav|steeringWheel` + `nav_label|steeringWheel` (`898` tris across
+    2 draws).
+- **Non-pipe / paddle-only steering-assembly draws (`14` cars — `13`
+  additional + `RAE_Tachyon_19`, `28` selected / `27` emitted draws,
+  `4,558` emitted LOD1/DriverEye tris + `72` LOD2–5 tris):**
+  - `steeringWheelBadge_a` (`steeringcolumn_a.modelbin`): `BMW_1M_11`
+    (`2` draws, `196` tris), `BMW_2002Turbo_73` (`5` draws across
+    LODS0/LOD2–5, `120` LOD1 / `192` total tris).
+  - `steeringWheelCustom[_label]_a` (`steeringwheel_a` /
+    `steeringwheelcustom_a` / `steeringcolumn_b`): `HOL_MonaroGTS_73`
+    (`2` tris), `HOL_SandmanHQ_74` (`12` tris), `JAG_FTypeProject7_16`
+    (`54` tris), `POR_911GT3RS_16` / `POR_911GT3RS_RETAIL_16` (`628`
+    tris each), `POR_911GT3RS_18` / `POR_Raymond_17` (`878` tris each).
+  - `glassSteeringWheel_a` (`steeringwheel_a.modelbin`): `LOT_Cortina_66`
+    (`108` tris, center emblem dome).
+  - Wheel-mounted paddles on `boneSteeringWheelSpindle`: `BMW_Z4_11`
+    (`paddleShifterL|paddleShifterR`, `steeringcolumn_a.modelbin`, `460`
+    tris), `BOW_NemesisEXR_12` (`paddleShifterR_label_a`,
+    `steeringwheel_a.modelbin`, `4` draws, `324` tris).
+  - Wheel-hub displays (`_fixed_dash_display` already excludes them as
+    non-root, `fh4-digital-gauges.md` #935 Part 8A): `RAE_Tachyon_19`
+    (`nav_a` `2` tris + `nav_label_a` `2` tris; `4`-tri `gls_clear` is
+    unemitted), `VW_94_IDR_18` (`gaugeCluster_a`, `2` tris).
+- **Excluded separate SmartCluster gauge pod (`1` car, `6` draws):**
+  `KOE_Jesko_20` binds `gaugepod_a.modelbin` (`Dash`, `5` draws, `1,396`
+  tris) and `gaugecluster_a.modelbin` (`Gauges`, `1` draw, `18` tris) to
+  `boneSteeringWheelSpindle`. Including the protruding `gaugePod_a`
+  behind the upper rim pulls `cockpit/fit.py`'s PCA wheel axis off the
+  true spindle axis by `+6.27°` (`0.99° → 7.24°`) and shifts the wheel
+  centre and driver eye by `7.10 mm`.
+
+Rule (`mesh._steering_wheel_draw` in `mesh.section_for_mesh`): route a
+rigid (`skinning_elements_count == 0`, `morph_weights_count == 0`) draw
+bound to `boneSteeringWheelSpindle` to `steering_wheel` when
+`part == "steering"`, or under `Dash` when the attachment `.modelbin`
+stem is in `{"steeringwheel", "steeringwheelcustom", "steeringcolumn"}`
+(or a pipe-joined mesh name contains a `steeringwheel`/`steering`
+token). Across all 759 stock player scenes, `21` cars (`40` selected /
+`39` emitted draws, `+20,275` emitted LOD1/DriverEye tris and `+72`
+LOD2–5 tris) move from `interior` to `steering_wheel`, with `738` cars
+unchanged (including `KOE_Jesko_20` and `MAZ_RX7_97`) and `0` digital
+display regressions (`RAE_Tachyon_19` keeps `digital_panel=None`).
+Against the true `boneSteeringWheelSpindle` Z-axis, `fit_wheel` improves
+on `BAC_Mono_14` (`2.00° → 1.45°`, `dC=3.53 mm`) and `CHE_Camaro1LE_18`
+(`1.13° → 0.28°`, `dC=0.30 mm`), stays identical on `MER_SSK_29` and
+`RAE_Tachyon_19` (`0.00 mm`, `0.000°`), and stays within `0.36°`/`0.55 mm`
+on `QUA_Regalia_23` and `≤0.47°`/`≤0.25 mm` on all other changed cars.
+
+Paired host-free builds (all `8` passing `dsfcar.validate` with `0`
+errors; `MAZ_RX7_97` and `KOE_Jesko_20` byte-identical `.chnk`,
+`vehc_digest`, and `garage.png`):
+
+| FH4 car | `kind 1` DriverEye `wheel_skin` tris | `kind 2` clean `wheel_skin` tris | Rest DriverEye (same cam) max RGB / px |
+| --- | ---: | ---: | ---: |
+| `CHE_Camaro1LE_18` | `4,162 → 5,399` | `5,893 → 7,500` (`+1,607`) | `0` / `0` |
+| `BAC_Mono_14` | `12,608 → 14,170` | `17,329 → 19,319` (`+1,990`) | `79` / `1` |
+| `MER_SSK_29` | `8,572 → 11,105` | `9,160 → 12,104` (`+2,944`) | `0` / `0` |
+| `RAE_Tachyon_19` | `4,041 → 4,704` | `4,566 → 5,468` (`+902`) | `0` / `0` |
+| `QUA_Regalia_23` | `3,161 → 5,698` | `3,309 → 5,973` (`+2,664`) | `0` / `0` |
+| `BMW_2002Turbo_73` | `4,866 → 4,986` (`kind 0`: `0 → 18`) | `5,006 → 5,126` (`+120`) | `0` / `0` |
+| `MAZ_RX7_97` (control) | `6,178 → 6,178` (byte-identical) | `11,053 → 11,053` | `0` / `0` |
+| `KOE_Jesko_20` (control) | `5,591 → 5,591` (byte-identical) | `6,453 → 6,453` | `0` / `0` |
