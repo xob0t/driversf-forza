@@ -727,3 +727,80 @@ upper cargo panels:
     **`2 -> 0`** (`VW_Baja_70` and `pol_rzr1000_15` — both 2-seat buggies
     classified as `suv`/`doors=4` in FH4 — align their unproved `54`/`55` side
     panels). Zero new splits across all changed FH4 cars.
+
+### Proved FH4 rear-door claiming in `hierarchy_gen.py` (#1375 Part 2, confirmed-static)
+
+*December 2026, confirmed-static across 1,481 cars (`722` Xbox FH1/FM4 + `759`
+FH4 stock player cars).*
+
+PR `#1383` (`69ccdc45`) extended `fh4_doors.door_origin`, `swinging_doors`,
+and `door_hinges` to `ALL_DOOR_ROLES` (`31`, `32`, `54`, `55`), fixing
+`102/103` proved 4-door host-free FH4 cars while deferring `hierarchy_gen.py`.
+Because `_collect_body_mesh` still mapped only front `fh4_doors.DOOR_ROLES`
+and `_detect_doors_and_wings` ran `(54, 55)` without `claim_proved=True`:
+
+1. `for_superdeluxewoody_46` (whose wood-panel rear doors have only `0.111 m²`
+   painted window frame, below `PART_MIN_AREA = 0.15 m²`) fell back to the
+   lower running-board strip (`z = [-0.862, +0.722]`) for `54`/`55`, keeping
+   both rear doors held shut despite proved `boneDoorLR`/`boneDoorRR` meshes
+   and pure-1-DOF GR2 tracks.
+2. `101 / 103` proved 4-door host-free FH4 cars built initial `CarLayout`
+   rear-door boxes (`panels[54]`/`[55]`) and `HostField` (`panel_tris[54]`/`[55]`)
+   from geometry-only picks (often full-length `doorSill` or roof panels up to
+   `1.777 m` off on `CAD_XTSLimo_13`, `1.154 m` on `JAG_IPACE_18`, `1.126 m`
+   on `VW_TouaregR50_08`, and `1.017 m` on `BMW_M5E28_88`), leaving stray
+   sill/roof triangles out of `chassis` (`38`) in `HostField`.
+
+Switching `_collect_body_mesh` to `fh4_doors.ALL_DOOR_ROLES` and enabling
+`claim_proved=True` on `(54, 55)` in `_detect_doors_and_wings` (mirroring
+`31`/`32` with zero fitted constants and zero per-car exceptions), while
+filtering unclaimed `< 0.05 m²` proved-door components out of `rem`
+(`chassis_pts`) and `has_body_paint` when `doors < 4`:
+
+- **1,481-car before (`69ccdc45`) vs after audit (`0` errors, `0` invariant
+  failures):**
+  - **Xbox (`722` cars: `170` FH1 + `552` FM4):** **`0` diffs** (byte-identical
+    UPVH, `panel_tris`, and `panel_tris_paint`).
+  - **FH4 (`759` stock cars: `757` host-free + `2` legacy 6x6):**
+    - Exactly **`103 / 103`** proved 4-door host-free cars update (`0` mixed
+      door components; `0` non-4-door cars changed across all `8` `doors == 2`
+      cars with rear bones including `FOR_Transit_65`, `MIN_Traveller_65`,
+      `HYU_VelosterN_19`, `AUD_RS7_13`, `HOT_2JetZ_18`, `VW_DoubleCab_61`,
+      `VW_Type2_63`, `VW_Type2_HE_63`; `0` unproved 4-door cars changed; `0`
+      front-door/wing/side-door/mirror-parent changes; `0` door-tear increases;
+      `0` rear-bone misses and `0` foreign rear-door tris across all `103` cars
+      and LODs `1–5`).
+    - **`swinging_roles`:** `for_superdeluxewoody_46` moves from
+      `[31, 32, 33, 34]` to `[31, 32, 33, 34, 54, 55]` (`part m²`: `0.111 ->
+      1.688 m²` per side; `103 / 103` proved 4-door host-free FH4 cars now
+      swing rear doors).
+    - **Initial `CarLayout` rear-door boxes (`54`/`55`):** updated on `101 /
+      103` proved 4-door cars (`CAD_XTSLimo_13` `1.777 m`,
+      `for_superdeluxewoody_46` `1.227 m`, `KIA_Stinger_18` `1.164 m`,
+      `DOD_Durango_18` `1.158 m`, `JAG_IPACE_18` `1.154 m`, `LAM_Urus_19`
+      `1.153 m`, `VW_TouaregR50_08` `1.126 m`, `BMW_M5E28_88` `1.017 m`).
+    - **Secondary `HostField` cleanup (`13` peers with LOD assignment diffs):**
+      returning mis-picked sills/roofs to `chassis` (`38`) removes stray
+      sill/roof leaks from front wings `33`/`34` and front structure `37`
+      (`BMW_M5E28_88`, `BMW_M5E28_HE_88`, `DOD_Durango_18`, `JAG_IPACE_18`,
+      `LAM_LM002_86`, `MIN_Countryman_18`, `POR_Cayenne_18`, `REN_MeganeRS_18`,
+      `SUB_199_WRXSTIVT15r_16`, `SUB_199_WRXSTIVT15rWP_16`, `VW_TouaregR50_08`)
+      and restores `304` upper-front-door trim tris to `31` on `LAN_Delta_92`.
+      On `HOL_CommodoreVK_85` (L1 unchanged at `33: 2,747 / 34: 2,377`),
+      removing rear-door tris from `38` exposes two `0.427 m²` root-owned L2–L4
+      inner door-backing quads (`sub 32`) that hijack `part_spans` for
+      `33`/`34` at coarse LODs (pre-existing `parts.py`/`plan.py` coarse-LOD
+      span behaviour outside `hierarchy_gen.py`).
+- **Paired `--host-free` builds (`69ccdc45` vs after on `ocean`, `/tmp/fix1375_p2`):**
+  All `12` `.dsfcar` packages pass `dsfcar.validate` (`0` errors) and `0`
+  mixed-pair triangles across masks `2, 4, 8, 16, 64`. Both controls
+  (`NIS_370Z_10`, `BMW_M5E39_03`) plus `AUS_FX4_64` have byte-identical
+  `.chnk` and `car.sp` payloads. `for_superdeluxewoody_46` gains `36,440`
+  visible side px per rear door (`0 -> 36,440`), `6,354` exterior L1 tris per
+  side, `38` inward rear-window tris per side, non-empty detached parts
+  (`185,189 / 117,117 / 23,23` at masks `4/8/16`), exact 3D B-pillar hinges
+  (`(0.7966, 0.0895, -0.2656)` / `(-0.7993, 0.0386, -0.2648)` vs bogus sill
+  pivot at `z = +0.7223`), and `+0.210 m` outward swing at `+30°`.
+  `JAG_IPACE_18` (`+0.292 m`), `VW_TouaregR50_08` (`+0.327 m`), and
+  `AUS_FX4_64` (`+0.215 m`) all rotate cleanly outward with non-empty detached
+  parts. No in-game test.
