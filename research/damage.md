@@ -749,6 +749,32 @@ VO3D. The 370Z has no swinging door here and its entire chunk matches.
 See `out/packed.log`, `out/panes.jpg` and `out/rc/legacy-glass` in the
 #1329 worktree.
 
+**Roster replay.** Compare the retained box votes with the new assignments
+through `DamagePlan.bound` on every nonzero-area side pane, including
+opaque inserts, counting each available LOD separately. On 266, 2,309
+of 14,968 components had multiple pairs before and zero after. Of 722
+cached sources, 443 change (102 FH1, 341 FM4), covering 29,294 triangles
+in 3,690 components. In 231 of those components the winning panel stays
+held shut on slot zero with its own damage index.
+
+Repeat on every twentieth source in sorted FH1 then FM4 order plus
+the five builds and FH1 Express, 43 sources per donor. Among 877
+components per donor, split counts were 96 (227), 94 (239), 45 (198),
+45 (231), 85 (281), 64 (200) and 116 (271). All fall to zero. On 271,
+21 splits differed only in the damage index. No changed component ends
+on the opposite side or gains a nonzero slot outside the measured
+opening doors. A hinge-less door can win a shut line and still split
+the trim votes even without any eligible door skin (Vandura 200 role
+53). Resolve such splits without projecting a moving surface. If the
+area fallback selects that hinge-less slot, use the chassis instead.
+See `out/records.log`, `out/summary.log` and `out/sheet-*.png`.
+
+**Runtime check.** VM runs `vm1-20261229-165012` and
+`vm1-20261229-165357` completed full damage, opening and removal on
+the Jeep, Prius and RAV4. Both logs report `forceOpenPanels ok` and
+`removeAllPanels ok` for each car. The snapshots capture different
+stages, so the per-edge comparison above uses the packed meshes.
+
 ### Roof glazing (`glassT` / `lexanT`, #1328)
 
 Confirmed-static. `section_rule` (`src/dsfforza/convert/damage/host.py`) previously routed
