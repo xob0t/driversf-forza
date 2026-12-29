@@ -159,8 +159,9 @@ class InteriorLabelBinding(unittest.TestCase):
                 del fields[key]
                 self.assertIsNone(S.interior_label_binding(mesh, mat))
 
-        for bad_path in ("", None, 123):
+        for bad_path in ("", None, 123, ["a"]):
             with patch.dict(fields, {S.SHIFT_DIFFUSE: Obj(path=bad_path)}):
+                self.assertIsNone(S.shift_pattern_path(mesh, mat))
                 self.assertIsNone(S.interior_label_binding(mesh, mat))
 
         for rp in (0x11, 0x1C, True, None):
@@ -202,6 +203,12 @@ class LabelDecoding(unittest.TestCase):
         bad_dims = bytearray(CUTOUT_SRGB)
         struct.pack_into("<II", bad_dims, 12, 4, 0)
         self.assertIsNone(fh4_sheets._decode_label_t17(bytes(bad_dims)))
+        # Corrupt DDS pixel-format flags raising NotImplementedError in Pillow fail closed.
+        bad_pf = bytearray(CUTOUT_SRGB)
+        struct.pack_into("<I", bad_pf, 80, 0xFF)
+        self.assertIsNone(fh4_sheets._decode_label_t17(bytes(bad_pf)))
+        with patch.object(fh4_sheets.Image, "open", side_effect=NotImplementedError("bad dds")):
+            self.assertIsNone(fh4_sheets._decode_label_t17(CUTOUT_SRGB))
 
 
 class ViewSeparatedRouting(unittest.TestCase):
@@ -311,15 +318,23 @@ class ViewSeparatedRouting(unittest.TestCase):
         self.assertEqual([s.material for s in body["interior"].subsections], ["cockpit_badge", "cockpit_badge"])
         self.assertEqual([s.material for s in cabin["interior"].subsections], [fm.CABIN_BADGES, "cockpit_badge"])
         self.assertEqual(sheets.counts["symbols_embossed"], 2)
-        # Exterior ART sub-cell for active draw carries colored t17 (200, 100, 40), not white t16.
-        _, ax, ay, aw, _ah = fh4.ART["symbols_embossed"]
+        # Exterior ART sub-cell for active draw carries colored t17 (200, 100, 40), not white t16,
+        # inset by an ALIGN (4 px) transparent moat isolating it from the sibling sub-cell.
+        _, ax, ay, aw, ah = fh4.ART["symbols_embossed"]
         sub_w = aw // 2
-        active_im = sheets.images[ax, ay]
+        active_im = sheets.images[ax + 4, ay + 4]
         sibling_im = sheets.images[ax + sub_w, ay]
-        # Exterior ART sub-cell for active draw carries colored t17 (~200, 100, 40), not white t16.
-        r, g, b, a = active_im.getpixel((sub_w - 1, 0))
+        # Verify sampled UV on vertex 1 (u=0.75, opaque right block) reads t17 RGB (~200, 100, 40).
+        sheet = np.asarray(sheets.sheet)
+        ext_sub = body["interior"].subsections[0]
+        px = np.floor(decals.source_uv(body["interior"], ext_sub)[0] * fh4.SIZE).astype(int)
+        r, g, b, a = (int(v) for v in sheet[px[1, 1], px[1, 0]])
         self.assertLessEqual(abs(r - 200), 1)
         self.assertEqual((g, b, a), (100, 40, 254))
+        # Verify 4-pixel transparent border around the active sub-cell inside the sheet.
+        self.assertEqual(int(sheet[ay : ay + 4, ax : ax + sub_w, 3].max()), 0)
+        self.assertEqual(int(sheet[ay : ay + ah, ax + sub_w - 4 : ax + sub_w, 3].max()), 0)
+        self.assertGreater(active_im.size[0], 0)
         # Sibling (HEATER_USE_DIFFUSE=False) keeps its legacy white t16 opacity mask.
         self.assertEqual(sibling_im.getpixel((0, 0)), (255, 255, 255, 255))
         self.assertEqual(sibling_im.getpixel((sub_w - 1, 0))[3], 0)
@@ -378,6 +393,161 @@ class ViewSeparatedRouting(unittest.TestCase):
         self.assertFalse(sheets.label_art)
         self.assertNotIn((0, 255, 0), sheets.cells)
         self.assertIn((200, 100, 40), sheets.cells)
+
+    def test_opaque_label_reserves_cell_when_forzavista_surfaces_exhaust_free_slots(self):
+        # Regression (JEE_Wrangler_12): when named ART slots leave only the base free
+        # gap and forzavista surfaces consume every cell unless opaque labels reserve
+        # space, opaque t17 labels must still receive textured cells instead of flat RGB.
+        fv_draw = _label_draw(
+            kind="Engine",
+            part_name="enginebay",
+            slot="engine_tex",
+            uv=((0.0, 1.0), (1.0, 1.0), (0.5, 0.0)),
+            uv_transform=((0.0, 1.0), (0.0, 1.0)),
+        )
+        fv_mat = fv_draw[1].materials[0]
+        fv_mat.params.shader_name = "int_ch1diffusemap"
+        fv_mat.params.parameters = {}
+        op_draw = _label_draw(
+            kind="Seats",
+            part_name="seatl",
+            slot="fabric_embossedch1_001",
+            path=OPAQUE_PATH,
+            uv=((0.0, 1.0), (1.0, 1.0), (0.5, 0.0)),
+            uv_transform=((0.0, 1.0), (0.0, 1.0)),
+        )
+        # Occupy every non-gauge ART slot so only (768, 1664, 512, 128) is free.
+        used_paths = {name: {"used"} for name in fh4.ART if name != "gayge_001"}
+        sheets = planned(data={OPAQUE_PATH: OPAQUE_SRGB})
+        fv_rgba = np.full((32, 32, 4), (10, 20, 30, 255), dtype=np.uint8)
+        with (
+            patch.object(
+                fh4_sheets.fh4_forzavista,
+                "driving_binding",
+                side_effect=lambda m: ("engine", "k") if m is fv_mat else None,
+            ),
+            patch.object(fh4_sheets.fh4_forzavista, "driving_sheet", return_value=(fv_rgba, (1.0, 1.0))),
+            patch.object(fh4_sheets, "_surface_cells", wraps=fh4_sheets._surface_cells) as spy,
+        ):
+            remaining = sheets.plan_surfaces(
+                {("engine", "k"): [(fv_draw[1], fv_draw[1].meshes[0], fv_mat)]},
+                used_paths,
+                reserve=1,
+            )
+            self.assertEqual(len(remaining), 1)
+            spy.assert_called_once_with(used_paths, 2)
+            op_rgba = fh4_sheets._decode_label_t17(OPAQUE_SRGB)
+            sheets.plan_interior_labels(
+                [
+                    (
+                        op_draw[1],
+                        op_draw[1].meshes[0],
+                        op_draw[1].materials[0],
+                        True,
+                        "fabric_embossedch1_001",
+                        OPAQUE_PATH.casefold(),
+                        (1.0, 1.0),
+                        op_rgba,
+                    )
+                ],
+                remaining,
+            )
+        self.assertIn(id(fv_mat), sheets.surfaces)
+        self.assertIn(id(op_draw[1].materials[0]), sheets.surfaces)
+        self.assertNotIn(id(op_draw[1].materials[0]), sheets.surface_solids)
+
+    def test_label_art_linear_wrap_outside_unit_square_matches_periodic_sampling(self):
+        # Regression (JEE_Cherokee_14 / JEE_Trackhawk_18 / MAS_GranTurismoS_10):
+        # UVs crossing v > 1 or v < 0 must wrap periodically (LinearWrap), never clamp.
+        # Top half (rows 0..3) opaque red, bottom half (rows 4..7) transparent blue.
+        top_opaque_bottom_clear = texture_blocks(
+            [(220, 40, 20, 255), (220, 40, 20, 255), (10, 20, 200, 0), (10, 20, 200, 0)],
+            fmt=99,
+            width=8,
+            height=8,
+        )
+        # Reader V in [0.75, 1.75]: 1 - V in [-0.75, +0.25].
+        # At V=1.75 -> 1-V=-0.75 -> mod 1.0 = 0.25 (top opaque red);
+        # At V=1.25 -> 1-V=-0.25 -> mod 1.0 = 0.75 (bottom transparent blue);
+        # At V=0.75 -> 1-V=+0.25 -> mod 1.0 = 0.25 (top opaque red).
+        draw = _label_draw(
+            kind="PrimaryLights",
+            part_name="headlightl",
+            slot="symbols_embossed",
+            path=LABEL_PATH,
+            groups=fh4.EXTERIOR,
+            uv=((0.25, 1.75), (0.75, 1.25), (0.5, 0.75)),
+            uv_transform=((0.25, 0.5), (-0.75, 1.0)),
+        )
+        body, _cabin, sheets = _read_with([draw], {LABEL_PATH: top_opaque_bottom_clear})
+        (ext_sub,) = body["headlightL"].subsections
+        sheet = np.asarray(sheets.sheet)
+        px = np.floor(decals.source_uv(body["headlightL"], ext_sub)[0] * fh4.SIZE).astype(int)
+        # Vertex 0 (V=1.75 -> wrapped 0.25): opaque red, not clamped edge.
+        self.assertGreaterEqual(int(sheet[px[0, 1], px[0, 0], 3]), 250)
+        self.assertGreater(int(sheet[px[0, 1], px[0, 0], 0]), 200)
+        # Vertex 1 (V=1.25 -> wrapped 0.75): transparent blue, proving modulo wrap across V=1.
+        self.assertLessEqual(int(sheet[px[1, 1], px[1, 0], 3]), 5)
+        # Vertex 2 (V=0.75 -> 0.25): opaque red.
+        self.assertGreaterEqual(int(sheet[px[2, 1], px[2, 0], 3]), 250)
+
+    def test_opaque_label_gutter_isolates_adjacent_badge_cutout_mask(self):
+        # Regression (LAM_GallardoLP570_11): an opaque label placed in (768, 1664, 512, 128)
+        # must leave an ALIGN (4 px) transparent moat below leather_embossedch1_001
+        # (y=1536..1664) so cutout.MASK_MARGIN (2 px) never picks up opaque alpha.
+        draw = _label_draw(
+            kind="Seats",
+            part_name="seatl",
+            slot="leather_embossedch1_003",
+            path=OPAQUE_PATH,
+            uv=((0.0, 1.0), (1.0, 1.0), (0.5, 0.0)),
+            uv_transform=((0.0, 1.0), (0.0, 1.0)),
+        )
+        sheets = planned(data={OPAQUE_PATH: OPAQUE_SRGB})
+        op_rgba = fh4_sheets._decode_label_t17(OPAQUE_SRGB)
+        sheets.plan_interior_labels(
+            [
+                (
+                    draw[1],
+                    draw[1].meshes[0],
+                    draw[1].materials[0],
+                    True,
+                    "leather_embossedch1_003",
+                    OPAQUE_PATH.casefold(),
+                    (1.0, 1.0),
+                    op_rgba,
+                )
+            ],
+            [(768, 1664, 512, 128)],
+        )
+        sheets.finish()
+        sheet = np.asarray(sheets.sheet)
+        # Rows 1664..1667 (directly below leather_embossedch1_001) and cols 768..771
+        # (directly right of symbols) must remain completely transparent (alpha == 0).
+        self.assertEqual(int(sheet[1664:1668, 768:1280, 3].max()), 0)
+        self.assertEqual(int(sheet[1664:1792, 768:772, 3].max()), 0)
+        # Opaque label itself sits inset at (772, 1668).
+        self.assertIn((772, 1668), sheets.images)
+        self.assertEqual(int(sheet[1668, 772, 3]), 255)
+
+    def test_full_128_swatch_table_fails_safe_on_opaque_fallback_and_never_exceeds_128(self):
+        sheets = planned()
+        for i in range(128):
+            sheets.solid((i, (i * 2) % 256, (i * 3) % 256), 1)
+        self.assertEqual(len(sheets.cells), 128)
+        # Direct solid() check rejects overflow without mutating self.cells to 129.
+        with self.assertRaises(ValueError):
+            sheets.solid((255, 255, 255), 3)
+        self.assertEqual(len(sheets.cells), 128)
+        self.assertNotIn((255, 255, 255), sheets.cells)
+        # Opaque label fallback via uv() fails safe cleanly without raising or growing > 128.
+        draw = _label_draw(path=OPAQUE_PATH)
+        mat = draw[1].materials[0]
+        sheets.surface_solids[id(mat)] = (255, 255, 255)
+        coords = sheets.uv(mat, draw[1], 0, 3)
+        self.assertEqual(len(coords), 3)
+        self.assertEqual(len(sheets.cells), 128)
+        self.assertNotIn((255, 255, 255), sheets.cells)
 
 
 if __name__ == "__main__":

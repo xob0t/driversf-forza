@@ -118,6 +118,55 @@ def _surface_window(draws, size, tiling, capacity):
         scale = reduced
 
 
+def _inset_cell(cell: tuple[int, int, int, int]) -> tuple[int, int, int, int] | None:
+    """Inset a sheet cell by one ALIGN (4 px) transparent moat on all four sides."""
+    from dsfforza.convert.dsf_materials import ALIGN
+
+    x, y, w, h = cell
+    iw, ih = w - 2 * ALIGN, h - 2 * ALIGN
+    return (x + ALIGN, y + ALIGN, iw, ih) if iw > 0 and ih > 0 else None
+
+
+def _uv_window(draws, size, tiling, capacity):
+    """Fallback periodic GaugeWindow from decoded UV0 when uv_transforms is absent."""
+    from dsfforza.convert.dsf_materials import ALIGN, PAD
+    from dsfforza.convert.fh4_dials import GaugeWindow, _aligned_bounds
+
+    from .mesh import decode
+
+    if np.shape(tiling) != (2,) or not np.isfinite(tiling).all():
+        return None
+    uvs = []
+    for model, mesh in draws:
+        xyz, _, start, indices = decode(model, mesh)
+        if not len(indices):
+            continue
+        uv = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=float)[indices]
+        if not len(uv) or not np.isfinite(uv).all():
+            return None
+        uvs.append(uv * (1.0, -1.0) + (0.0, 1.0))
+    if not uvs:
+        return None
+    pts = np.vstack(uvs)
+    lo_uv, hi_uv = pts.min(axis=0), pts.max(axis=0)
+    border = 2 * (1 + PAD) + 3 * (ALIGN - 1)
+    scale = np.asarray(size)
+    while True:
+        effective = tuple(scale * tiling)
+        bounds = _aligned_bounds(lo_uv * effective, hi_uv * effective)
+        if bounds is None:
+            return None
+        lo, hi = bounds
+        window = GaugeWindow(effective, tuple(lo.tolist()), tuple((hi - lo).tolist()))
+        if window.fits(capacity):
+            return window, tuple(scale)
+        reduced = np.maximum(1, np.floor(scale * (np.asarray(capacity) - border) / window.size).astype(int))
+        reduced = np.where(np.asarray(window.size) > capacity, reduced, scale)
+        if np.array_equal(reduced, scale):
+            return None
+        scale = reduced
+
+
 def _surface_fit(cells, draws, size, tiling):
     options = []
     for cell in cells:
@@ -194,7 +243,7 @@ def _decode_label_t17(data: bytes | None) -> np.ndarray | None:
         return None
     try:
         rgba = np.asarray(Image.open(io.BytesIO(data)).convert("RGBA"), dtype=np.uint8).copy()
-    except (OSError, ValueError):
+    except (OSError, ValueError, NotImplementedError):
         return None
     if rgba.shape != (height, width, 4):
         return None
@@ -518,10 +567,10 @@ class Sheets:
             if doors or any(not gauge_art(mat) for _, _, mat in (*gauges, *auxiliary)):
                 self.plan_gauges(gauges, auxiliary, paths, doors)
         self.plan_shift_patterns(patterns, paths)
-        remaining_cells = self.plan_surfaces(surfaces, paths)
+        remaining_cells = self.plan_surfaces(surfaces, paths, reserve=self._opaque_label_count(interior_labels))
+        self.counts.update({name: len(group) for name, group in paths.items()})
         cabin_labels = self.plan_interior_labels(interior_labels, remaining_cells)
         self.plan_rotors(rotors)
-        self.counts.update({name: len(group) for name, group in paths.items()})
         self.plan_lenses(existing, candidates, trim_filters, black_filters)
         self.plan_lamps(lamps)
         self.plan_cabin_badges(cabin_badges, cabin_labels)
@@ -682,10 +731,20 @@ class Sheets:
             return False
         if name in ART and ART[name][0] == OPACITY and OPACITY in mat.params.parameters:
             # Active t17 replaces inactive t16 (OPACITY) on named ART slots.
-            paths[name].add(key)
-            self.label_art[id(mat)] = (key, Image.fromarray(rgba), tiling)
+            art_key = key if tiling == (1.0, 1.0) else f"{key}@{tiling[0]:g}x{tiling[1]:g}"
+            paths[name].add(art_key)
+            self.label_art[id(mat)] = (art_key, Image.fromarray(rgba), tiling, None, None)
         labels.append((model, mesh, mat, driver, name, key, tiling, rgba))
         return True
+
+    def _opaque_label_count(self, labels) -> int:
+        return len(
+            {
+                (key, tiling)
+                for _, _, mat, _, _, key, tiling, rgba in labels
+                if id(mat) not in self.label_art and not (rgba[..., 3] < 128).any()
+            }
+        )
 
     def plan_interior_labels(self, labels, cells):
         """Route active t17 RGBA labels: DriverEye cutouts to cabin_art, opaque to interior."""
@@ -693,9 +752,12 @@ class Sheets:
             return []
         cabin_items = []
         opaque = defaultdict(list)
+        art_groups = defaultdict(list)
         tiles = {}
         for model, mesh, mat, driver, name, key, tiling, rgba in labels:
             is_art = id(mat) in self.label_art
+            if is_art:
+                art_groups[name, self.label_art[id(mat)][0], tiling].append((model, mesh, mat))
             is_cutout = bool((rgba[..., 3] < 128).any())
             if not is_cutout:
                 if not is_art:
@@ -712,8 +774,36 @@ class Sheets:
                     tiles[key, tiling] = tile
                 if (uv := _badge_uv(model, mesh, tile)) is not None:
                     cabin_items.append((mesh, tile, uv, key))
+        self._plan_label_art(art_groups)
         self._plan_opaque_labels(opaque, cells)
         return cabin_items
+
+    def _plan_label_art(self, art_groups):
+        """Bake periodic LinearWrap windows for named ART label slots inside an ALIGN moat."""
+        for (name, art_key, tiling), group in art_groups.items():
+            _, ax, ay, aw, ah = ART[name]
+            slot = self.paths.setdefault((name, art_key), sum(n == name for n, _ in self.paths))
+            total = self.counts[name] or 1
+            if slot >= total:
+                continue
+            columns = math.ceil(math.sqrt(total))
+            sw, sh = aw // columns, ah // math.ceil(total / columns)
+            inset = _inset_cell((ax + slot % columns * sw, ay + slot // columns * sh, sw, sh))
+            if inset is None:
+                continue
+            ix, iy, iw, ih = inset
+            image = self.label_art[id(group[0][2])][1]
+            draws = [(model, mesh) for model, mesh, _ in group]
+            fit = _surface_window(draws, image.size, tiling, (iw, ih)) or _uv_window(
+                draws, image.size, tiling, (iw, ih)
+            )
+            if fit is None:
+                continue
+            window, scale = fit
+            scaled = tuple(int(v) for v in scale)
+            self.images[ix, iy] = window.repeat(image.resize(scaled, Image.Resampling.LANCZOS))
+            for _, _, mat in group:
+                self.label_art[id(mat)] = (art_key, image, tiling, window, (ix, iy))
 
     def _plan_opaque_labels(self, opaque, cells):
         if not opaque:
@@ -732,21 +822,25 @@ class Sheets:
             rgba[..., 3] = 255  # Opaque interior art must never trigger NODAMAGE _paint_through.
             image = Image.fromarray(rgba)
             draws = [(model, mesh) for model, mesh, _, _ in group]
-            fit = _surface_fit(pool, draws, image.size, tiling)
+            # Keep an ALIGN (4 px) transparent moat (> cutout.MASK_MARGIN = 2 px)
+            # so opaque labels never bleed alpha into adjacent badge/symbol ART cells.
+            inset_map = {inset: raw for raw in pool if (inset := _inset_cell(raw)) is not None}
+            fit = _surface_fit(list(inset_map), draws, image.size, tiling)
             if fit is None:
                 rgb = _label_mean_rgb(rgba, cutout=False)
                 for _, _, mat, _ in group:
                     self.surface_solids[id(mat)] = rgb
                 continue
-            cell, window, size = fit
-            pool.remove(cell)
-            pos = cell[:2]
-            self.images[pos] = window.repeat(image.resize(size, Image.Resampling.LANCZOS))
+            inset_cell, window, size = fit
+            pool.remove(inset_map[inset_cell])
+            pos = inset_cell[:2]
+            scaled = tuple(int(v) for v in size)
+            self.images[pos] = window.repeat(image.resize(scaled, Image.Resampling.LANCZOS))
             for _, _, mat, _ in group:
                 self.surfaces[id(mat)] = window, pos
 
-    def plan_surfaces(self, surfaces, paths):
-        cells = _surface_cells(paths, len(surfaces))
+    def plan_surfaces(self, surfaces, paths, *, reserve=0):
+        cells = _surface_cells(paths, len(surfaces) + reserve)
         cache = {}
         # Prefer native resolution for the engine photo and the symbol cutouts.
         for binding in sorted(surfaces, key=lambda key: key[0] == "undercarriage"):
@@ -1090,6 +1184,14 @@ class Sheets:
         params = mat.params.parameters
         key, x, y, w, h = ART[name]
         label = None if heater else self.label_art.get(id(mat))
+        if label is not None and label[3] is not None:
+            window, pos = label[3], label[4]
+            uv = (
+                np.asarray(model.uvs[0][start : start + count], dtype=float)
+                if samples is None
+                else np.asarray(samples, dtype=float)
+            )
+            return [tuple(p) for p in (window.pixels(uv) + pos) / SIZE]
         if label is None and key not in params:
             return None
         path = label[0] if label is not None else params[key].path.casefold()
@@ -1102,6 +1204,8 @@ class Sheets:
         h //= math.ceil(total / columns)
         x += slot % columns * w
         y += slot // columns * h
+        if label is not None and (inset := _inset_cell((x, y, w, h))) is not None:
+            x, y, w, h = inset
         if (x, y) not in self.images:
             if label is not None:
                 im = label[1]
@@ -1145,7 +1249,7 @@ class Sheets:
             if fallback is None or ((pixels >= 1) & (pixels + 1 <= window.size)).all():
                 return [tuple(p) for p in (pixels + pos) / SIZE]
         if fallback is not None:
-            return self.solid(fallback, count)
+            return self._solid_fallback(fallback, count)
         name = "heater_mask" if heater else mat.name.lower().split("|")[0]
         if gauge_art(mat, self):
             name = "gayge_001"
@@ -1157,10 +1261,22 @@ class Sheets:
             rgb = (255, 255, 255)
         return self.solid(rgb, count)
 
+    def _solid_fallback(self, rgb, count):
+        if rgb not in self.cells and len(self.cells) >= 128:
+            target = fh4_emblems._SRGB_TO_LINEAR[np.asarray(rgb, dtype=np.uint8)]
+            rgb = min(
+                self.cells,
+                key=lambda c: float(np.sum((fh4_emblems._SRGB_TO_LINEAR[np.asarray(c, dtype=np.uint8)] - target) ** 2)),
+            )
+        return self.solid(rgb, count)
+
     def solid(self, rgb, count):
-        k = self.cells.setdefault(rgb, len(self.cells))
-        if k >= 128:
-            raise ValueError("too many source swatches")
+        k = self.cells.get(rgb)
+        if k is None:
+            if len(self.cells) >= 128:
+                raise ValueError("too many source swatches")
+            k = len(self.cells)
+            self.cells[rgb] = k
         return [((k % 16 + 0.5) / 16, (k // 16 + 56.5) / 64)] * count
 
     def finish(self):

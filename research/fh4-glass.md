@@ -1803,13 +1803,19 @@ draws (8 cars: `AUD_2_SportQuattro_86`, `CIT_2CV6Bond_81`,
     RGB (`surface_solids`) instead of dead-param green `(0, 255, 0)`. Named
     `OPACITY`-keyed `ART` slots (`symbols_embossed`, `int_symbolscustom_001`,
     with `OPACITY in mat.params.parameters` so `VOL_242Turbo_83`
-    `slot="symbols"` without `DIFFUSE` never splits `ART["symbols"]`) read
-    active `t17` RGBA in `self.label_art` instead of inactive white `t16`,
-    coexisting cleanly with sibling `HEATER_USE_DIFFUSE=False` `t16` draws.
-* **Opaque textures (`a_min >= 128`):** force `alpha = 255` and pack into
-  remaining free `ART` cells after `plan_surfaces` via `_surface_fit`
-  (`self.surfaces`, with linear 1x1 mip fallback in `self.surface_solids`),
-  staying on `interior` in both views (`0` `cabin_art`, `0` exterior cutouts).
+    `slot="symbols"` without `DIFFUSE` never splits `ART["symbols"]`) bake
+    periodic `LinearWrap` `GaugeWindow` tiles from active `t17` RGBA
+    (`self.label_art`, inset by an `ALIGN = 4` px transparent moat) instead of
+    clamped `atlas_uv` or inactive white `t16`, coexisting cleanly with sibling
+    `HEATER_USE_DIFFUSE=False` `t16` draws.
+* **Opaque textures (`a_min >= 128`):** reserve `opaque_count` cells in
+  `plan_surfaces` (so `JEE_Wrangler_12` keeps cell space alongside its four
+  ForzaVista surfaces), force `alpha = 255`, inset each candidate cell by an
+  `ALIGN = 4` px transparent moat (`> cutout.MASK_MARGIN = 2.0`, preventing
+  alpha bleed into adjacent badge cells such as `leather_embossedch1_001` on
+  `LAM_GallardoLP570_11`), and pack via `_surface_fit` (`self.surfaces`, with
+  fail-safe linear 1x1 mip fallback in `self.surface_solids`), staying on
+  `interior` in both views (`0` `cabin_art`, `0` exterior cutouts).
 
 ### 759-car replay and paired `--host-free` builds (`ocean`)
 
@@ -1822,13 +1828,17 @@ draws (8 cars: `AUD_2_SportQuattro_86`, `CIT_2CV6Bond_81`,
   * `0` PR #1224 shift-pattern diffs, `0` PR #1387 Cat 1 emboss diffs, `0`
     PR #1349 exterior badge diffs, `0` exterior `body_tris`/`body_mats` diffs.
   * `+1,334` DriverEye `cockpit_badge.fh4` triangles added across `52` cars
-    (`107` DriverEye cutout draws); `13` opaque draws across `8` cars mapped to
-    `interior` artwork in both views; all `104` `int_ch1_normdiffuseopacity`
-    `pass=0x38` pure-green `(0, 255, 0)` draws eliminated (`26` cars lose
-    `(0, 255, 0)` from `Sheets.cells` completely).
+    (`107` DriverEye cutout draws); all `13 / 13` opaque draws across `8` cars
+    (including both `JEE_Wrangler_12` seat draws) mapped to `interior` artwork
+    in both views; all `47 / 47` `label_art` materials use periodic
+    `LinearWrap` windows (`0.00%` bilinear coverage diff on wrapped triangles
+    of `JEE_Cherokee_14`, `JEE_Trackhawk_18`, `MAS_GranTurismoS_10`); all
+    `104` `int_ch1_normdiffuseopacity` `pass=0x38` pure-green `(0, 255, 0)`
+    draws eliminated (`26` cars lose `(0, 255, 0)` from `Sheets.cells`
+    completely).
   * Net exterior LOD1 `cockpit_badge` geometric cutout delta across all 759
-    cars: **`-4,588` triangles** (`+0` on `ATS_GT_18`, `+0` on
-    `VOL_242Turbo_83`).
+    cars: **`-5,505` triangles** (`+0` on `ATS_GT_18`, `+0` on
+    `LAM_GallardoLP570_11` (`13,492 -> 13,492`), `+0` on `VOL_242Turbo_83`).
 * **Paired `--host-free` builds (`8` cars, `/tmp/fix1223/out/fleet_{before,after}`):**
   All `16` `.dsfcar` packages pass `dsfcar.validate == []` with identical
   `requires` lists (`0` new shaders/capabilities).

@@ -203,7 +203,8 @@ def shift_pattern_path(mesh, mat):
     fields = mat.params.parameters
     path = getattr(fields.get(SHIFT_DIFFUSE), "path", None)
     if (
-        path
+        isinstance(path, str)
+        and path
         and path.replace("\\", "/").casefold().startswith("game:/media/cars/_library/textures/shiftpatterns/swatches/")
         and getattr(fields.get(HEATER_USE_DIFFUSE), "value", None) is True
         and getattr(fields.get(HEATER_ZERO_DIFFUSE), "value", None) is False
