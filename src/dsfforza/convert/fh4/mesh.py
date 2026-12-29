@@ -488,7 +488,7 @@ def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False, chrome=
             return xyz[:0], [], indices[:0], False
         uv = sheets.solid(colour, len(xyz))
     else:
-        uv = sheets.uv(mat, model, start, len(xyz), samples=samples, heater=heater, lamp_lens=lamp_lens)
+        uv = sheets.uv(mat, model, start, len(xyz), samples=samples, heater=heater, lamp_lens=lamp_lens, mesh=mesh)
     numpy_uv = bool(len(xyz)) and isinstance(uv[0][0], np.floating)
     numpy_uv1 = numpy_uv
     uv = np.asarray(uv, dtype=float).reshape(len(xyz), 2)

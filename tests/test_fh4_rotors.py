@@ -287,6 +287,7 @@ class RotorSwatchTests(unittest.TestCase):
         nrm = np.array([[1.0, 0.0, 0.0]] * 3)
         faces = np.array([[0, 1, 2]])
         uv3_by_mesh = {}
+        uv_tr = [((0.0, 1.0), (0.0, 1.0))] * 4
 
         class _FakeModel:
             def __init__(self):
@@ -294,8 +295,22 @@ class RotorSwatchTests(unittest.TestCase):
                 self.draw_groups = 1
                 self.uvs = []
                 self.meshes = [
-                    Obj(name="rotor_a", material_id=0, render_pass=0x11, levels_of_detail=2, vertex_layout_id=0),
-                    Obj(name="rotor_b", material_id=0, render_pass=0x11, levels_of_detail=8, vertex_layout_id=0),
+                    Obj(
+                        name="rotor_a",
+                        material_id=0,
+                        render_pass=0x11,
+                        levels_of_detail=2,
+                        vertex_layout_id=0,
+                        uv_transforms=uv_tr,
+                    ),
+                    Obj(
+                        name="rotor_b",
+                        material_id=0,
+                        render_pass=0x11,
+                        levels_of_detail=8,
+                        vertex_layout_id=0,
+                        uv_transforms=uv_tr,
+                    ),
                 ]
                 self.vertex_layouts = [Obj(elements={"TEXCOORD3": Obj(format=35)})]
 
@@ -316,13 +331,246 @@ class RotorSwatchTests(unittest.TestCase):
         atlas.plan([("Brakes", model, 10, 0, False)], set())
 
         model.process_mesh(model.meshes[0])
-        uv_a = atlas.uv(mat, model, 0, 3)
+        uv_a = atlas.uv(mat, model, 0, 3, mesh=model.meshes[0])
         model.process_mesh(model.meshes[1])
-        uv_b = atlas.uv(mat, model, 0, 3)
+        uv_b = atlas.uv(mat, model, 0, 3, mesh=model.meshes[1])
 
         self.assertEqual(uv_a, atlas.solid((0, 0, 0), 3))
         self.assertEqual(uv_b, atlas.solid((255, 255, 255), 3))
         self.assertEqual(atlas.unresolved, set())
+
+    def test_sheets_plan_rotors_no_collision_on_identical_endpoints_or_shared_uv3_buffer(self):
+        # Top half (unflipped v in [0, 0.5)) -> alpha=0; bottom half (unflipped v in [0.5, 1.0)) -> alpha=255.
+        t18 = np.zeros((4, 4, 4), dtype=np.uint8)
+        t18[2:, :, 3] = 255
+        ns = _ns({"t18": _rgba8_dds(t18)})
+        mat = _rotor_mat(
+            c0=(0.0, 0.0, 0.0, 1.0),
+            c2=(0.0, 0.0, 0.0, 1.0),
+            c3=(1.0, 1.0, 1.0, 1.0),
+            c4=(1.0, 1.0),
+            diff_lerp=False,
+            grain_blend=False,
+            t17=None,
+            t19=None,
+        )
+        # 5 vertices so endpoints [0] and [-1] are identical, while interior vertices [1..3] form the active triangle.
+        pts = np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1.0, 1.0, 0.0],
+            ]
+        )
+        nrm = np.array([[1.0, 0.0, 0.0]] * 5)
+        uv_tr = [((0.0, 1.0), (0.0, 1.0))] * 4
+
+        # Case 1: identical vertex range (0, 5) and identical UV endpoints [0] & [-1], different interior UV3.
+        uv3_dark = [(0.25, 0.875), (0.25, 0.875), (0.25, 0.875), (0.25, 0.875), (0.25, 0.875)]
+        uv3_bright = [(0.25, 0.875), (0.25, 0.125), (0.25, 0.125), (0.25, 0.125), (0.25, 0.875)]
+        faces_interior = np.array([[1, 2, 3]])
+
+        class _InteriorModel:
+            def __init__(self):
+                self.materials = [mat]
+                self.draw_groups = 1
+                self.uvs = []
+                self.meshes = [
+                    Obj(
+                        name="rotor_dark",
+                        material_id=0,
+                        render_pass=0x11,
+                        levels_of_detail=2,
+                        vertex_layout_id=0,
+                        uv_transforms=uv_tr,
+                    ),
+                    Obj(
+                        name="rotor_bright",
+                        material_id=0,
+                        render_pass=0x11,
+                        levels_of_detail=8,
+                        vertex_layout_id=0,
+                        uv_transforms=uv_tr,
+                    ),
+                ]
+                self.vertex_layouts = [Obj(elements={"TEXCOORD3": Obj(format=35)})]
+                self._uvs = {id(self.meshes[0]): uv3_dark, id(self.meshes[1]): uv3_bright}
+
+            def process_mesh(self, mesh):
+                self.uvs = [[(0.0, 0.0)] * 5] * 3 + [self._uvs[id(mesh)]]
+                return None, faces_interior, pts, nrm, 0, None
+
+        m1 = _InteriorModel()
+        atlas1 = fh4.Sheets(ns)
+        atlas1.plan([("Brakes", m1, 10, 0, False)], set())
+        _, v_dark, _, _ = fh4.mesh_data(m1, m1.meshes[0], mat, "rotor_dark", 0, atlas1)
+        _, v_bright, _, _ = fh4.mesh_data(m1, m1.meshes[1], mat, "rotor_bright", 0, atlas1)
+        np.testing.assert_allclose(v_dark._arrays[2], atlas1.solid((0, 0, 0), 5))
+        np.testing.assert_allclose(v_bright._arrays[2], atlas1.solid((255, 255, 255), 5))
+        # Direct Sheets.uv(..., mesh=None) also distinguishes differing interior UV3 bytes.
+        m1.process_mesh(m1.meshes[0])
+        self.assertEqual(atlas1.uv(mat, m1, 0, 5), atlas1.solid((0, 0, 0), 5))
+        m1.process_mesh(m1.meshes[1])
+        self.assertEqual(atlas1.uv(mat, m1, 0, 5), atlas1.solid((255, 255, 255), 5))
+
+        # Case 2: identical vertex range AND identical full UV3 buffer, different triangle indices (JAG_XFRS_15 LOD pair).
+        shared_uv3 = [(0.25, 0.875), (0.25, 0.875), (0.25, 0.875), (0.25, 0.125), (0.25, 0.125), (0.25, 0.125)]
+        pts6 = np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [0.0, 1.0, 1.0],
+            ]
+        )
+        nrm6 = np.array([[1.0, 0.0, 0.0]] * 6)
+
+        class _SharedBufferModel:
+            def __init__(self):
+                self.materials = [mat]
+                self.draw_groups = 1
+                self.uvs = []
+                self.meshes = [
+                    Obj(
+                        name="rotor_lod1",
+                        material_id=0,
+                        render_pass=0x11,
+                        levels_of_detail=2,
+                        vertex_layout_id=0,
+                        uv_transforms=uv_tr,
+                    ),
+                    Obj(
+                        name="rotor_lod2",
+                        material_id=0,
+                        render_pass=0x11,
+                        levels_of_detail=8,
+                        vertex_layout_id=0,
+                        uv_transforms=uv_tr,
+                    ),
+                ]
+                self.vertex_layouts = [Obj(elements={"TEXCOORD3": Obj(format=35)})]
+                self._faces = {id(self.meshes[0]): np.array([[0, 1, 2]]), id(self.meshes[1]): np.array([[3, 4, 5]])}
+
+            def process_mesh(self, mesh):
+                self.uvs = [[(0.0, 0.0)] * 6] * 3 + [shared_uv3]
+                return None, self._faces[id(mesh)], pts6, nrm6, 0, None
+
+        m2 = _SharedBufferModel()
+        atlas2 = fh4.Sheets(ns)
+        atlas2.plan([("Brakes", m2, 10, 0, False)], set())
+        _, v_lod1, _, _ = fh4.mesh_data(m2, m2.meshes[0], mat, "rotor_lod1", 0, atlas2)
+        _, v_lod2, _, _ = fh4.mesh_data(m2, m2.meshes[1], mat, "rotor_lod2", 0, atlas2)
+        np.testing.assert_allclose(v_lod1._arrays[2], atlas2.solid((0, 0, 0), 6))
+        np.testing.assert_allclose(v_lod2._arrays[2], atlas2.solid((255, 255, 255), 6))
+
+    def test_zero_area_degenerate_triangles_fail_closed_and_mixed_skips_zero_area(self):
+        t18 = np.zeros((4, 4, 4), dtype=np.uint8)
+        t18[2:, :, 3] = 255
+        ns = _ns({"t18": _rgba8_dds(t18)})
+        mat = _rotor_mat(
+            c0=(0.0, 0.0, 0.0, 1.0),
+            c2=(0.0, 0.0, 0.0, 1.0),
+            c3=(1.0, 1.0, 1.0, 1.0),
+            c4=(1.0, 1.0),
+            diff_lerp=False,
+            grain_blend=False,
+            t17=None,
+            t19=None,
+        )
+        tri_dark = np.array([[[0.25, 0.125], [0.25, 0.125], [0.25, 0.125]]])
+        tri_bright = np.array([[[0.25, 0.875], [0.25, 0.875], [0.25, 0.875]]])
+        uv3_both = np.concatenate([tri_dark, tri_bright], axis=0)
+        # All-zero-area triangles must fail closed (None), not fall back to uniform weights.
+        self.assertIsNone(materials.rotor_swatch(ns, mat, uv3_tris=uv3_both, areas=np.array([0.0, 0.0])))
+        # Constant-endpoint rotor with all-zero-area triangles also fails closed.
+        const_mat = _rotor_mat(
+            c0=(0.0, 0.0, 0.0, 1.0),
+            c2=(0.1, 0.1, 0.1, 1.0),
+            c3=(0.1, 0.1, 0.1, 1.0),
+            diff_lerp=False,
+            grain_blend=False,
+            t18=None,
+            t17=None,
+            t19=None,
+        )
+        self.assertIsNone(materials.rotor_swatch(ns, const_mat, uv3_tris=uv3_both, areas=np.array([0.0, 0.0])))
+        # Mixed zero-area + positive-area skips the degenerate bright triangle cleanly -> (0, 0, 0).
+        self.assertEqual(materials.rotor_swatch(ns, mat, uv3_tris=uv3_both, areas=np.array([2.0, 0.0])), (0, 0, 0))
+        # Negative, NaN, mismatched, and boolean areas all fail closed.
+        for bad_areas in (
+            np.array([-1.0, 2.0]),
+            np.array([float("nan"), 1.0]),
+            np.array([1.0]),
+            [True, 1.0],
+            np.array([True, False]),
+            ["bad", 1.0],
+        ):
+            with self.subTest(bad_areas=bad_areas):
+                self.assertIsNone(materials.rotor_swatch(ns, mat, uv3_tris=uv3_both, areas=bad_areas))
+
+    def test_plan_rotors_missing_or_invalid_uv_transforms_and_degenerate_mesh_fail_closed(self):
+        t18 = _const_alpha_dds(200)
+        ns = _ns({"t18": t18})
+        mat = _rotor_mat(
+            c0=(0.0, 0.0, 0.0, 1.0),
+            c2=(0.0, 0.0, 0.0, 1.0),
+            c3=(1.0, 1.0, 1.0, 1.0),
+            c4=(1.0, 1.0),
+            diff_lerp=False,
+            grain_blend=False,
+            t17=None,
+            t19=None,
+        )
+        good_tr = ((0.0, 1.0), (0.0, 1.0))
+        good_pts = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+        degen_pts = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]])  # collinear -> area 0
+        nrm = np.array([[1.0, 0.0, 0.0]] * 3)
+        faces = np.array([[0, 1, 2]])
+
+        bad_cases = [
+            ("missing_uv_transforms", None, good_pts),
+            ("short_uv_transforms", [good_tr, good_tr, good_tr], good_pts),
+            ("none_uv_transform_3", [good_tr, good_tr, good_tr, None], good_pts),
+            ("bool_uv_transform_3", [good_tr, good_tr, good_tr, ((True, 1.0), (0.0, 1.0))], good_pts),
+            ("nan_uv_transform_3", [good_tr, good_tr, good_tr, ((float("nan"), 1.0), (0.0, 1.0))], good_pts),
+            ("degenerate_zero_area_mesh", [good_tr] * 4, degen_pts),
+        ]
+        for label, uv_tr, pts in bad_cases:
+            with self.subTest(case=label):
+                mesh = Obj(
+                    name="rotor_bad",
+                    material_id=0,
+                    render_pass=0x11,
+                    levels_of_detail=2,
+                    vertex_layout_id=0,
+                )
+                if uv_tr is not None:
+                    mesh.uv_transforms = uv_tr
+
+                class _BadModel:
+                    def __init__(self, m=mesh, p=pts):
+                        self.materials = [mat]
+                        self.draw_groups = 1
+                        self.uvs = [[(0.0, 0.0)] * 3] * 4
+                        self.meshes = [m]
+                        self.vertex_layouts = [Obj(elements={"TEXCOORD3": Obj(format=35)})]
+                        self._pts = p
+
+                    def process_mesh(self, _mesh):
+                        return None, faces, self._pts, nrm, 0, None
+
+                model = _BadModel()
+                atlas = fh4.Sheets(ns)
+                atlas.plan([("Brakes", model, 2, 0, False)], set())
+                self.assertIn((id(model), id(mesh)), atlas.rotors)
+                self.assertIsNone(atlas.rotors[id(model), id(mesh)])
+                uv = atlas.uv(mat, model, 0, 3, mesh=mesh)
+                self.assertEqual(uv, atlas.solid((255, 255, 255), 3))
+                self.assertIn("rotor_drilled_001", atlas.unresolved)
 
     def test_fail_closed_on_missing_or_invalid_parameters_and_textures(self):
         ns = _ns({"t18": _const_alpha_dds(200), "t17": _const_alpha_dds(180), "t19": _bc4_const_dds(128)})
@@ -339,6 +587,23 @@ class RotorSwatchTests(unittest.TestCase):
             ("out_of_range_c3", _rotor_mat(c3=(1.5, 0.5, 0.5, 1.0))),
             ("negative_c2", _rotor_mat(c2=(-0.1, 0.1, 0.1, 1.0))),
             ("non_bool_switch", _rotor_mat(diff_lerp=None)),
+            # Malformed numeric / non-sequence types must return None (never raise TypeError/ValueError).
+            ("scalar_c0", _rotor_mat(c0=5)),
+            ("string_c0", _rotor_mat(c0="abc")),
+            ("string_elems_c0", _rotor_mat(c0=("a", "b", "c"))),
+            ("dict_c2", _rotor_mat(c2={0: 0.1, 1: 0.1, 2: 0.1})),
+            ("none_elem_c2", _rotor_mat(c2=(0.1, 0.1, None, 1.0))),
+            ("string_c4", _rotor_mat(c4=("bad", 1.0))),
+            ("none_c4", _rotor_mat(c4=(None, 1.0))),
+            ("scalar_c4", _rotor_mat(c4=18.0)),
+            ("non_str_t18_path", _rotor_mat(t18=123)),
+            # Booleans inside vector/tiling params must not be coerced to 1.0 / 0.0.
+            ("bool_in_c0", _rotor_mat(c0=(True, False, 0.5, 1.0))),
+            ("bool_in_c2", _rotor_mat(c2=(False, False, False, 1.0))),
+            ("bool_in_c3", _rotor_mat(c3=(True, True, True, 1.0))),
+            ("bool_ndarray_c3", _rotor_mat(c3=np.array([True, False, True]))),
+            ("bool_in_c4_u", _rotor_mat(c4=(True, 1.0))),
+            ("bool_in_c4_v", _rotor_mat(c4=(1.0, False))),
         ]
         for label, mat in cases:
             with self.subTest(case=label):

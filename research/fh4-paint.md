@@ -1270,7 +1270,13 @@ Replayed all 759 stock FH4 player scenes (`49c56e05` vs after):
 * Zero errors, zero metadata/lamp/badge mismatches, zero changes on all 80
   no-rotor cars, peak `Sheets.cells` `74 -> 77` (limit `128`), and unresolved
   car/slot pairs dropped `7,110 -> 6,280` (`-830`, resolving 100% of all 2,951
-  `rotor` and `ambakes_rotor` draws).
+  `rotor` and `ambakes_rotor` draws, which previously fell through to
+  `Sheets`' unresolved `(255, 255, 255)` white cell before wheel scaling).
+  Keying planned rotor swatches by `(id(model), id(mesh))` eliminates all 42
+  draw-key collisions across the 19 player cars whose LOD meshes share a vertex
+  range and UV3 buffer (e.g. `JAG_MkII38_59` and `JAG_XFRS_15` `LODS0`
+  `(180, 181, 180)` vs `LOD123` `(180, 181, 181)`), with 0 collisions and 0
+  `mesh_data` mismatches across all 2,983 rotor draws (692 archives).
 * Distinct material families cleanly separate by shader inputs without fitting:
   iron discs (`ACU_IntegraR_01` `(179, 180, 180)`, `NIS_GTR_17` `(180, 181, 180)`),
   metallic carbon-ceramic (`POR_911GT3RS_16` front `(65, 65, 65)`,

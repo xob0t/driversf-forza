@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import struct
 from pathlib import PureWindowsPath
 
@@ -981,31 +982,99 @@ def _ch2_lerp_swatch(ns, params):
     return fh4_forzavista.reflectance((0.0, 0.0, 0.0), f0)
 
 
+def _rotor_num(value) -> float | None:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+        return None
+    num = float(value)
+    return num if math.isfinite(num) else None
+
+
+def _has_bool(value) -> bool:
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, (list, tuple)):
+        return any(_has_bool(item) for item in value)
+    return False
+
+
+def _rotor_float_array(values, *, ndim: int) -> np.ndarray | None:
+    if not isinstance(values, np.ndarray) and _has_bool(values):
+        return None
+    try:
+        arr = np.asarray(values)
+    except (TypeError, ValueError):
+        return None
+    if arr.ndim != ndim or arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.number):
+        return None
+    out = arr.astype(np.float64, copy=False)
+    return out if np.isfinite(out).all() else None
+
+
 def _rotor_vec(params, key) -> np.ndarray | None:
     val = getattr(params.get(key), "value", None)
-    if val is None or len(val) < 3:
+    if isinstance(val, np.ndarray):
+        if val.ndim != 1 or len(val) < 3 or val.dtype == np.bool_:
+            return None
+        items = val[:3].tolist()
+    elif isinstance(val, (tuple, list)) and len(val) >= 3:
+        items = val[:3]
+    else:
         return None
-    vec = np.asarray(val[:3], dtype=np.float64)
-    if not np.isfinite(vec).all() or (vec < 0.0).any() or (vec > 1.0).any():
+    nums = [_rotor_num(x) for x in items]
+    if any(x is None or x < 0.0 or x > 1.0 for x in nums):
         return None
-    return vec
+    return np.array(nums, dtype=np.float64)
+
+
+def _rotor_tiling(params, key) -> tuple[float, float] | None:
+    val = getattr(params.get(key), "value", None)
+    if isinstance(val, np.ndarray):
+        if val.ndim != 1 or len(val) != 2 or val.dtype == np.bool_:
+            return None
+        items = val.tolist()
+    elif isinstance(val, (tuple, list)) and len(val) == 2:
+        items = val
+    else:
+        return None
+    u, v = _rotor_num(items[0]), _rotor_num(items[1])
+    return (u, v) if u is not None and v is not None else None
+
+
+def _rotor_uv3_inputs(uv3_tris, areas) -> tuple[np.ndarray, np.ndarray | None] | None:
+    uv3 = _rotor_float_array(uv3_tris, ndim=3)
+    if uv3 is None or uv3.shape[1:] != (3, 2) or not len(uv3):
+        return None
+    if areas is None:
+        return uv3, None
+    area_arr = _rotor_float_array(areas, ndim=1)
+    if area_arr is None or len(area_arr) != len(uv3) or (area_arr < 0.0).any():
+        return None
+    keep = area_arr > 0.0
+    if not keep.any():
+        return None
+    uv3 = uv3[keep]
+    area_arr = area_arr[keep]
+    total = float(area_arr.sum())
+    if not math.isfinite(total) or total <= 0.0:
+        return None
+    return uv3, area_arr / total
 
 
 def _decode_rotor_channel(ns, field, *, channel: int) -> np.ndarray | None:
     """Cached per-car linear plane for rotor T18.a / T17.a (channel=3) or T19.r (channel=0)."""
     path = getattr(field, "path", None)
-    if not path:
+    if not isinstance(path, str) or not path:
         return None
     planes = ns.setdefault("rotor_channels", {}) if isinstance(ns, dict) else {}
     key = path.casefold(), channel
     if key not in planes:
         if channel == 0:
             lin = _decode_linear_rgb(ns, path, {})
-            planes[key] = lin[:, :, 0] if lin is not None else None
+            planes[key] = lin[:, :, 0] if lin is not None and lin.size else None
         else:
             data = fh4_calipers._load_dds_bytes(ns, path, {})
             decoded = fh4_calipers._decode_dds_rgba(data) if data is not None else None
-            if decoded is None:
+            if decoded is None or not decoded[0].size:
                 planes[key] = None
             else:
                 rgba, fmt = decoded
@@ -1044,7 +1113,7 @@ def _rotor_uv3_reflectance(
     c3: np.ndarray,
     c4: tuple[float, float],
     uv3_tris: np.ndarray,
-    areas: np.ndarray | None,
+    tri_weights: np.ndarray | None,
 ) -> tuple[int, int, int]:
     b0, b1, b2 = _ROTOR_QUAD
     u3 = uv3_tris[:, :, 0]
@@ -1058,12 +1127,10 @@ def _rotor_uv3_reflectance(
         w = a18 + m19 * (a17 - a18)
     else:
         w = a18
-    n_tris = len(uv3_tris)
-    area_sum = float(areas.sum()) if areas is not None and len(areas) == n_tris else 0.0
-    if area_sum > 0.0:
-        wt = (areas / area_sum)[:, None] / len(b0)
+    if tri_weights is not None:
+        wt = tri_weights[:, None] / len(b0)
     else:
-        wt = np.full((n_tris, 1), 1.0 / (n_tris * len(b0)), dtype=np.float64)
+        wt = np.full((len(uv3_tris), 1), 1.0 / (len(uv3_tris) * len(b0)), dtype=np.float64)
     d = c0 + a18[..., None] * (c1 - c0) if c1 is not None else c0
     f0 = c2 + w[..., None] * (c3 - c2)
     r_bar = ((d * (1.0 - f0) + f0) * wt[..., None]).sum(axis=(0, 1))
@@ -1072,9 +1139,16 @@ def _rotor_uv3_reflectance(
 
 def rotor_swatch(ns, mat, *, uv3_tris: np.ndarray | None = None, areas: np.ndarray | None = None):
     """Clean normal-incidence reflectance for rotor / ambakes_rotor (PS 129-194, 1732-1733)."""
-    if getattr(mat.params, "shader_name", None) not in ROTOR_SHADERS:
+    mat_params = getattr(mat, "params", None)
+    params = getattr(mat_params, "parameters", None)
+    if getattr(mat_params, "shader_name", None) not in ROTOR_SHADERS or not isinstance(params, dict):
         return None
-    params = mat.params.parameters
+    uv3_arr, tri_weights = None, None
+    if uv3_tris is not None:
+        checked = _rotor_uv3_inputs(uv3_tris, areas)
+        if checked is None:
+            return None
+        uv3_arr, tri_weights = checked
     diff_lerp = getattr(params.get(ROTOR_DIFFUSE_LERP), "value", None)
     grain_blend = getattr(params.get(ROTOR_GRAIN_BLEND), "value", None)
     c0 = _rotor_vec(params, ROTOR_DIFFUSE_A)
@@ -1089,19 +1163,19 @@ def rotor_swatch(ns, mat, *, uv3_tris: np.ndarray | None = None, areas: np.ndarr
     f0_varies = not np.array_equal(c2, c3)
     if not diff_varies and not f0_varies:
         return fh4_forzavista.reflectance(c0, c2)
-    tiling = getattr(params.get(ROTOR_DISC_TILING), "value", None)
-    if not isinstance(tiling, tuple) or len(tiling) != 2 or not all(np.isfinite(tiling)):
-        return None
-    t18 = _decode_rotor_channel(ns, params.get(ROTOR_DISC_MAP), channel=3)
-    if t18 is None:
+    tiling = _rotor_tiling(params, ROTOR_DISC_TILING)
+    t18 = _decode_rotor_channel(ns, params.get(ROTOR_DISC_MAP), channel=3) if tiling is not None else None
+    if tiling is None or t18 is None:
         return None
     need_grain = grain_blend and f0_varies
     t17 = _decode_rotor_channel(ns, params.get(ROTOR_GRAIN_MAP), channel=3) if need_grain else None
     t19 = _decode_rotor_channel(ns, params.get(ROTOR_BLEND_MAP), channel=0) if need_grain else None
     if need_grain and (t17 is None or t19 is None):
         return None
-    if uv3_tris is not None and len(uv3_tris) and np.isfinite(uv3_tris).all():
-        return _rotor_uv3_reflectance(t18, t17, t19, c0, c1 if diff_varies else None, c2, c3, tiling, uv3_tris, areas)
+    if uv3_arr is not None:
+        return _rotor_uv3_reflectance(
+            t18, t17, t19, c0, c1 if diff_varies else None, c2, c3, tiling, uv3_arr, tri_weights
+        )
     m18 = float(t18.mean())
     d = c0 + m18 * (c1 - c0) if diff_varies else c0
     w = m18 + float(t19.mean()) * (float(t17.mean()) - m18) if need_grain else m18
