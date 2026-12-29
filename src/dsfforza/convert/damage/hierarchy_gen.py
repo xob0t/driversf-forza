@@ -2859,18 +2859,18 @@ def finalize_host_free_upvh(upvh_data: bytes, dmg, gen: GeneratedHierarchy) -> b
     Recompute hinges, the role-46 marker, and the root hull directly from the final
     Forza geometry (leaving ``independent`` aero/pop-up pivots and FH4 door hinges
     untouched)."""
+    from dsfforza.convert import fh4_doors
+
     h = upvh.parse(upvh_data)
     out = bytearray(upvh_data)
     ind_groups = dmg.independent.groups if dmg.independent is not None else {}
-    fh4_doors = getattr(getattr(dmg.car, "scene", None), "door_hinges", None) or {}
-    swinging = getattr(dmg, "swinging", ())
 
     # 1. Hinged panel pivots directly from final Forza panel boxes (no hb.to(fb) double-map).
     for r in h.records:
         if r.type != 1 or r.hinge < 0 or r.role in NOT_MOVED or r.role not in ROLE_TEMPLATES_266:
             continue
         pair = (max(r.slot, 0) & 0xFF, r.model & 0xFF)
-        if pair in ind_groups or (r.role in fh4_doors and pair in swinging):
+        if pair in ind_groups or fh4_doors.active_door_hinge(dmg, r, pair) is not None:
             continue
         pts = dmg.boxes.get(pair)
         fb = (robust_box(pts) if pts is not None and len(pts) else None) or gen.layout.panels.get(r.role)

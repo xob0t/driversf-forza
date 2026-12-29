@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
+import functools
+import io
 import math
 import struct
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
 from dsfforza.convert import fh4_glass
-from dsfforza.formats import fh4_skeleton
+from dsfforza.formats import fh4_skeleton, upvh
 
 # UPVH front-door roles: 31 is +x (LF in DSF), 32 is -x (RF in DSF).
 # Keep DOOR_ROLES front-only until hierarchy_gen claims proved rear doors too
@@ -22,6 +26,11 @@ ALL_DOOR_ROLES = DOOR_ROLES + REAR_DOOR_ROLES
 # Alias retained for host_select._fh4_rear_doors.
 REAR_GLASS_ROLES = dict(REAR_DOOR_ROLES)
 DOOR_PARTS = (("LF", "doorlf"), ("RF", "doorrf"), ("LR", "doorlr"), ("RR", "doorrr"))
+# Symmetry-plane x signs for side rear doors: Forza model space uses -x left / +x right,
+# while DSF car space uses +x left / -x right (research/hosts.md, #1394).
+_REAR_FORZA_SIGN = {"boneDoorLR": -1.0, "boneDoorRR": 1.0}
+_REAR_DSF_SIGN = {54: 1.0, 55: -1.0}
+_REAR_ROLE_BONE = {role: bone for bone, role in REAR_DOOR_ROLES}
 
 # Pure 1-DOF hinge kinematic gates across all 759 FH4 stock cars / 1,518 sides
 # (research/fh4-doors.md, "759-car kinematics"):
@@ -46,6 +55,73 @@ class DoorHinge:
     axis: tuple[float, float, float]
 
 
+@functools.lru_cache(maxsize=1)
+def _carscene_reader():
+    from dsfforza.convert import fh4
+
+    return fh4.reader()
+
+
+def _rear_axle_z(archive) -> float | None:
+    """Rearmost wheel-hub Z in Forza model space (+z rear) from the archive's CarScene."""
+    if archive is None or not hasattr(archive, "namelist"):
+        return None
+    matches = [
+        name for name in archive.namelist() if "/" not in name and "\\" not in name and name.lower().endswith(".carbin")
+    ]
+    if len(matches) != 1:
+        return None
+    from dsfforza.convert import fh4
+
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            scene = fh4.scene_file(_carscene_reader(), archive, Path(matches[0]).stem)
+    except (ValueError, KeyError, IndexError, struct.error, OSError):
+        return None
+    models = getattr(scene.part_wheels, "models", None) or ()
+    hub_zs = [-m.transform[3][2] for m in models]
+    return max(hub_zs) if hub_zs else None
+
+
+def _rear_mesh_on_side(side: str, rows) -> bool:
+    """True when decoded Doors meshes stay strictly on their side of the x=0 symmetry plane.
+
+    Across all 759 FH4 stock cars (113 rear-bone cars, research/hosts.md #1394):
+    - All 215 side rear doors (110 cars) satisfy min(x * sign) >= +0.4995 m.
+    - All 5 non-side rear bones (MIN_Traveller_65 LR/RR, FOR_Transit_65 LR/RR split
+      rear cargo doors and HOT_2JetZ_18 LR centred canopy) touch or cross x = 0.
+    """
+    from dsfforza.convert.fh4 import mesh as fh4_mesh
+
+    sign = -1.0 if side == "LR" else 1.0
+    for model, mesh in rows:
+        if not (hasattr(model, "vertex_layouts") and hasattr(model, "index_buffer")):
+            continue
+        bone = model.skeleton.bones[mesh.bone_index]
+        (xyz, _nrm, _start, idx), _uvs, _cols = fh4_mesh._decode_buffers(
+            model,
+            mesh,
+            0,
+            np.asarray(model.transform, dtype=float),
+            np.asarray(bone.transform, dtype=float),
+        )
+        if len(idx) and float((xyz[np.unique(idx), 0] * sign).min()) <= 0.0:
+            return False
+    return True
+
+
+def _is_rear_side_door(side: str, transform, rows, rear_axle: float | None) -> bool:
+    """Exclude rear split tailgates/barn doors behind the rear axle and wrong-side/x=0 pivots."""
+    sign = -1.0 if side == "LR" else 1.0
+    # Side doors pivot on their own side of x = 0 and ahead of the rear axle
+    # (0.889 m empty chasm [-0.394, +0.495] m across all 759 FH4 cars, #1394).
+    if transform[3][0] * sign <= 0.0:
+        return False
+    if rear_axle is not None and -transform[3][2] >= rear_axle:
+        return False
+    return _rear_mesh_on_side(side, rows)
+
+
 def door_bindings(parts, panes, archive, *, known=None):
     """Prove rigid door bone transforms directly from stock Doors meshes and clips."""
     from dsfforza.convert import fh4
@@ -60,6 +136,8 @@ def door_bindings(parts, panes, archive, *, known=None):
                 groups[part_to_side[part]].append((model, mesh))
 
     bindings = dict(known or {})
+    rear_axle_loaded = False
+    rear_axle = None
     for side, _door_part in DOOR_PARTS:
         bone_name = "boneDoor" + side
         if bone_name in bindings:
@@ -69,7 +147,14 @@ def door_bindings(parts, panes, archive, *, known=None):
             continue
         transforms = _rigid_bone_transforms(bone_name, rows)
         if len(transforms) == 1 and fh4_glass._opens(archive, side):
-            bindings[bone_name] = next(iter(transforms))
+            transform = next(iter(transforms))
+            if side in ("LR", "RR"):
+                if not rear_axle_loaded:
+                    rear_axle = _rear_axle_z(archive)
+                    rear_axle_loaded = True
+                if not _is_rear_side_door(side, transform, rows, rear_axle):
+                    continue
+            bindings[bone_name] = transform
     return bindings
 
 
@@ -203,7 +288,7 @@ def _pure_hinge(archive, skeleton, side, bone_name):
 
 
 def door_hinges(archive, door_bones):
-    """Derive exact 3D Forza-space door hinges for proved pure-1-DOF front and rear doors."""
+    """Derive exact 3D Forza-space door hinges for proved pure-1-DOF front and rear side doors."""
     if not door_bones or archive is None:
         return {}
     sk_name = _skeleton_member(archive)
@@ -213,18 +298,104 @@ def door_hinges(archive, door_bones):
         skeleton = fh4_skeleton.read_skeleton(archive.read(sk_name))
     except (ValueError, KeyError, struct.error):
         return {}
+    rear_axle = _rear_axle_z(archive) if any(b in door_bones for b, _ in REAR_DOOR_ROLES) else None
     hinges = {}
     for bone_name, role in ALL_DOOR_ROLES:
         if bone_name not in door_bones:
             continue
         hinge = _pure_hinge(archive, skeleton, bone_name[-2:], bone_name)
-        if hinge is not None:
-            hinges[role] = hinge
+        if hinge is None:
+            continue
+        if role in _REAR_DSF_SIGN:
+            if hinge.pivot[0] * _REAR_FORZA_SIGN[bone_name] <= 0.0:
+                continue
+            if rear_axle is not None and hinge.pivot[2] >= rear_axle:
+                continue
+        hinges[role] = hinge
     return hinges
 
 
+def _donor_upvh_rear_info(damage, *, raw=None, hierarchy=None):
+    buf = raw if raw is not None else getattr(damage, "upvh", None)
+    if not isinstance(buf, (bytes, bytearray)):
+        return None
+    h = hierarchy
+    if h is None:
+        try:
+            h = upvh.parse(buf)
+        except (ValueError, struct.error):
+            return None
+    hinges_off = h.offsets["hinges"]
+    counts = getattr(h, "counts", None)
+    n_hinges = counts["hinges"] if isinstance(counts, dict) and "hinges" in counts else None
+    wheels = h.vec4s("wheels") if hasattr(h, "vec4s") else ()
+    rear_axle_dsf = min(w[2] for w in wheels) if wheels else None
+    return buf, hinges_off, n_hinges, rear_axle_dsf
+
+
+def _donor_rear_side_hinge(upvh_info, hinge_index: int, role: int) -> bool:
+    """Require a donor's rear role 54/55 hinge to sit on the matching side ahead of its rear axle."""
+    if upvh_info is None or hinge_index < 0:
+        return True
+    raw, hinges_off, n_hinges, rear_axle_dsf = upvh_info
+    if n_hinges is not None and hinge_index >= n_hinges:
+        return True
+    at = hinges_off + hinge_index * 0x30
+    if at + 12 > len(raw):
+        return True
+    px, _py, pz = struct.unpack_from("<3f", raw, at)
+    if px * _REAR_DSF_SIGN[role] <= 0.0:
+        return False
+    return rear_axle_dsf is None or pz > rear_axle_dsf
+
+
+def _rear_sections_on_side(damage, bone: str) -> bool:
+    """Defense in depth: reject rear DoorSection geometry touching/crossing x = 0 or on the wrong side."""
+    from dsfforza.formats import carbin
+
+    body = getattr(getattr(damage, "car", None), "body", None)
+    if not body:
+        return True
+    xs = []
+    for section in body:
+        for sub in section.subsections:
+            if not isinstance(sub, fh4_glass.DoorSection) or sub.origin.bone != bone:
+                continue
+            t = sub.tri_array()
+            if not len(t):
+                continue
+            pts_x = carbin.pool_arrays(section.vertices_for(sub))[0][:, 0]
+            xs.append(pts_x[np.unique(t)])
+    if not xs:
+        return True
+    all_x = xs[0] if len(xs) == 1 else np.concatenate(xs)
+    return float((all_x * _REAR_FORZA_SIGN[bone]).min()) > 0.0
+
+
+def active_door_hinge(damage, record, pair, *, raw=None, hierarchy=None) -> DoorHinge | None:
+    """Return the FH4 3D DoorHinge for a swinging UPVH door record when donor-compatible."""
+    scene = getattr(getattr(damage, "car", None), "scene", None)
+    door_hinges_map = getattr(scene, "door_hinges", None) or {}
+    if not door_hinges_map or pair not in getattr(damage, "swinging", ()):
+        return None
+    hinge = door_hinges_map.get(record.role)
+    if hinge is None:
+        return None
+    if record.role in _REAR_DSF_SIGN:
+        bone = _REAR_ROLE_BONE[record.role]
+        door_bones = getattr(scene, "door_bones", None)
+        if door_bones and bone not in door_bones:
+            return None
+        upvh_info = _donor_upvh_rear_info(damage, raw=raw, hierarchy=hierarchy)
+        if not _donor_rear_side_hinge(upvh_info, record.hinge, record.role) or not _rear_sections_on_side(damage, bone):
+            return None
+    return hinge
+
+
 def swinging_doors(damage, door_bones, *, roles=ALL_DOOR_ROLES):
-    """Map proved front and rear door bones to active UPVH (slot, model) pairs."""
+    """Map proved front and rear side-door bones to active UPVH (slot, model) pairs."""
+    has_rear = any(bone in door_bones and role in _REAR_DSF_SIGN for bone, role in roles)
+    upvh_info = _donor_upvh_rear_info(damage) if has_rear else None
     result = {}
     for bone, role in roles:
         if bone not in door_bones:
@@ -233,8 +404,13 @@ def swinging_doors(damage, door_bones, *, roles=ALL_DOOR_ROLES):
         if len(panels) != 1:
             continue
         panel = panels[0]
-        if panel.pair in damage.swinging and panel.pair[0] and panel.part and panel.record.hinge >= 0:
-            result[bone] = panel.pair
+        if not (panel.pair in damage.swinging and panel.pair[0] and panel.part and panel.record.hinge >= 0):
+            continue
+        if role in _REAR_DSF_SIGN and (
+            not _donor_rear_side_hinge(upvh_info, panel.record.hinge, role) or not _rear_sections_on_side(damage, bone)
+        ):
+            continue
+        result[bone] = panel.pair
     return result
 
 

@@ -91,12 +91,13 @@ class _HierarchyPatchMixin:
                 struct.pack_into("<3f", out, bat + 0x40, *exact_i)
 
     def _patch_hinge(self, r, out, h, hb, fb, pair, centred, entry) -> None:
+        from dsfforza.convert import fh4_doors
+
         at = h.offsets["hinges"] + r.hinge * 0x30
         old = struct.unpack_from("<3f", out, at)
         # The animation pivot is already in placed vehicle coordinates.
         group = self.independent.groups.get(pair) if self.independent else None
-        door_hinges = getattr(getattr(self.car, "scene", None), "door_hinges", None) or {}
-        fh4_hinge = door_hinges.get(r.role) if door_hinges and pair in getattr(self, "swinging", ()) else None
+        fh4_hinge = fh4_doors.active_door_hinge(self, r, pair, raw=out, hierarchy=h)
         if group is not None:
             new = group.pivot
         elif fh4_hinge is not None:

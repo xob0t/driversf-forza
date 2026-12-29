@@ -400,6 +400,79 @@ the chassis at mid-door despite the new records (#1375). Held doors,
 detached-part packing, and exterior ownership remain separate from
 the count. No in-game result is inferred.
 
+### Rear-bone side-door gating and legacy donors (#1394, confirmed-static)
+
+After #1383 enabled `fh4_doors` exterior ownership and 3D hinges on rear roles
+`54`/`55`, legacy-donor builds where a donor supplied swinging `54`/`55` roles
+could bind non-side FH4 rear bones onto passenger-door roles (e.g.
+`MIN_Traveller_65` on donor `266` moving roles `54`/`55` from side panels onto
+its behind-axle split rear tailgate, `4,500 -> 18,795` L1 tris, with hinges
+moved `1.415 m` aft to `(±0.512, 0.132, -1.450)`).
+
+Surveying all `759` stock FH4 player scenes (`113` cars / `220` proved rear
+bones) and all `48` usable vanilla DSF hosts with rear roles `52..55` establishes
+exact, parameter-free geometric chasms on both sides:
+
+- **FH4 side rear doors vs split tailgates and centred canopies:**
+  - Across all `110` cars with genuine rear side doors (`105` paired 4-door
+    cars plus single-right-rear `AUD_RS7_13`, `HYU_VelosterN_19`,
+    `VW_Type2_63`, `VW_Type2_HE_63`, `VW_DoubleCab_61` — `215` bones):
+    every bone pivots ahead of the rearmost wheel hub in `CarScene`
+    (`piv_z - rear_axle <= -0.394 m`, `QUA_Regalia_23`; `<= -0.459 m` among
+    pure-1-DOF hinges, `AUS_FX4_64`), pivots on its own side (`|piv_x| >= 0.603 m`),
+    and its decoded `Doors` vertices stay strictly on its side of the `x = 0`
+    symmetry plane (`min(x * sign) >= +0.4995 m`, `AUD_RS2_95`).
+  - Both rear split cargo/barn-door vans pivot strictly behind the rear axle
+    and touch/cross `x = 0`: `MIN_Traveller_65` (`piv_z - rear_axle = +0.495 m`,
+    `x ∈ [-0.545, +0.013]` / `[-0.0001, +0.545]`) and `FOR_Transit_65`
+    (`+0.926 m`, `x ∈ [-0.743, 0.000]` / `[-0.075, +0.743]`). Empty pivot-Z
+    chasm: `0.889 m` (`[-0.394, +0.495] m`).
+  - `HOT_2JetZ_18` rigs its centred top cockpit canopy on `boneDoorLR`
+    (`piv_x = -0.050 m`, `x ∈ [-0.250, +0.250]`, outward normal `+0.999 y`),
+    straddling `x = 0`. Empty inner-X chasm: `0.500 m` (`[0.000, +0.500] m`).
+- **Vanilla DSF donor roles `54`/`55`:**
+  - On `host 259` (`VW_Camper_1965`), both role `54` (`piv = (-0.836, 0.554, +0.768)`)
+    and role `55` (`piv = (-0.836, 0.554, -0.451)`, `ax = (0, -1, 0)`) are
+    right-side cargo door leaves (`x < 0` in DSF). On `VW_Type2_63` and
+    `VW_Type2_HE_63` (automatic legacy donor `259`), FH4 `boneDoorRR` is the
+    exact rear right-side cargo door leaf (`x ∈ [-0.850, -0.678]`,
+    `z ∈ [-0.454, +0.184]`, FH4 3D hinge `(-0.817, 0.681, -0.444)` axis
+    `(-0.0523, -0.9986, -0.0036)`): it swings cleanly outward across
+    `15°..90°` with `0 / 3,330` inward/clipping points, recovers all
+    `4,209 / 4,209` L1 tris (`+962` previously missed, `-306` foreign evicted),
+    and cuts L3 door tears from `2.81 m` to `0.35 m`. Donor `259`'s wrong-side
+    role `54` (`px < 0`) is rejected for left-side `boneDoorLR`.
+  - On rear-barn-door donors `118`/`277`/`301` (`Prison_Van`/`Security_Van`,
+    `pz = -2.885 < -1.75`), `198` (`GMC_Savana_2005`, `-2.696 < -1.64`),
+    `200` (`GMC_Vandura_1983`, `-2.725 < -1.59`), and `208`
+    (`Jeep_Wrangler_1988`, `px = -0.495`, `pz = -1.659 < -1.04`), donor roles
+    `54`/`55` sit behind the donor rear axle (`pz <= min(wheels.z)` in DSF
+    `+z`-forward space) and are rejected by `fh4_doors.swinging_doors`.
+
+`fh4_doors.door_bindings` and `fh4_doors.door_hinges` now require rear bones
+(`boneDoorLR`/`boneDoorRR`) to pivot ahead of the archive's `CarScene` rear
+axle and stay strictly on their own side of `x = 0`. Both
+`fh4_doors.swinging_doors` and `fh4_doors.active_door_hinge` (shared by
+`hierarchy_patch._patch_hinge` and `hierarchy_gen.finalize_host_free_upvh`)
+additionally verify that donor UPVH roles `54`/`55` hinge on the matching side
+ahead of the donor rear axle and that rear `DoorSection` geometry stays
+strictly on its bone's side of `x = 0` — preventing a 4-door car built on
+donor `259` (`AUS_FX4_64 --legacy-host --host 259`) or a barn-door donor
+(`198`) from writing a rejected FH4 rear hinge onto an opposite-side or
+behind-axle donor panel.
+
+Full 759-car replay changes `door_bindings` on exactly `3 / 759` cars
+(`MIN_Traveller_65`, `FOR_Transit_65`, `HOT_2JetZ_18`: `113 -> 110` rear-bone
+cars; `0` changes across all `105` paired 4-door cars, `AUD_RS7_13`, and the
+`4` single-right-rear side-door cars). Paired builds (`out/verify1394`) pass
+`dsfcar.validate == []`: `MIN_Traveller_65` on donor `266` restores roles
+`54`/`55` from `18,795 -> 4,500` L1 tris and removes behind-axle `fh4` hinges;
+`FOR_Transit_65` on donor `198` removes behind-axle `fh4` bindings/hinges
+(`10,076 -> 8,631` L1 tris); `VW_Type2_63` on automatic legacy donor `259` and
+all `6` host-free 4-door controls (`JAG_IPACE_18`, `for_superdeluxewoody_46`,
+`BMW_M5E28_88`, `AUS_FX4_64`, `FOR_SVTRaptor_12`, `AUD_RS7_13`) retain
+byte-identical `car.sp` payloads.
+
 ## Original 573-car survey (`out/host-picks.tsv`)
 
 Regenerate the donor list with
