@@ -153,6 +153,11 @@ def _add_distinct_finish(colour: ForzaColour, group: list[tuple[ForzaColour, tup
 
 def _bound_atlas(folder: Path) -> str | None:
     """The sheet actually extracted, including legacy caches. Fail closed on broken stamps."""
+    from dsfforza.convert import forza_materials as fm
+
+    selected = fm.selected_base(folder, "nodamage.xds")
+    if selected is not None:
+        return selected.stem.lower() + ".tga"
     if not (source := folder / "source.json").is_file():
         return "nodamage.tga"
     try:

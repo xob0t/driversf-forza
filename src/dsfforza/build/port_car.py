@@ -521,48 +521,42 @@ _BASE_DIR = "base_textures"
 _BASE_PAIR = ("nodamage.xds", "nodamage_lod0.xds")
 
 
-def _cached_sheets(folder: Path, bound: dict) -> tuple[dict[str, Path], dict[str, Path]]:
-    """Index originals by member name. A canonical file may itself be a named
-    variant, so only count it as plain if the old stamp says so."""
-    originals = folder / _BASE_DIR
-    files = {p.name.lower(): p for p in folder.iterdir() if p.name.lower().startswith("nodamage") and p.is_file()}
-    sheets = {name: path for name, path in files.items() if name not in _BASE_PAIR}
-    if originals.is_dir():
-        sheets.update({p.name.lower(): p for p in originals.iterdir() if p.is_file()})
-    for key in _BASE_PAIR:
-        if key in files and isinstance(current := bound.get(key, key), str):
-            sheets.setdefault(current, files[key])
-    return files, sheets
+def _cached_sheets(folder: Path) -> dict[str, Path]:
+    """Index only original members. The canonical filenames at the root can
+    contain other finishes, identified by source.json rather than their names."""
+    return {
+        p.name.lower(): p
+        for p in folder.iterdir()
+        if p.name.lower().startswith("nodamage") and p.suffix.lower() == ".xds" and p.is_file()
+    }
 
 
-def _bind_cached_base(folder: Path, preferred: str, stamp: dict) -> None:
-    """Use a cached factory pair without opening the source. Legacy caches may have
-    only canonical files, or have loose named sheets alongside them."""
-    bound = stamp.get("variants", {})
+def _cached_base_paths(folder: Path, preferred: str) -> dict[str, Path]:
+    """Read-only overrides of the canonical pair. Leave an unavailable member
+    alone, including its recorded provenance. Never relabel a previous LOD0."""
+    stamp = _fs.read_json(folder / "source.json", {})
+    bound = stamp.get("variants", {}) if isinstance(stamp, dict) else None
     if not isinstance(bound, dict):
-        return
-    files, sheets = _cached_sheets(folder, bound)
-    if f"{preferred}.xds" not in sheets:
-        return
-    variants = colour_variants(set(sheets), set(sheets), preferred)
-    changed = False
+        return {}
+    files = _cached_sheets(folder)
+    sheets = {name: path for name, path in files.items() if name not in _BASE_PAIR}
+    originals = folder / _BASE_DIR
+    if originals.is_dir():
+        sheets.update(_cached_sheets(originals))
     for key in _BASE_PAIR:
-        member = variants.get(key, key)
-        target = files.get(key, folder / key)
         current = bound.get(key, key)
-        if member not in sheets or (member == current and key in files):
-            continue
-        # Preserve the only copy before replacing a legacy canonical file.
-        if isinstance(current, str) and sheets.get(current) == target and re.fullmatch(r"nodamage\w*\.xds", current):
-            _fs.write_atomic(folder / _BASE_DIR / current, target.read_bytes())
-        _fs.write_atomic(target, sheets[member].read_bytes())
-        changed = True
-    if not changed:
-        return
-    # A cache-only rebind does not certify that all ZIP members were extracted.
-    stamp.update(variants=variants, default_base=preferred)
-    stamp.pop("factory_bases", None)
-    _fs.write_atomic(folder / "source.json", json.dumps(stamp, indent=1))
+        if not isinstance(current, str):
+            return {}
+        if key in files:
+            sheets[current.lower()] = files[key]
+    if f"{preferred}.xds" not in sheets:
+        return {}
+    variants = colour_variants(set(sheets), set(sheets), preferred)
+    return {
+        key: path
+        for key in _BASE_PAIR
+        if (path := sheets.get(variants.get(key, key))) is not None and path != files.get(key)
+    }
 
 
 def _write_car_files(
@@ -614,6 +608,13 @@ def extract_car(
     """Extract the files the conversion needs into cache/<game>/<media>/."""
     folder = car_folder(cache, source.game, media)
     stamp = folder / "source.json"
+    if cache_only:
+        if _cached_main_carbin(folder, media) is not None:
+            return folder
+        raise SystemExit(
+            f"{media}: missing cached carbin ({folder / f'{media}.carbin'}) in cache-only mode; "
+            "extract from Forza disc images (assets/*.iso or --iso)"
+        )
     old = _fs.read_json(stamp, {})
     if not isinstance(old, dict):
         old = {}
@@ -621,23 +622,12 @@ def extract_car(
     preferred = ordered[0] if ordered else "nodamage"
     # Single-base cars already have their only pair under the canonical names.
     bases = ordered if len(ordered) > 1 else []
-    if cache_only:
-        if _cached_main_carbin(folder, media) is not None:
-            if ordered:
-                _bind_cached_base(folder, preferred, old)
-            return folder
-        raise SystemExit(
-            f"{media}: missing cached carbin ({folder / f'{media}.carbin'}) in cache-only mode; "
-            "extract from Forza disc images (assets/*.iso or --iso)"
-        )
     if _car_cache_hit(folder, old, source, preferred, bases):
         return folder
     try:
         image, archive, prefix = open_car_zip(source)
     except FileNotFoundError:
         if _cached_main_carbin(folder, media) is not None:
-            if ordered:
-                _bind_cached_base(folder, preferred, old)
             return folder
         raise SystemExit(
             f"{media}: missing cached carbin ({folder / f'{media}.carbin'}) and source image/package not found "
@@ -2702,26 +2692,31 @@ def convert_car(
 
         available = {sub.lod for s in car.body for sub in s.subsections if sub.lod > 0}
         car = traffic_lamps(car, set(clamp_lods(FULL_LADDER[0], available).values()), log)
-    clones, report = build_car(
-        stream,
-        entries,
-        host,
-        spool_id,
-        car,
-        prep.dims,
-        args,
-        nonr_limit,
-        mdxn_max,
-        log,
-        prep.gamedb,
-        sound,
-        plan,
-        plan_report,
-        same_vehicle=prep.choice.get("same_vehicle"),
-        animation=prep.animation,
-        game=prep.source.game,
-        info=prep.info,
-    )
+    # Keep the selection local to this conversion, including when a missing
+    # source image made extraction fall back to the existing cache.
+    bases = _factory_bases(prep.gamedb, prep.media) if cache_only or not _has_live_source(prep.source) else []
+    paths = _cached_base_paths(prep.folder, bases[0]) if bases else {}
+    with fm.base_textures(prep.folder, paths):
+        clones, report = build_car(
+            stream,
+            entries,
+            host,
+            spool_id,
+            car,
+            prep.dims,
+            args,
+            nonr_limit,
+            mdxn_max,
+            log,
+            prep.gamedb,
+            sound,
+            plan,
+            plan_report,
+            same_vehicle=prep.choice.get("same_vehicle"),
+            animation=prep.animation,
+            game=prep.source.game,
+            info=prep.info,
+        )
     report["host_choice"] = prep.choice
     return clones, report
 

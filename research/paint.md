@@ -36,9 +36,10 @@ Missing listed files trigger a live refresh. A member absent from the ZIP
 does not cause retries. Single-base cars need no duplicate sheets.
 
 Cache-only conversion also accepts loose named sheets at the car root.
-It saves the sole copy of a displaced original before replacing the
-canonical files and records which sheet the paint code can use. A cache
-with only plain files and no requested variant stays unchanged. Copy the
+It binds the selected paths in memory for the duration of one conversion.
+Paint uses the selected main member's identity. An unavailable override
+leaves that canonical file and its recorded identity in use. Concurrent
+conversions never write the cached sheets or stamp. Copy the
 whole car folder, including `source.json` and `base_textures/`, to carry
 all variants to another builder. Palette changes still share the selected
 pair until phase 3.

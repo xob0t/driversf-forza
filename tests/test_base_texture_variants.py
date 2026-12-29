@@ -5,12 +5,16 @@ from __future__ import annotations
 import json
 import sqlite3
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
+from types import SimpleNamespace
 from unittest import mock
 
 from tests.test_discs import FH1, _disc, _zip
 
 from dsfforza.build import forza_roster, port_car
+from dsfforza.convert import forza_materials as fm
 from dsfforza.convert import paint
 
 
@@ -41,8 +45,28 @@ def _fixture(root: Path):
 
 
 def _pair(folder: Path):
-    files = {p.name.lower(): p for p in folder.iterdir()}
-    return files["nodamage.xds"].read_bytes(), files["nodamage_lod0.xds"].read_bytes()
+    return tuple(fm.texture_path(folder, fm.NODAMAGE, lod0=high).read_bytes() for high in (False, True))
+
+
+def _snapshot(folder: Path):
+    return {p.relative_to(folder): (p.stat().st_mtime_ns, p.read_bytes()) for p in folder.rglob("*") if p.is_file()}
+
+
+def _convert(source, root: Path, db: Path | None, *, cache_only=True):
+    """Exercise the production binding, stopping where geometry and paint consume it."""
+    folder = port_car.extract_car(source, "car", root, gamedb=db, cache_only=cache_only)
+    prep = port_car.PreparedCar("car", source, folder, None, None, db, 1, None, {})
+    args = SimpleNamespace(cache_only=cache_only, sound_host=None)
+
+    def read_pair(*_args, **_kwargs):
+        return (_pair(folder), paint._bound_atlas(folder)), {}
+
+    with (
+        mock.patch.object(port_car, "forza_sound_plan", return_value=(None, {})),
+        mock.patch.object(port_car, "build_car", side_effect=read_pair),
+    ):
+        result, _ = port_car.convert_car(None, [], prep, 1, args, None, None, {1: "host"}, [], lambda _: None)
+    return result
 
 
 def test_extract_all_factory_sheets_and_refresh_nondefault_changes():
@@ -63,8 +87,8 @@ def test_extract_all_factory_sheets_and_refresh_nondefault_changes():
         with mock.patch.object(port_car, "open_car_zip", side_effect=AssertionError):
             port_car.extract_car(source, "car", root, gamedb=db)
             (folder / "NoDamage.xds").unlink()
-            port_car.extract_car(source, "car", root, gamedb=db, cache_only=True)
-            assert _pair(folder) == (b"grey", b"grey cockpit")
+            assert _convert(source, root, db) == ((b"grey", b"grey cockpit"), "nodamagegrey.tga")
+            assert not (folder / "NoDamage.xds").exists()
 
         con = sqlite3.connect(db)
         con.execute("INSERT INTO Combo_Colors VALUES(5, 11, 'nodamage_other.tga')")
@@ -83,6 +107,7 @@ def test_cached_factory_sheets_restore_plain_lod0_without_disc():
         root = Path(tmp)
         source, db = _fixture(root)
         folder = port_car.extract_car(source, "car", root, gamedb=db)
+        before = _snapshot(folder)
         con = sqlite3.connect(db)
         with mock.patch.object(port_car, "open_car_zip", side_effect=AssertionError):
             for base, expected in [
@@ -92,10 +117,11 @@ def test_cached_factory_sheets_restore_plain_lod0_without_disc():
             ]:
                 con.execute("UPDATE Combo_Colors SET BaseTexture=? WHERE Ordinal=5 AND Sequence=1", (base,))
                 con.commit()
-                port_car.extract_car(source, "car", root, gamedb=db, cache_only=True)
-                assert _pair(folder) == expected
-                assert paint._bound_atlas(folder) == base
+                assert _convert(source, root, db) == (expected, base)
+                assert _pair(folder) == (b"grey", b"grey cockpit")
+                assert paint._bound_atlas(folder) == "nodamagegrey.tga"
         con.close()
+        assert _snapshot(folder) == before
 
 
 def test_legacy_cache_only_prefers_named_sheets_when_available():
@@ -103,21 +129,87 @@ def test_legacy_cache_only_prefers_named_sheets_when_available():
         root = Path(tmp)
         source, db = _fixture(root)
         folder = port_car.extract_car(source, "car", root)
-        stamp = folder / "source.json"
-        original = stamp.read_bytes()
-        with mock.patch.object(port_car, "open_car_zip", side_effect=AssertionError):
-            port_car.extract_car(source, "car", root, gamedb=db, cache_only=True)
-            assert _pair(folder) == (b"plain", b"plain cockpit")
-            assert stamp.read_bytes() == original
+        with (
+            mock.patch.object(port_car, "open_car_zip", side_effect=AssertionError),
+            mock.patch.object(port_car._fs, "write_atomic", side_effect=PermissionError),
+        ):
+            assert _convert(source, root, db) == ((b"plain", b"plain cockpit"), "nodamage.tga")
             (folder / "NoDamageGrey.XDS").write_bytes(b"grey")
-            port_car.extract_car(source, "car", root, gamedb=db, cache_only=True)
-            assert _pair(folder) == (b"grey", b"plain cockpit")
-            assert paint._bound_atlas(folder) == "nodamagegrey.tga"
-            assert json.loads(stamp.read_text())["variants"] == {"nodamage.xds": "nodamagegrey.xds"}
+            assert _convert(source, root, db) == ((b"grey", b"plain cockpit"), "nodamagegrey.tga")
             (folder / "nodamagegrey_LOD0.xds").write_bytes(b"grey cockpit")
-            port_car.extract_car(source, "car", root, gamedb=db, cache_only=True)
-            assert _pair(folder) == (b"grey", b"grey cockpit")
-            assert (folder / "base_textures/nodamage.xds").read_bytes() == b"plain"
+            before = _snapshot(folder)
+            assert _convert(source, root, db) == ((b"grey", b"grey cockpit"), "nodamagegrey.tga")
+            assert _snapshot(folder) == before
+            assert _pair(folder) == (b"plain", b"plain cockpit")
+            assert not (folder / "base_textures").exists()
+
+
+def test_partial_override_keeps_prior_lod0_provenance():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        source, db = _fixture(root)
+        folder = port_car.extract_car(source, "car", root)
+        stamp = folder / "source.json"
+        old = json.loads(stamp.read_bytes())
+        old["variants"] = {"nodamage_lod0.xds": "NoDamage_Other_LOD0.XDS"}
+        stamp.write_text(json.dumps(old))
+        (folder / "nodamage_LOD0.xds").write_bytes(b"other cockpit")
+        (folder / "NoDamageGrey.XDS").write_bytes(b"grey")
+        (folder / "NoDamageGrey_LOD0.XDS.tmp").write_bytes(b"incomplete")
+        before = _snapshot(folder)
+        assert _convert(source, root, db) == ((b"grey", b"other cockpit"), "nodamagegrey.tga")
+        assert _snapshot(folder) == before
+        assert "nodamagegrey_lod0.xds.tmp" not in port_car._cached_sheets(folder)
+        (folder / "NoDamageGrey_LOD0.XDS").write_bytes(b"grey cockpit")
+        before = _snapshot(folder)
+        assert _convert(source, root, db) == ((b"grey", b"grey cockpit"), "nodamagegrey.tga")
+        assert _snapshot(folder) == before
+        assert not (folder / "base_textures").exists()
+
+
+def test_mixed_case_stamp_recognizes_existing_main_when_named_lod0_arrives():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        source, db = _fixture(root)
+        folder = port_car.extract_car(source, "car", root)
+        (folder / "NoDamage.xds").write_bytes(b"grey")
+        (folder / "source.json").write_text('{"variants":{"nodamage.xds":"NoDamageGrey.XDS"}}')
+        (folder / "NoDamageGrey_LOD0.XDS").write_bytes(b"grey cockpit")
+        before = _snapshot(folder)
+        assert _convert(source, root, db) == ((b"grey", b"grey cockpit"), "nodamagegrey.tga")
+        assert _snapshot(folder) == before
+
+
+def test_concurrent_selections_do_not_share_paths_or_overwrite_originals():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        source, db = _fixture(root)
+        folder = port_car.extract_car(source, "car", root, gamedb=db)
+        stamp = folder / "source.json"
+        old = json.loads(stamp.read_bytes())
+        old["variants"] = {key: name.upper() for key, name in old["variants"].items()}
+        stamp.write_text(json.dumps(old))
+        originals = folder / "base_textures"
+        (originals / "nodamagegrey.xds").unlink()
+        (originals / "nodamagegrey_lod0.xds").unlink()
+        (originals / "nodamagegrey.xds.tmp").write_bytes(b"incomplete")
+        assert "nodamagegrey.xds.tmp" not in port_car._cached_sheets(originals)
+        before = _snapshot(folder)
+        ready = Barrier(2)
+
+        def read_finish(stem):
+            paths = port_car._cached_base_paths(folder, stem)
+            with fm.base_textures(folder, paths):
+                ready.wait(timeout=10)
+                return _pair(folder), paint._bound_atlas(folder)
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            assert list(workers.map(read_finish, ["nodamagegrey", "nodamage_silvertrim"])) == [
+                ((b"grey", b"grey cockpit"), "nodamagegrey.tga"),
+                ((b"silver", b"plain cockpit"), "nodamage_silvertrim.tga"),
+            ]
+        assert _snapshot(folder) == before
+        assert _pair(folder) == (b"grey", b"grey cockpit")
 
 
 def test_unstamped_named_cache_with_missing_image():
@@ -130,9 +222,9 @@ def test_unstamped_named_cache_with_missing_image():
         (folder / "car.carbin").write_bytes(b"car")
         (folder / "nodamagegrey.xds").write_bytes(b"grey")
         (folder / "nodamagegrey_LOD0.xds").write_bytes(b"grey cockpit")
-        port_car.extract_car(source, "car", root, gamedb=db)
-        assert _pair(folder) == (b"grey", b"grey cockpit")
-        assert paint._bound_atlas(folder) == "nodamagegrey.tga"
+        before = _snapshot(folder)
+        assert _convert(source, root, db, cache_only=False) == ((b"grey", b"grey cockpit"), "nodamagegrey.tga")
+        assert _snapshot(folder) == before
 
 
 def test_cache_only_main_alone_and_no_database_preserve_existing_files():
