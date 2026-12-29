@@ -338,7 +338,7 @@ def emblem(cars):
         texture.deserialize()
     image = Image.open(io.BytesIO(texture.buffer)).convert("RGBA")
     logo = gui.Image(*image.size, image.tobytes())
-    return gui.picture_dds(gui.forza_emblem_image(logo), template())
+    return gui.picture_dds(gui.forza_emblem_tile(logo), template())
 
 
 def preferred(base, additions):

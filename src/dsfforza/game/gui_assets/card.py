@@ -10,6 +10,7 @@ import numpy as np
 
 from dsfforza.formats import chnk
 from dsfforza.formats import dds as dds_fmt
+from dsfforza.game.game_data import EMBLEM_SOURCES, emblem_cache_path
 
 from .image import Image
 from .lettering import maker_badge
@@ -87,7 +88,7 @@ EMBLEM_SHADOW_OPACITY = 214.0 / 255.0
 # "FORZA MOTORSPORT | 4"), fallback FM_Splash_Logo.xds (503x292 RGBA, identical 410x193 crop),
 # then Forza_Logo3.xds (320x153 DXT5, present on both discs when only FH1 ISO is mounted).
 FM4_EMBLEM_PATHS = (
-    "UI4/Logos/Forza/FM4_Logo.xds",
+    EMBLEM_SOURCES["FM4"][1],
     "UI4/Splash/FM_Splash_Logo.xds",
     "UI4/Common/Forza_Logo3.xds",
 )
@@ -96,7 +97,7 @@ FM4_EMBLEM_PATH = FM4_EMBLEM_PATHS[0]
 # "FM | FORZA / HORIZON" lockup), fallback BigshotWatermark.xds (560x200, cropped 507x144),
 # then Textures.zip Forza_Logo_PhotoMode.xds (256x71) and Footer_HorizonLogo.xds (256x64).
 # Read strictly from FH1's disc (never FM4's fallback zip).
-FH1_HORIZON_EMBLEM_PATHS = ("E3/E3LargeLogo.xds", "Logos/BigshotWatermark.xds")
+FH1_HORIZON_EMBLEM_PATHS = (EMBLEM_SOURCES["FH1"][1], "Logos/BigshotWatermark.xds")
 FH1_EMBLEM_PATHS = ("UI4/Common/Forza_Logo_PhotoMode.xds", "UI4/DynamicLoading/Footer_HorizonLogo.xds")
 
 
@@ -122,20 +123,22 @@ def _read_fh1_emblem(ui: ForzaUI) -> tuple[int, int, bytearray] | None:
     return None
 
 
-def forza_emblem_logo(ui: ForzaUI, game: str | None = None) -> Image:
+def forza_emblem_logo(ui: ForzaUI, game: str | None = None, *, require_artwork: bool = False) -> Image:
     """The game's official full-title emblem with alpha: FH1's high-res Forza Horizon lockup from
     FH1's Horizon.zip (`E3/E3LargeLogo.xds`, cropped 878x249, with fallbacks to BigshotWatermark /
     Textures.zip PhotoMode / Footer_HorizonLogo), or FM4's uncompressed RGBA Forza Motorsport 4
     lockup (`UI4/Logos/Forza/FM4_Logo.xds` 410x193, with fallbacks to FM_Splash_Logo / Forza_Logo3).
-    Without the required disc, falls back to a text badge."""
-    if (game or "").upper() == "FH1":
-        found = _read_fh1_emblem(ui)
-        if found is None:
-            return maker_badge("HORIZON")
-    else:
-        found = _read_fm4_emblem(ui)
-        if found is None:
-            return maker_badge("FORZA")
+    Standalone previews can use a text badge. DDS builds require artwork."""
+    title = "FH1" if (game or "").upper() == "FH1" else "FM4"
+    found = _read_fh1_emblem(ui) if title == "FH1" else _read_fm4_emblem(ui)
+    if found is None:
+        if require_artwork:
+            raise ValueError(
+                f"Missing {title} garage emblem ({EMBLEM_SOURCES[title][1]}). "
+                f"Run 'uv run dsff game_data prepare' with the {title} disc and copy "
+                f"out/db/{emblem_cache_path(title).name} to the cache-only build."
+            )
+        return maker_badge("HORIZON" if title == "FH1" else "FORZA")
     img = Image(*found)
     box = img.bbox(12)
     return img.crop(*box) if box else img
@@ -195,7 +198,7 @@ def _gaussian_blur_2d(channel: np.ndarray, sigma: float) -> np.ndarray:
 
 
 def forza_emblem_tile(logo: Image) -> Image:
-    """Unified high-res 412 x 292 emblem tile (4x CARD_SF_BOX) for both FM4 and FH1: aspect-fitted
+    """Unified high-res 412 x 292 emblem tile (4x CARD_SF_BOX) for all titles: aspect-fitted
     into vanilla's measured margins with vanilla CARD_SF_BOX's soft dark drop shadow behind it."""
     tw, th = EMBLEM_TILE_SIZE
     avail_w, avail_h = tw - 2 * EMBLEM_PAD_X, th - 2 * EMBLEM_PAD_Y
@@ -381,7 +384,7 @@ def pack_emblem_atlas(emblems: list[bytes], *, hires: bool | None = None) -> byt
 def emblem_dds(
     ui: ForzaUI, template: bytes | None = None, game: str | None = None, *, hires: bool = True
 ) -> tuple[bytes, Image]:
-    logo = forza_emblem_logo(ui, game=game)
+    logo = forza_emblem_logo(ui, game=game, require_artwork=True)
     img = forza_emblem_tile(logo) if hires else forza_emblem_image(logo)
     return picture_dds(img, template), img
 
@@ -401,8 +404,8 @@ def emblem_texture(
     game_key = (game or "").upper()
     cache_key = (
         _file_stat_key(gui),
-        _file_stat_key(discs.get("FH1")),
-        _file_stat_key(discs.get("FM4")),
+        _file_stat_key(discs.get("FH1") or emblem_cache_path("FH1")),
+        _file_stat_key(discs.get("FM4") or emblem_cache_path("FM4")),
         game_key,
         hires,
     )

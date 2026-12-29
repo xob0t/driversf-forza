@@ -10,8 +10,8 @@
       badge.png     the maker badge as the HUD and the maker list draw it (RGBA)
       plate.png     the model nameplate as the HUD draws it (RGBA)
       emblem.dds    the garage card emblem of the car's source (whatever the source is: the
-                    format names no game): 512 x 256 DXT5, no mips, laid out like the card
-                    icon atlas (this pipeline writes the Forza logo, gui_assets.emblem_texture)
+                    format names no game): 412 x 292 DXT5 tile or legacy 512 x 256 canvas,
+                    no mips. car_gui adapts tiles for plugins without hud.hires_emblem.
 
 The manifest says what the car is and nothing the manager allocates: no model ID the game
 will use, no glyph code, string ID, picture name or garage group. The model ID inside
@@ -1878,7 +1878,7 @@ def pack(
     """One package per car of a port_batch build (its manifest dngvehicles.json, work/<media>.chnk,
     pack/pictures or gui/gui.sp, and pack/images): car.sp with the build's model ID, the garage
     picture, the badge (the Forza logo, else a text badge, as gui_assets draws them), the plate
-    and the garage card emblem (from the discs, the same for every car of this pipeline).
+    and the garage card emblem (from disc or prepared XDS, shared by cars of the same game).
 
     `builder`, when given, is written to source.builder; otherwise it is read from the build
     folder (dngvehicles.json, batch-report.json, pack/pack.json, or work/<media>.job.json)

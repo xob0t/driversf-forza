@@ -903,6 +903,35 @@ official full-title lockups (swoosh + title wordmark):
   3. `UI4/Common/Forza_Logo3.xds` (`320 x 153` DXT5, swoosh-only mark present on both FM4
      and FH1 discs; fallback 2 when FM4 disc is absent).
 
+**Cache-only builds and FH4 (#1321, confirmed-static and checked offline)**
+
+The 2026-12-27 playtest had five distinct `emblem.dds` payloads across 1,201 cars.
+The ocean build had car extractions and databases but no disc images, UI archives
+or extracted title marks. `port_batch` passes an empty ISO list in cache-only
+mode. Both UI readers returned no artwork, so 374 FM4 and 63 FH1 packages stored
+chrome text. The other two FM4 and three FH1 packages matched the original logos.
+
+Run `uv run dsff game_data prepare` with the original discs and include
+`out/db/fm4_emblem.xds` (372,788 bytes) and `out/db/fh1_emblem.xds` (393,268 bytes)
+alongside the databases when copying inputs to a cache-only builder. These are
+the CRC-checked original members listed first above. `ForzaUI` reads each when
+its disc is absent, through the same XDS decoder. A missing mark gets a warning
+during cache-only preparation. DDS generation fails if no artwork source remains.
+Only standalone logo previews retain the text fallback.
+
+FH4's 759 packages held a `512 x 256` legacy canvas with just `103 x 73` texels
+for the logo. The hires `Anthem.zip` supplies `Icons/Anthem-Logo-Vert.swatchbin`
+at `696 x 536`. Encoding the shared tile directly skips that reduction and
+`font_virtual.cpp`'s subsequent bilinear enlargement. `hud.hires_emblem` selects
+the runtime path. Older plugins get a compatibility canvas from `car_gui`, so
+packages can keep their existing requirements.
+
+In `out/1321`, disc and cache-only tile bytes matched for both Xbox titles with
+and without the native accelerator. All three tiles passed `dsfcar.validate`
+in repacked playtest cars. The `car_gui` simulation copied all 73 DXT5 block rows
+of each tile unchanged into mip 0 of a 12-level atlas. Substituting those payloads
+by title across the playtest changes 1,196 cars and leaves three slots.
+
 **Unified style derived from vanilla `CARD_SF_BOX` (`#928`, confirmed-static):** measuring
 the vanilla `"SF"` disc in `GUI_FrontEnd.fchunk` (UID `20125a7f761d9d2c`, `512 x 256`
 uncompressed `A8R8G8B8`, `CARD_SF_BOX = (242, 2, 345, 75)` = `103 x 73` px): bright ink
@@ -911,7 +940,7 @@ T=3, B=7), surrounded by a dark drop-shadow halo (`alpha >= 12`, `lum < 40`) in
 `(4, 1)..(99, 70)` (`lum p50 = 19.6`, `alpha p90 = 214/255 = 0.839`, offset `~(+1, +1)` px,
 Gaussian `sigma ~ 1.5` px at 1x) that separates light silver/white lettering from the yellow
 garage card backdrop. `forza_emblem_tile()` applies one shared pipeline at 4x (`412 x 292`
-tile) to both FM4 and FH1: fit trimmed RGBA with premultiplied-alpha area/bilinear resampling
+tile) to FM4, FH1 and FH4: fit the RGBA mark with premultiplied-alpha area/bilinear resampling
 into `EMBLEM_PAD_X = 24`, `EMBLEM_PAD_Y = 20` (matching vanilla's ~6 px horizontal / ~5 px
 vertical margins at 4x, keeping all 4 tile edges at `alpha == 0`), and composite a black
 separable Gaussian drop shadow (`EMBLEM_SHADOW_OFFSET = (4, 4)`, `EMBLEM_SHADOW_SIGMA = 6.0`,
@@ -954,7 +983,8 @@ Up to 12 emblems are packed into one `FORZA_LOGO_UID` (`f012ef7ef05a2e2d`) `2048
 `412 x 292` = `103 x 73` DXT5 blocks at `4 * (242 + dx, 2 + dy)` = block origin
 `(242 + dx, 2 + dy)` with `36 x 28` px transparent gutters so mips 0..4 never bleed across
 slots). New packages store only the single `412 x 292` 1-mip DXT5 tile (`120,432` B raw,
-deflated to ~13.7–16.5 KiB inside `.dsfcar`); `font_virtual.cpp` (`hud.hires_emblem`) copies
+deflated to 13,699 / 16,519 / 21,954 bytes for FH1 / FM4 / FH4 inside `.dsfcar`).
+`font_virtual.cpp` (`hud.hires_emblem`) copies
 `412 x 292` DXT5 blocks directly into mip 0 without recompression (and bilinearly 4x-upscales
 legacy `512 x 256` packages for 100% backward compatibility) and builds premultiplied-alpha
 mips 1..11 at load time. Slot 1 (`GarageEmblem = 1`) stays at `CARD_SF_BOX` UVs;
