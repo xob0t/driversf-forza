@@ -14,7 +14,7 @@ import zipfile
 from pathlib import Path
 
 from dsfforza import REPO
-from dsfforza.build import builder_version, dsfcar, install_ops, package, thirdparty
+from dsfforza.build import builder_version, car_compression, dsfcar, install_ops, package, thirdparty
 
 BUNDLE_PATH = REPO / "tools" / "web-builder" / "bundle.py"
 WORKFLOW_PATH = REPO / ".github" / "workflows" / "web-builder.yml"
@@ -384,6 +384,60 @@ class TestWebBundle(unittest.TestCase):
             res = subprocess.run([node, "--check", str(RUN_CAR_PATH)], capture_output=True, text=True, check=False)
             self.assertEqual(res.returncode, 0, res.stderr)
 
+    def test_compression_selector_and_worker_job(self) -> None:
+        html = (REPO / "web" / "index.html").read_text(encoding="utf-8")
+        app = (REPO / "web" / "app.js").read_text(encoding="utf-8")
+        worker = (REPO / "web" / "worker.js").read_text(encoding="utf-8")
+        select = html.split('id="setting-car-compression"', 1)[1].split("</select>", 1)[0]
+        modes = re.findall(r'<option value="([^"]+)"', select)
+        self.assertEqual(modes[0], "deflate")
+        self.assertCountEqual(modes, car_compression.CHOICES)
+        self.assertIn("DSFZ v2", html)
+        self.assertIn("wireCarCompression(dom.settingCarCompression)", app)
+        self.assertIn("checkBuildCapabilities(state.checklist, state.carCompression)", app)
+        self.assertIn("car_compression: state.carCompression", app)
+        self.assertIn('py.globals.set("_dsff_job_json", JSON.stringify(job))', worker)
+        self.assertIn("job = json.loads(_dsff_job_json)\nres = worker_py.build_car(job)", worker)
+        self.assertEqual(re.findall(r"loadPackage\((.*?)\)", worker), ['["numpy", "pillow"]'])
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        initial = app[app.index("const state = {") : app.index("// --- DOM refs")]
+        wire = app[app.index("function wireCarCompression(") : app.index("function wireEvents(")]
+        script = f"""
+import assert from "node:assert/strict";
+const options = {json.dumps(modes)}.map(value => ({{ value }}));
+function openSettings() {{
+  {initial}
+  {wire}
+  const select = {{ options, addEventListener(event, fn) {{ this[event] = fn; }} }};
+  wireCarCompression(select);
+  return {{ state, select }};
+}}
+const storage = new Map();
+globalThis.localStorage = {{ getItem: key => storage.get(key) ?? null, setItem: (k, v) => storage.set(k, v) }};
+assert.equal(openSettings().select.value, "deflate");
+storage.set("dsfforza.carCompression", "unknown");
+const {{ state, select }} = openSettings();
+assert.equal(select.value, "deflate");
+for (const {{ value }} of options) {{
+  select.value = value;
+  select.change();
+  assert.equal(state.carCompression, value);
+  assert.equal(storage.get("dsfforza.carCompression"), value);
+  assert.equal(openSettings().select.value, value);
+}}
+delete globalThis.localStorage;
+const blocked = openSettings();
+assert.equal(blocked.select.value, "deflate");
+blocked.select.value = "zstd-f1";
+blocked.select.change();
+assert.equal(blocked.state.carCompression, "zstd-f1");
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
     def test_runtime_check_drops_dnghook_and_vc_redist_on_clean_install(self) -> None:
         node = shutil.which("node")
         if not node:
@@ -391,7 +445,7 @@ class TestWebBundle(unittest.TestCase):
         runtime_check_url = (REPO / "web" / "runtime-check.js").resolve().as_uri()
         script = f"""
 import assert from "node:assert/strict";
-import {{ canWriteUnpackedPackage, checkGameRuntime, checkPluginCapabilitiesForRequires }} from {json.dumps(runtime_check_url)};
+import {{ canWriteUnpackedPackage, checkBuildCapabilities, checkGameRuntime, checkPluginCapabilitiesForRequires }} from {json.dumps(runtime_check_url)};
 
 function makeFile(data) {{
   const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
@@ -514,6 +568,20 @@ const afterCheck = await checkGameRuntime(makeSource({{ ...baseFiles, "plugins/d
 assert.equal(afterCheck.dsfcarsAsiReady, true);
 assert.equal(checkPluginCapabilitiesForRequires(afterCheck, afterCheck.asiRequiredCapabilities).ok, true);
 assert.equal(canWriteUnpackedPackage(afterCheck, hubMembers).ok, true);
+
+const v2 = "archive.compressed_packages_v2";
+const withV2 = {{ ...afterCheck, asiCapabilities: [...afterCheck.asiCapabilities, v2] }};
+const v2Members = new Map([["car.json", new TextEncoder().encode(JSON.stringify({{ requires: [v2] }}))]]);
+assert.equal(canWriteUnpackedPackage(afterCheck, v2Members).ok, false);
+assert.equal(canWriteUnpackedPackage(withV2, v2Members).ok, true);
+for (const mode of ["zstd-f1", "zstd"]) {{
+  const blocked = checkBuildCapabilities(afterCheck, mode);
+  assert.deepEqual(blocked.missing, [v2]);
+  assert.match(blocked.reason, /DEFLATE/);
+  assert.equal(checkBuildCapabilities(withV2, mode).ok, true);
+  assert.equal(checkBuildCapabilities(noAsiCheck, mode).ok, true);
+}}
+for (const mode of ["off", "deflate"]) assert.equal(checkBuildCapabilities(afterCheck, mode).ok, true);
 
 for (const cap of ["archive.vehicle_buffer_v2", "archive.dash_shaders_v2", "archive.dash_shaders_v3", "archive.compressed_packages"]) {{
   const legacy = await checkGameRuntime(makeSource({{ ...baseFiles, "plugins/dsfcars.asi": withHubs.replace(cap, "") }}),

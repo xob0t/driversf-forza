@@ -2206,7 +2206,9 @@ def _build_and_compress_car_sp(
     car_model_id, car_sp = car_package.make_bytes(chunk_path, None, host, dsf, vsct_override=vsct_override)
     plain_summary = dsfcar.inspect_car_sp(car_sp, collect_uids=True, collect_sound_ids=True)
     if compression != "off":
-        car_sp = car_compression.compress_car_sp(car_sp, compression)
+        # Pyodide benchmark in #1312: F1 + Zstd-6 encodes at ~71 MiB/s in WASM.
+        level = 6 if compression in ("zstd-f1", "zstd") else None
+        car_sp = car_compression.compress_car_sp(car_sp, compression, level=level)
         digest = dsfcar.sha256(car_sp)
         summary = dsfcar.compressed_summary_from_plain(plain_summary, car_sp, car_sha256=digest)
     else:

@@ -515,6 +515,19 @@ export function checkPluginCapabilitiesForRequires(checklist, requires = []) {
   return { ok: true, missing: [], reason: "" };
 }
 
+// DSFZ v2 is optional. Check it before converting a writable batch without
+// changing the baseline requirements for subsequent DEFLATE or plain builds.
+export function checkBuildCapabilities(checklist, compression) {
+  const requires = [...(checklist?.asiRequiredCapabilities ?? [])];
+  const v2 = "archive.compressed_packages_v2";
+  if (compression === "zstd-f1" || compression === "zstd") requires.push(v2);
+  const check = checkPluginCapabilitiesForRequires(checklist, requires);
+  if (check.missing.length === 1 && check.missing[0] === v2) {
+    check.reason = "Zstd compression requires dsfcars.asi with DSFZ v2 support. Update the plugin or select DEFLATE in Settings.";
+  }
+  return check;
+}
+
 /**
  * Guard incremental per-car writes in writable mode by checking `car.json`'s `requires`
  * against the installed `plugins/dsfcars.asi` BEFORE touching `dsfcars/cars/<key>/`.
