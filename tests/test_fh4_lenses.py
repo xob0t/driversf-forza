@@ -461,9 +461,11 @@ class PassiveLampCovers(unittest.TestCase):
                 mat, opac_key = build_mat(shader)
                 mat.params.parameters[opac_key] = Obj(value=0.9)
                 self.assertEqual(self.draw(mat, "SecondaryLights", "taillightl"), "detail_glass_fh4")
-                for opaque in (1.0, 1.25, float("nan")):
+                for opaque in (1.0, 1.25, float("nan"), None, True):
                     mat.params.parameters[opac_key] = Obj(value=opaque)
                     self.assertEqual(self.draw(mat, "SecondaryLights", "taillightl"), "dsf_trim_art")
+                mat.params.parameters[opac_key] = Obj()
+                self.assertEqual(self.draw(mat, "SecondaryLights", "taillightl"), "dsf_trim_art")
 
 
 class LampLenses(unittest.TestCase):

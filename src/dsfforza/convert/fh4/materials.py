@@ -330,11 +330,10 @@ def lens_tint(mat):
 
 def _passive_transmission(shader, fields, sheets):
     opacity_key = RIDGED_OPACITY if shader in (RIDGED_GLASS, RAD_RIDGED_GLASS) else GLASS_OPACITY
-    opacity = getattr(fields.get(opacity_key), "value", None)
-    if opacity is not None and (
-        isinstance(opacity, bool) or not isinstance(opacity, (int, float)) or not (opacity < 1.0)
-    ):
-        return False
+    if opacity_key in fields:
+        opacity = getattr(fields[opacity_key], "value", None)
+        if isinstance(opacity, bool) or not isinstance(opacity, (int, float)) or not (opacity < 1.0):
+            return False
     if shader in PASSIVE_GLASS:
         # None of these programs binds a controller. Leave unexpected bindings
         # (including the unresolved Offset_MarkerLight) on their previous route.
