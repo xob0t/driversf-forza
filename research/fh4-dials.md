@@ -958,5 +958,111 @@ including bilinear taps matched after whole-block translation.
 Packed binary16 UVs differ from that translation by up to one texel.
 These are offline checks. Local records in `out/p4b` include
 `before.jsonl`, `final.jsonl`, `proof.log`, `compare.log`, `views.log`,
-`diag.log` and the paired images under `out/`. Bucket D2 alpha-cutout
-overlays remain for Part 4A.
+`diag.log` and the paired images under `out/`.
+
+## Part 4A — Bucket D2 alpha-cutout overlays (#986, confirmed-static)
+
+### Shader alpha semantics
+
+Inspect `int_gauges/int_gaugesCarLightScenario.pc.pso` and
+`int_gauges/int_gaugesCarShadowDepthLightScenario.pc.pso` in
+`media/_library/Shaders.zip` via `tools/re/gpch.py`'s `disassemble`.
+In `CarLightScenario.pc.pso`, lines 108–111 scale `v0.xyxy` by
+`CB0[0][1].xyzw`, sample `T5[16]` through `S1[1]`
+(`g_samplerLinearWrap`), and clamp linear RGB to `[0.001, 0.75]`.
+Line 1576 writes `mul o0.w, r4.w, CB3[4][28].w` (`o0.w = t16.a * 1.0`,
+no discard; `render_pass == 0x38` alpha-blended forward pass).
+`CarShadowDepthLightScenario.pc.pso` lines 28–31 sample `T0[16].w`
+through `S0[1]` and emit `mov o0.w, r0.x`.
+
+Previous printed-dial passes rejected any `t16` map containing texels
+below `PAINT_THROUGH_ALPHA` (`16`) because `gayge_001` on DSF's DXT1
+cabin atlas cannot represent cutout alpha (leaving blank white/grey
+dials on `AUD_RS4_06`, `MAZ_MX5_05`, `POR_911TurboS_14`,
+`BMW_850CSi_96`, `MIT_LancerEvoIXMR_06`, `SUB_LegacyRS_90`, etc.,
+and white button cards on `POR_Panamera_17` and `LOT_ElanSprint_72`).
+
+### Routing to existing kind-1 `FORZA_Decal_LOD1` (`z_gauge_emissive_alpha`)
+
+DSF's existing kind-1 decal shader `FORZA_Decal_LOD1`
+(`src/dsfforza/convert/decal_shaders.py`, `g_texDiffuseMap` with
+`D3DTADDRESS_WRAP` and `g_PanelTransforms` supporting `steering_wheel`
+rotation) already wires `z_gauge_emissive_alpha` (`clip(t.a - 0.5)`,
+`128/255 > 0.5 > 127/255`, in `forza_materials.ALPHA_TESTED` and
+`decals.COCKPIT_CUTOUT`) with zero new GPCH shaders and zero fitted
+constants.
+
+Keep the same pass (`0x38`), unit tiling, native BC1/BC7 format, and
+daytime linear `[0.001, 0.75]` -> DSF sRGB transfer on RGB while
+preserving linear source alpha. Gate selection on the actual covered
+±1 bilinear periodic UV footprint: require `min(alpha) < 16`
+(`PAINT_THROUGH_ALPHA`) and `max(alpha) >= 128` (visible above the
+`0.5` alpha-test threshold). Skip any draw already covered by opaque
+`printed_gauges`, legacy `gauge_art`, `private_gauge`, or a `gayge_001`
+slot. Key planned draws by unambiguous `(id(model), id(mesh))` identity
+and emit only in DriverEye (kind 1), leaving exterior LODs untouched.
+Exclude LOD-0 `z_gauge_emissive_alpha` subsections from cockpit
+visibility occluders (`cockpit/visibility.py`) so mostly-transparent
+dial cards do not cull solid dial backplates behind them:
+
+1. **Vacant `gayge_001` cell (8 cars / 10 draws)**: when `gayge_001`
+   is unused and `joint_gauge_window` fits inside the `ALIGN=4` inset
+   interior `(4, 4, 2040, 1016)` (4-texel transparent moat preventing
+   adjacent atlas bleed), bake the periodic wrapped RGBA window onto
+   `gayge_001` and route the DriverEye draw to `z_gauge_emissive_alpha`
+   (`AUD_TypeD_39`, `BMW_850CSi_96`, `BUG_EB110SS_92` [2], `FER_599GTO_11`,
+   `MIT_LancerEvoIXMR_06`, `SHE_Cobra427_65`, `SUB_LegacyRS_90` [2],
+   `SUN_Tiger_67`).
+2. **Dedicated `DialAlphaSheet` via `decals.plan_cockpit` (8 cars / 12 draws)**:
+   when `gayge_001` is already occupied or the periodic window exceeds
+   `2040 × 1016` (the three `1024²` overlays `AUD_RS4_06`, `MAZ_MX5_05`,
+   `POR_911TurboS_14`, plus `CHR_Cuda426_71`, `LOT_ElanSprint_72`,
+   `PLY_HemiCudaBJ_70`, `POR_Panamera_17` [5: 3 `dashstructurebezels` +
+   2 `steeringwheel`], and `pag_huayra_16`), attach one shared
+   `DialAlphaSheet(key, rgba)` per source texture and emit unflipped
+   source UVs for `decals.plan_cockpit` (`dial_alpha_N`, `DXT5` sRGB
+   with `dwCaps |= 0x8000`, stored in `CockpitDecalPlan.inline_images`
+   so two-stage encoding via `cockpit.body_art.plan_cockpit_decals`
+   never falls back to `scene_atlas`).
+
+### Full-roster replay and paired checks against `7c1230d1`
+
+Replaying all 759 stock FH4 scenes before (`7c1230d1`) vs after:
+
+- **Coverage**: `677/705` (96.0%, `614/626` cars) -> **`699/705` (99.1%,
+  `625/626` cars)** across all DriverEye gauge shaders; excluding
+  `w_int_gauges`, `667/695` -> **`689/695` (99.1%)**.
+- **Scope**: 16 changed cars / 22 newly covered draws (8 `gayge_001`
+  cars / 10 draws + 8 `DialAlphaSheet` cars / 12 draws); 743/759 cars
+  have byte-identical sheet digests.
+- **Zero regressions**: `0` errors, `0` atlas overlaps, `0` opaque
+  dial regressions, `0` emboss regressions (`306 -> 306`,
+  `FOR_MustangSVTCobraR_93` digest identical), `0` lamp-cover
+  regressions, `0` live digital-dash regressions.
+- **Remaining 6 excluded draws**: `FER_250TestaRossa_57` (`fp_a=(0,0)`),
+  `JAG_XKRSGT_15` (`fp_a=(6,24)`), `JAG_XKRS_12` (`fp_a=(9,12)`),
+  `MCL_570S_16` (`ctrl=12`, `t17` `512 × 2048`), `FIA_124Spider_17`
+  (`Dash/dashpad` all-black `mean_rgb=(0,0,0)`), and `JAG_XFRS_15`
+  (`Doors/doorjamblr`, `sec=body`).
+
+Paired `--host-free` builds on 9 changed cars (`AUD_RS4_06`,
+`MAZ_MX5_05`, `POR_911TurboS_14`, `BMW_850CSi_96`,
+`MIT_LancerEvoIXMR_06`, `BUG_EB110SS_92`, `SUB_LegacyRS_90`,
+`POR_Panamera_17`, `LOT_ElanSprint_72`) plus 5 controls
+(`ASC_KZ1R_12`, `MAZ_MX5_16`, `FOR_MustangSVTCobraR_93`,
+`BEN_ContinentalSS_17`, `MER_G63AMG6x6_14`):
+
+- `dsfcar.validate == []` on all 28 packages.
+- Kind-0 and kind-2 chunks are 100% byte-identical on all 14 cars.
+- All 5 controls are 100% byte-identical across kind 0, kind 1, and kind 2.
+- Kind-1 size deltas match exact `DXT5` allocation: `+1364..1368 KiB`
+  (`1024²` `dial_alpha_0` or `interior` growth on `AUD_RS4_06`,
+  `MAZ_MX5_05`, `POR_911TurboS_14`, `MIT_LancerEvoIXMR_06`,
+  `SUB_LegacyRS_90`), `+684..688 KiB` (`BMW_850CSi_96`,
+  `BUG_EB110SS_92`), `+348 KiB` (`LOT_ElanSprint_72`), `+96 KiB`
+  (`POR_Panamera_17`, cropped `256²` `dial_alpha_0`); max kind-1 VEHC
+  is `9.0 MiB` (`< 24 MiB` budget).
+- Physical `DAY_LIT` DriverEye renders at `960 × 540` confirm crisp
+  dial markings, alpha-cutout LCD windows (`AUD_RS4_06`), Sport Chrono
+  dash clock (`POR_911TurboS_14`), and steering-wheel / dash switch
+  icons (`POR_Panamera_17`), with live digital gear displays intact.

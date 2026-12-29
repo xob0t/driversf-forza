@@ -1332,6 +1332,7 @@ class CockpitDecalPlan:
     triangles: dict[str, int] = field(default_factory=dict)
     multi_textures: dict[str, list[str]] = field(default_factory=dict)
     shared_textures: dict[str, list[bytes]] = field(default_factory=dict)
+    inline_images: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = field(default_factory=dict)
 
     def layout_for(self, info: tuple[str, str]) -> CockpitAtlasLayout:
         """Stock paint and clipped ink can share a sheet, but only ink culls by alpha."""
@@ -1353,7 +1354,7 @@ class CockpitDecalPlan:
 
 
 def _cockpit_source_path(folder, family: str, *, lod0: bool):
-    if fm.decoded_atlas(folder) is not None:
+    if family.startswith("dial_alpha_") or fm.decoded_atlas(folder) is not None:
         return None, True
     use_lod0 = lod0 and family not in fm.COCKPIT_MAIN.values()
     base_fam = fm.base_family(family)
@@ -1460,6 +1461,8 @@ def _cockpit_family_image(atlases, images: dict, family: str, *, folder=None, ba
     cached = images.get(family)
     if cached is not None:
         return cached
+    if family.startswith("dial_alpha_"):
+        return None
     paths = _cockpit_variant_paths(folder, family, base_textures, lod0=lod0) if folder is not None else None
     if paths is not None:
         by_path = {}
@@ -1499,6 +1502,8 @@ def _encode_cockpit_plan(
 ) -> None:
     """Encode kind-1 decal textures, sharing kind-0 TEXCs for main-shell multi-base families
     and 1:1 UV-packing multi-base LOD0 sheets onto one shared layout (#1209)."""
+    if result.inline_images:
+        images = {**result.inline_images, **images}
     for family, chunks in fam_uvs.items():
         cached = _cockpit_family_image(atlases, images, family, folder=folder, base_textures=base_textures, lod0=lod0)
         if cached is None:
@@ -1567,7 +1572,7 @@ def _iter_cockpit_decals(sections, *, classifier, outside, factory_livery):
         is_out = bool(outside(section))
         for sub in section.subsections:
             sid = id(sub)
-            if sub.lod != 0 or sid in seen:
+            if sub.lod != 0 or sid in seen or getattr(sub, "dial_alpha", None) is not None:
                 continue
             seen.add(sid)
             tech = sub.material.lower()
@@ -1647,6 +1652,9 @@ def plan_cockpit(
         result.routes[sid] = Route(mat_name, uv, keep, lod=sub.lod)
         result.sub_info[sid] = (mat_name, family)
         result.triangles[mat_name] = result.triangles.get(mat_name, 0) + int(keep.sum())
+    _collect_cockpit_dial_alpha(
+        result, sections, outside=outside, settings=settings, xbox_lod0=xbox_lod0, images=images, fam_uvs=fam_uvs
+    )
     _collect_cockpit_emboss(result, sections)
     if encode:
         _encode_cockpit_plan(
@@ -1662,6 +1670,70 @@ def plan_cockpit(
     return result
 
 
+def _collect_cockpit_dial_alpha(
+    result: CockpitDecalPlan,
+    sections,
+    *,
+    outside,
+    settings: dict,
+    xbox_lod0: bool,
+    images: dict,
+    fam_uvs: dict[str, list[np.ndarray]],
+) -> None:
+    """Register FH4 Bucket D2 alpha-cutout int_gauges subsections carrying a dedicated DialAlphaSheet."""
+    seen: set[int] = set()
+    sheet_fams: dict[str, str] = {}
+    for section in sections:
+        if getattr(section, "flat", False):
+            continue
+        is_out = bool(outside(section))
+        for sub in section.subsections:
+            sid = id(sub)
+            if sub.lod != 0 or sid in seen:
+                continue
+            sheet = getattr(sub, "dial_alpha", None)
+            if sheet is None or not len(carbin.sub_tri_array(sub)):
+                continue
+            img = getattr(sheet, "rgba", None)
+            if (
+                not isinstance(img, np.ndarray)
+                or img.dtype != np.uint8
+                or img.ndim != 3
+                or img.shape[2] != 4
+                or img.shape[0] < 4
+                or img.shape[1] < 4
+            ):
+                seen.add(sid)
+                result.empty_subs.add(sid)
+                continue
+            seen.add(sid)
+            uv = source_uv(section, sub)
+            if not np.isfinite(uv).all():
+                result.empty_subs.add(sid)
+                continue
+            family = sheet_fams.setdefault(sheet.key, f"dial_alpha_{len(sheet_fams)}")
+            if family not in images:
+                alpha_128 = img[:, :, 3] >= 128
+                summed_128 = np.pad(alpha_128, ((1, 0), (1, 0))).cumsum(0, dtype=np.int32).cumsum(1, dtype=np.int32)
+                images[family] = (img, summed_128, alpha_128)
+            result.inline_images[family] = images[family]
+            _, summed_128, alpha_128 = images[family]
+            material = cockpit_spec("z_gauge_emissive_alpha", settings, outside=is_out, xbox_lod0=xbox_lod0)
+            keep = paint_mask(uv, summed_128, alpha_128)
+            result.routed_keys.add((section.name, sub.material.lower()))
+            if not keep.any():
+                result.empty_subs.add(sid)
+                continue
+            prefix = "ext" if is_out else "cabin"
+            mat_name = f"{prefix}_z_gauge_emissive_alpha_{family.removeprefix('dial_alpha_')}"
+            if mat_name not in result.materials:
+                result.materials[mat_name] = (family, material)
+            fam_uvs.setdefault(family, []).append(uv[keep])
+            result.routes[sid] = Route(mat_name, uv, keep, lod=0)
+            result.sub_info[sid] = (mat_name, family)
+            result.triangles[mat_name] = result.triangles.get(mat_name, 0) + int(keep.sum())
+
+
 def _collect_cockpit_emboss(result: CockpitDecalPlan, sections) -> None:
     """Register FH4 Category 1 embossed subsections on pre-packed sRGB diffuse + DXT5_NM sheets."""
     seen: set[int] = set()
@@ -1671,7 +1743,7 @@ def _collect_cockpit_emboss(result: CockpitDecalPlan, sections) -> None:
             continue
         for sub in section.subsections:
             sid = id(sub)
-            if sub.lod != 0 or sid in seen:
+            if sub.lod != 0 or sid in seen or getattr(sub, "dial_alpha", None) is not None:
                 continue
             emb = getattr(sub, "emboss", None)
             if emb is None or not len(carbin.sub_tri_array(sub)):

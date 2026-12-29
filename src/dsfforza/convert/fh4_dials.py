@@ -115,6 +115,94 @@ def footprint_opaque(image, draws, threshold):
     return True
 
 
+def footprint_cutout(alpha, draws, low_threshold, high_threshold=128):
+    """Return True iff every draw covers both transparent (< low_threshold) and passing (>= high_threshold) texels.
+
+    Matches DSF's PAINT_THROUGH_ALPHA (16) opacity boundary and FORZA_Decal_LOD1's
+    clip(t.a - 0.5) cutoff (128/255 > 0.5 > 127/255) over the exact +-1 bilinear
+    wrap footprint of int_gauges t16/s1.
+    """
+    if not draws or alpha.ndim != 2 or not alpha.size:
+        return False
+    size = (alpha.shape[1], alpha.shape[0])
+    for model, mesh in draws:
+        mask = _triangle_bilinear_mask(model, mesh, size, radius=1.0)
+        if mask is None or not mask.any():
+            return False
+        vals = alpha[mask]
+        if int(vals.min()) >= low_threshold or int(vals.max()) < high_threshold:
+            return False
+    return True
+
+
+@dataclass(frozen=True, eq=False)
+class DialAlphaSheet:
+    """Clamped daytime sRGB + preserved linear alpha for a kind-1 z_gauge_emissive_alpha cutout."""
+
+    key: str
+    rgba: np.ndarray
+
+
+def _decode_dds_rgba(data, capacity):
+    """Validate and decode a BC1/BC7 DX10 DDS base level, returning (RGBA Image, dxgi_format) or None."""
+    # DDS magic, 124-byte header and 20-byte DDS_HEADER_DXT10. The reader
+    # maps TXCH encoding 0/9 and colour profile 0/1 to these DXGI formats.
+    if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) < 148:
+        return None
+    if bytes(data[:4]) != b"DDS " or bytes(data[84:88]) != b"DX10":
+        return None
+    fmt = struct.unpack_from("<I", data, 128)[0]
+    h, w = struct.unpack_from("<II", data, 12)
+    if fmt not in (71, 72, 98, 99) or not 0 < w <= capacity[0] or not 0 < h <= capacity[1]:
+        return None
+    # Each 4x4 block is 8 bytes for BC1 or 16 for BC7.
+    block_bytes = 8 if fmt in (71, 72) else 16
+    if w % 4 or h % 4 or len(data) < 148 + (w // 4) * (h // 4) * block_bytes:
+        return None
+    buf = data
+    if fmt == 72:
+        # Pillow needs the BC1_UNORM tag to return the stored sRGB bytes.
+        buf = bytearray(data)
+        struct.pack_into("<I", buf, 128, 71)
+    try:
+        image = Image.open(io.BytesIO(buf)).convert("RGBA")
+    except (OSError, ValueError, NotImplementedError):
+        return None
+    if image.size != (w, h):
+        return None
+    return image, fmt
+
+
+def _daytime_rgb_lut(fmt):
+    """int_gaugesCarLightScenario.pc.pso linear [0.001, 0.75] clamp -> DSF sRGB bytes."""
+    linear = [paint.srgb_to_linear(i / 255) if fmt in (72, 99) else i / 255 for i in range(256)]
+    return [round(255 * paint.linear_to_srgb(min(0.75, max(0.001, x)))) for x in linear]
+
+
+def decode_face_alpha_image(data, capacity):
+    """Decode daytime t16 with linear [0.001, 0.75] RGB clamp while preserving linear source alpha."""
+    decoded = _decode_dds_rgba(data, capacity)
+    if decoded is None:
+        return None
+    image, fmt = decoded
+    rgb = _daytime_rgb_lut(fmt)
+    mapped = image.point(rgb * 3 + list(range(256)))
+    return mapped, np.asarray(mapped)[:, :, 3]
+
+
+def decode_face_alpha(data, capacity, *, draws):
+    """Decode an alpha-cutout daytime int_gauges t16 face verified over its covered bilinear footprint."""
+    from dsfforza.convert.dsf_materials import PAINT_THROUGH_ALPHA
+
+    decoded = decode_face_alpha_image(data, capacity)
+    if decoded is None:
+        return None
+    image, alpha = decoded
+    if not footprint_cutout(alpha, draws, PAINT_THROUGH_ALPHA):
+        return None
+    return image
+
+
 def resolve_shared_face(entries):
     """Return one decoded image that matches every draw's t16 over its padded footprint.
 
@@ -165,23 +253,10 @@ def decode_face(data, capacity, *, draws=None, engine_start=False):
     """Decode t16, or the engine-running blend of a black t16 and t17."""
     from dsfforza.convert.dsf_materials import PAINT_THROUGH_ALPHA
 
-    # DDS magic, 124-byte header and 20-byte DDS_HEADER_DXT10. The reader
-    # maps TXCH encoding 0/9 and colour profile 0/1 to these DXGI formats.
-    if len(data) < 148 or data[:4] != b"DDS " or data[84:88] != b"DX10":
+    decoded = _decode_dds_rgba(data, capacity)
+    if decoded is None:
         return None
-    fmt = struct.unpack_from("<I", data, 128)[0]
-    h, w = struct.unpack_from("<II", data, 12)
-    if fmt not in (71, 72, 98, 99) or not 0 < w <= capacity[0] or not 0 < h <= capacity[1]:
-        return None
-    # Each 4x4 block is 8 bytes for BC1 or 16 for BC7.
-    block_bytes = 8 if fmt in (71, 72) else 16
-    if w % 4 or h % 4 or len(data) < 148 + (w // 4) * (h // 4) * block_bytes:
-        return None
-    if fmt == 72:
-        # Pillow needs the BC1_UNORM tag to return the stored sRGB bytes.
-        data = bytearray(data)
-        struct.pack_into("<I", data, 128, 71)
-    image = Image.open(io.BytesIO(data)).convert("RGBA")
+    image, fmt = decoded
     linear = [paint.srgb_to_linear(i / 255) if fmt in (72, 99) else i / 255 for i in range(256)]
     if engine_start:
         # Lowest alpha on the stock opaque nav maps (fh4-dials.md, Part 4B).
@@ -204,7 +279,7 @@ def decode_face(data, capacity, *, draws=None, engine_start=False):
     # sampled texel passed the opacity gate above; force out_a = 255 so
     # unused canvas padding inside Texturing's PAD/ALIGN box can never
     # trigger NODAMAGE _paint_through.
-    rgb = [round(255 * paint.linear_to_srgb(min(0.75, max(0.001, x)))) for x in linear]
+    rgb = _daytime_rgb_lut(fmt)
     return image.point(rgb * 3 + [255] * 256)
 
 

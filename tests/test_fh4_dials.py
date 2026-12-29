@@ -686,3 +686,242 @@ class PrivateDials(unittest.TestCase):
             uv[0, 0] = value
             self.assertIsNone(face.corners(self.mesh, uv, [0, 1, 2]))
             self.assertIsNone(fh4_dials.welded_uv([0, 1, 2], uv[None]))
+
+
+class DialAlphaCutouts(unittest.TestCase):
+    @staticmethod
+    def _cutout_bc7(fmt=98):
+        # 16x4: blocks 0..1 opaque (a=254), blocks 2..3 transparent (a=0).
+        return texture_blocks([(0, 64, 254, 254), (128, 0, 64, 254), (0, 0, 0, 0), (0, 0, 0, 0)], fmt=fmt)
+
+    @staticmethod
+    def _cutout_part(kind="Gauges", path="overlay.swatchbin", *, uv_span=None):
+        uvs = [(0.1, 0.75), (0.95, 0.1), (0.45, 0.25)] if uv_span is None else uv_span
+        draw = part(kind, path, uvs=uvs, faces=[[0, 1, 2]])
+        draw[1].meshes[0].uv_transforms = [((0.0, 1.0), (0.0, 1.0))]
+        return draw
+
+    def test_decode_face_alpha_clamps_daytime_rgb_and_preserves_alpha(self):
+        draw = self._cutout_part()
+        draws = [(draw[1], draw[1].meshes[0])]
+        for fmt, mid, high in ((98, 137, 188), (99, 64, 128)):
+            im = fh4_dials.decode_face_alpha(self._cutout_bc7(fmt), (16, 4), draws=draws)
+            self.assertIsNotNone(im)
+            self.assertEqual(im.getpixel((0, 0)), (3, mid, 225, 254))
+            self.assertEqual(im.getpixel((4, 0)), (high, 3, mid, 254))
+            self.assertEqual(im.getpixel((10, 0))[3], 0)
+        for fmt, high, low in ((71, 213, 156), (72, 170, 85)):
+            im = fh4_dials.decode_face_alpha(bc1(fmt, last=3), (8, 4), draws=draws)
+            self.assertIsNotNone(im)
+            self.assertEqual(im.getpixel((2, 0)), (high, low, 3, 255))
+            self.assertEqual(im.getpixel((7, 3))[3], 0)
+
+    def test_decode_face_alpha_rejects_opaque_subthreshold_corrupt_and_bad_uv(self):
+        draw = self._cutout_part()
+        draws = [(draw[1], draw[1].meshes[0])]
+        # Fully opaque footprint must stay on opaque decode_face.
+        self.assertIsNone(fh4_dials.decode_face_alpha(texture(98, alpha=254), (8, 4), draws=draws))
+        # All-transparent or sub-128 alpha (cannot pass clip(t.a - 0.5)) -> rejected.
+        self.assertIsNone(fh4_dials.decode_face_alpha(texture(98, alpha=0), (8, 4), draws=draws))
+        self.assertIsNone(fh4_dials.decode_face_alpha(texture(98, alpha=24), (8, 4), draws=draws))
+        # Unsupported DXGI / truncated / empty draws / missing process_mesh / bad UVs.
+        data = self._cutout_bc7(98)
+        for bad_data in (b"", data[:100], data[:-1], texture(80), texture(74), b"DDS " + b"\x00" * 200):
+            self.assertIsNone(fh4_dials.decode_face_alpha(bad_data, (16, 4), draws=draws))
+        self.assertIsNone(fh4_dials.decode_face_alpha(data, (16, 4), draws=[]))
+        no_mesh = part("Gauges", "overlay.swatchbin")
+        self.assertIsNone(fh4_dials.decode_face_alpha(data, (16, 4), draws=[(no_mesh[1], no_mesh[1].meshes[0])]))
+        bad_uv = self._cutout_part(uv_span=[(float("nan"), 0.5), (0.5, 0.5), (0.5, 0.25)])
+        self.assertIsNone(fh4_dials.decode_face_alpha(data, (16, 4), draws=[(bad_uv[1], bad_uv[1].meshes[0])]))
+        short_uv = self._cutout_part()
+        short_uv[1].uvs = [[(0.1, 0.5)]]
+        self.assertIsNone(fh4_dials.decode_face_alpha(data, (16, 4), draws=[(short_uv[1], short_uv[1].meshes[0])]))
+
+    def test_vacant_gayge_001_places_cutout_with_align_moat_and_unifies_shared_dash(self):
+        cluster = self._cutout_part("Gauges", "shared_cutout.swatchbin")
+        pod = self._cutout_part("Dash", "shared_cutout.swatchbin")
+        sheets = planned(cluster, pod, data=self._cutout_bc7(98))
+        self.assertFalse(sheets.printed_gauges)
+        self.assertIsNone(sheets.private_gauge)
+        self.assertFalse(sheets.dial_alpha_sheets)
+        self.assertEqual(sheets.counts["gayge_001"], 1)
+        self.assertEqual(
+            set(sheets.dial_alpha_cells),
+            {(id(cluster[1]), id(cluster[1].meshes[0])), (id(pod[1]), id(pod[1].meshes[0]))},
+        )
+        # Placed at (4, 4) with ALIGN=4 transparent moat around the periodic window.
+        self.assertIn((4, 4), sheets.images)
+        sheets.finish()
+        arr = np.asarray(sheets.sheet)
+        self.assertEqual(int(arr[:4, :64, 3].max()), 0)
+        self.assertEqual(int(arr[:64, :4, 3].max()), 0)
+
+    def test_oversized_1024_and_occupied_gayge_001_route_to_dial_alpha_sheets(self):
+        # 1024x1024 cutout with full [0, 1] UV transform overflows gayge_001's 1016 px inset height.
+        half_blocks = (self._cutout_bc7(98)[148:164] + self._cutout_bc7(98)[180:196]) * (128 * 256)
+        big_dds = dds.dds_header(1024, 1024, 1, fourcc=b"DX10") + struct.pack("<5I", 98, 3, 0, 1, 0) + half_blocks
+        big = self._cutout_part("Gauges", "big_1024.swatchbin")
+        sheets_big = planned(big, data={"big_1024.swatchbin": big_dds})
+        self.assertFalse(sheets_big.dial_alpha_cells)
+        self.assertFalse(sheets_big.images)
+        self.assertFalse(sheets_big.counts.get("gayge_001"))
+        sheet_obj = sheets_big.dial_alpha_sheets.get((id(big[1]), id(big[1].meshes[0])))
+        self.assertIsNotNone(sheet_obj)
+        self.assertEqual(sheet_obj.rgba.shape, (1024, 1024, 4))
+        self.assertEqual(int(sheet_obj.rgba[:, :, 3].min()), 0)
+        self.assertEqual(int(sheet_obj.rgba[:, :, 3].max()), 254)
+
+        # Occupied gayge_001 (opaque primary + two cutout Dash overlays sharing one t16) ->
+        # primary stays untouched in printed_gauges; both overlays share ONE DialAlphaSheet.
+        primary = part("Gauges", "primary.swatchbin")
+        ov1 = self._cutout_part("Dash", "sym_overlay.swatchbin")
+        ov2 = self._cutout_part("CenterStack", "sym_overlay.swatchbin")
+        data = {"primary.swatchbin": texture(98), "sym_overlay.swatchbin": self._cutout_bc7(99)}
+        sheets_occ = planned(primary, ov1, ov2, data=data)
+        self.assertIs(sheets_occ.printed_gauge, primary[1].materials[0])
+        self.assertFalse(sheets_occ.dial_alpha_cells)
+        s1 = sheets_occ.dial_alpha_sheets[(id(ov1[1]), id(ov1[1].meshes[0]))]
+        s2 = sheets_occ.dial_alpha_sheets[(id(ov2[1]), id(ov2[1].meshes[0]))]
+        self.assertIs(s1, s2)
+        self.assertEqual(s1.key, "sym_overlay.swatchbin")
+
+    def test_bc1_three_colour_alpha_cutout_admitted_with_geometry(self):
+        draw = self._cutout_part("Gauges", "bc1_cutout.swatchbin")
+        sheets = planned(draw, data=bc1(71, last=3))
+        self.assertIn((id(draw[1]), id(draw[1].meshes[0])), sheets.dial_alpha_cells)
+        self.assertFalse(sheets.printed_gauges)
+
+    def test_driver_dial_alpha_maps_uvs_and_fails_closed(self):
+        from dsfforza.convert.fh4 import parts as fh4_parts
+        from dsfforza.convert.fh4.mesh import _MeshPool
+
+        draw = self._cutout_part("Gauges", "shared.swatchbin")
+        model, mesh = draw[1], draw[1].meshes[0]
+        sheets = planned(draw, data=self._cutout_bc7(98))
+        xyz = np.zeros((3, 3), dtype=float)
+        nrm = np.tile(np.array([[0.0, 1.0, 0.0]]), (3, 1))
+        uv_orig = np.zeros((3, 2), dtype=float)
+        verts = _MeshPool((xyz, nrm, uv_orig, uv_orig, None), np.zeros((3, 2), dtype=bool))
+        decoded = (xyz, nrm, 0, np.array([0, 1, 2]))
+
+        # Cell route maps UV0 into gayge_001 and leaves dial_alpha=None.
+        mat, drv_verts, drv_sheet = fh4_parts._driver_dial_alpha(model, mesh, decoded, verts, sheets, "interior")
+        self.assertEqual(mat, "z_gauge_emissive_alpha")
+        self.assertIsNone(drv_sheet)
+        window, pos = sheets.dial_alpha_cells[(id(model), id(mesh))]
+        expected = (window.pixels(np.asarray(model.uvs[0])) + pos) / fh4.SIZE
+        np.testing.assert_allclose(drv_verts._arrays[2], expected)
+
+        # Unrelated mesh sharing the same material stays untouched (draw identity).
+        other_mesh = Obj(**vars(mesh))
+        mat_o, verts_o, sheet_o = fh4_parts._driver_dial_alpha(model, other_mesh, decoded, verts, sheets, "interior")
+        self.assertEqual(mat_o, "interior")
+        self.assertIs(verts_o, verts)
+        self.assertIsNone(sheet_o)
+
+        # Sheet route undoes V flip and returns DialAlphaSheet.
+        sheet = fh4_dials.DialAlphaSheet("k", np.zeros((16, 16, 4), dtype=np.uint8))
+        sheets.dial_alpha_cells.clear()
+        sheets.dial_alpha_sheets[(id(model), id(mesh))] = sheet
+        mat_s, verts_s, sheet_s = fh4_parts._driver_dial_alpha(model, mesh, decoded, verts, sheets, "interior")
+        self.assertEqual(mat_s, "z_gauge_emissive_alpha")
+        self.assertIs(sheet_s, sheet)
+        raw = np.asarray(model.uvs[0])
+        np.testing.assert_allclose(verts_s._arrays[2], np.column_stack((raw[:, 0], 1.0 - raw[:, 1])))
+
+        # Short or non-finite model.uvs fails closed cleanly.
+        model.uvs = [[(0.1, 0.2)]]
+        mat_f, verts_f, sheet_f = fh4_parts._driver_dial_alpha(model, mesh, decoded, verts, sheets, "interior")
+        self.assertEqual(mat_f, "interior")
+        self.assertIs(verts_f, verts)
+        self.assertIsNone(sheet_f)
+
+        # Mock() sheets fail closed cleanly without raising TypeError on membership / get.
+        from unittest.mock import Mock
+
+        mock_sheets = Mock()
+        self.assertEqual(fh4_parts._dial_alpha_maps(mock_sheets), ({}, {}))
+        mat_m, verts_m, sheet_m = fh4_parts._driver_dial_alpha(model, mesh, decoded, verts, mock_sheets, "interior")
+        self.assertEqual(mat_m, "interior")
+        self.assertIs(verts_m, verts)
+        self.assertIsNone(sheet_m)
+
+    def test_z_gauge_emissive_alpha_does_not_occlude_backplate(self):
+        from tests.test_speed import _visible_reference
+
+        from dsfforza.convert.cockpit import visibility
+        from dsfforza.formats import carbin
+
+        xform = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
+        # Solid dial backplate at z = +1.0, completely behind a larger card at z = +0.8.
+        back_verts = [
+            carbin.Vertex((-0.1, -0.1, 1.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0, -1.0)),
+            carbin.Vertex((0.1, -0.1, 1.0), (1.0, 0.0), (0.0, 0.0), (0.0, 0.0, -1.0)),
+            carbin.Vertex((0.1, 0.1, 1.0), (1.0, 1.0), (0.0, 0.0), (0.0, 0.0, -1.0)),
+            carbin.Vertex((-0.1, 0.1, 1.0), (0.0, 1.0), (0.0, 0.0), (0.0, 0.0, -1.0)),
+        ]
+        front_verts = [
+            carbin.Vertex((-0.3, -0.3, 0.8), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0, -1.0)),
+            carbin.Vertex((0.3, -0.3, 0.8), (1.0, 0.0), (0.0, 0.0), (0.0, 0.0, -1.0)),
+            carbin.Vertex((0.3, 0.3, 0.8), (1.0, 1.0), (0.0, 0.0), (0.0, 0.0, -1.0)),
+            carbin.Vertex((-0.3, 0.3, 0.8), (0.0, 1.0), (0.0, 0.0), (0.0, 0.0, -1.0)),
+        ]
+        eyes = [(0.0, 0.0, 0.0)]
+
+        back = carbin.Section(
+            "interior_back",
+            (0.0,) * 3,
+            (0.0,) * 3,
+            (1.0,) * 3,
+            [],
+            back_verts,
+            [carbin.SubSection("interior", 0, 4, xform, [0, 1, 2, 0, 2, 3])],
+        )
+        # Sanity: an opaque card at z=0.8 occludes the backplate at z=1.0.
+        opaque_front = carbin.Section(
+            "interior_front",
+            (0.0,) * 3,
+            (0.0,) * 3,
+            (1.0,) * 3,
+            [],
+            front_verts,
+            [carbin.SubSection("interior", 0, 4, xform, [0, 1, 2, 0, 2, 3])],
+        )
+        self.assertNotIn((0, 0), visibility.visible_triangles([back, opaque_front], eyes, resolution=64))
+
+        # z_gauge_emissive_alpha card at z=0.8 must NOT occlude the solid backplate behind it.
+        alpha_front = carbin.Section(
+            "interior_front",
+            (0.0,) * 3,
+            (0.0,) * 3,
+            (1.0,) * 3,
+            [],
+            front_verts,
+            [carbin.SubSection("z_gauge_emissive_alpha", 0, 4, xform, [0, 1, 2, 0, 2, 3])],
+        )
+        kept = visibility.visible_triangles([back, alpha_front], eyes, resolution=64)
+        self.assertEqual(kept[(0, 0)], {0, 1})
+        self.assertEqual(kept[(1, 0)], {0, 1})
+        self.assertEqual(kept, _visible_reference([back, alpha_front], eyes, resolution=64))
+
+    def test_sync_root_lids_preserves_dial_alpha(self):
+        from dsfforza.convert.fh4 import parts as fh4_parts
+        from dsfforza.convert.fh4.lids import LidSection
+        from dsfforza.formats import carbin
+
+        xform = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
+        verts = [carbin.Vertex((0.0, 0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0))] * 3
+        ext_sub = LidSection("interior", 1, 4, xform, [0, 1, 2], "hooda", None)
+        ext_sec = carbin.Section("body", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, verts, [], [ext_sub])
+        drv_sub = carbin.SubSection("z_gauge_emissive_alpha", 0, 4, xform, [0, 1, 2])
+        sheet = fh4_dials.DialAlphaSheet("hood_dial.swatchbin", np.zeros((4, 4, 4), dtype=np.uint8))
+        drv_sub.dial_alpha = sheet
+        drv_sec = carbin.Section("interior", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, [], verts, [drv_sub])
+
+        dm = fh4_parts._DriverMeshes({"interior": drv_sec})
+        dm.root_links.append(("body", 0, "interior", 0))
+        dm.sync_root_lids({"body": ext_sec})
+        promoted = drv_sec.subsections[0]
+        self.assertIsInstance(promoted, LidSection)
+        self.assertEqual(promoted.lid_bind, "hooda")
+        self.assertIs(promoted.dial_alpha, sheet)
