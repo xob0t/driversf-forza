@@ -461,7 +461,7 @@ def package(
     game_emblem,
     bars,
     *,
-    compression="off",
+    compression=car_compression.DEFAULT,
     vsct=None,
     vehicle_stats=None,
     fonts=None,
@@ -870,9 +870,10 @@ def _fleet_worker(task):
     return spec.media, None
 
 
-def fleet(cars, out, specs, jobs, database=None, *, prepared=False, compression="off", progress=None):
+def fleet(cars, out, specs, jobs, database=None, *, prepared=False, compression=car_compression.DEFAULT, progress=None):
     import multiprocessing
 
+    compression = car_compression.normalize_mode(compression)
     if jobs < 1 or not specs:
         raise ValueError("Expected a positive job count and at least one car")
     if not prepared:
@@ -925,7 +926,10 @@ def _install_manifest(out, specs):
         raise ValueError(str(error)) from error
 
 
-def build_package(cars, out, spec, database=None, *, previews=True, compression="off", merged_archive=False):
+def build_package(
+    cars, out, spec, database=None, *, previews=True, compression=car_compression.DEFAULT, merged_archive=False
+):
+    compression = car_compression.normalize_mode(compression)
     inputs = _PackageInputs(cars) if merged_archive else _package_inputs(cars)
     # A cold backdrop recovery takes its own jobpool slot.
     backdrop = inputs.backdrop
@@ -1002,6 +1006,8 @@ def parser():
         selection.add_argument("--car", action="append", help="Archive stem to build with --db, repeatable")
     for cmd in (build, batch, refresh):
         _add_host_free_args(cmd)
+    for cmd in (build, batch):
+        car_compression.add_option(cmd)
     refresh.add_argument("--db", type=Path, required=True)
     refresh.add_argument(
         "--skip-split-tyres",
@@ -1063,7 +1069,15 @@ def _fleet_command(args):
                 players_only=args.all,
                 host_free=cli_hf,
             )
-    fleet(args.cars, args.out, specs, args.jobs, args.db, prepared=not args.manifest)
+    fleet(
+        args.cars,
+        args.out,
+        specs,
+        args.jobs,
+        args.db,
+        prepared=not args.manifest,
+        compression=args.car_compression,
+    )
 
 
 def main(argv=None):
@@ -1098,6 +1112,6 @@ def main(argv=None):
             return
         with jobpool.acquire("FH4 metadata"):
             spec = specification(args)
-        build_package(args.cars, args.out, spec, args.db, merged_archive=True)
+        build_package(args.cars, args.out, spec, args.db, compression=args.car_compression, merged_archive=True)
     except (OSError, ValueError, KeyError, sqlite3.Error, zipfile.BadZipFile, struct.error) as exc:
         p.error(str(exc))

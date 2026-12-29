@@ -306,6 +306,7 @@ class Stock(unittest.TestCase):
         spec = self.spec("--db", str(self.db))
         with (
             patch.object(fh4.car_package, "make_bytes", return_value=(1, b"")) as make_bytes,
+            patch.object(fh4.car_compression, "compress_car_sp", side_effect=lambda raw, *_args, **_kwargs: raw),
             patch.object(fh4.dsfcar, "shader_requirements", return_value=[]),
             patch.object(fh4.dsfcar, "write") as write,
             patch.object(fh4.dsfcar, "validate", return_value=[]),

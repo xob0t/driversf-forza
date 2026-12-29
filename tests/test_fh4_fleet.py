@@ -13,7 +13,7 @@ from unittest.mock import call, patch
 from tests.test_car_package import vsct_record
 from tests.test_dsfcar import dds, leaf, node, vehc
 
-from dsfforza.build import dsfcar, fh4
+from dsfforza.build import car_compression, dsfcar, fh4
 from dsfforza.formats import upvh
 from dsfforza.formats.vehicles import SSLP_RECORD
 from dsfforza.game import gui_assets as gui
@@ -95,6 +95,162 @@ class FleetTests(unittest.TestCase):
             self.assertEqual((merged / path).read_bytes(), (direct / path).read_bytes())
         packages = [dsfcar.read(next((out / "packages").glob("*.dsfcar"))) for out in (merged, direct)]
         self.assertEqual(packages[0], packages[1])
+        self.assertTrue(car_compression.is_compressed(packages[0][1]))
+        self.assertFalse(car_compression.is_compressed(archive.read_bytes()[:4]))
+
+    def test_default_compression_dsfz_and_off_opt_out(self):
+        compressed_dir = self.root / "compressed"
+        plain_dir = self.root / "plain"
+        fh4.build_package(self.cars, compressed_dir, SPEC, merged_archive=False)
+        fh4.build_package(self.cars, plain_dir, SPEC, compression="off", merged_archive=False)
+
+        (comp_pkg,) = (compressed_dir / "packages").glob("*.dsfcar")
+        (plain_pkg,) = (plain_dir / "packages").glob("*.dsfcar")
+        self.assertEqual(dsfcar.validate(comp_pkg), [])
+        self.assertEqual(dsfcar.validate(plain_pkg), [])
+
+        comp_manifest, comp_sp, _ = dsfcar.read(comp_pkg)
+        plain_manifest, plain_sp, _ = dsfcar.read(plain_pkg)
+        self.assertTrue(car_compression.is_compressed(comp_sp))
+        self.assertFalse(car_compression.is_compressed(plain_sp))
+        self.assertTrue(plain_sp.startswith(b"CHNK"))
+        self.assertIn(car_compression.CAPABILITY, comp_manifest["requires"])
+        self.assertNotIn(car_compression.CAPABILITY, plain_manifest["requires"])
+        self.assertEqual(car_compression.decompress_car_sp(comp_sp), plain_sp)
+
+        # Direct fh4.package() also defaults to DSFZ and supports explicit compression="off".
+        chunk = plain_dir / "work" / (SPEC.media + ".chnk")
+        pkg_default_dir = self.root / "pkg-default"
+        pkg_off_dir = self.root / "pkg-off"
+        pkg_default_dir.mkdir()
+        pkg_off_dir.mkdir()
+        backdrop = gui.Image(*gui.PICTURE_SIZE)
+        fh4.package(chunk, self.dsf, pkg_default_dir, backdrop, SPEC, dds(), {})
+        fh4.package(chunk, self.dsf, pkg_off_dir, backdrop, SPEC, dds(), {}, compression="off")
+        (p_def,) = (pkg_default_dir / "packages").glob("*.dsfcar")
+        (p_off,) = (pkg_off_dir / "packages").glob("*.dsfcar")
+        self.assertEqual(dsfcar.validate(p_def), [])
+        self.assertEqual(dsfcar.validate(p_off), [])
+        m_def, sp_def, _ = dsfcar.read(p_def)
+        m_off, sp_off, _ = dsfcar.read(p_off)
+        self.assertTrue(car_compression.is_compressed(sp_def))
+        self.assertFalse(car_compression.is_compressed(sp_off))
+        self.assertIn(car_compression.CAPABILITY, m_def["requires"])
+        self.assertNotIn(car_compression.CAPABILITY, m_off["requires"])
+        self.assertEqual(car_compression.decompress_car_sp(sp_def), sp_off)
+
+    def test_cli_car_compression_defaults_and_forwarding(self):
+        import json
+
+        p = fh4.parser()
+        build_base = ["build", str(self.cars), "--car", SPEC.media, "--db", "db.slt", "--out", str(self.root / "b")]
+        fleet_base = ["fleet", str(self.cars), "--manifest", "specs.json", "--out", str(self.root / "f")]
+        for base in (build_base, fleet_base):
+            self.assertEqual(p.parse_args(base).car_compression, car_compression.DEFAULT)
+            self.assertEqual(p.parse_args([*base, "--car-compression", "deflate"]).car_compression, "deflate")
+            self.assertEqual(p.parse_args([*base, "--car-compression", "off"]).car_compression, "off")
+            with self.assertRaises(SystemExit):
+                p.parse_args([*base, "--car-compression", "zstd"])
+
+        with (
+            patch.object(fh4, "specification", return_value=SPEC),
+            patch.object(fh4, "build_package") as build_pkg,
+        ):
+            fh4.main(build_base)
+            self.assertEqual(build_pkg.call_args.kwargs["compression"], "deflate")
+            fh4.main([*build_base, "--car-compression", "off"])
+            self.assertEqual(build_pkg.call_args.kwargs["compression"], "off")
+
+        manifest_path = self.root / "specs.json"
+        manifest_path.write_text(
+            json.dumps(
+                [
+                    {
+                        "media": SPEC.media,
+                        "ordinal": SPEC.ordinal,
+                        "make": SPEC.make,
+                        "model": SPEC.model,
+                        "year": SPEC.year,
+                        "host": SPEC.host,
+                        "tyre": list(SPEC.tyre),
+                        "tyre_model": SPEC.tyre_model,
+                        "provenance": SPEC.provenance,
+                        "speed_kmh": None,
+                        "tach_rpm": None,
+                        "rear_tyre": None,
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        fleet_cli = ["fleet", str(self.cars), "--manifest", str(manifest_path), "--out", str(self.root / "fleet-out")]
+        with patch.object(fh4, "fleet") as run_fleet:
+            fh4._fleet_command(p.parse_args(fleet_cli))
+            self.assertEqual(run_fleet.call_args.kwargs["compression"], "deflate")
+            fh4._fleet_command(p.parse_args([*fleet_cli, "--car-compression", "off"]))
+            self.assertEqual(run_fleet.call_args.kwargs["compression"], "off")
+
+        # fleet() defaults to deflate and validates invalid modes before creating the output directory.
+        bad_out = self.root / "bad-compression"
+        with self.assertRaises(ValueError):
+            fh4.fleet(self.cars, bad_out, [SPEC], 1, compression="invalid")
+        self.assertFalse(bad_out.exists())
+        with self.assertRaises(ValueError):
+            fh4.build_package(self.cars, bad_out, SPEC, compression="invalid")
+        self.assertFalse(bad_out.exists())
+
+        seen_tasks: list[tuple] = []
+
+        class _FakePool:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def imap_unordered(self, _fn, tasks):
+                seen_tasks.extend(tasks)
+                return [(SPEC.media, None)]
+
+        fleet_out = self.root / "fleet-default"
+        with (
+            patch("multiprocessing.get_context") as get_ctx,
+            patch.object(fh4, "_install_manifest"),
+        ):
+            get_ctx.return_value.Pool.return_value = _FakePool()
+            fh4.fleet(self.cars, fleet_out, [SPEC], 1)
+        self.assertEqual(len(seen_tasks), 1)
+        self.assertEqual(seen_tasks[0][4], car_compression.DEFAULT)
+
+    def test_stage_accepts_compressed_fh4_package(self):
+        import json
+
+        from dsfforza.build import install_ops
+
+        built = self.root / "built"
+        fh4.build_package(self.cars, built, SPEC, merged_archive=False)
+        (pkg,) = (built / "packages").glob("*.dsfcar")
+
+        base = self.root / "base"
+        (base / "packages").mkdir(parents=True)
+        (base / "packages" / "forza.fh1.Base_Car.dsfcar").write_bytes(b"placeholder")
+        (base / "dngvehicles.json").write_text(
+            json.dumps(
+                {
+                    "cars": [{"game": "FH1", "media": "Base_Car"}],
+                    "vanilla_sha256": install_ops.VANILLA_ARCHIVE_SHA256,
+                }
+            ),
+            encoding="utf-8",
+        )
+        staged = self.root / "staged"
+        fh4.stage(base, [pkg], staged)
+        staged_pkg = staged / "packages" / pkg.name
+        self.assertTrue(staged_pkg.is_file())
+        self.assertEqual(dsfcar.validate(staged_pkg), [])
+        manifest, sp, _ = dsfcar.read(staged_pkg)
+        self.assertTrue(car_compression.is_compressed(sp))
+        self.assertIn(car_compression.CAPABILITY, manifest["requires"])
 
     def test_worker_reuses_vanilla_across_lint_failure(self):
         from dsfforza.convert import trim_art

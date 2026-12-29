@@ -125,6 +125,11 @@ advertises `archive.compressed_packages` while continuing to accept plain
 - **Measured 25-car sample of the 721-car 2K roster:** 17.80% of plain size
   (~2.21 GiB vs 12.41 GiB plain, 82.2% reduction), ~310 ms/car encode,
   ~11.9 ms/VEHC average decode (19.0 ms max).
+- **Direct FH4 CLI (`dsff fh4 build`, `dsff fh4 fleet`):** shares the same
+  `--car-compression` default (`deflate`, with `--car-compression off` for
+  plain `CHNK`; `#1311`). Across the 759-car stock FH4 fleet, `DSFZ` deflate
+  reduces `.dsfcar` packages from 16.10 GiB to 4.13 GiB (25.7%, saving
+  11.97 GiB).
 
 Nested chunks keep their own versions. The manifest check prevents installing
 a large car with an old plugin. The root version lets older readers reject it
