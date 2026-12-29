@@ -886,13 +886,13 @@ def _decode_linear_rgb(ns, path, cache):
 def _metal_map_mean(ns, field, *, red_only=False):
     """Cached per-car hardware-linear area mean of an FH4 texture."""
     path = getattr(field, "path", None)
-    if not path:
+    if not isinstance(path, str) or not path:
         return None
     averages = ns.setdefault("metal_surface_averages", {}) if isinstance(ns, dict) else {}
     key = path.casefold(), red_only
     if key not in averages:
         lin = _decode_linear_rgb(ns, path, {})
-        if lin is None:
+        if lin is None or not lin.size:
             averages[key] = None
         elif red_only:
             averages[key] = float(lin[:, :, 0].mean())
@@ -1183,6 +1183,169 @@ def rotor_swatch(ns, mat, *, uv3_tris: np.ndarray | None = None, areas: np.ndarr
     return fh4_forzavista.reflectance(d, f0)
 
 
+# CH2 diffuse-textured, fabric-diffuse, and clearcoat metal CarLightScenario.pc.pso
+# CBMP & TXMP hashes (research/fh4-paint.md, #1240 PR 3):
+# - int_ch2_norm_diffuse (CBMP 0x6bc, TXMP 0x784, PS 111-144, 1086-1087)
+# - w_int_ch2_norm_diffuse (CBMP 0x6ec, TXMP 0x7a0, PS 116-180, 1112-1113):
+#     D = T5[16].rgb (700810370, unclamped linear RGB),
+#     F0 = 0.04 * 1610174055 if 1243282170 else 0.04, R = D * (1 - F0) + F0.
+# - fabric_diffusetexture (CBMP 0x6d4, TXMP 0x770, PS 109-151, 1057, 1067):
+#     T5[16].rgb (3394122313) + 0.035 * T6[17].a (4192733069), attenuated toward
+#     T7[18].r (2908767733) by saturate(309112195); F0 = 0.04 at normal incidence.
+# - w_fabric_diffusetexture (CBMP 0x704, TXMP 0x7e4, PS 114-120, 1117, 1127):
+#     D = T5[16].rgb (3394122313), F0 = 0.04, R = D * 0.96 + 0.04.
+# - clc_ch2norm_ch1knockoutmask (CBMP 0x764, TXMP 0x920, PS 667-708, 734-737, 1625-1712):
+#     clean C10.x (1812199748) off: base C0 (2475239088) * C1 (1472405926),
+#     clearcoat F_cc 0.045 weighted by C2.x (188194408).
+# - int_clc_metalch2normalch1mask (CBMP 0x794, TXMP 0x990, PS 138-177, 1079-1163):
+#     clean C10.z (200487307) & C9.x (1812199748) off: tint T6[18].rgb (3878017450)
+#     if C9.z (1312426078) else C1 (1472405926), base C0 * tint, clearcoat 0.045 * C2.x.
+CH2_NORM_DIFFUSE_SHADERS = frozenset({"int_ch2_norm_diffuse", "w_int_ch2_norm_diffuse"})
+CH2_DIFFUSE_MAP = 700810370  # T5[16]
+CH2_F0_SCALE_SWITCH = 1243282170  # CB0[0][2].y
+CH2_GLOSS_SCALAR = 1610174055  # CB0[0][1].y / [1].z
+
+FABRIC_DIFFUSE_SHADERS = frozenset({"fabric_diffusetexture", "w_fabric_diffusetexture"})
+FABRIC_DIFFUSE_MAP = 3394122313  # T5[16]
+FABRIC_NORMAL_MAP = 4192733069  # T6[17].a (linear alpha; BC4/BC5 -> 1.0)
+FABRIC_VARIATION_MAP = 2908767733  # T7[18].r (BC5_UNORM red)
+FABRIC_MASK_WEIGHT = 309112195  # CB0[0][2].x
+FABRIC_HEIGHT_LIFT = 0.035  # fabric_diffusetexture PS 138 l(0.035)
+
+CLC_METAL_SHADERS = frozenset({"clc_ch2norm_ch1knockoutmask", "int_clc_metalch2normalch1mask"})
+CLC_SPECULAR_TINT = 1472405926  # CB0[0][1]
+CLC_CLEARCOAT_PARAMS = 188194408  # CB0[0][2].x = clearcoat weight
+CLC_NORMAL_ALPHA_F0 = 1812199748  # CB0[0][10].x / [9].x
+INT_CLC_TINT_MAP_SWITCH = 1312426078  # CB0[0][9].z
+INT_CLC_TINT_MAP = 3878017450  # T6[18]
+CLC_CLEARCOAT_F0 = 0.045  # clc_* PS 1630 / 1083 l(0.045)
+
+
+def _alpha_map_mean(ns, field) -> float | None:
+    """Cached per-car D3D11 linear alpha mean (never sRGB-decoded; BC4/BC5 -> 1.0)."""
+    path = getattr(field, "path", None)
+    if not isinstance(path, str) or not path:
+        return None
+    averages = ns.setdefault("surface_alpha_averages", {}) if isinstance(ns, dict) else {}
+    key = path.casefold()
+    if key not in averages:
+        plane = _decode_rotor_channel(ns, field, channel=3)
+        averages[key] = float(plane.mean()) if plane is not None and plane.size else None
+    return averages[key]
+
+
+def _clc_weight(params) -> float | None:
+    val = getattr(params.get(CLC_CLEARCOAT_PARAMS), "value", None)
+    if isinstance(val, np.ndarray):
+        if val.ndim != 1 or not len(val) or val.dtype == np.bool_:
+            return None
+        items = val.tolist()
+    elif isinstance(val, (tuple, list)) and val:
+        items = val
+    else:
+        return None
+    if any(_rotor_num(x) is None for x in items):
+        return None
+    w = _rotor_num(items[0])
+    return w if w is not None and 0.0 <= w <= 1.0 else None
+
+
+def _ch2_norm_diffuse_swatch(ns, params):
+    """Clean normal-incidence reflectance for (w_)int_ch2_norm_diffuse."""
+    if not isinstance(params, dict):
+        return None
+    scale_f0 = getattr(params.get(CH2_F0_SCALE_SWITCH), "value", None)
+    if not isinstance(scale_f0, bool):
+        return None
+    if scale_f0:
+        gloss = _rotor_num(getattr(params.get(CH2_GLOSS_SCALAR), "value", None))
+        if gloss is None or gloss < 0.0 or gloss > 1.0:
+            return None
+        f0 = 0.04 * gloss
+    else:
+        f0 = 0.04
+    diff = _metal_map_mean(ns, params.get(CH2_DIFFUSE_MAP))
+    if diff is None:
+        return None
+    return fh4_forzavista.reflectance(diff, (f0, f0, f0))
+
+
+def _fabric_diffuse_swatch(ns, shader, params):
+    """Clean normal-incidence reflectance for (w_)fabric_diffusetexture."""
+    if not isinstance(params, dict):
+        return None
+    diff = _metal_map_mean(ns, params.get(FABRIC_DIFFUSE_MAP))
+    if diff is None:
+        return None
+    d = np.asarray(diff, dtype=np.float64)
+    if shader == "fabric_diffusetexture":
+        raw_k = _rotor_num(getattr(params.get(FABRIC_MASK_WEIGHT), "value", None))
+        t6_a = _alpha_map_mean(ns, params.get(FABRIC_NORMAL_MAP))
+        if raw_k is None or t6_a is None:
+            return None
+        k = min(max(raw_k, 0.0), 1.0)
+        d = d + FABRIC_HEIGHT_LIFT * t6_a
+        if k > 0.0:
+            t7_r = _metal_map_mean(ns, params.get(FABRIC_VARIATION_MAP), red_only=True)
+            if t7_r is None:
+                return None
+            d = d * (1.0 - k + k * t7_r)
+    return fh4_forzavista.reflectance(d, (0.04, 0.04, 0.04))
+
+
+def _clc_metal_swatch(ns, shader, params):
+    """Clean normal-incidence reflectance for clearcoat metal CLC shaders."""
+    if not isinstance(params, dict):
+        return None
+    if (
+        shader == "int_clc_metalch2normalch1mask"
+        and getattr(params.get(fh4_emblems.EMISSION), "value", None) is not False
+    ):
+        return None
+    if getattr(params.get(CLC_NORMAL_ALPHA_F0), "value", None) is not False:
+        return None
+    c0 = _rotor_vec(params, LIGHTING_METAL_F0)
+    w_cc = _clc_weight(params)
+    if c0 is None or w_cc is None:
+        return None
+    if shader == "int_clc_metalch2normalch1mask":
+        mapped = getattr(params.get(INT_CLC_TINT_MAP_SWITCH), "value", None)
+        if not isinstance(mapped, bool):
+            return None
+        if mapped:
+            mean = _metal_map_mean(ns, params.get(INT_CLC_TINT_MAP))
+            tint = np.asarray(mean, dtype=np.float64) if mean is not None else None
+        else:
+            tint = _rotor_vec(params, CLC_SPECULAR_TINT)
+    else:
+        tint = _rotor_vec(params, CLC_SPECULAR_TINT)
+    if tint is None:
+        return None
+    f_cc = w_cc * CLC_CLEARCOAT_F0
+    return fh4_forzavista.reflectance(c0 * tint, (f_cc, f_cc, f_cc))
+
+
+def _derived_swatch(ns, mat, shader, params):
+    """Confirmed-static per-shader reflectance decoders; returns (handled, rgb)."""
+    if shader in METAL_CH1_SHADERS:
+        if (rgb := _ch1_metal_swatch(ns, shader, params)) is not None:
+            return True, rgb
+        if getattr(params.get(fh4_emblems.EMISSION), "value", None) is False:
+            return True, None
+        return False, None
+    if shader == METAL_CH2_LERP:
+        return True, _ch2_lerp_swatch(ns, params)
+    if shader in ROTOR_SHADERS:
+        return True, rotor_swatch(ns, mat)
+    if shader in CH2_NORM_DIFFUSE_SHADERS:
+        return True, _ch2_norm_diffuse_swatch(ns, params)
+    if shader in FABRIC_DIFFUSE_SHADERS:
+        return True, _fabric_diffuse_swatch(ns, shader, params)
+    if shader in CLC_METAL_SHADERS:
+        return True, _clc_metal_swatch(ns, shader, params)
+    return False, None
+
+
 def swatch(ns, mat, *, texture_fallback=False):
     if (colour := getattr(mat, "wheel_paint", None)) is not None:
         return tuple(round(paint.linear_to_srgb(x) * 255) for x in colour[:3])
@@ -1194,15 +1357,9 @@ def swatch(ns, mat, *, texture_fallback=False):
     if (rgb := fh4_forzavista.surface_swatch(ns, mat)) is not None:
         return rgb
     params = mat.params.parameters
-    if shader in METAL_CH1_SHADERS:
-        if (rgb := _ch1_metal_swatch(ns, shader, params)) is not None:
-            return rgb
-        if getattr(params.get(fh4_emblems.EMISSION), "value", None) is False:
-            return None
-    elif shader == METAL_CH2_LERP:
-        return _ch2_lerp_swatch(ns, params)
-    elif shader in ROTOR_SHADERS:
-        return rotor_swatch(ns, mat)
+    handled, rgb = _derived_swatch(ns, mat, shader, params)
+    if handled:
+        return rgb
     if (f0 := reflector_f0(shader, params, texture_fallback=texture_fallback)) is not None:
         return tuple(round(paint.linear_to_srgb(x) * 255) for x in f0[:3])
     keys = ns.get("ShaderParameterName") if isinstance(ns, dict) else None

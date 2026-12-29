@@ -1302,3 +1302,93 @@ max Δ `47`), `BMW_M4GTS_16` (`3,675` px, max Δ `30`), and `AUD_R8Plus_13`
 max Δ `24`), `ACU_IntegraR_01` (`779` px, max Δ `16`), and `ambakes_rotor` on
 `FOR_ShelbyGT350R_16` (`2,780` px, max Δ `10`), with all spokes, badges, and
 calipers unchanged.
+
+## CH2 diffuse-textured, fabric-diffuse and clearcoat metal swatches (#1240 PR 3, confirmed-static)
+
+Disassembled the six `CarLightScenario.pc.{vso,pso}` programs in Steam
+`media/_library/Shaders.zip` (`tools/re/gpch.py`, `disassemble`) and matched
+their `.shaderbin` `CBMP` (`PMBC`) and `TXMP` (`PMXT`) tables:
+
+| Shader | CBMP / TXMP | Key CB0[0] & TXMP bindings | Clean normal-incidence reflectance `R` | PS lines |
+| --- | --- | --- | --- | --- |
+| `int_ch2_norm_diffuse` | `0x6bc` / `0x784` | `T5[16]` (`700810370`), `[2].y` (`1243282170`), `[1].y` (`1610174055`) | `D = T5.rgb` (unclamped), `F0 = 0.04 * [1].y` if `[2].y` else `0.04`, `R = D*(1-F0) + F0` | 111–144, 1086–1087 |
+| `w_int_ch2_norm_diffuse` | `0x6ec` / `0x7a0` | `T5[16]` (`700810370`), `[2].y` (`1243282170`), `[1].z` (`1610174055`) | Same hashes and clean equation as `int_ch2_norm_diffuse` | 116–180, 1112–1113 |
+| `fabric_diffusetexture` | `0x6d4` / `0x770` | `T5[16]` (`3394122313`), `T6[17].a` (`4192733069`), `T7[18].r` (`2908767733`), `[2].x` (`309112195`) | `r6 = T5.rgb + 0.035*T6.a`, `k = sat([2].x)`, `D = r6*(1 - k + k*T7.r)`, `F0 = 0.04`, `R = D*0.96 + 0.04` | 109–151, 1057, 1067 |
+| `w_fabric_diffusetexture` | `0x704` / `0x7e4` | `T5[16]` (`3394122313`) | `D = T5.rgb`, `F0 = 0.04`, `R = D*0.96 + 0.04` | 114–120, 1117, 1127 |
+| `clc_ch2norm_ch1knockoutmask` | `0x764` / `0x920` | `[0]` (`2475239088`), `[1]` (`1472405926`), `[2].x` (`188194408`), `[10].x` (`1812199748`) | `[10].x` off: `R_base = [0]*[1]`, clearcoat `F_cc = 0.045`, `w = sat([2].x)`, `R = R_base*(1 - 0.045*w) + 0.045*w` | 667–708, 734–737, 1625–1712 |
+| `int_clc_metalch2normalch1mask` | `0x794` / `0x990` | `[0]` (`2475239088`), `[1]` (`1472405926`), `[2].x` (`188194408`), `[9].xz` (`1812199748`, `1312426078`), `[10].z` (`200487307`), `T6[18]` (`3878017450`) | `[10].z` & `[9].x` off: `tint = T6.rgb` if `[9].z` else `[1]`, `R_base = [0]*tint`, `R = R_base*(1 - 0.045*w) + 0.045*w` | 138–177, 1079–1163 |
+
+* **`(w_)int_ch2_norm_diffuse`**: Both VS programs pass transformed `TEXCOORD1`
+  to `v0.zw` (`mad o0.zw, v3.xxxy, CB0[1][2].yyyw, CB0[1][2].xxxz`, VS 357).
+  `T5[16]` (`700810370`, `272` `BC7_UNORM_SRGB` + `8` `BC7_UNORM` on
+  `int_ch2_norm_diffuse`, `36` `BC7_UNORM_SRGB` on `w_int_ch2_norm_diffuse`) is
+  sampled via `S1[1]` (`g_samplerLinearWrap`) without clamping. When `[2].y`
+  (`1243282170`) is set (`94/280` instances), dielectric `F0 = 0.04` multiplies
+  by `[1].y`/`[1].z` (`1610174055`, `[0.0, 1.0]`). `T6[17].w` only modulates
+  specular occlusion and tiled local lights (`731078420` is `False` on
+  `280/280`).
+* **`(w_)fabric_diffusetexture`**: In `fabric_diffusetexture`, `T5[16]`
+  (`3394122313`, `437` `BC7_UNORM_SRGB` + `8` `BC4_UNORM` on
+  `BEN_ContinentalSS_17`, where D3D11 returns `(R, 0, 0)`) and `T6[17]`
+  (`4192733069`, `423` `RGBA8_UNORM`, `17` `BC5_UNORM` defaulting alpha to
+  `1.0`, `3` `BC7_UNORM`, `2` `BC7_UNORM_SRGB`) share rotated/scaled `v0.zw`
+  (`r7.xy`), so `E[T5.rgb + 0.035 * T6.a] = E[T5.rgb] + 0.035 * E[T6.a]`
+  exactly. `T7[18]` (`2908767733`, `glossvariation_004_mask` `BC5_UNORM` on all
+  `445/445` instances, linear red mean `0.6746`) samples on separate unrotated
+  `v0.zw * [0].xy` (`1.0–2.0×`) and attenuates `r6` by `lerp(1, T7.r,
+  saturate([2].x))` (`309112195` is `1.0` on `442`, `0.6` on `3`). At normal
+  incidence (`N·V = 1.0 >= 0.866667`), PS 143–151 clamps the grazing velvet
+  sheen factor identically to `0.0`. `w_fabric_diffusetexture` uses `T5[16].rgb`
+  directly (`17/17` `BC7_UNORM_SRGB`) with `F0 = 0.04` and neither the `0.035`
+  height lift nor `T7[18].r`.
+* **`clc_ch2norm_ch1knockoutmask` & `int_clc_metalch2normalch1mask`**:
+  Previously fell through in `fh4/materials.py:swatch` to `1472405926`
+  (`ColorColorParam` = `(1, 1, 1)` on `385/460` and `19/21` stock instances),
+  rendering metallic trim and `94 + 3` Forzavista engine/trunk bays pure white.
+  Both shaders place a `0.045` normal-incidence dielectric clearcoat weighted
+  by `[2].x` (`188194408.x`, `[0.0395, 1.0]`) over a zero-diffuse metallic
+  substrate `[0] * tint` (`2475239088` already retained by `fh4_forzavista.bind`
+  and `fh4_calipers.bind`). Both `1812199748` (`460/460` and `21/21`) and
+  `int_clc` emission `200487307` (`21/21`) are `False` across the entire stock
+  roster, and `clc_ch2norm_ch1knockoutmask` binds `flatcolor_maskonechnblack`
+  to `T14[25]` (`2582529718`) on `460/460` instances. Because
+  `fh4_forzavista.swatch` delegates all six shaders to `fh4.swatch`, one
+  shared fail-closed implementation in `fh4/materials.py` covers both driving
+  and Forzavista SLOD palettes.
+
+### 759-car stock replay and paired fleet builds
+
+Replayed all 759 stock FH4 player scenes (`ff98d042` vs after, `nice -n 19` on
+`ocean`; 0 player-car errors, 0 unexpected shader diffs, 0 lamp/badge/rotor
+metadata diffs):
+
+| Shader | Driving cars / draws / tris | Resolved from `None` | Forzavista cars / draws / tris | Forzavista white cars |
+| --- | ---: | ---: | ---: | ---: |
+| `fabric_diffusetexture` | 174 / 401 / 137,141 | 401 | 80 / 109 / 63,980 | 80 → 0 |
+| `clc_ch2norm_ch1knockoutmask` | 156 / 397 / 137,080 | 0 | 97 / 188 / 259,275 | 94 → 0 |
+| `int_ch2_norm_diffuse` | 114 / 332 / 153,522 | 332 | 5 / 5 / 5,377 | 5 → 0 |
+| `w_int_ch2_norm_diffuse` | 27 / 40 / 52,995 | 40 | 0 / 0 / 0 | 0 → 0 |
+| `int_clc_metalch2normalch1mask` | 13 / 22 / 11,813 | 0 | 4 / 4 / 8,312 | 3 → 0 |
+| `w_fabric_diffusetexture` | 7 / 19 / 33,090 | 19 | 0 / 0 / 0 | 0 → 0 |
+| **Union** | **406 / 1,211 / 525,641** | **792** | **168 / 306 / 336,944** | **—** |
+
+* **470 / 759** stock player cars changed (`289` unchanged); unresolved driving
+  car/slot pairs dropped `3,247 → 2,762` (`-485`, resolving 100% of all 792
+  unresolved draws across the four CH2 diffuse/fabric shaders), and peak
+  `Sheets.cells` stayed `73 → 73` against the `128`-cell budget (0 overflows).
+* Paired `--host-free` fleet builds (`pr3-1240`, before at `ff98d042` vs after)
+  for 6 affected cars (`HON_CivicRS_74`, `AH_3000_65`, `FOR_EscortRS_86`,
+  `ARI_Nomad_16`, `fer_488gtb_16`, `POR_CarreraGT_03`) plus 2 unchanged controls
+  (`AST_DBS_09`, `ACU_RSXTypeS_02`) passed `dsfcar.validate == []` on all 16
+  packages (`+0 B` raw `car.sp` delta on 5 affected cars, `+4,096 B` on
+  `HON_CivicRS_74` as its Forzavista palette grew from 4×4 to 8×8 cells). Both
+  controls were byte-identical across all ZIP members, `car.sp`, and all three
+  VEHC kinds (`0` changed pixels). ClearDay physical renders
+  (`pr3-1240-cockpit.jpg`, `pr3-1240-exterior.jpg`) confirm walnut/mahogany
+  steering wheels and dash panels (`HON_CivicRS_74` `12,726` px, `AH_3000_65`
+  `18,437` px), charcoal cabin fabric and headliner (`FOR_EscortRS_86` `10,484`
+  px, `ARI_Nomad_16` `14,675` px), satin gunmetal/brushed aluminum cockpit trim
+  (`fer_488gtb_16` `14,930` px, `POR_CarreraGT_03` `22,890` px), and cast
+  aluminum engines / dark carpeted trunk bays in Forzavista (`HON_CivicRS_74`
+  `3,439` px, `AH_3000_65` `1,042` px, `FOR_EscortRS_86` `8,074` px,
+  `fer_488gtb_16` `1,807` px).
