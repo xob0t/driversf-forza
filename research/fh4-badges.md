@@ -1,4 +1,4 @@
-# FH4 exterior badges (#1239, confirmed-static)
+# FH4 exterior and DriverEye badges (#1239, #1313, confirmed-static)
 
 At b94b26dc the driving exporter reduced the Civic's CLC badge to a
 colour swatch and left the Mustang's pony without a resolved colour.
@@ -470,3 +470,96 @@ Built before (`8f6a99e9`) and after on `ocean` (`dsfcar.validate` and
 | `EAE_Speedster_12` | 20->23/23 | 588->1,436 | 2048×1024 (2.79 MB) -> 2048×2048 (5.57 MB) | `0x409008` | `rear` + `full-front3q` badges rescued |
 | `POR_914_70` (control) | 0->0/0 | 0->0 | none -> none | — | Chunk byte-identical; pixel-identical across all 7 views |
 | `HON_CivicTypeR_97` (control) | 19->19/19 | 2,492->2,492 | 2048×1024 (2.79 MB) -> 1024×1024 (1.39 MB) | `0x409008` | Same 19/19 draws at half DDS size; 2–14 1-px alpha-clip edge toggles from binary16 packing shift |
+
+## DriverEye cabin and steering wheel (#1313 Category 2, confirmed-static)
+
+The exterior exclusion for steering wheels and door cards is correct for
+that pass. In DriverEye these draws used their DCC slot role and lost the
+shader's colour and coverage. Follow the stock draw selection, then require
+`driver`, an `interior` or `steering_wheel` section and one of the eight
+programs above. Keep primary paint and the exterior shell on their existing
+paths. The shader takes precedence over the slot name for this view only.
+Before conversion the 1,303 draws resolved to 1,283 interior, 16 named
+cockpit badges, two chrome, one glass and one suppressed slot.
+
+Use the same `CarLightScenario.pc.pso` equations and active texture switches
+as the exterior. The DSF target is `decals.cockpit_spec` with zero Fresnel
+bias, so clean linear ink is `D * (1 - F) + F` before clipping and sRGB
+encoding. Keep the shader's coverage independently. The gloss input on
+the `MAS_8CTF_39` floor includes `whitelightmap_mask` in DXGI 81 (BC4
+SNORM). Decode signed red with the D3D block palette, retaining negative
+values and the missing channels' defaults (0, 0, 1).
+
+All the cabin candidates also have exterior LOD 1. Writing into unused
+shared ART pixels changed exterior DDS bytes on the Fiesta and BMW.
+Keep the shared allocation intact and supply a separate `cockpit_badge.fh4`
+source to the existing kind 1 decal writer. Replace only the driver's UVs
+and material. The original section owns the vertices and skin. Existing
+wheel geometry contributes the same positions to `fit_wheel`. A newly
+restored overlay on a previously suppressed slot contributes none. Including
+the 58 restored `gls_clear` triangles on the RX-7 displaced the shared
+pivot by about 0.01 mm and changed both exterior entries.
+
+### Stock census on ocean
+
+Scanned `selection.selected_meshes` for every shader containing `badge_`
+on the 759 stock player cars. Of 1,881 driver draws, 578 on 383 cars
+belong to exterior shell sections. The table counts the remaining draws
+before visibility culling. OOB means at least one referenced TEXCOORD0
+outside [0,1] after V inversion and shader tiling. Car counts overlap.
+
+| Shader or section | Cars | Draws | Triangles | OOB | Cutout |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| badge_ch1difgloss | 51 | 83 | 2,719 | 26 | 71 |
+| badge_ch1difnormglossao | 338 | 702 | 44,421 | 469 | 678 |
+| badge_ch1difnormglossao_rtint | 11 | 14 | 210 | 6 | 9 |
+| badge_clc_2metaldiffuselerpch1 | 23 | 34 | 1,751 | 5 | 21 |
+| badge_clc_diffusemetallerpch1masknorm | 205 | 271 | 24,446 | 50 | 244 |
+| badge_metal_ch1normalglossopacitylocalao | 53 | 67 | 3,496 | 25 | 66 |
+| badge_simplemetal | 97 | 130 | 2,015 | 80 | 128 |
+| dnu_badge_ch1difnormglossao | 2 | 2 | 6 | 2 | 2 |
+| steering_wheel | 388 | 439 | 38,566 | 125 | 409 |
+| interior | 391 | 864 | 40,498 | 538 | 810 |
+| of which doorcard* | 49 | 99 | 9,068 | 71 | 91 |
+| Unique total | 528 | 1,303 | 79,064 | 663 | 1,219 |
+
+Of 972 fully periodic draws (600 OOB), 214 use whole-triangle integer
+translations. Subtract the floor of the UV bounding box midpoint from all
+three corners. Integer offsets preserve wrap samples and gradients even
+across seams. Adjacent triangles may need different offsets at a shared
+vertex. The other 331 draws (63 OOB) wrap RGB but clamp s12 coverage, so
+retain their original UVs. Only the Woody's left front `wood_008` draw
+has non-unit tiling (3.1739099 on both axes).
+
+Use exterior badge padding, 32-texel cell alignment and minimal power-of-two
+packing. To fit the 2048-square budget, take the next box-filtered mip of
+an oversized cell first, then of the largest footprint if still needed.
+1,142 draws fit at native resolution and 161 on 74 cars used lower mips.
+The three reduced wheel draws are stitching. All 1,303 draws fit with
+zero rejects. Maximum binary16 rounding error was 0.49995 texel and
+minimum distance to the sheet edge was 4.50188 texels.
+
+### Conversion and render checks
+
+Paired stock conversions against `ed908298` produced 70,943 packed badge
+triangles. Kind 1 changed on 520 cars. Existing `cull_sections` removed
+all badge triangles on eight candidates (`ARM_GurkhaFF_14`, `BEN_8Litre_31`,
+`DOD_Durango_18`, `HOL_CommodoreVK_85`, `JAG_FTypeCoupe_15`, `MIN_JCWGP_13`,
+`MIN_JohnCooperWorks_09`, `VW_GTIVR6_98`). All three entries stayed identical
+on these and the 231 cars without candidates. All 759 pairs retained
+identical kind 0 and 2 VEHC hashes and steering reports. Zero atlas or
+buffer overflows and no skipped decal mip chains. New badge DDS total
+457,183,296 bytes, net kind 1 MDXN +463,642,624 bytes. Peak kind 1 NONR
+672 / 4,096 bytes, MDXN 11,796,480 / 33,554,432 and VEHC 11,808,768 bytes.
+
+Repeated ten paired host-free builds against `ef739006`. All 20 packages
+passed `dsfcar.validate`. Physical DriverEye renders show the Ford script
+on the 1992 Escort RS Cosworth, 2014 Fiesta ST and 2017 F-150 Raptor, and
+the hub artwork on the 4C, 2002 Turbo, RX-7, 8CTF and DB10. All eight
+have packed steering badge triangles with semantic 9 bytes [1,1,0,1].
+The BMW has a CLC draw on `boneSteeringWheelSpindle`. The 1966 Beetle and
+1993 Mustang SVT Cobra R retained byte-identical `car.sp` and renders.
+
+Category 1 remains open in #1313. The Cobra R's normal-only emboss uses
+`int_ch1_normdiffuseopacity` with `94634471=False` and has no colour badge
+draw for this path.

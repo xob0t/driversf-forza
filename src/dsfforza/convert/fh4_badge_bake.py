@@ -1,4 +1,4 @@
-"""Clean FH4 exterior badge reflectance and coverage. See research/fh4-badges.md."""
+"""Clean FH4 badge reflectance and coverage. See research/fh4-badges.md."""
 
 import struct
 from collections.abc import Callable, Iterator
@@ -30,7 +30,7 @@ SECOND_SCALE = 4223801439  # TWO [5].zw
 METAL = 2764571043  # TWO [1], retained by fh4_forzavista.bind
 # SPMP 4004298235 -> s12, type 7 U/V = 3 (D3D clamp).
 _CLAMP_NORMAL = (em.CLC, TWO, LOCAL)
-_RGBA_SRGB, _BC1_SRGB = 29, 72  # DDS_HEADER_DXT10.dxgiFormat
+_RGBA_SRGB, _BC1_SRGB, _BC4_SNORM = 29, 72, 81  # DDS_HEADER_DXT10.dxgiFormat
 
 type Loader = Callable[[str], bytes | None]
 
@@ -47,6 +47,23 @@ class BadgeBake:
     clamp_alpha: bool
 
 
+def signed_red(data: bytes) -> np.ndarray:
+    """DXGI_FORMAT_BC4_SNORM, D3D block palette and 3-bit selectors."""
+    height, width = struct.unpack_from("<II", data, 12)
+    rows, cols = (height + 3) // 4, (width + 3) // 4
+    blocks = np.frombuffer(data, dtype="<u8", count=rows * cols, offset=em.BLOCK_START)
+    a, b = (np.maximum(-127, ((blocks >> shift) & 255).astype(np.int8).astype(np.float64)) for shift in (0, 8))
+    palette = [a, b]
+    for i in range(1, 7):
+        high = ((7 - i) * a + i * b) / 7
+        low = ((5 - i) * a + i * b) / 5 if i < 5 else (-127 if i == 5 else 127)
+        palette.append(np.where(a > b, high, low))
+    selectors = (blocks[:, None] >> (16 + np.arange(16, dtype=np.uint64) * 3)) & 7
+    pixels = np.take_along_axis(np.stack(palette, axis=1), selectors.astype(np.intp), axis=1)
+    pixels = pixels.reshape(rows, cols, 4, 4).transpose(0, 2, 1, 3).reshape(rows * 4, cols * 4)
+    return pixels[:height, :width] / 127
+
+
 def _decode(data: bytes | None) -> tuple[np.ndarray, int]:
     if not data:
         raise UnsupportedBadgeError("missing texture")
@@ -54,11 +71,17 @@ def _decode(data: bytes | None) -> tuple[np.ndarray, int]:
         raise UnsupportedBadgeError("invalid DDS")
     fmt = struct.unpack_from("<I", data, dds.DDS_HEADER_SIZE)[0]
     h, w = struct.unpack_from("<II", data, 12)
-    block = {_RGBA_SRGB: 64, _BC1_SRGB: 8}.get(fmt, em._BLOCK_BYTES.get(fmt))
+    block = {_RGBA_SRGB: 64, _BC1_SRGB: 8, _BC4_SNORM: 8}.get(fmt, em._BLOCK_BYTES.get(fmt))
     if block is None:
         raise UnsupportedBadgeError(f"unsupported DXGI {fmt}")
     if not w or not h or w % 4 or h % 4 or len(data) < em.BLOCK_START + w * h // 16 * block:
         raise UnsupportedBadgeError("invalid DDS dimensions or payload")
+    if fmt == _BC4_SNORM:
+        # D3D fills missing GBA with (0,0,1). Keep signed red for gloss.
+        rgba = np.zeros((h, w, 4))
+        rgba[..., 0] = signed_red(data)
+        rgba[..., 3] = 1
+        return rgba, fmt
     if fmt == _RGBA_SRGB:
         # Same bytes as RGBA8_UNORM. Preserve the transfer function for sample().
         rgba = np.frombuffer(data, np.uint8, w * h * 4, em.BLOCK_START).reshape(h, w, 4)
@@ -165,7 +188,9 @@ class _Inputs:
 
     def sample(self, key: int, channel: str = "rgb") -> np.ndarray:
         rgba, fmt = self.textures[key]
-        if channel == "a":
+        if fmt == _BC4_SNORM:
+            values = rgba[..., 3:] if channel == "a" else rgba[..., : 1 if channel == "r" else 3]
+        elif channel == "a":
             values = rgba[..., 3:4] / 255.0
         else:
             raw = rgba[..., : 1 if channel == "r" else 3]
@@ -263,7 +288,7 @@ def bake_badge(mat: Any, load: Loader, *, bias: float | None = None) -> BadgeBak
         raise UnsupportedBadgeError("missing or malformed input") from exc
     # decal_shaders._DECAL_PS: clean trim, normal incidence, unit
     # illumination. Default uses wheel_emblem gloss bias; bias=0.0 matches
-    # FORZA_Decal_badge.bay's zero-gloss vector.
+    # the zero Fresnel bias of bay and cockpit badges.
     if bias is None:
         bias = decals.spec("wheel_emblem", {}).gloss[2]
     ink = np.clip((d * (1 - f) + f - bias) / (1 - bias), 0, 1)

@@ -26,7 +26,16 @@ BODY = frozenset({"body", "body_2", "body_3"})
 TRIMS = frozenset({"weatherstrip", "race_kit_red", "cage", "engine", "dullplastic"})
 CUTOUT = frozenset({"badge", "badge2", "emblem", "stripe_badge", "brake_badge", "defrost_lines", "liverybadge"})
 COCKPIT_CUTOUT = frozenset(
-    {"badge", "badge2", "cockpit_badge", "emblem", "stripe_badge", "brake_badge", "z_gauge_emissive_alpha"}
+    {
+        "badge",
+        "badge2",
+        "cockpit_badge",
+        fm.CABIN_BADGES,
+        "emblem",
+        "stripe_badge",
+        "brake_badge",
+        "z_gauge_emissive_alpha",
+    }
 )
 WHEEL = frozenset({"wheel_emblem", "wheel_emblem_v2"})
 EXTERIOR = BODY | TRIMS | CUTOUT
@@ -1252,7 +1261,7 @@ def _classify_cockpit_sub(classifier, name: str, section_name: str):
 def _cockpit_mat_name(tech: str, family: str, *, is_out: bool) -> str:
     if is_out and tech in CUTOUT and family != fm.INTERIOR:
         name = tech
-    elif family == fm.INTERIOR:
+    elif family in (fm.INTERIOR, fm.CABIN_BADGES):
         name = f"cabin_{tech}"
     else:
         name = f"ext_{tech}"

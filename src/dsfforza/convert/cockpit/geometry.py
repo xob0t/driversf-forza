@@ -592,9 +592,13 @@ def load_cockpit(folder: Path, name: str) -> list[carbin.Section] | None:
     return result.sections
 
 
-def section_points(section: carbin.Section, materials: set[str] | None = None) -> list[tuple]:
+def section_points(section: carbin.Section, materials: set[str] | None = None, *, wheel_fit=False) -> list[tuple]:
     pts = []
     for sub in section.subsections:
+        # Newly restored DriverEye overlays rotate with the hub, but do
+        # not contribute to the shared wheel fit (research/fh4-badges.md).
+        if wheel_fit and getattr(sub, "driver_only_overlay", False):
+            continue
         if materials is not None and sub.material not in materials:
             continue
         t_arr = carbin.sub_tri_array(sub)
@@ -675,7 +679,7 @@ def fit_wheel(section: carbin.Section) -> Wheel:
     in the wheel plane (a vertex mean is biased by uneven tessellation), at the
     rim's mean depth along the axis. The axis is then refitted to the rim alone
     (fit_wheel_points)."""
-    return fit_wheel_points(list(set(section_points(section))))
+    return fit_wheel_points(list(set(section_points(section, wheel_fit=True))))
 
 
 # Fallback column-slice guards for fit_wheel_points ONLY (FH4, stubs, header-less

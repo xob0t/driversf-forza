@@ -19,6 +19,7 @@ from dsfforza.convert import (
     fh4_glass,
     fh4_paint,
 )
+from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.fh4_dials import DialSection, GaugeCover
 from dsfforza.formats import carbin
 
@@ -290,8 +291,9 @@ def _window_panels(parts, panes, archive, door_panes, door_bones=None):
 
 
 class _DriverMeshes:
-    def __init__(self, cabin):
+    def __init__(self, cabin, cabin_routes=None):
         self.cabin = cabin
+        self.cabin_routes = cabin_routes or {}
         self.pods = []
         self.clusters = []
         self.root_links = []
@@ -302,7 +304,20 @@ class _DriverMeshes:
         if section == "glassgaugepod_fh4":
             self.pods.append(GaugeCover.read(model, mesh, vertices, indices))
             return
+        restored = material == fm.CABIN_BADGES
+        if (uv := self.cabin_routes.get(id(mesh))) is not None:
+            # Adjacent triangles can require different wrap translations
+            # at a shared vertex. Keep all original triangle positions so
+            # fit_wheel sees the same points on the same steering section.
+            xyz, nrm = carbin.pool_arrays(vertices)[:2]
+            vertices = _MeshPool((xyz[indices], nrm[indices], uv, uv, None), np.ones_like(uv, dtype=bool))
+            indices = np.arange(len(uv))
+            material = fm.CABIN_BADGES
         _add_mesh(self.cabin, section, 0, material, vertices, indices, origin=origin, dial=dial, lid_bind=lid_bind)
+        if restored:
+            # A previously suppressed slot adds points to the hub. These
+            # must not affect the rim fit shared with the exterior.
+            self.cabin[section].subsections[-1].driver_only_overlay = True
         if root_ext is not None and lid_bind is None and origin is None and dial is None:
             self.root_links.append((*root_ext, section, len(self.cabin[section].subsections) - 1))
         if section == "glassgaugecluster_fh4":
@@ -370,6 +385,7 @@ def _emit_deferred_cockpit(deferred_cockpit, driver_meshes, sheets, hubs, bindin
 
 def _plan_badges(lib, sheets, parts, panes):
     draws = []
+    sheets.cabin_routes = {}
     sheets.plan(parts, panes, badge_draws=draws)
     plan = fh4_ext_badges.plan_exterior_badges(draws, lib, sheets.ns)
     sheets.badges = plan.texture()
@@ -388,10 +404,12 @@ def _exterior_draw(tech, vertices, route):
 
 def _view_roles(kind, part, mesh, mat, lods, driver, inserts, sheets, routes):
     tech, exterior, deferred = _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets)
-    # A baked badge shader outranks a DCC slot name on the exterior only
-    # (research/fh4-badges.md). Never restore a suppressed driver draw.
+    # Badge routes override DCC names independently in each view.
     route = routes.get(id(mesh))
     cockpit = tech if deferred else None
+    if not tech and driver and id(mesh) in sheets.cabin_routes:
+        # A badge may have an otherwise suppressed slot (gls_clear).
+        return fm.CABIN_BADGES, [], True, None, None
     if deferred or not tech:
         tech = route.material if route is not None else None
         exterior, driver = lods, False
@@ -476,7 +494,6 @@ def read_parts(
     aero=None,
 ):
     displays = []
-    driver_meshes = _DriverMeshes(cabin)
     deferred_cockpit = []
     root_lids = RootLidTracker(archive)
     backing = [] if backing is None else backing
@@ -487,6 +504,7 @@ def read_parts(
     panels, inserts, bindings = _window_panels(parts, panes, archive, door_panes, door_bones)
     pivots.update(dial_bindings(parts, inputs))
     routes = _plan_badges(lib, sheets, parts, panes)
+    driver_meshes = _DriverMeshes(cabin, sheets.cabin_routes)
     shared = _shared_rim(scene, tyres)
     parts.reverse()
     while parts:
@@ -534,7 +552,7 @@ def read_parts(
                 shift,
                 sheets,
                 lamp_lens=tech == "detail_glass_fh4",
-                chrome=route is not None and not driver,
+                chrome=(route is not None and not driver) or tech == fm.CABIN_BADGES,
                 decoded=decoded,
             )
             if not len(indices) or (kind == "Dash" and detached_dash(xyz, indices, hubs)):

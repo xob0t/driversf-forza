@@ -148,6 +148,16 @@ class BadgePixels(unittest.TestCase):
             tile = b.bake_badge(mat, lambda _, data=data: data)
             self.assertEqual(tuple(tile.rgba[0, 0]), (*_ink((min(0.75, red), 0.02, 0.02), 0.04), 255))
 
+    def test_signed_gloss_preserves_negative_red_and_default_channels(self):
+        # BC4_SNORM endpoints -128 and +127, index zero throughout each block.
+        data = _dds(81, bytes([128, 127]) + bytes(6) + bytes([127, 128]) + bytes(6))
+        rgba, _ = b._decode(data)
+        np.testing.assert_array_equal(rgba[0, [0, 7]], [(-1, 0, 0, 1), (1, 0, 0, 1)])
+        mat = constant_badge()
+        mat.params.shader_name = b.LOCAL
+        tile = b.bake_badge(mat, lambda p: data if p == mat.params.parameters[em.GLOSS].path else _load(p))
+        self.assertEqual(tuple(tile.rgba[0, -1, :3]), _ink(0, 0.04))
+
     def test_invalid_active_inputs_fail_closed(self):
         mat = badge_diffuse_mat()
         for data in (None, b"", bc7(77), bc7()[:-1]):
@@ -460,6 +470,98 @@ def _read(*models):
         )
     sheets.finish()
     return sections, cabin, sheets.raw
+
+
+class CabinBadges(unittest.TestCase):
+    def test_driver_only_spindle_badge_uses_own_texture_and_keeps_exterior_chrome(self):
+        item = _part("Dash", "chrome", groups=fh4.EXTERIOR | fh4.COCKPIT)
+        model = item[1]
+        model.meshes[0].name = "steeringWheelBadge_a_LODS0"
+        model.attachment = (0, "steeringColumn_a.modelbin")
+        model.skeleton.bones[0].name = "boneSteeringWheelSpindle"
+        with patch.object(fh4.parts, "detached_dash", return_value=False):
+            body, cabin, sheets = _read(item)
+            model.draw_groups = fh4.EXTERIOR
+            exterior, _, original = _read(item)
+        self.assertEqual(sheets.rgba, original)
+        self.assertEqual(sheets.lights, original)
+        self.assertEqual(body.keys(), exterior.keys())
+        wheel = body["steering_wheel"]
+        self.assertEqual([sub.material for sub in wheel.subsections], ["chrome", "chrome"])
+        for a, b0 in zip(
+            carbin.pool_arrays(wheel.lod_vertices), carbin.pool_arrays(exterior[wheel.name].lod_vertices), strict=True
+        ):
+            np.testing.assert_array_equal(a, b0)
+        self.assertEqual(set(cabin), {"steering_wheel"})
+        (sub,) = cabin[wheel.name].subsections
+        self.assertEqual((sub.lod, sub.material), (0, fm.CABIN_BADGES))
+        folder = Path("synthetic")
+        with fm.scene_atlas(folder, fh4.SIZE, fh4.SIZE, sheets):
+            plan = decals.plan_cockpit(
+                folder,
+                cabin.values(),
+                atlases=fm.AtlasCache(folder),
+                classifier=fm.classify_cockpit,
+                outside=lambda section: fm.is_cockpit_exterior(section.name),
+                settings={},
+            )
+        self.assertIn(id(sub), plan.routes)
+        self.assertEqual(set(plan.textures), {fm.CABIN_BADGES})
+        self.assertTrue(struct.unpack_from("<I", plan.textures[fm.CABIN_BADGES], 108)[0] & 0x8000)
+
+    def test_restored_spindle_overlay_rotates_without_adding_wheel_fit_points(self):
+        from dsfforza.convert.cockpit import geometry
+
+        hub = _part("Dash", "gls_clear", groups=fh4.EXTERIOR | fh4.COCKPIT)
+        rim = _part("Dash", "interior", groups=fh4.EXTERIOR | fh4.COCKPIT)
+        rim[1].materials[0].params.shader_name = "int_simple"
+        for _, model, *_ in (hub, rim):
+            model.meshes[0].name = "steeringWheel_a_LODS0"
+        with patch.object(fh4.parts, "detached_dash", return_value=False):
+            body, cabin, _ = _read(hub, rim)
+        wheel = cabin["steering_wheel"]
+        self.assertEqual([sub.material for sub in wheel.subsections], [fm.CABIN_BADGES, "interior"])
+        self.assertEqual(len(body["steering_wheel"].subsections), 2)
+        self.assertEqual(len(geometry.section_points(wheel)), 6)
+        self.assertEqual(len(geometry.section_points(wheel, wheel_fit=True)), 3)
+
+    def test_door_card_wraps_rgb_and_clamps_coverage_with_zero_bias(self):
+        item = _part("Doors", "gls_clear", groups=fh4.EXTERIOR | fh4.COCKPIT)
+        model = item[1]
+        model.meshes[0].name = "doorCardLF_a_LODS0"
+        model.uvs[0][:] = [(-1 / 16, 0.875), (17 / 16, 0.875), (1 / 16, 0.125)]
+        body, cabin, sheets = _read(item)
+        self.assertFalse(body)
+        (sub,) = cabin["interior"].subsections
+        w, h, data = sheets.cabin_badges
+        xy = (decals.source_uv(cabin["interior"], sub)[0] * (w, h)).astype(int)
+        rgba = np.frombuffer(data, np.uint8).reshape(h, w, 4)[xy[:, 1], xy[:, 0]]
+        tile = b.bake_badge(model.materials[0], _load, bias=0.0)
+        np.testing.assert_array_equal(rgba[:, :3], tile.rgba[0, [7, 0, 0], :3])
+        np.testing.assert_array_equal(rgba[:, 3], [0, 255, 0])
+
+    def test_wrap_translation_is_constant_per_triangle_even_at_a_shared_vertex(self):
+        draw = _draw(constant_badge(), uv=((0.95, 1), (1.25, 1), (1.1, 0), (0.1, 0)), tris=((0, 1, 2), (0, 2, 3)))
+        tile = b.bake_badge(draw.mat, _load)
+        uv = fh4.sheets._badge_uv(draw.model, draw.mesh, tile)
+        np.testing.assert_allclose(uv[:, 0], [-0.05, 0.25, 0.1, 0.95, 1.1, 0.1])
+        np.testing.assert_array_equal(uv[:, 1], [0, 0, 1, 0, 1, 1])
+
+    def test_oversized_stitch_uses_next_mip_without_shrinking_hub(self):
+        stitch, hub = object(), object()
+        tile = b.bake_badge(clc_badge(), _load)
+        uv = np.array([(0, 0), (1, 0), (0, 1)])
+        # 300 periods at 8 pixels each exceed the 2048-wide sheet.
+        (w, h, _), routes = fh4.sheets._pack_badges([(stitch, tile, uv * (300, 1)), (hub, tile, uv)])
+        for mesh, span in ((stitch, (1200, 2)), (hub, (8, 4))):
+            xy = routes[id(mesh)] * (w, h)
+            np.testing.assert_allclose(xy - xy[0], uv * span)
+
+    def test_invalid_badge_retains_original_swatch(self):
+        item = _part("Seats", "seat", outside=True, groups=fh4.EXTERIOR | fh4.COCKPIT)
+        _, cabin, raw = _read(item)
+        self.assertIsInstance(raw, bytes)
+        self.assertEqual(cabin["interior"].subsections[0].material, "interior")
 
 
 class DrivingBadges(unittest.TestCase):
