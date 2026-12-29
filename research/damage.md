@@ -512,10 +512,10 @@ Other uncertain cases in the contact sheets and LOD comparisons follow.
   ownership remains uncertain on the M5 E28, Lancer Evo X GSR, S4, Leon
   Cupra, Insignia VXR, G8 GXP and Ceed. For example, the Lancer and
   Insignia have fixed inserts at LOD1 and unanimous door votes at LOD3.
-- Disconnected black strips retain their separate votes. Splits remain
-  on the 599XX (LOD5), #8 TT R (1/2), #55 787B (1/4) and #12 Skyline
-  (1/3/4), tracked in #1330. Donor-based side-glass conversions have a
-  separate report #1329.
+- Disconnected black strips retain their separate votes in #1326;
+  splits on the 599XX (LOD5), #8 TT R (1/2), #55 787B (1/4) and #12
+  Skyline (1/3/4) are resolved below (#1330). Donor-based side-glass
+  conversions have a separate report #1329.
 
 ### Roof glazing (`glassT` / `lexanT`, #1328)
 
@@ -600,6 +600,62 @@ the same hit (09 and 14). The RAV4's exterior was already consistent
 (16 and 21). Its full-model fix is visible in the packed triangle data.
 The VM used the initial fix. The Jeep and RAV4 still match those chunks.
 The Prius subsequently changed only at the front exterior windows.
+
+### Disconnected opaque side-window inserts (#1330)
+
+Confirmed-static. `#1326` (`src/dsfforza/convert/damage/side_glass.py`) only bound `black_glass` /
+`black_glass_breakable` triangles when they shared a packed DSF edge (4096 units/m) with a clear
+pane, leaving disconnected opaque-only components in named side-window sections with their raw
+per-triangle span/normal votes.
+
+- **Xbox roster audit (722 cached FH1 + FM4 cars, LODs 1–5):** Across all 722 sources (721 on
+  `ocean` + `fm4/LAM_MiuraP400_67` locally), there are **59** disconnected opaque-only side-window
+  components on 10 cars (`47` unanimous, **12 split** across door and chassis on 4 cars):
+  - **Solid rear-quarter blanking panels (8 split components on 3 cars, physically chassis `38`):**
+    `fh1/FER_599XX_10` LOD5 `glassRR` (`1/2` tris on door `32`, `cz = -1.029 m` vs door `32`
+    `[-0.869, +0.464] m`, `0.0 mm` to chassis body vs `339–777 mm` to door `32`); `fm4/AUD_8_TTR_04`
+    LOD1 & LOD2 `lexanLR` (`1/6` tris each on door `31`, `cz = -0.631 m` vs door `31`
+    `[-0.522, +0.738] m`, `1.0–1.4 mm` to chassis vs `97–349 mm` to door `31`);
+    `fm4/NIS_12_Skyline_03` LOD1 & LOD3 `lexanLR`/`lexanRR` (`3/18` and `1/6` per side) and LOD4
+    `lexanLR` (`1/4`, `cz = -0.740..-0.738 m` vs door `[-0.622, +0.704] m`, `0.0 mm` to chassis vs
+    median `280–399 mm` to door). All three are solid rear-quarter inserts bound to chassis `38` at
+    their other LODs.
+  - **Inner door-window surround (4 split components on 1 car, physically door `31`/`32`):**
+    `fm4/MAZ_55_787B_91` LOD1 `lexanLF` (`3/18` tris on chassis `38`) & `lexanRF` (`3/4` on `38`)
+    and LOD4 `lexanLF` (`10/20` on `38`) & `lexanRF` (`10/21` on `38`). Each is the inward-facing
+    back sheet (`1.0–1.7 mm` behind the outer clear+frit door window, sharing its exact Z perimeter
+    `[-0.080, +0.571] m`) whose steep roof-curved triangles fail `|nx| >= 0.5`. Because the outer
+    door window's ceramic border reaches `1.1–1.7 mm` past the painted door skin's rear Z bound
+    (`-0.0786 m` vs `-0.0803 m`), testing `crosses` against the door skin alone would misclassify
+    these door surrounds as overhanging chassis quarter lights.
+- **Rule (`side_glass._windows`, `side_glass.bind_panes`):**
+  - Yield every packed-edge connected component of clear + `black_glass`/`black_glass_breakable`
+    triangles. Components with clear triangles still vote strictly on their clear triangles;
+    opaque-only components vote on their own triangles via the same `_owner` rule.
+  - Only clear panes wholly inside a swinging door skin contribute to `supported[door]`, and each
+    door's carried Z-extent is the union of its unpadded skin box and those supported clear+frit
+    window assemblies. A split insert is forced to chassis by the overhanging-quarter-light rule
+    only when it extends beyond that carried Z-extent (leaving all 150 clear overhanging quarter
+    lights across the 722-car roster unchanged while keeping the 787B's inner door-window
+    surrounds on doors `31`/`32`).
+- **Full 722-car before/after replay (LODs 1–5):**
+  - Split opaque side-window components drop **`12 -> 0`**; split clear components stay **`0 -> 0`**.
+  - **4 / 722 cars** change (**38** `black_glass` triangles total; **0** clear triangles and **0**
+    other-material triangles change anywhere): `fh1/FER_599XX_10` LOD5 `glassRR` (`1` tri `32->38`),
+    `fm4/AUD_8_TTR_04` LOD1 & LOD2 `lexanLR` (`1` + `1` tri `31->38`), `fm4/MAZ_55_787B_91` LOD1
+    `lexanLF`/`lexanRF` (`3` `38->31`, `3` `38->32`) & LOD4 `lexanLF`/`lexanRF` (`10` `38->31`,
+    `10` `38->32`), `fm4/NIS_12_Skyline_03` LOD1 `lexanLR`/`lexanRR` (`3` `31->38`, `3` `32->38`),
+    LOD3 `lexanLR`/`lexanRR` (`1` `31->38`, `1` `32->38`), and LOD4 `lexanLR` (`1` `31->38`).
+- **Paired build + `render_compare diff` (`out/before`, `out/after`, `out/rc/opaque-side-glass-1330`):**
+  6 cars (`FER_599XX_10@fh1`, `AUD_8_TTR_04@fm4`, `MAZ_55_787B_91@fm4`, `NIS_12_Skyline_03@fm4`,
+  plus controls `NIS_370Z_10@fh1` and `MER_SLSAMG_11@fh1`) built with
+  `--vehicle-buffer --damage --no-forza-sound` pass `upvh lint` (`6/6 ok`). `UPVH` and `VO3D` are
+  byte-identical on all 6 cars; both controls have byte-identical `.chnk` outputs; packed `MODL`
+  part-0 `s9` transitions match the replay exactly (`FER_599XX_10` full m16: `1` `32->38`;
+  `AUD_8_TTR_04` ext m2: `1` `31->38`; `MAZ_55_787B_91` ext m2: `3` `38->31` + `3` `38->32`, full
+  m8: `10` `38->31` + `10` `38->32`; `NIS_12_Skyline_03` ext m2: `3` `31->38` + `3` `32->38`, full
+  m4: `1` `31->38` + `1` `32->38`, full m8: `1` `31->38`; `-4096 B` on Skyline, `0 B` delta on the
+  other 5). `render_compare diff` reports `4 changed (0 drawn differently, 4 alike), 2 unchanged`.
 
 ## Visible trims keep their trim
 
