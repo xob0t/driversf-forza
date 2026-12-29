@@ -2427,5 +2427,148 @@ covering 1 new unlock (`RAM_RebelTRX_17`), 4 tier upgrades
   `1,772 px` (driver) + `1,995 px` (passenger display), `FER_575_02` `0 px`,
   `FIA_695Abarth_16` `0 px`.
 
-Remaining open in #935: Part 9A-3 (`ScaleY`, `TachText`, and `Center`-aligned
-`Speed`), Part 9A-4 / 9B (Mustang-class animated tach bars).
+## Zero-fit XAML/WPF features: hidden `<Canvas>` skip, inset `Rectangle.Stroke`, static `Canvas.RenderTransform`, and affine `<Image>` (Part 9C / Next-Wave Rank 1, #935, confirmed-static)
+
+`convert.fh4_gauges` implements four exact, parameter-free WPF/NoesisGUI and
+DX11 rendering features (`geometry.py`, `resources.py`, `canvas.py`, `tach.py`,
+`digits.py`) without altering any shader ABI, lifting 485-page FH4 digital
+instrument cluster coverage from **135 -> 146** (**+11 new**, **+3 upgraded**,
+**132 / 132 unchanged byte-identical**, **0 regressions**, **0 BC3 atlas
+overlaps**).
+
+### Derived rules and capture verification (zero fitting)
+
+1. **Un-targeted `Visibility="Hidden"` / `"Collapsed"` `<Canvas>` subtree
+   skip (`canvas.py`, `tach.py`)**:
+   - In WPF/NoesisGUI, hiding a parent `Canvas` suppresses its entire subtree
+     regardless of child `Visibility`. When a `<Canvas>` has static
+     `Visibility in {"Hidden", "Collapsed"}`, is not in `startup_visible`, and
+     is not targeted by any storyboard (`name not in st.all_targets`), the
+     entire subtree is skipped during extraction and rendering (unlocking
+     `BMW_98_325iFD_89`, `BMW_M3GTS_10`, `BMW_M5_09` where hidden alternate /
+     debug canvases previously blocked live elements). Targeted or
+     `startup_visible` canvases are never skipped.
+2. **Confirmed-static inset `Rectangle.Stroke` (`resources.py`, `canvas.py`,
+   `tach.py`)**:
+   - Across all 485 FH4 XAMLs, zero `<Rectangle>` elements use
+     `StrokeDashArray` or non-miter `StrokeLineJoin`. Disassembly/capture
+     verification confirms `ForzaHorizon4.exe` draws `<Rectangle>` inset
+     strokes in two passes using VS `0x5a688c0` mitered edge-distance AA
+     (`min(cov_x, cov_y)`):
+     1. `Fill` over `[t/2, W - t/2] × [t/2, H - t/2]` at `op`;
+     2. `Stroke` over `outer([0, W] × [0, H]) - inner([t, W - t] × [t, H - t])`
+        at `op` (`StrokeThickness="0"` or `Stroke` absent draws fill only).
+   - Verified **530 / 530 pixels within 1 byte** across 5 FH4
+     `digitalGaugeCapture.swatchbin` captures:
+     - `MER_SLSAMG_11` (`Stroke="White" StrokeThickness="2"`, no Fill,
+       640 × 360): **240 / 240 w1** (max err 1);
+     - `VW_GolfR_10` (`Background_Grey`, 1280 × 720): exact 1-px black border
+       at rows `0 / 719` and cols `0 / 1279`, interior `78`;
+     - `VW_GolfR_14` (`Background_Grey` 640 × 360: **100 / 100 w1**;
+       `Background_MFD` 640 × 360: **36 / 36 w1**, exact `10` at `(264, 74)`);
+     - `FER_F50_95` (`Background15` `Op=1.0`: **77 / 77 w1**; `Background9`
+       `Op=0.25`: **77 / 77 exact**, max err 0).
+   - Preserves `_rect_covers_box_interior` full-crop opaque-base detection when
+     `Fill == Stroke` at `op == 1.0` (`POR_918Spyder_14`, `PEU_207Super2000_07`,
+     `TVR_Sagaris_*`, `MER_E63AMG_13`).
+3. **Static `Canvas.RenderTransform` propagation (`geometry.py`, `canvas.py`,
+   `tach.py`, `digits.py`, `resources.py`)**:
+   - Parses all six static WPF 2D transforms (`TranslateTransform`,
+     `RotateTransform`, `ScaleTransform`, `SkewTransform`, `MatrixTransform`,
+     `TransformGroup`, with `RenderTransformOrigin` applied about
+     `(rto_x * W, rto_y * H)`) into exact `3 × 3` 2D affine matrices and
+     composes nested `Canvas` transforms down to child `Canvas`, `Rectangle`,
+     `Image`, and `FastTextBlock` elements (including `.vfont` glyph vertex
+     transformation in `_vfont_glyph_xy` / `_vfont_coverage` and transformed
+     bounding boxes for `_animated_outside` / `_text_node_outside_crop`).
+   - Preserves `_elem_transformed_bounds` as the first path when
+     `parent_m is None` so axis-aligned and pure-translation cases remain
+     100% ULP-identical to pre-Part-9C output.
+   - Capture check on `HON_TrophyTruck_15` (`1280 × 720`): `-90°` rotated
+     `Shift_Lights` canvas and `-90°` rotated `Moire` `Text_Gear_Right` align
+     directly with the capture's lit pixels.
+4. **Static affine / rotated `<Image>` compositing (`resources.py`,
+   `canvas.py`, `tach.py`)**:
+   - Maps output pixel centres through the inverse `3 × 3` affine transform
+     into local `[0, W] × [0, H]`, computing exact screen-space edge-distance
+     AA (`min` over the 4 signed edge distances divided by local Jacobian norm)
+     and sampling premultiplied RGBA8 bilinearly with DX11 `BORDER = (0,0,0,0)`
+     (composite and tach EDRAM paths).
+   - Capture checks:
+     - `FER_F50_95` `Top` (`Angle="-180"`): **113 / 126 exact**, **115 / 126
+       w1** (max err 2);
+     - `FOR_FocusRSRX_16` `Needle_Oil` (`Angle="110.113"`): **106 / 115
+       exact**, **112 / 115 w1** on opaque interior.
+   - Note on `FER_F50_95`: static rotated `<Image>` now makes `_eval_node`
+     succeed (`ok=True, gear_blocks=1`) on island `g=1` (`UV x = [731.86,
+     768.05]`), but `Text_Gear` (`DG5_QuartzMS`, `Left=733.542, Width=50,
+     Center`) renders glyphs across `x = [746.5, 771.0]`, overhanging
+     `2.95 px` past `g=1`'s UV seam into component `g=2` (which also contains
+     animated `Fuel_Background_Anim`), so `_all_gear_glyphs_fit` properly
+     rejects `g=1` (`29–36` lit pixels outside `tri_mask`).
+
+### 485-XAML roster replay (Part 9C)
+
+Full replay across all 485 single-XAML FH4 player pages (`0ee5a18b` before vs
+Part 9C after, `0` errors, `0` BC3 4 × 4 block overlaps across all 14
+gained/upgraded cars):
+
+- **Coverage**: **135 -> 146** live panel cars (**+11 new**, **+3 upgraded**,
+  **132 / 132 unchanged 100% byte-identical**, **0 regressions**).
+- **11 newly unlocked cars**:
+  - Feature 1 (Hidden `<Canvas>` skip, `+3`):
+    - `BMW_98_325iFD_89` (`512 × 512`, `tach: 4i / 8L`)
+    - `BMW_M3GTS_10` (`512 × 512`, `tach: 0i / 5L`, `comp@1.00(g:Horizon_A@1.000 + t:0..4)`)
+    - `BMW_M5_09` (`512 × 512`, `tach: 0i / 5L`, `comp@1.00(g:Horizon_A@1.000 + t:0..4)`)
+  - Feature 2 (Inset `Rectangle.Stroke`, `+5`):
+    - `PAG_ZondaCinque_09` (`2048 × 2048`, `gear: AnalogGear@1.000:64w@1984`, `tach: 18i / 18L`, `StrokeThickness="0"`)
+    - `VW_GolfR_10` (`512 × 512`, `speed: Moire(kmh)@1.00/1.000`)
+    - `VW_GolfR_14` (`1024 × 1024`, `comp@1.00(g:Horizon_A@1.000 + s:Horizon_A(kmh)@1.000)`)
+    - `BEN_ContinentalGTS_13` (`1024 × 1024`, `comp@1.00(g:Horizon_A@1.000 + s:Horizon_A(mph)@1.000)`)
+    - `BEN_ContinentalGTS_HE_13` (`1024 × 1024`, `comp@1.00(g:Horizon_A@1.000 + s:Horizon_A(mph)@1.000)`)
+  - Feature 3 (Static `Canvas.RenderTransform`, `+3`):
+    - `FER_117_599FD_18` (`512 × 512`, `tach: 10i / 26L`, `TranslateTransform`)
+    - `NIS_64_370ZFD_18` (`512 × 512`, `tach: 10i / 26L`, `TranslateTransform`)
+    - `HON_TrophyTruck_15` (`512 × 512`, `tach: 10i / 26L`, `RotateTransform Angle="-90"`)
+- **3 upgraded cars** (Feature 4, static rotated `<Image>` `Needle_Oil` /
+  `Needle_Water`):
+  - `FOR_FocusRSRX_16`, `FOR_FocusRSRXG10_16`, `FOR_FocusRSRXWP_16`:
+    `512 × 512 [tach: 24i / 50L]` -> `2048 × 2048 [needle_speed:shared,
+    needle_tach:shared, tach: 24i / 50L, comp@1.00(g:Horizon_A@1.000 +
+    n:tach + n:speed)]`.
+
+### Paired 8-car `fh4 fleet --host-free` builds, `dsfcar.validate`, and cockpit render verification
+
+Matched 8-car paired builds (`0ee5a18b` before vs Part 9C after) covering 6
+changed cars (`BMW_M3GTS_10`, `PAG_ZondaCinque_09`, `VW_GolfR_14`,
+`FER_117_599FD_18`, `HON_TrophyTruck_15`, `FOR_FocusRSRX_16`) plus 2 unchanged
+controls (`MAZ_MX5_16`, `FER_F50_95`):
+
+- `dsfcar.validate`: **`0` problems on all 16 / 16 packages** (`results.json`
+  `null` / 0 build errors across all 16 builds).
+- `.dsfcar` member & VEHC kind `0 / 1 / 2` audit:
+  - Both controls (`MAZ_MX5_16`, `FER_F50_95`) are **100% byte-identical**
+    across all 6 `.dsfcar` members and all 3 VEHC kinds (`0 px` DriverEye diff).
+  - All 5 newly unlocked cars leave VEHC kinds `0` and `2` byte-identical and
+    change only VEHC kind `1`; `FOR_FocusRSRX_16` leaves kind `2` byte-identical,
+    updates kind `0` (`+0 B`, `VO3D` gauge calibration for the newly unlocked
+    `needle_speed`/`needle_tach`), and upgrades `archive.dash_shaders_v1` ->
+    `archive.dash_shaders_v2`.
+- Offline `1280 × 720` physical `DAY` DriverEye / cockpit close-up renders:
+
+| Car | Delta | VEHC kind 1 delta | `requires` delta | DriverEye px | Cockpit close-up px |
+| --- | --- | ---: | --- | ---: | ---: |
+| `BMW_M3GTS_10` | NEW (Hidden Canvas) | `+266,240 B` | `+dash_shaders_v1` | `0` (wheel-occluded) | `10,285` |
+| `PAG_ZondaCinque_09` | NEW (`StrokeThickness="0"`) | `+4,276,224 B` | `+dash_shaders_v2` | `499` | — |
+| `VW_GolfR_14` | NEW (inset `Stroke`) | `+1,064,960 B` | unchanged (Volt) | `3,022` | — |
+| `FER_117_599FD_18` | NEW (`Canvas` Translate) | `+262,144 B` | `+dash_shaders_v1` | `216` | — |
+| `HON_TrophyTruck_15` | NEW (`Canvas` Rotate `-90°`) | `+311,296 B` | `+dash_shaders_v1` | `0` (co-driver dash) | `2,575` |
+| `FOR_FocusRSRX_16` | UPGRADED (rotated `<Image>`) | `+3,989,504 B` | `v1 -> v2` | `2` (wheel/cowl-occluded) | `62,653` |
+| `MAZ_MX5_16` | CONTROL (byte-identical) | `+0 B` | unchanged | `0` | — |
+| `FER_F50_95` | CONTROL (UV-split reject) | `+0 B` | unchanged | `0` | — |
+
+Remaining open in #935: **Rank 2** (`FastTextBlock` `TranslateTransform` +
+static literal strings + `ScaleY`/`SkewX` pending `FastTextBlock::MeasureOverride`
+`ActualHeight` RE) and **Rank 3** (`AnalogGear` `ScaleX/Y` + `Canvas.Top`,
+`Tach` `IsEnabled` no-op, border-clamped OOB UV `Tach` shift strips, composite
+`v3` rectangular wipes).

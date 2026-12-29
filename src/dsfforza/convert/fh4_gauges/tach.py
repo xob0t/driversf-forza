@@ -17,7 +17,8 @@ from dsfforza.convert.fh4_gauges.canvas import (
     _UNSUPPORTED_ELEM_ATTRS,
     _UNSUPPORTED_TEXT_ATTRS,
     _analog_tx_ty,
-    _canvas_children_ok,
+    _canvas_transform_matrix,
+    _compose_canvas_frame,
     _eval_needle_image,
     _GearEvalState,
     _image_resolved_dims,
@@ -25,6 +26,8 @@ from dsfforza.convert.fh4_gauges.canvas import (
     _is_empty_path,
     _make_eval_state,
     _node_name,
+    _parse_rect_paint,
+    _rect_covers_box_interior,
     _rect_or_image_outside,
     _resolve_rgba8,
     _resolve_text_style,
@@ -34,7 +37,14 @@ from dsfforza.convert.fh4_gauges.canvas import (
     _text_node_outside_crop,
     _text_transform,
 )
-from dsfforza.convert.fh4_gauges.geometry import _elem_transformed_bounds, _locate_island
+from dsfforza.convert.fh4_gauges.geometry import (
+    _elem_transformed_bounds,
+    _element_affine_matrix,
+    _is_axis_aligned_pos,
+    _locate_island,
+    _trans_2d,
+    _transform_box_aabb,
+)
 from dsfforza.convert.fh4_gauges.resources import (
     _HD_SIZE,
     _NAME,
@@ -46,14 +56,18 @@ from dsfforza.convert.fh4_gauges.resources import (
     _UI,
     _blit_padded_rgb,
     _blit_padded_rgba,
+    _composite_dx11_affine_image,
     _composite_dx11_image,
     _composite_dx11_rect,
+    _composite_dx11_stroked_rect,
     _edram_premul_from_srgb_premul,
     _encode_tach_tile,
     _Font,
     _mask,
+    _sample_dx11_affine_image,
     _sample_dx11_image,
     _sample_dx11_rect,
+    _sample_dx11_stroked_rect,
     _speed_font_metrics,
     _valid_image_stretch,
     _vfont_coverage,
@@ -141,9 +155,26 @@ def _tach_static_skip(name: str, vis: str, op: float, st: _GearEvalState) -> boo
     return vis in {"Hidden", "Collapsed"} and name not in st.all_targets
 
 
+def _curve_is_binary(curve: tuple[tuple[float, float, float], ...]) -> bool:
+    """True when the effective opacity curve is strictly constant 0 or 1 on every open interval."""
+    if not all(
+        (abs(vl) <= 1e-6 or abs(vl - 1.0) <= 1e-6) and (abs(vr) <= 1e-6 or abs(vr - 1.0) <= 1e-6) for _, vl, vr in curve
+    ):
+        return False
+    return all(
+        abs(curve[i][2] - curve[i + 1][1]) <= 1e-6
+        for i in range(len(curve) - 1)
+        if curve[i + 1][0] > curve[i][0] + 1e-9
+    )
+
+
 def _eval_tach_rect_live(
-    col: tuple[int, int, int],
-    bounds: tuple[float, float, float, float],
+    fill_col: tuple[int, int, int] | None,
+    stroke_col: tuple[int, int, int] | None,
+    sw: float,
+    tot_m: np.ndarray,
+    rw: float,
+    rh: float,
     clipped: tuple[float, float, float, float],
     chain: tuple[tuple[str, str, float], ...],
     tst: _TachEvalState,
@@ -151,12 +182,46 @@ def _eval_tach_rect_live(
     curve = _chain_opacity_curve(tst.plan, chain)
     if curve is None:
         return False
+    has_active_stroke = stroke_col is not None and sw > 0.0
+    axis_pos = _is_axis_aligned_pos(tot_m)
+    bounds = _transform_box_aabb(tot_m, 0.0, 0.0, rw, rh)
     const_v = _curve_constant_value(curve)
     if const_v is not None:
         if const_v > 0.0:
-            tst.ops.append(_TachOp("static", ("rect", col, bounds, clipped, const_v)))
+            if not has_active_stroke and axis_pos and fill_col is not None:
+                tst.ops.append(_TachOp("static", ("rect", fill_col, bounds, clipped, const_v)))
+            else:
+                tst.ops.append(
+                    _TachOp(
+                        "static",
+                        (
+                            "stroked_rect",
+                            fill_col,
+                            stroke_col if has_active_stroke else None,
+                            sw,
+                            tot_m,
+                            rw,
+                            rh,
+                            const_v,
+                        ),
+                    )
+                )
         return True
-    rgba = _sample_dx11_rect(col, bounds, tst.base_st.crop_s, tst.base_st.scale)
+    if has_active_stroke and fill_col is not None and not _curve_is_binary(curve):
+        return False
+    if not has_active_stroke and axis_pos and fill_col is not None:
+        rgba = _sample_dx11_rect(fill_col, bounds, tst.base_st.crop_s, tst.base_st.scale)
+    else:
+        rgba = _sample_dx11_stroked_rect(
+            fill_col,
+            stroke_col if has_active_stroke else None,
+            sw,
+            tot_m,
+            rw,
+            rh,
+            tst.base_st.crop_s,
+            tst.base_st.scale,
+        )
     yy, xx = np.nonzero(rgba[..., 3] > 0.0)
     if not len(xx):
         return True
@@ -166,7 +231,15 @@ def _eval_tach_rect_live(
 
 
 def _eval_tach_analog_leaf_vis(
-    node: ET.Element, tag: str, px: float, py: float, name: str, vis: str, op: float, st: _GearEvalState
+    node: ET.Element,
+    tag: str,
+    px: float,
+    py: float,
+    name: str,
+    vis: str,
+    op: float,
+    st: _GearEvalState,
+    parent_m: np.ndarray | None = None,
 ) -> tuple[bool, bool, str, float]:
     """Evaluate AnalogGear visibility/opacity on a composite leaf. Returns `(ok, skipped, vis, op)`."""
     assert st.analog_gear is not None and st.analog_t is not None
@@ -175,40 +248,50 @@ def _eval_tach_analog_leaf_vis(
     if not (math.isfinite(op) and 0.0 <= op <= 1.0):
         return False, False, vis, op
     if vis != "Visible" or op == 0.0:
-        if not _rect_or_image_outside(node, tag, px, py, name, st):
+        if not _rect_or_image_outside(node, tag, px, py, name, st, parent_m):
             st.record_analog_hit()
         return True, True, vis, op
     return True, False, vis, op
 
 
 def _eval_tach_rect_geom(
-    node: ET.Element, px: float, py: float, name: str, st: _GearEvalState, *, is_ag: bool
-) -> tuple[tuple[float, float, float, float], tuple[int, int, int], bool] | None:
-    rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
+    node: ET.Element,
+    px: float,
+    py: float,
+    name: str,
+    st: _GearEvalState,
+    *,
+    is_ag: bool,
+    parent_m: np.ndarray | None = None,
+) -> tuple[np.ndarray, float, float, tuple[int, int, int] | None, tuple[int, int, int] | None, float] | None:
+    rx = float(node.get("Canvas.Left", 0)) if parent_m is not None else px + float(node.get("Canvas.Left", 0))
+    ry = float(node.get("Canvas.Top", 0)) if parent_m is not None else py + float(node.get("Canvas.Top", 0))
     rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
     rad_x, rad_y = float(node.get("RadiusX", 0)), float(node.get("RadiusY", 0))
     if not all(math.isfinite(v) for v in (rx, ry, rw, rh, rad_x, rad_y)) or rw < 0 or rh < 0:
         return None
-    has_stroke = "Stroke" in node.attrib
-    if has_stroke and node.get("Stroke") != node.get("Fill"):
-        return None
-    ov_tx, ov_ty = _analog_tx_ty(name, st, node, "Rectangle") if is_ag else (None, None)
-    bounds = _elem_transformed_bounds(node, "Rectangle", rx, ry, rw, rh, override_tx=ov_tx, override_ty=ov_ty)
-    col = _xaml_colour(node.get("Fill"))
-    if bounds is None or col is None:
-        return None
     if rad_x != 0.0 or rad_y != 0.0:
         return None
-    return bounds, col, has_stroke
+    paint = _parse_rect_paint(node)
+    if paint is None:
+        return None
+    fill_col, stroke_col, sw = paint
+    ov_tx, ov_ty = _analog_tx_ty(name, st, node, "Rectangle") if is_ag else (None, None)
+    local_m = _element_affine_matrix(node, "Rectangle", rx, ry, rw, rh, override_tx=ov_tx, override_ty=ov_ty)
+    if local_m is None:
+        return None
+    tot_m = (parent_m @ local_m) if parent_m is not None else local_m
+    return tot_m, rw, rh, fill_col, stroke_col, sw
 
 
-def _eval_wipe(node, px, py, name, vis, op, anc_chain, tst):
+def _eval_wipe(node, px, py, name, vis, op, anc_chain, tst, parent_m=None):
     st = tst.base_st
-    if _rect_or_image_outside(node, "Rectangle", px, py, name, st):
+    if _rect_or_image_outside(node, "Rectangle", px, py, name, st, parent_m):
         return True
     col = _xaml_colour(node.get("Fill"))
     if (
-        tst.composite
+        parent_m is not None
+        or tst.composite
         or anc_chain
         or not tst.has_base
         or vis != "Visible"
@@ -222,6 +305,54 @@ def _eval_wipe(node, px, py, name, vis, op, anc_chain, tst):
     return True
 
 
+def _emit_tach_rect_op(
+    geom: tuple[np.ndarray, float, float, tuple[int, int, int] | None, tuple[int, int, int] | None, float],
+    vis: str,
+    op: float,
+    chain: tuple[tuple[str, str, float], ...],
+    tst: _TachEvalState,
+    *,
+    is_live: bool,
+) -> bool:
+    tot_m, rw, rh, fill_col, stroke_col, sw = geom
+    has_active_stroke = stroke_col is not None and sw > 0.0
+    nx0, ny0, nx1, ny1 = tst.base_st.box_n
+    bounds = _transform_box_aabb(tot_m, 0.0, 0.0, rw, rh)
+    clipped = (max(nx0, bounds[0]), max(ny0, bounds[1]), min(nx1, bounds[2]), min(ny1, bounds[3]))
+    if clipped[2] <= clipped[0] or clipped[3] <= clipped[1]:
+        return True
+    if fill_col is None and not has_active_stroke:
+        return tst.has_base
+    if not is_live:
+        if vis != "Visible":
+            return False
+        if (
+            op == 1.0
+            and fill_col is not None
+            and _rect_covers_box_interior(
+                tot_m, rw, rh, sw, has_stroke=has_active_stroke and stroke_col != fill_col, box_n=tst.base_st.box_n
+            )
+        ):
+            tst.ops.append(_TachOp("static", ("fill", fill_col)))
+            tst.has_base = True
+            return True
+    if not tst.has_base:
+        return False
+    if is_live:
+        return _eval_tach_rect_live(fill_col, stroke_col, sw, tot_m, rw, rh, clipped, chain, tst)
+    if not has_active_stroke and _is_axis_aligned_pos(tot_m):
+        assert fill_col is not None
+        tst.ops.append(_TachOp("static", ("rect", fill_col, bounds, clipped, op)))
+    else:
+        tst.ops.append(
+            _TachOp(
+                "static",
+                ("stroked_rect", fill_col, stroke_col if has_active_stroke else None, sw, tot_m, rw, rh, op),
+            )
+        )
+    return True
+
+
 def _eval_tach_rect(
     node: ET.Element,
     px: float,
@@ -231,6 +362,7 @@ def _eval_tach_rect(
     op: float,
     anc_chain: tuple[tuple[str, str, float], ...],
     tst: _TachEvalState,
+    parent_m: np.ndarray | None = None,
 ) -> bool:
     st = tst.base_st
     if node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
@@ -240,44 +372,28 @@ def _eval_tach_rect(
     is_live = self_managed or any(nm in tst.plan.tracks or nm in tst.plan.flash_t0 for nm, _, _ in anc_chain)
     is_ag = tst.composite and not is_live and st.is_analog_target(name)
     if is_ag:
-        ok, skipped, vis, op = _eval_tach_analog_leaf_vis(node, "Rectangle", px, py, name, vis, op, st)
+        ok, skipped, vis, op = _eval_tach_analog_leaf_vis(node, "Rectangle", px, py, name, vis, op, st, parent_m)
         if not ok or skipped:
             return ok
     elif not self_managed and _tach_static_skip(name, vis, op, st):
         return True
-    if _rect_or_image_outside(node, "Rectangle", px, py, name, st):
+    if _rect_or_image_outside(node, "Rectangle", px, py, name, st, parent_m):
         return True
     if name in tst.plan.unsupported or (name in st.all_targets and not self_managed and not is_ag):
         return False
-    geom = _eval_tach_rect_geom(node, px, py, name, st, is_ag=is_ag)
+    geom = _eval_tach_rect_geom(node, px, py, name, st, is_ag=is_ag, parent_m=parent_m)
     if geom is None:
         return False
-    bounds, col, has_stroke = geom
     if is_ag:
         st.record_analog_hit()
-    nx0, ny0, nx1, ny1 = st.box_n
-    clipped = (max(nx0, bounds[0]), max(ny0, bounds[1]), min(nx1, bounds[2]), min(ny1, bounds[3]))
-    if clipped[2] <= clipped[0] or clipped[3] <= clipped[1]:
-        return True
-    if not is_live:
-        if vis != "Visible":
-            return False
-        if op == 1.0 and clipped == st.box_n:
-            tst.ops.append(_TachOp("static", ("fill", col)))
-            tst.has_base = True
-            return True
-    if not tst.has_base or (
-        has_stroke and (not math.isfinite(sw := float(node.get("StrokeThickness", 1.0))) or sw != 0.0)
-    ):
-        return False
-    if not is_live:
-        tst.ops.append(_TachOp("static", ("rect", col, bounds, clipped, op)))
-        return True
-    return _eval_tach_rect_live(col, bounds, clipped, chain, tst)
+    return _emit_tach_rect_op(geom, vis, op, chain, tst, is_live=is_live)
 
 
 def _eval_tach_image_live(
     img: np.ndarray,
+    tot_m: np.ndarray | None,
+    rw: float,
+    rh: float,
     bounds: tuple[float, float, float, float],
     chain: tuple[tuple[str, str, float], ...],
     tst: _TachEvalState,
@@ -288,10 +404,16 @@ def _eval_tach_image_live(
     const_v = _curve_constant_value(curve)
     if const_v is not None:
         if const_v > 0.0:
-            tst.ops.append(_TachOp("static", ("img", img, bounds, const_v)))
+            if tot_m is None:
+                tst.ops.append(_TachOp("static", ("img", img, bounds, const_v)))
+            else:
+                tst.ops.append(_TachOp("static", ("affine_img", img, tot_m, rw, rh, const_v)))
         return True
-    bx0, by0, bx1, by1 = bounds
-    rgba = _sample_dx11_image(img, bx0, by0, bx1 - bx0, by1 - by0, tst.base_st.crop_s, tst.base_st.scale)
+    if tot_m is None:
+        bx0, by0, bx1, by1 = bounds
+        rgba = _sample_dx11_image(img, bx0, by0, bx1 - bx0, by1 - by0, tst.base_st.crop_s, tst.base_st.scale)
+    else:
+        rgba = _sample_dx11_affine_image(img, tot_m, rw, rh, tst.base_st.crop_s, tst.base_st.scale)
     if rgba is None:
         return False
     yy, xx = np.nonzero(rgba[..., 3] > 0.0)
@@ -310,8 +432,9 @@ def _resolve_tach_image(
     *,
     override_tx: float | None = None,
     override_ty: float | None = None,
-) -> tuple[np.ndarray, tuple[float, float, float, float]] | str | None:
-    """Resolve Image bounds, cull off-crop before loading explicit-sized Sources, and validate Stretch."""
+    parent_m: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray | None, float, float, tuple[float, float, float, float]] | str | None:
+    """Resolve Image affine matrix + bounds, cull off-crop before loading explicit-sized Sources, validate Stretch."""
     img: np.ndarray | None = None
     if "Width" in node.attrib and "Height" in node.attrib:
         rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
@@ -325,10 +448,23 @@ def _resolve_tach_image(
         if dims is None:
             return None
         rw, rh = dims
-    bounds = _elem_transformed_bounds(node, "Image", rx, ry, rw, rh, override_tx=override_tx, override_ty=override_ty)
-    if bounds is None:
-        return None
-    bx0, by0, bx1, by1 = bounds
+    tot_m: np.ndarray | None = None
+    axis_bounds = (
+        _elem_transformed_bounds(node, "Image", rx, ry, rw, rh, override_tx=override_tx, override_ty=override_ty)
+        if parent_m is None
+        else None
+    )
+    if axis_bounds is not None:
+        bx0, by0, bx1, by1 = axis_bounds
+    else:
+        local_m = _element_affine_matrix(
+            node, "Image", rx, ry, rw, rh, override_tx=override_tx, override_ty=override_ty
+        )
+        if local_m is None:
+            return None
+        cand_m = (parent_m @ local_m) if parent_m is not None else local_m
+        bx0, by0, bx1, by1 = _transform_box_aabb(cand_m, 0.0, 0.0, rw, rh)
+        tot_m = None if _is_axis_aligned_pos(cand_m) else cand_m
     nx0, ny0, nx1, ny1 = st.box_n
     if bx1 <= bx0 or by1 <= by0:
         return None
@@ -341,17 +477,26 @@ def _resolve_tach_image(
     sh, sw = img.shape[:2]
     if not _valid_image_stretch(node, rw, rh, sw, sh):
         return None
-    return img, bounds
+    return img, tot_m, rw, rh, (bx0, by0, bx1, by1)
 
 
 def _eval_tach_image_composite_needle(
-    node: ET.Element, px: float, py: float, name: str, vis: str, op: float, tst: _TachEvalState
+    node: ET.Element,
+    px: float,
+    py: float,
+    name: str,
+    vis: str,
+    op: float,
+    tst: _TachEvalState,
+    parent_m: np.ndarray | None = None,
 ) -> bool:
     st = tst.base_st
     if vis != "Visible" or not tst.has_base:
         return False
-    if _rect_or_image_outside(node, "Image", px, py, name, st):
+    if _rect_or_image_outside(node, "Image", px, py, name, st, parent_m):
         return True
+    if parent_m is not None:
+        return False
     # _eval_needle_image expects st.rgb non-None; provide a lightweight placeholder during op collection.
     prev_rgb = st.rgb
     if st.rgb is None:
@@ -364,6 +509,27 @@ def _eval_tach_image_composite_needle(
     return ok
 
 
+def _emit_tach_image_op(
+    resolved: tuple[np.ndarray, np.ndarray | None, float, float, tuple[float, float, float, float]],
+    vis: str,
+    op: float,
+    chain: tuple[tuple[str, str, float], ...],
+    tst: _TachEvalState,
+    *,
+    is_live: bool,
+) -> bool:
+    img, tot_m, rw, rh, bounds = resolved
+    if is_live:
+        return _eval_tach_image_live(img, tot_m, rw, rh, bounds, chain, tst)
+    if vis != "Visible":
+        return False
+    if tot_m is None:
+        tst.ops.append(_TachOp("static", ("img", img, bounds, op)))
+    else:
+        tst.ops.append(_TachOp("static", ("affine_img", img, tot_m, rw, rh, op)))
+    return True
+
+
 def _eval_tach_image(
     node: ET.Element,
     px: float,
@@ -373,6 +539,7 @@ def _eval_tach_image(
     op: float,
     anc_chain: tuple[tuple[str, str, float], ...],
     tst: _TachEvalState,
+    parent_m: np.ndarray | None = None,
 ) -> bool:
     st = tst.base_st
     if node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
@@ -381,38 +548,33 @@ def _eval_tach_image(
     self_managed = name in tst.plan.tracks or name in tst.plan.flash_t0
     is_live = self_managed or any(nm in tst.plan.tracks or nm in tst.plan.flash_t0 for nm, _, _ in anc_chain)
     if tst.composite and not is_live and name in st.needle_targets:
-        return _eval_tach_image_composite_needle(node, px, py, name, vis, op, tst)
+        return _eval_tach_image_composite_needle(node, px, py, name, vis, op, tst, parent_m)
     is_ag = tst.composite and not is_live and st.is_analog_target(name)
     if is_ag:
-        ok, skipped, vis, op = _eval_tach_analog_leaf_vis(node, "Image", px, py, name, vis, op, st)
+        ok, skipped, vis, op = _eval_tach_analog_leaf_vis(node, "Image", px, py, name, vis, op, st, parent_m)
         if not ok or skipped:
             return ok
     elif not self_managed and _tach_static_skip(name, vis, op, st):
         return True
-    if _rect_or_image_outside(node, "Image", px, py, name, st):
+    if _rect_or_image_outside(node, "Image", px, py, name, st, parent_m):
         return True
     if name in tst.plan.unsupported or (name in st.all_targets and not self_managed and not is_ag):
         return False
-    rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
+    rx = float(node.get("Canvas.Left", 0)) if parent_m is not None else px + float(node.get("Canvas.Left", 0))
+    ry = float(node.get("Canvas.Top", 0)) if parent_m is not None else py + float(node.get("Canvas.Top", 0))
     if not (math.isfinite(rx) and math.isfinite(ry)) or not tst.has_base:
         return False
     ov_tx, ov_ty = _analog_tx_ty(name, st, node, "Image") if is_ag else (None, None)
-    resolved = _resolve_tach_image(node, rx, ry, st, override_tx=ov_tx, override_ty=ov_ty)
+    resolved = _resolve_tach_image(node, rx, ry, st, override_tx=ov_tx, override_ty=ov_ty, parent_m=parent_m)
     if resolved == "outside":
         if is_ag:
             st.record_analog_hit()
         return True
     if resolved is None:
         return False
-    img, bounds = resolved
     if is_ag:
         st.record_analog_hit()
-    if not is_live:
-        if vis != "Visible":
-            return False
-        tst.ops.append(_TachOp("static", ("img", img, bounds, op)))
-        return True
-    return _eval_tach_image_live(img, bounds, chain, tst)
+    return _emit_tach_image_op(resolved, vis, op, chain, tst, is_live=is_live)
 
 
 def _eval_tach_text_composite_binding(
@@ -425,9 +587,10 @@ def _eval_tach_text_composite_binding(
     align: str,
     sx: float,
     st: _GearEvalState,
+    parent_m: np.ndarray | None = None,
 ) -> bool:
     if text == "{Binding Speed}":
-        if st.speed_slot is None or align != "Right" or _speed_font_metrics(font) is None:
+        if parent_m is not None or st.speed_slot is None or align != "Right" or _speed_font_metrics(font) is None:
             return False
         assert st.speed_blocks is not None
         st.speed_blocks.append((font, left, top, w, sz, sx))
@@ -437,7 +600,7 @@ def _eval_tach_text_composite_binding(
         if not st.skip_gear or st.analog_gear is not None:
             return False
         assert st.gear_blocks is not None
-        st.gear_blocks.append((font, left, top, w, sz, align, sx))
+        st.gear_blocks.append((font, left, top, w, sz, align, sx, parent_m))
         st.gear_z = st.next_z()
         return True
     return False
@@ -452,6 +615,7 @@ def _eval_tach_text(
     op: float,
     anc_chain: tuple[tuple[str, str, float], ...],
     tst: _TachEvalState,
+    parent_m: np.ndarray | None = None,
 ) -> bool:
     st = tst.base_st
     if node.attrib.keys() & _UNSUPPORTED_TEXT_ATTRS:
@@ -463,7 +627,7 @@ def _eval_tach_text(
         or st_props.keys() & _UNSUPPORTED_TEXT_ATTRS
     ):
         return False
-    if _text_node_outside_crop(node, px, py, st):
+    if _text_node_outside_crop(node, px, py, st, parent_m):
         return True
     if any(nm in tst.plan.tracks or nm in tst.plan.flash_t0 for nm, _, _ in (*anc_chain, (name, vis, op))):
         return False
@@ -478,14 +642,14 @@ def _eval_tach_text(
         if _subtree_has_target(node, st.all_targets):
             return False
         assert st.skipped_texts is not None
-        st.skipped_texts.append((node, px, py))
+        st.skipped_texts.append((node, px, py, parent_m))
         return True
     ff = node.get("FontFamily") or st_props.get("FontFamily")
     align = node.get("TextAlignment") or st_props.get("TextAlignment") or "Left"
     fg = _xaml_colour(node.get("Foreground") or st_props.get("Foreground"))
     rto = node.get("RenderTransformOrigin") or st_props.get("RenderTransformOrigin")
-    left = px + float(node.get("Canvas.Left", 0))
-    top = py + float(node.get("Canvas.Top", 0))
+    left = float(node.get("Canvas.Left", 0)) if parent_m is not None else px + float(node.get("Canvas.Left", 0))
+    top = float(node.get("Canvas.Top", 0)) if parent_m is not None else py + float(node.get("Canvas.Top", 0))
     w = float(node.get("Width", 0))
     sz = float(node.get("FontSize", st_props.get("FontSize", 0)))
     sx, sy, skew_x, other = _text_transform(node)
@@ -497,20 +661,57 @@ def _eval_tach_text(
     if font is None or fg is None or not tst.has_base or align not in ("Center", "Right"):
         return False
     if tst.composite and text in {"{Binding Speed}", "{Binding Gear}"}:
-        return _eval_tach_text_composite_binding(text, font, left, top, w, sz, align, sx, st)
+        return _eval_tach_text_composite_binding(text, font, left, top, w, sz, align, sx, st, parent_m)
     if len(text) != 1 or text not in font.glyphs:
         return False
-    tst.ops.append(_TachOp("static", ("text", font, text, left, top, w, sz, align, sx, fg, op)))
+    tst.ops.append(_TachOp("static", ("text", font, text, left, top, w, sz, align, sx, fg, op, parent_m)))
+    return True
+
+
+def _paint_tach_root_bg(
+    node: ET.Element,
+    col: tuple[int, int, int],
+    next_px: float,
+    next_py: float,
+    next_m: np.ndarray | None,
+    tst: _TachEvalState,
+) -> bool:
+    if next_m is None and next_px == 0.0 and next_py == 0.0:
+        tst.ops.append(_TachOp("static", ("fill", col)))
+        tst.has_base = True
+        return True
+    cw, ch = float(node.get("Width", _PAGE[0])), float(node.get("Height", _PAGE[1]))
+    if not (math.isfinite(cw) and math.isfinite(ch)) or cw < 0 or ch < 0:
+        return False
+    root_m = next_m if next_m is not None else _trans_2d(next_px, next_py)
+    if _rect_covers_box_interior(root_m, cw, ch, 0.0, has_stroke=False, box_n=tst.base_st.box_n):
+        tst.ops.append(_TachOp("static", ("fill", col)))
+        tst.has_base = True
+        return True
+    # FH4 clears DigitalGaugeTexture to (0, 0, 0, 0) before painting the root Canvas.
+    tst.ops.append(_TachOp("static", ("fill", (0, 0, 0))))
+    tst.has_base = True
+    if cw == 0.0 or ch == 0.0:
+        return True
+    nx0, ny0, nx1, ny1 = tst.base_st.box_n
+    bx0, by0, bx1, by1 = _transform_box_aabb(root_m, 0.0, 0.0, cw, ch)
+    if bx1 <= nx0 or bx0 >= nx1 or by1 <= ny0 or by0 >= ny1:
+        return True
+    if next_m is None:
+        bounds = (next_px, next_py, next_px + cw, next_py + ch)
+        clipped = (max(bounds[0], nx0), max(bounds[1], ny0), min(bounds[2], nx1), min(bounds[3], ny1))
+        tst.ops.append(_TachOp("static", ("rect", col, bounds, clipped, 1.0)))
+    else:
+        tst.ops.append(_TachOp("static", ("stroked_rect", col, None, 0.0, next_m, cw, ch, 1.0)))
     return True
 
 
 def _eval_tach_canvas_bg(
     node: ET.Element,
     root: ET.Element,
-    px: float,
-    py: float,
-    cx: float,
-    cy: float,
+    next_px: float,
+    next_py: float,
+    next_m: np.ndarray | None,
     *,
     is_tach_canvas: bool,
     tst: _TachEvalState,
@@ -527,20 +728,27 @@ def _eval_tach_canvas_bg(
     if col is None:
         return False
     if node is root:
+        return _paint_tach_root_bg(node, col, next_px, next_py, next_m, tst)
+    cw, ch = float(node.get("Width", 0)), float(node.get("Height", 0))
+    nx0, ny0, nx1, ny1 = tst.base_st.box_n
+    if not (math.isfinite(cw) and math.isfinite(ch)) or cw < 0 or ch < 0:
+        return False
+    if next_m is None:
+        if next_px < nx1 and next_px + cw > nx0 and next_py < ny1 and next_py + ch > ny0:
+            if next_px <= nx0 and next_px + cw >= nx1 and next_py <= ny0 and next_py + ch >= ny1:
+                tst.ops.append(_TachOp("static", ("fill", col)))
+                tst.has_base = True
+                return True
+            return False
+        return True
+    bx0, by0, bx1, by1 = _transform_box_aabb(next_m, 0.0, 0.0, cw, ch)
+    if bx1 <= nx0 or bx0 >= nx1 or by1 <= ny0 or by0 >= ny1:
+        return True
+    if _rect_covers_box_interior(next_m, cw, ch, 0.0, has_stroke=False, box_n=tst.base_st.box_n):
         tst.ops.append(_TachOp("static", ("fill", col)))
         tst.has_base = True
         return True
-    cw, ch = float(node.get("Width", 0)), float(node.get("Height", 0))
-    nx0, ny0, nx1, ny1 = tst.base_st.box_n
-    if not (math.isfinite(cw) and math.isfinite(ch)):
-        return False
-    if px + cx < nx1 and px + cx + cw > nx0 and py + cy < ny1 and py + cy + ch > ny0:
-        if px + cx <= nx0 and px + cx + cw >= nx1 and py + cy <= ny0 and py + cy + ch >= ny1:
-            tst.ops.append(_TachOp("static", ("fill", col)))
-            tst.has_base = True
-            return True
-        return False
-    return True
+    return False
 
 
 def _eval_tach_canvas(
@@ -551,6 +759,7 @@ def _eval_tach_canvas(
     name: str,
     anc_chain: tuple[tuple[str, str, float], ...],
     tst: _TachEvalState,
+    parent_m: np.ndarray | None = None,
 ) -> bool:
     st = tst.base_st
     op = float(node.get("Opacity", 1))
@@ -559,7 +768,7 @@ def _eval_tach_canvas(
     vis = node.get("Visibility", "Visible")
     is_tach_canvas = name in tst.plan.tracks
     if name in tst.plan.unsupported:
-        return name not in st.geom_targets and _subtree_outside_crop(node, px, py, st)
+        return name not in st.geom_targets and _subtree_outside_crop(node, px, py, st, parent_m)
     if not is_tach_canvas:
         if tst.composite and st.is_analog_target(name):
             assert st.analog_gear is not None and st.analog_t is not None
@@ -567,39 +776,43 @@ def _eval_tach_canvas(
                 return False
             vis = st.analog_gear.eval_visibility(name, st.analog_t, vis)
             if vis != "Visible":
-                if not _subtree_outside_crop(node, px, py, st):
+                if not _subtree_outside_crop(node, px, py, st, parent_m):
                     st.record_analog_hit()
                 return True
             st.record_analog_hit()
-        elif name in st.startup_hidden or (op == 0.0 and name not in st.controlled_targets):
+        elif (
+            name in st.startup_hidden
+            or (op == 0.0 and name not in st.controlled_targets)
+            or (vis in {"Hidden", "Collapsed"} and name not in st.all_targets)
+        ):
             return True
         elif name in st.startup_visible and op == 1.0:
             vis = "Visible"
         elif name in st.all_targets or vis != "Visible" or op != 1.0:
-            return name not in st.geom_targets and _subtree_outside_crop(node, px, py, st)
+            return name not in st.geom_targets and _subtree_outside_crop(node, px, py, st, parent_m)
     if node.get("ClipToBounds", "False") == "True" or node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
         return False
-    if not _canvas_children_ok(node, name, st):
+    local_m = _canvas_transform_matrix(node, name, st)
+    if local_m is None:
         return False
-    cx, cy = float(node.get("Canvas.Left", 0)), float(node.get("Canvas.Top", 0))
-    if not (math.isfinite(cx) and math.isfinite(cy)):
-        return False
-    if not _eval_tach_canvas_bg(node, root, px, py, cx, cy, is_tach_canvas=is_tach_canvas, tst=tst):
+    next_px, next_py, next_m = _compose_canvas_frame(px, py, parent_m, local_m)
+    if not _eval_tach_canvas_bg(node, root, next_px, next_py, next_m, is_tach_canvas=is_tach_canvas, tst=tst):
         return False
     next_chain = (*anc_chain, (name, vis, op)) if is_tach_canvas else anc_chain
     return all(
-        _eval_tach_node(child, root, px + cx, py + cy, next_chain, tst)
+        _eval_tach_node(child, root, next_px, next_py, next_chain, tst, next_m)
         for child in _sort_children_zindex(node)
         if child.tag != f"{_UI}Canvas.RenderTransform"
     )
 
 
-def _eval_tach_path(node, name, px, py, anc_chain, tst):
+def _eval_tach_path(node, name, px, py, anc_chain, tst, parent_m=None):
     st = tst.base_st
     if _is_empty_path(node, name, st):
         return True
     if (
-        not tst.plan.wipes
+        parent_m is not None
+        or not tst.plan.wipes
         or tst.composite
         or anc_chain
         or _subtree_has_target(node, st.all_targets)
@@ -634,6 +847,7 @@ def _eval_tach_node(
     py: float,
     anc_chain: tuple[tuple[str, str, float], ...],
     tst: _TachEvalState,
+    parent_m: np.ndarray | None = None,
 ) -> bool:
     tag = node.tag.split("}")[-1]
     name = _node_name(node, tag) if tst.composite else node.get(_NAME, tag)
@@ -650,21 +864,21 @@ def _eval_tach_node(
             if e is not node
         )
     if tag == "Path":
-        return _eval_tach_path(node, name, px, py, anc_chain, tst)
+        return _eval_tach_path(node, name, px, py, anc_chain, tst, parent_m)
     if tag == "Canvas":
-        return _eval_tach_canvas(node, root, px, py, name, anc_chain, tst)
+        return _eval_tach_canvas(node, root, px, py, name, anc_chain, tst, parent_m)
     vis = node.get("Visibility", "Visible")
     op = float(node.get("Opacity", 1))
     if not (math.isfinite(op) and 0.0 <= op <= 1.0):
         return False
     if tag == "Rectangle":
         if name in tst.plan.wipes:
-            return _eval_wipe(node, px, py, name, vis, op, anc_chain, tst)
-        return _eval_tach_rect(node, px, py, name, vis, op, anc_chain, tst)
+            return _eval_wipe(node, px, py, name, vis, op, anc_chain, tst, parent_m)
+        return _eval_tach_rect(node, px, py, name, vis, op, anc_chain, tst, parent_m)
     if tag == "Image":
-        return _eval_tach_image(node, px, py, name, vis, op, anc_chain, tst)
+        return _eval_tach_image(node, px, py, name, vis, op, anc_chain, tst, parent_m)
     if tag == "FastTextBlock":
-        return _eval_tach_text(node, px, py, name, vis, op, anc_chain, tst)
+        return _eval_tach_text(node, px, py, name, vis, op, anc_chain, tst, parent_m)
     return False
 
 
@@ -687,6 +901,10 @@ def _apply_static_op_srgb(
             return True
         ix0, iy0, ix1, iy1 = (int(round(v)) for v in se)
         _over(rgb[iy0 - oy : iy1 - oy, ix0 - ox : ix1 - ox], np.array((*col, 255), np.uint8), op)
+        return True
+    if kind == "stroked_rect":
+        _, fill_col, stroke_col, sw, tot_m, rw, rh, op = op_data
+        _composite_dx11_stroked_rect(rgb, fill_col, stroke_col, sw, tot_m, rw, rh, crop_s, scale, op)
         return True
     if kind == "img":
         _, img, (bx0, by0, bx1, by1), op = op_data
@@ -711,10 +929,25 @@ def _apply_static_op_srgb(
                 rgb[:] = np.rint(nat.reshape(y_end - oy, 2, x_end - ox, 2, 3).mean((1, 3))).astype(np.uint8)
             return True
         return _composite_dx11_image(rgb, img, bx0, by0, bw, bh, crop_s, scale, op)
+    if kind == "affine_img":
+        _, img, tot_m, rw, rh, op = op_data
+        ok, _ = _composite_dx11_affine_image(rgb, img, tot_m, rw, rh, crop_s, scale, op)
+        return ok
     if kind == "text":
-        _, font, ch, left, top, w, sz, align, sx, fg, op = op_data
+        _, font, ch, left, top, w, sz, align, sx, fg, op, transform = op_data
         cov = _vfont_coverage(
-            font, ch, crop_s, left=left, top=top, width=w, size=sz, align=align, scale_x=sx, opacity=op, scale=scale
+            font,
+            ch,
+            crop_s,
+            left=left,
+            top=top,
+            width=w,
+            size=sz,
+            align=align,
+            scale_x=sx,
+            opacity=op,
+            scale=scale,
+            transform=transform,
         )
         rgb[:] = np.rint(rgb * (1.0 - cov[..., None]) + np.array(fg, float) * cov[..., None]).astype(np.uint8)
         return True
@@ -734,16 +967,37 @@ def _static_op_edram_rgba(
         _, col, bounds, _, op = op_data
         rgba = _sample_dx11_rect(col, bounds, crop_s, scale) * op
         return _edram_premul_from_srgb_premul(rgba)
+    if kind == "stroked_rect":
+        _, fill_col, stroke_col, sw, tot_m, rw, rh, op = op_data
+        rgba = _sample_dx11_stroked_rect(fill_col, stroke_col, sw, tot_m, rw, rh, crop_s, scale, op)
+        return _edram_premul_from_srgb_premul(rgba)
     if kind == "img":
         _, img, (bx0, by0, bx1, by1), op = op_data
         rgba = _sample_dx11_image(img, bx0, by0, bx1 - bx0, by1 - by0, crop_s, scale)
         if rgba is None:
             return None
         return _edram_premul_from_srgb_premul(rgba * op)
+    if kind == "affine_img":
+        _, img, tot_m, rw, rh, op = op_data
+        rgba = _sample_dx11_affine_image(img, tot_m, rw, rh, crop_s, scale)
+        if rgba is None:
+            return None
+        return _edram_premul_from_srgb_premul(rgba * op)
     if kind == "text":
-        _, font, ch, left, top, w, sz, align, sx, fg, op = op_data
+        _, font, ch, left, top, w, sz, align, sx, fg, op, transform = op_data
         cov = _vfont_coverage(
-            font, ch, crop_s, left=left, top=top, width=w, size=sz, align=align, scale_x=sx, opacity=op, scale=scale
+            font,
+            ch,
+            crop_s,
+            left=left,
+            top=top,
+            width=w,
+            size=sz,
+            align=align,
+            scale_x=sx,
+            opacity=op,
+            scale=scale,
+            transform=transform,
         )
         e = np.sqrt(np.maximum(fm.srgb_to_linear(np.array(fg, float) / 255.0), 0.0))
         return cov[..., None] * e, cov

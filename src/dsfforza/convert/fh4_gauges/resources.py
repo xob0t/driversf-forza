@@ -487,6 +487,7 @@ def _vfont_glyph_xy(
     align: str,
     scale_x: float,
     pen: float | None = None,
+    transform: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return (canvas_x, canvas_y, u, v, sign) per triangle for one FH4 .vfont glyph (VS 0x5b0fbc0)."""
     if (
@@ -515,6 +516,10 @@ def _vfont_glyph_xy(
     # Origin (-0.5, 0) from 0x5c8f520; local pen rounded before ScaleX about block centre.
     canvas_x = left + centre + scale_x * (pen - centre + size * (np.abs(x) - 0.5))
     canvas_y = baseline - size * y
+    if transform is not None:
+        rx = transform[0, 0] * canvas_x + transform[0, 1] * canvas_y + transform[0, 2]
+        ry = transform[1, 0] * canvas_x + transform[1, 1] * canvas_y + transform[1, 2]
+        return rx, ry, u, v, sign
     return canvas_x, canvas_y, u, v, sign
 
 
@@ -532,12 +537,22 @@ def _vfont_coverage(
     opacity: float,
     scale: float,
     pen: float | None = None,
+    transform: np.ndarray | None = None,
 ) -> np.ndarray:
     """Evaluate FH4's .vfont VS (0x5b0fbc0) and Loop-Blinn/linear PS (0x56c9970) with AAtweak=(1,0.5,1,1)."""
     if not (math.isfinite(opacity) and 0 <= opacity <= 1 and math.isfinite(scale) and scale > 0):
         raise ValueError("Expected finite valid opacity and positive scale")
     canvas_x, canvas_y, u, v, sign = _vfont_glyph_xy(
-        font, char, left=left, top=top, width=width, size=size, align=align, scale_x=scale_x, pen=pen
+        font,
+        char,
+        left=left,
+        top=top,
+        width=width,
+        size=size,
+        align=align,
+        scale_x=scale_x,
+        pen=pen,
+        transform=transform,
     )
     x0, y0, x1, y1 = crop
     result = np.zeros((y1 - y0, x1 - x0))
@@ -836,6 +851,211 @@ def _sample_dx11_image(
     )
     out[sy0 - oy : sy1 - oy, sx0 - ox : sx1 - ox] = sampled * (cov[..., None] / 255.0)
     return out
+
+
+def _affine_rect_sdf_cov(
+    lx: np.ndarray,
+    ly: np.ndarray,
+    lx0: float,
+    ly0: float,
+    lx1: float,
+    ly1: float,
+    gx: float,
+    gy: float,
+) -> np.ndarray:
+    """1-pixel screen-space mitered edge-distance AA ramp (VS 0x5a688c0) for local rect [lx0, lx1] x [ly0, ly1]."""
+    if lx1 <= lx0 or ly1 <= ly0 or gx <= 0.0 or gy <= 0.0:
+        return np.zeros_like(lx, dtype=float)
+    cx = np.clip(np.minimum((lx - lx0) / gx + 0.5, (lx1 - lx) / gx + 0.5), 0.0, 1.0)
+    cy = np.clip(np.minimum((ly - ly0) / gy + 0.5, (ly1 - ly) / gy + 0.5), 0.0, 1.0)
+    return np.minimum(cx, cy)
+
+
+def _affine_subcrop_grid(
+    m: np.ndarray, rw: float, rh: float, crop_s: tuple[int, int, int, int], scale: float
+) -> tuple[tuple[int, int, int, int], np.ndarray, np.ndarray, float, float] | None:
+    if scale <= 0.0 or rw <= 0.0 or rh <= 0.0:
+        return None
+    det = float(m[0, 0] * m[1, 1] - m[0, 1] * m[1, 0])
+    if abs(det) <= 1e-12:
+        return None
+    xs = [float(m[0, 0] * x + m[0, 1] * y + m[0, 2]) for x in (0.0, rw) for y in (0.0, rh)]
+    ys = [float(m[1, 0] * x + m[1, 1] * y + m[1, 2]) for x in (0.0, rw) for y in (0.0, rh)]
+    sub = _tight_subcrop(min(xs), min(ys), max(xs), max(ys), crop_s, scale)
+    if sub is None:
+        return None
+    sx0, sy0, sx1, sy1 = sub
+    yy, xx = np.mgrid[sy0:sy1, sx0:sx1]
+    cx = (xx + 0.5) / scale
+    cy = (yy + 0.5) / scale
+    inv = np.linalg.inv(m)
+    lx = inv[0, 0] * cx + inv[0, 1] * cy + inv[0, 2]
+    ly = inv[1, 0] * cx + inv[1, 1] * cy + inv[1, 2]
+    gx = math.hypot(float(inv[0, 0]), float(inv[0, 1])) / scale
+    gy = math.hypot(float(inv[1, 0]), float(inv[1, 1])) / scale
+    return sub, lx, ly, gx, gy
+
+
+def _stroked_rect_covs(
+    lx: np.ndarray,
+    ly: np.ndarray,
+    gx: float,
+    gy: float,
+    rw: float,
+    rh: float,
+    *,
+    has_fill: bool,
+    has_stroke: bool,
+    sw: float,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Exact WPF inset Rectangle Fill ([t/2, W-t/2]) and Stroke ([0, W] \\ [t, W-t]) AA coverages."""
+    t = sw if has_stroke else 0.0
+    fcov = _affine_rect_sdf_cov(lx, ly, t / 2.0, t / 2.0, rw - t / 2.0, rh - t / 2.0, gx, gy) if has_fill else None
+    if has_stroke and sw > 0.0:
+        ocov = _affine_rect_sdf_cov(lx, ly, 0.0, 0.0, rw, rh, gx, gy)
+        icov = _affine_rect_sdf_cov(lx, ly, sw, sw, rw - sw, rh - sw, gx, gy)
+        scov = np.clip(ocov - icov, 0.0, 1.0)
+    else:
+        scov = None
+    return fcov, scov
+
+
+def _composite_dx11_stroked_rect(
+    dst: np.ndarray,
+    fill_col: tuple[int, int, int] | None,
+    stroke_col: tuple[int, int, int] | None,
+    sw: float,
+    m: np.ndarray,
+    rw: float,
+    rh: float,
+    crop_s: tuple[int, int, int, int],
+    scale: float,
+    op: float,
+) -> np.ndarray | None:
+    """Composite an inset-stroked and/or affine Rectangle; returns painted boolean mask (or None on no-op)."""
+    grid = _affine_subcrop_grid(m, rw, rh, crop_s, scale)
+    if grid is None or op <= 0.0:
+        return None
+    (sx0, sy0, sx1, sy1), lx, ly, gx, gy = grid
+    fcov, scov = _stroked_rect_covs(
+        lx, ly, gx, gy, rw, rh, has_fill=fill_col is not None, has_stroke=stroke_col is not None, sw=sw
+    )
+    ox, oy, x_end, y_end = crop_s
+    sl = dst[sy0 - oy : sy1 - oy, sx0 - ox : sx1 - ox]
+    painted = np.zeros((sy1 - sy0, sx1 - sx0), dtype=bool)
+    if fill_col is not None and fcov is not None and np.any(fcov > 0.0):
+        p = (op * fcov)[..., None]
+        sl[:] = np.rint(p * np.array(fill_col, float) + (1.0 - p) * sl).astype(np.uint8)
+        painted |= fcov > 0.0
+    if stroke_col is not None and scov is not None and np.any(scov > 0.0):
+        p = (op * scov)[..., None]
+        sl[:] = np.rint(p * np.array(stroke_col, float) + (1.0 - p) * sl).astype(np.uint8)
+        painted |= scov > 0.0
+    if not np.any(painted):
+        return None
+    full_mask = np.zeros((y_end - oy, x_end - ox), dtype=bool)
+    full_mask[sy0 - oy : sy1 - oy, sx0 - ox : sx1 - ox] = painted
+    return full_mask
+
+
+def _sample_dx11_stroked_rect(
+    fill_col: tuple[int, int, int] | None,
+    stroke_col: tuple[int, int, int] | None,
+    sw: float,
+    m: np.ndarray,
+    rw: float,
+    rh: float,
+    crop_s: tuple[int, int, int, int],
+    scale: float,
+    op: float = 1.0,
+) -> np.ndarray:
+    """Sample premultiplied float RGBA [0, 1] of an inset-stroked / affine Rectangle."""
+    ox, oy, x_end, y_end = crop_s
+    out = np.zeros((y_end - oy, x_end - ox, 4), dtype=float)
+    grid = _affine_subcrop_grid(m, rw, rh, crop_s, scale)
+    if grid is None or op <= 0.0:
+        return out
+    (sx0, sy0, sx1, sy1), lx, ly, gx, gy = grid
+    fcov, scov = _stroked_rect_covs(
+        lx, ly, gx, gy, rw, rh, has_fill=fill_col is not None, has_stroke=stroke_col is not None, sw=sw
+    )
+    sl = out[sy0 - oy : sy1 - oy, sx0 - ox : sx1 - ox]
+    if fill_col is not None and fcov is not None and np.any(fcov > 0.0):
+        pf = op * fcov
+        sl[..., :3] = pf[..., None] * (np.array(fill_col, float) / 255.0)
+        sl[..., 3] = pf
+    if stroke_col is not None and scov is not None and np.any(scov > 0.0):
+        ps = op * scov
+        sl[..., :3] = ps[..., None] * (np.array(stroke_col, float) / 255.0) + (1.0 - ps[..., None]) * sl[..., :3]
+        sl[..., 3] = ps + (1.0 - ps) * sl[..., 3]
+    return out
+
+
+def _sample_dx11_affine_image(
+    img: np.ndarray,
+    m: np.ndarray,
+    rw: float,
+    rh: float,
+    crop_s: tuple[int, int, int, int],
+    scale: float,
+) -> np.ndarray | None:
+    """Sample premultiplied float RGBA [0, 1] for an affine-transformed Image (VS 0x5a688c0 + PS 0x56f9cf0)."""
+    if scale <= 0 or rw <= 0 or rh <= 0 or np.any(img[..., :3] > img[..., 3:]):
+        return None
+    det = float(m[0, 0] * m[1, 1] - m[0, 1] * m[1, 0])
+    if abs(det) <= 1e-12:
+        return None
+    ox, oy, x_end, y_end = crop_s
+    out = np.zeros((y_end - oy, x_end - ox, 4), dtype=float)
+    grid = _affine_subcrop_grid(m, rw, rh, crop_s, scale)
+    if grid is None:
+        return out
+    (sx0, sy0, sx1, sy1), lx, ly, gx, gy = grid
+    cov = _affine_rect_sdf_cov(lx, ly, 0.0, 0.0, rw, rh, gx, gy)
+    if not np.any(cov > 0.0):
+        return out
+    sh, sw = img.shape[:2]
+    fx = (lx / rw) * sw - 0.5
+    fy = (ly / rh) * sh - 0.5
+    ix0 = np.floor(fx).astype(int)
+    iy0 = np.floor(fy).astype(int)
+    wx = (fx - ix0)[..., None]
+    wy = (fy - iy0)[..., None]
+    pad = np.pad(img.astype(float), ((1, 1), (1, 1), (0, 0)))
+    x0i = np.clip(ix0 + 1, 0, sw + 1)
+    x1i = np.clip(ix0 + 2, 0, sw + 1)
+    y0i = np.clip(iy0 + 1, 0, sh + 1)
+    y1i = np.clip(iy0 + 2, 0, sh + 1)
+    sampled = (
+        (1.0 - wx) * (1.0 - wy) * pad[y0i, x0i]
+        + wx * (1.0 - wy) * pad[y0i, x1i]
+        + (1.0 - wx) * wy * pad[y1i, x0i]
+        + wx * wy * pad[y1i, x1i]
+    )
+    out[sy0 - oy : sy1 - oy, sx0 - ox : sx1 - ox] = sampled * (cov[..., None] / 255.0)
+    return out
+
+
+def _composite_dx11_affine_image(
+    dst: np.ndarray,
+    img: np.ndarray,
+    m: np.ndarray,
+    rw: float,
+    rh: float,
+    crop_s: tuple[int, int, int, int],
+    scale: float,
+    op: float,
+) -> tuple[bool, np.ndarray | None]:
+    """Composite an affine-transformed premultiplied RGBA8 Image onto `dst`; returns `(ok, painted_mask)`."""
+    rgba = _sample_dx11_affine_image(img, m, rw, rh, crop_s, scale)
+    if rgba is None:
+        return False, None
+    if op <= 0.0 or not np.any(rgba[..., 3] > 0.0):
+        return True, None
+    p_rgb = (op * 255.0) * rgba[..., :3]
+    p_a = (op * rgba[..., 3])[..., None]
+    dst[:] = np.rint(p_rgb + dst * (1.0 - p_a)).astype(np.uint8)
+    return True, rgba[..., 3] > 0.0
 
 
 def _sample_dx11_rect(

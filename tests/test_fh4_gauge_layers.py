@@ -1040,11 +1040,10 @@ class LiveGearIslandTests(unittest.TestCase):
 
     def test_rejects_unsupported_transform_groups(self):
         ns = 'xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"'
+        # Animated elements still require the strict Blend Scale->Skew->Rotate->Translate TransformGroup.
         bad_groups = [
-            # Out-of-order even when all values are identity defaults (0/1).
             "<TransformGroup><TranslateTransform/><ScaleTransform/></TransformGroup>",
             "<TransformGroup><RotateTransform/><ScaleTransform/></TransformGroup>",
-            # Duplicate transform types.
             '<TransformGroup><TranslateTransform X="10"/><TranslateTransform X="20"/></TransformGroup>',
             '<TransformGroup><ScaleTransform ScaleX="1"/><ScaleTransform ScaleX="1"/></TransformGroup>',
             '<TransformGroup><RotateTransform/><MatrixTransform Matrix="1,0,0,1,720,0"/></TransformGroup>',
@@ -1058,13 +1057,21 @@ class LiveGearIslandTests(unittest.TestCase):
                     f"<Rectangle.RenderTransform>{group}</Rectangle.RenderTransform></Rectangle>"
                 )
             )
+            page.find("{*}Page.Resources").append(
+                ElementTree.fromstring(
+                    f'<Storyboard {ns} x:Key="AnimBar"><DoubleAnimation Storyboard.TargetName="Bar" '
+                    'Storyboard.TargetProperty="(UIElement.RenderTransform).(TransformGroup.Children)[0].(RotateTransform.Angle)" '
+                    'To="45"/></Storyboard>'
+                )
+            )
             self.assertIsNone(self._find(page, with_capture=False), group)
 
-    def test_stroked_rectangle_off_crop_animated_width_and_on_crop_mismatch(self):
+    def test_stroked_rectangle_off_crop_animated_width_and_on_crop_inset(self):
         ns = 'xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"'
+        # WPF Rectangle.Stroke is strictly inset inside [0, W] x [0, H] (no outward stroke overhang).
         # Gear crop x starts at 797 at native 1.0x (796 at 0.5x). Off-crop stroked Rectangle at Left=760
-        # with StrokeThickness=10 (pad=5): Width=24 -> 789 <= 796 (safe), Width=33 -> 798 > 797 (rejected).
-        for anim_w, expected_ok in ((24, True), (33, False)):
+        # with StrokeThickness=10: Width=34 -> 794 <= 796 (safe), Width=38 -> 798 > 797 (rejected).
+        for anim_w, expected_ok in ((34, True), (38, False)):
             page = self._build_xaml(include_static=False)
             page.find("{*}Canvas").append(
                 ElementTree.fromstring(
@@ -1084,7 +1091,8 @@ class LiveGearIslandTests(unittest.TestCase):
             else:
                 self.assertIsNone(res)
 
-        # On-crop Rectangle with mismatched Stroke colour must be rejected.
+        # On-crop Rectangle with mismatched Fill and inset Stroke is now supported (Part 9C) and
+        # renders the interior fill (#FF103050) away from the 1-px inset border.
         page = self._build_xaml(include_static=False)
         page.find("{*}Canvas").insert(
             0,
@@ -1092,16 +1100,18 @@ class LiveGearIslandTests(unittest.TestCase):
                 f'<Rectangle {ns} Fill="#FF103050" Stroke="White" Canvas.Left="780" Canvas.Top="370" Width="150" Height="150"/>'
             ),
         )
-        self.assertIsNone(self._find(page, with_capture=False))
+        res_stroked = self._find(page, with_capture=False)
+        self.assertIsNotNone(res_stroked)
+        self.assertEqual(tuple(res_stroked.gear.tiles[0][0, 0]), (0x10, 0x30, 0x50))
 
-        # Static Stroke == Fill rectangle whose fill box is outside crop (774+20=794 < 796)
-        # but whose stroke overhang (pad=5 -> 799 > 796) enters the crop must be rejected.
+        # Unsupported stroke properties (e.g. StrokeDashArray) still fail closed.
         page = self._build_xaml(include_static=False)
-        page.find("{*}Canvas").append(
+        page.find("{*}Canvas").insert(
+            0,
             ElementTree.fromstring(
-                f'<Rectangle {ns} Fill="White" Stroke="White" StrokeThickness="10" '
-                'Canvas.Left="774" Canvas.Top="400" Width="20" Height="20"/>'
-            )
+                f'<Rectangle {ns} Fill="#FF103050" Stroke="White" StrokeDashArray="2 2" '
+                'Canvas.Left="780" Canvas.Top="370" Width="150" Height="150"/>'
+            ),
         )
         self.assertIsNone(self._find(page, with_capture=False))
 
@@ -2954,9 +2964,16 @@ class Part5bLiveTachLedTests(unittest.TestCase):
         self.assertEqual(fit.digital_displays["tach_layers"], 2)
         self.assertEqual(fit.digital_displays["gear"], 1)
 
-        # Non-identity Canvas.RenderTransform must still be rejected.
-        bad_rt = '<Canvas.RenderTransform><TransformGroup><TranslateTransform X="12"/></TransformGroup></Canvas.RenderTransform>'
-        self.assertIsNone(self._find_archive(build_page(bad_rt), sub, uv, ix, {"on": on_img, "low": low_img}))
+        # Static TranslateTransform on Canvas.RenderTransform is now supported (Part 9C) and shifts children.
+        shifted_rt = '<Canvas.RenderTransform><TransformGroup><TranslateTransform X="12"/></TransformGroup></Canvas.RenderTransform>'
+        shifted = self._find_archive(build_page(shifted_rt), sub, uv, ix, {"on": on_img, "low": low_img})
+        self.assertIsNotNone(shifted)
+        self.assertIsNotNone(shifted.tach)
+        # Shift_Lights starts at x=552; +12 moves Led_On's left edge from 552 (clamped at 560) to 564.
+        self.assertEqual(shifted.tach.layers[0].box[0], 564)
+        # Singular MatrixTransform on Canvas.RenderTransform must still be rejected.
+        singular_rt = '<Canvas.RenderTransform><MatrixTransform Matrix="0,0,0,0,0,0"/></Canvas.RenderTransform>'
+        self.assertIsNone(self._find_archive(build_page(singular_rt), sub, uv, ix, {"on": on_img, "low": low_img}))
 
     def test_review_hardening_visibility_binding_stretch_none_skew_overhang_and_named_transform(self):
         xy = np.array([[564.0, 172.0], [604.0, 172.0], [604.0, 196.0], [564.0, 196.0]], dtype=float)

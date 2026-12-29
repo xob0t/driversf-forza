@@ -187,9 +187,9 @@ def _gear_island_inner(
         probe = _make_eval_state(crop_s, box_n, scale, fonts, all_fonts, page_ctx, resolve, "1")
         if not _eval_node(root, root, 0.0, 0.0, probe) or probe.rgb is None or len(probe.gear_blocks) != 1:
             continue
-        font, left, top, w, sz, align, sx = probe.gear_blocks[0]
+        font, left, top, w, sz, align, sx, transform = probe.gear_blocks[0]
         tri_mask = _mask(pts * scale - (ox, oy), tw, th)
-        if not _all_gear_glyphs_fit(font, tri_mask, crop_s, left, top, w, sz, align, sx, scale):
+        if not _all_gear_glyphs_fit(font, tri_mask, crop_s, left, top, w, sz, align, sx, scale, transform):
             continue
         tiles = []
         for ch in _GEAR_CHARS:
@@ -262,7 +262,7 @@ def _analog_gear_island_inner(
         tw, th = x_end - ox, y_end - oy
         tiles: list[np.ndarray] = []
         total_hits = 0
-        skipped: dict[int, tuple[ET.Element, float, float]] = {}
+        skipped: dict[int, tuple[ET.Element, float, float, np.ndarray | None]] = {}
         last_st = None
         for g in _GEAR_VALUES:
             st = _make_eval_state(
@@ -280,8 +280,8 @@ def _analog_gear_island_inner(
                 tiles = []
                 break
             total_hits += st.analog_hits
-            for tn, tpx, tpy in st.skipped_texts or ():
-                skipped.setdefault(id(tn), (tn, tpx, tpy))
+            for tn, tpx, tpy, tm in st.skipped_texts or ():
+                skipped.setdefault(id(tn), (tn, tpx, tpy, tm))
             last_st = st
             tiles.append(st.rgb)
         if len(tiles) != len(_GEAR_VALUES) or total_hits == 0:
@@ -306,23 +306,36 @@ def _analog_gear_island_inner(
                 scale,
             )
             if not all(
-                _text_node_outside_box(tn, tpx, tpy, last_st, diff_box, use_font_y_bounds=True)
-                for tn, tpx, tpy in skipped.values()
+                _text_node_outside_box(tn, tpx, tpy, last_st, diff_box, use_font_y_bounds=True, parent_m=tm)
+                for tn, tpx, tpy, tm in skipped.values()
             ):
                 continue
         return "AnalogGear", scale, (ox, oy, col_w), cells, tiles
     return None
 
 
-def _all_gear_glyphs_fit(font, tri_mask, crop_s, left, top, w, sz, align, sx, scale) -> bool:
+def _all_gear_glyphs_fit(font, tri_mask, crop_s, left, top, w, sz, align, sx, scale, transform=None) -> bool:
     x0, y0, x1, y1 = crop_s
     for ch in _GEAR_CHARS:
-        cx, cy, _, _, _ = _vfont_glyph_xy(font, ch, left=left, top=top, width=w, size=sz, align=align, scale_x=sx)
+        cx, cy, _, _, _ = _vfont_glyph_xy(
+            font, ch, left=left, top=top, width=w, size=sz, align=align, scale_x=sx, transform=transform
+        )
         sx_pts, sy_pts = cx * scale, cy * scale
         if sx_pts.min() < x0 or sx_pts.max() > x1 or sy_pts.min() < y0 or sy_pts.max() > y1:
             return False
         cov = _vfont_coverage(
-            font, ch, crop_s, left=left, top=top, width=w, size=sz, align=align, scale_x=sx, opacity=1.0, scale=scale
+            font,
+            ch,
+            crop_s,
+            left=left,
+            top=top,
+            width=w,
+            size=sz,
+            align=align,
+            scale_x=sx,
+            opacity=1.0,
+            scale=scale,
+            transform=transform,
         )
         lit = cov > 0.5
         if not lit.any() or not tri_mask[lit].all():
@@ -1075,14 +1088,14 @@ def _render_tight_gear_cutout(
     fonts: dict[str, _Font],
     all_fonts: dict[str, _Font],
     pts: np.ndarray,
-    block: tuple[_Font, float, float, float, float, str, float],
+    block: tuple[_Font, float, float, float, float, str, float, np.ndarray | None],
     *,
     needle_targets: frozenset[str] = frozenset(),
     speed_present: bool = False,
     atlas_w: int = _SIZE,
     atlas_h: int = _SIZE,
 ) -> _GearCutout | None:
-    font, left, top, w, sz, align, sx = block
+    font, left, top, w, sz, align, sx, transform = block
     gx0, gy0, gx1, gy1 = _gear_block_box(block)
     for scale in _gear_candidate_scales(gy1 - gy0, atlas_h=atlas_h):
         pad = 1.0 / scale
@@ -1105,7 +1118,7 @@ def _render_tight_gear_cutout(
         ox, oy, x_end, y_end = crop_s
         tw, th = x_end - ox, y_end - oy
         tri_mask = _mask(pts * scale - (ox, oy), tw, th)
-        if not _all_gear_glyphs_fit(font, tri_mask, crop_s, left, top, w, sz, align, sx, scale):
+        if not _all_gear_glyphs_fit(font, tri_mask, crop_s, left, top, w, sz, align, sx, scale, transform):
             continue
         tiles: list[np.ndarray] = []
         for ch in _GEAR_CHARS:
@@ -1168,7 +1181,7 @@ def _render_tight_analog_gear_cutout(
         tw, th = x_end - ox, y_end - oy
         tiles: list[np.ndarray] = []
         total_hits = 0
-        skipped: dict[int, tuple[ET.Element, float, float]] = {}
+        skipped: dict[int, tuple[ET.Element, float, float, np.ndarray | None]] = {}
         last_st = None
         for g in _GEAR_VALUES:
             st = _make_eval_state(
@@ -1189,8 +1202,8 @@ def _render_tight_analog_gear_cutout(
                 tiles = []
                 break
             total_hits += st.analog_hits
-            for tn, tpx, tpy in st.skipped_texts or ():
-                skipped.setdefault(id(tn), (tn, tpx, tpy))
+            for tn, tpx, tpy, tm in st.skipped_texts or ():
+                skipped.setdefault(id(tn), (tn, tpx, tpy, tm))
             last_st = st
             tiles.append(st.rgb)
         if len(tiles) != len(_GEAR_VALUES) or total_hits == 0 or len({t.tobytes() for t in tiles}) < 2:
@@ -1203,12 +1216,13 @@ def _render_tight_analog_gear_cutout(
         if skipped and last_st is not None:
             pbox = _pad_box_bc3(diff_box, scale)
             in_tile = [
-                (tn, tpx, tpy)
-                for tn, tpx, tpy in skipped.values()
-                if not _text_node_outside_box(tn, tpx, tpy, last_st, box_n, use_font_y_bounds=True)
+                (tn, tpx, tpy, tm)
+                for tn, tpx, tpy, tm in skipped.values()
+                if not _text_node_outside_box(tn, tpx, tpy, last_st, box_n, use_font_y_bounds=True, parent_m=tm)
             ]
             if not all(
-                _text_node_outside_box(tn, tpx, tpy, last_st, pbox, use_font_y_bounds=True) for tn, tpx, tpy in in_tile
+                _text_node_outside_box(tn, tpx, tpy, last_st, pbox, use_font_y_bounds=True, parent_m=tm)
+                for tn, tpx, tpy, tm in in_tile
             ):
                 continue
         return _GearCutout("AnalogGear", scale, ox, oy, col_w, 0, cells, tiles, cut_box)
@@ -1316,7 +1330,7 @@ def _eval_composite_backing_nontach(
     """Evaluate non-tach backing pass, optionally across 7 AnalogGear states."""
     if analog_gear is not None and allow_gear:
         tiles: list[np.ndarray] = []
-        skipped: dict[int, tuple[ET.Element, float, float]] = {}
+        skipped: dict[int, tuple[ET.Element, float, float, np.ndarray | None]] = {}
         total_hits = 0
         ref_st = None
         for g in _GEAR_VALUES:
@@ -1338,8 +1352,8 @@ def _eval_composite_backing_nontach(
                 return None
             tiles.append(st.rgb)
             total_hits += st.analog_hits
-            for tn, tpx, tpy in st.skipped_texts or ():
-                skipped.setdefault(id(tn), (tn, tpx, tpy))
+            for tn, tpx, tpy, tm in st.skipped_texts or ():
+                skipped.setdefault(id(tn), (tn, tpx, tpy, tm))
             if g == 1:
                 ref_st = st
         if ref_st is None:
@@ -1425,7 +1439,7 @@ def _eval_composite_backing_tach(
 
     if analog_gear is not None and allow_gear:
         tiles: list[np.ndarray] = []
-        skipped: dict[int, tuple[ET.Element, float, float]] = {}
+        skipped: dict[int, tuple[ET.Element, float, float, np.ndarray | None]] = {}
         total_hits = 0
         ref = None
         ref_layer_sig = None
@@ -1441,8 +1455,8 @@ def _eval_composite_backing_tach(
                 return None
             tiles.append(base_rgb)
             total_hits += st.analog_hits
-            for tn, tpx, tpy in st.skipped_texts or ():
-                skipped.setdefault(id(tn), (tn, tpx, tpy))
+            for tn, tpx, tpy, tm in st.skipped_texts or ():
+                skipped.setdefault(id(tn), (tn, tpx, tpy, tm))
             if g == 1:
                 ref = (st, tst, base_rgb, layers)
         if ref is None:
@@ -1604,20 +1618,22 @@ def _check_skipped_texts_clear(
     needle_hits_map: dict[str, tuple[tuple, tuple[float, float, float, float], int]],
     layer_boxes: list[tuple[float, float, float, float]],
 ) -> bool:
-    for tn, tpx, tpy in st.skipped_texts or ():
+    for tn, tpx, tpy, tm in st.skipped_texts or ():
         if gear_cut is not None:
             gbox = _pad_box_bc3(gear_cut.box, gear_cut.scale) if gear_cut.font != "AnalogGear" else gear_cut.box
-            if not _text_node_outside_box(tn, tpx, tpy, st, gbox, use_font_y_bounds=True):
+            if not _text_node_outside_box(tn, tpx, tpy, st, gbox, use_font_y_bounds=True, parent_m=tm):
                 return False
         if speed_cut is not None:
             spad = _pad_box_bc3(speed_cut.box, speed_cut.digit_scale)
-            if not _text_node_outside_box(tn, tpx, tpy, st, spad, use_font_y_bounds=True):
+            if not _text_node_outside_box(tn, tpx, tpy, st, spad, use_font_y_bounds=True, parent_m=tm):
                 return False
         for hit, _, _ in needle_hits_map.values():
-            if not _text_clear_of_needle(tn, tpx, tpy, st, hit):
+            if not _text_clear_of_needle(tn, tpx, tpy, st, hit, tm):
                 return False
         for lbox in layer_boxes:
-            if not _text_node_outside_box(tn, tpx, tpy, st, _pad_box_bc3(lbox, scale), use_font_y_bounds=True):
+            if not _text_node_outside_box(
+                tn, tpx, tpy, st, _pad_box_bc3(lbox, scale), use_font_y_bounds=True, parent_m=tm
+            ):
                 return False
     return True
 
