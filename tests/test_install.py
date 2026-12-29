@@ -1195,5 +1195,7 @@ def test_package_requires_valid_accel_unless_no_accel():
             names = set(z.namelist())
             assert "driversf-forza-v1.0.1/plugin/dsff_accel.dll" in names
             assert "driversf-forza-v1.0.1/plugin/dsff_accel.build.json" in names
+            assert "driversf-forza-v1.0.1/plugin/LICENSE.zstd" in names
+            assert "driversf-forza-v1.0.1/tools/asi/src/LICENSE.zstd" in names
             stamp = json.loads(z.read("driversf-forza-v1.0.1/plugin/dsff_accel.build.json"))
             assert stamp["abi"] == _accel.ABI_VERSION and stamp["sources"] == digest

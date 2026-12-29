@@ -9,10 +9,13 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "../src/deflate.h"
 #include "../src/patch.h"
 #include "../src/shared.h"
+#include "../src/zstd_unfilter.h"
 
 void dsf_core_init();
 #define DSF_MODULE(name) void mod_##name##_init();
@@ -24,6 +27,7 @@ int mod_garage_keys_selftest();
 int mod_garage_lists_selftest();
 int mod_hud_cards_selftest();
 int mod_archive_pkg_selftest(const char* dir);
+int mod_archive_dsfz_check_file(const char* dsfz_path, const char* plain_path);
 int mod_locale_selftest(const char* dir);
 int mod_lua_bootstrap_selftest(const char* dir);
 int mod_traffic_selftest();
@@ -185,14 +189,417 @@ static void lua_heap_test()
     *(unsigned*)0x012536AC = saved_mgr;
 }
 
+// Pure reference byte-by-byte IEEE 802.3 CRC-32 to validate slicing-by-8.
+static uint32_t ref_crc32_ieee(const uint8_t* data, size_t len)
+{
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        c ^= data[i];
+        for (int b = 0; b < 8; b++) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+static void crc32_slicing_test()
+{
+    CHECK(crc32_ieee(nullptr, 0) == 0u);
+    static const uint8_t check_vec[] = "123456789";
+    CHECK(crc32_ieee(check_vec, 0) == 0u);
+    CHECK(crc32_ieee(check_vec, 9) == 0xCBF43926u);
+
+    // Exhaustive lengths 0..64 across all byte alignments 0..7.
+    uint8_t buf[128];
+    uint32_t rng = 0x12345678u;
+    for (size_t i = 0; i < sizeof buf; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        buf[i] = (uint8_t)(rng >> 24);
+    }
+    bool all_ok = true;
+    for (size_t off = 0; off < 8 && all_ok; off++) {
+        for (size_t len = 0; len <= 64 && all_ok; len++) {
+            uint32_t got = crc32_ieee(buf + off, len);
+            uint32_t want = ref_crc32_ieee(buf + off, len);
+            if (got != want) all_ok = false;
+        }
+    }
+    CHECK(all_ok);
+
+    // Multi-MiB buffer at odd offset.
+    const size_t big_n = (2u << 20) + 19u;
+    uint8_t* big = (uint8_t*)malloc(big_n + 7u);
+    CHECK(big != nullptr);
+    if (big) {
+        for (size_t i = 0; i < big_n + 7u; i++) {
+            rng = rng * 1664525u + 1013904223u;
+            big[i] = (uint8_t)(rng >> 24);
+        }
+        static const size_t kBigOffs[] = {0, 1, 3, 5};
+        for (size_t off : kBigOffs) {
+            CHECK(crc32_ieee(big + off, big_n) == ref_crc32_ieee(big + off, big_n));
+        }
+        free(big);
+    }
+    printf("crc32 slicing-by-8 selftest: ok\n");
+}
+
+// Minimal helper to assemble a valid CHNK container in memory for F1 unit tests.
+struct ChnkPart {
+    uint32_t tag;
+    const uint8_t* data;
+    uint32_t size;
+};
+
+static uint32_t make_tag(char a, char b, char c, char d)
+{
+    return (uint32_t)(uint8_t)a | ((uint32_t)(uint8_t)b << 8) | ((uint32_t)(uint8_t)c << 16) |
+           ((uint32_t)(uint8_t)d << 24);
+}
+
+static size_t build_chnk(uint8_t* out, size_t cap, const ChnkPart* parts, uint32_t count)
+{
+    size_t pos = 16u + (size_t)count * 16u;
+    uint32_t offs[16] = {};
+    if (count > 16) return 0;
+    for (uint32_t i = 0; i < count; i++) {
+        pos = (pos + 15u) & ~15u;
+        offs[i] = (uint32_t)pos;
+        pos = (pos + ((parts[i].size + 3u) & ~3u) + 15u) & ~15u;
+    }
+    if (pos > cap) return 0;
+    memset(out, 0, pos);
+    uint32_t hdr[4] = {make_tag('C', 'H', 'N', 'K'), (uint32_t)pos, count, 3u};
+    memcpy(out, hdr, 16);
+    for (uint32_t i = 0; i < count; i++) {
+        uint8_t* ent = out + 16 + i * 16;
+        memcpy(ent + 0, &parts[i].tag, 4);
+        memcpy(ent + 4, &offs[i], 4);
+        ent[8] = 0;
+        ent[9] = 0;
+        ent[10] = 4;
+        ent[11] = 0;
+        memcpy(ent + 12, &parts[i].size, 4);
+        if (parts[i].size) memcpy(out + offs[i], parts[i].data, parts[i].size);
+    }
+    return pos;
+}
+
+static void f1_forward_dxt1(const uint8_t* src, uint8_t* dst, size_t nblocks)
+{
+    for (size_t i = 0; i < nblocks; i++) {
+        memcpy(dst + i * 4, src + i * 8, 4);
+        memcpy(dst + nblocks * 4 + i * 4, src + i * 8 + 4, 4);
+    }
+}
+
+static void f1_forward_dxt5(const uint8_t* src, uint8_t* dst, size_t nblocks)
+{
+    for (size_t i = 0; i < nblocks; i++) {
+        memcpy(dst + i * 2, src + i * 16, 2);
+        memcpy(dst + nblocks * 2 + i * 6, src + i * 16 + 2, 6);
+        memcpy(dst + nblocks * 8 + i * 4, src + i * 16 + 8, 4);
+        memcpy(dst + nblocks * 12 + i * 4, src + i * 16 + 12, 4);
+    }
+}
+
+static void f1_forward_vxdt(const uint8_t* src, uint8_t* dst, size_t nverts, uint32_t stride)
+{
+    for (uint32_t k = 0; k < stride; k++) {
+        uint8_t prev = 0;
+        for (size_t i = 0; i < nverts; i++) {
+            uint8_t cur = src[i * stride + k];
+            dst[(size_t)k * nverts + i] = (i == 0) ? cur : (uint8_t)(cur - prev);
+            prev = cur;
+        }
+    }
+}
+
+static void f1_forward_ixdt(const uint8_t* src, uint8_t* dst, size_t nidx)
+{
+    uint16_t prev = 0;
+    for (size_t i = 0; i < nidx; i++) {
+        uint16_t v = (uint16_t)(src[2 * i] | ((uint16_t)src[2 * i + 1] << 8));
+        int16_t d = (int16_t)(uint16_t)(v - prev);
+        prev = v;
+        uint16_t z = (uint16_t)(((uint16_t)d << 1) ^ (uint16_t)(d >> 15));
+        dst[i] = (uint8_t)(z & 0xFFu);
+        dst[nidx + i] = (uint8_t)(z >> 8);
+    }
+}
+
+static void f1_unfilter_test()
+{
+    const uint32_t kDXTC = make_tag('D', 'X', 'T', 'C');
+    const uint32_t kTEXC = make_tag('T', 'E', 'X', 'C');
+    const uint32_t kVXHD = make_tag('V', 'X', 'H', 'D');
+    const uint32_t kVXDT = make_tag('V', 'X', 'D', 'T');
+    const uint32_t kVXCK = make_tag('V', 'X', 'C', 'K');
+    const uint32_t kIXHD = make_tag('I', 'X', 'H', 'D');
+    const uint32_t kIXDT = make_tag('I', 'X', 'D', 'T');
+    const uint32_t kIXCK = make_tag('I', 'X', 'C', 'K');
+    const uint32_t kMDXN = make_tag('M', 'D', 'X', 'N');
+
+    uint32_t rng = 0xCAFE1234u;
+    auto fill_rng = [&](uint8_t* p, size_t n) {
+        for (size_t i = 0; i < n; i++) {
+            rng = rng * 1664525u + 1013904223u;
+            p[i] = (uint8_t)(rng >> 24);
+        }
+    };
+
+    // 1. DXTC: DXT1 (BC1), DXT5 (BC3), plus passthrough (unknown FourCC, non-multiple, <128B, bad magic).
+    {
+        uint8_t d1_raw[128 + 8 * 17] = {}, d1_flt[128 + 8 * 17] = {};
+        memcpy(d1_raw, "DDS ", 4);
+        memcpy(d1_raw + 84, "DXT1", 4);
+        fill_rng(d1_raw + 128, 8 * 17);
+        memcpy(d1_flt, d1_raw, 128);
+        f1_forward_dxt1(d1_raw + 128, d1_flt + 128, 17);
+
+        uint8_t d5_raw[128 + 16 * 13] = {}, d5_flt[128 + 16 * 13] = {};
+        memcpy(d5_raw, "DDS ", 4);
+        memcpy(d5_raw + 84, "DXT5", 4);
+        fill_rng(d5_raw + 128, 16 * 13);
+        memcpy(d5_flt, d5_raw, 128);
+        f1_forward_dxt5(d5_raw + 128, d5_flt + 128, 13);
+
+        uint8_t unk[128 + 32] = {};
+        memcpy(unk, "DDS ", 4);
+        memcpy(unk + 84, "ATI2", 4);
+        fill_rng(unk + 128, 32);
+
+        uint8_t odd[128 + 13] = {};
+        memcpy(odd, "DDS ", 4);
+        memcpy(odd + 84, "DXT1", 4);
+        fill_rng(odd + 128, 13);
+
+        uint8_t tiny[64] = {};
+        fill_rng(tiny, sizeof tiny);
+
+        ChnkPart raw_parts[5] = {
+            {kDXTC, d1_raw, sizeof d1_raw}, {kDXTC, d5_raw, sizeof d5_raw}, {kDXTC, unk, sizeof unk},
+            {kDXTC, odd, sizeof odd},       {kDXTC, tiny, sizeof tiny},
+        };
+        ChnkPart flt_parts[5] = {
+            {kDXTC, d1_flt, sizeof d1_flt}, {kDXTC, d5_flt, sizeof d5_flt}, {kDXTC, unk, sizeof unk},
+            {kDXTC, odd, sizeof odd},       {kDXTC, tiny, sizeof tiny},
+        };
+        uint8_t c_raw[2048], c_flt[2048];
+        size_t sz = build_chnk(c_raw, sizeof c_raw, raw_parts, 5);
+        size_t sz2 = build_chnk(c_flt, sizeof c_flt, flt_parts, 5);
+        CHECK(sz > 0 && sz == sz2 && memcmp(c_raw, c_flt, sz) != 0);
+        CHECK(zstd_unfilter_f1(c_flt, sz));
+        CHECK(memcmp(c_raw, c_flt, sz) == 0);
+    }
+
+    // 2. VXDT: strides 16, 20, 28, 32 across tile boundary (n=300) and n=1, plus CHNK-magic collision & sibling order.
+    static const uint32_t kStrides[] = {16u, 20u, 28u, 32u};
+    static const size_t kNVerts[] = {1, 300};
+    for (uint32_t stride : kStrides) {
+        for (size_t nverts : kNVerts) {
+            size_t vlen = nverts * stride;
+            uint8_t* vraw = (uint8_t*)malloc(vlen);
+            uint8_t* vflt = (uint8_t*)malloc(vlen);
+            CHECK(vraw && vflt);
+            if (!vraw || !vflt) { free(vraw); free(vflt); continue; }
+            fill_rng(vraw, vlen);
+            f1_forward_vxdt(vraw, vflt, nverts, stride);
+            if (nverts == 300 && stride == 28) {
+                // Craft filtered VXDT starting with literal "CHNK" bytes to prove leaf priority.
+                memcpy(vflt, "CHNK", 4);
+                // Recompute expected vraw from this filtered payload via independent check:
+                // lane 0 has bytes 0..3 = 'C','H','N','K' -> v0[0]='C', v1[0]='C'+'H', ...
+                uint8_t acc = 0;
+                for (size_t i = 0; i < nverts; i++) {
+                    acc = (uint8_t)(acc + vflt[i]);
+                    vraw[i * stride] = acc;
+                }
+            }
+            uint8_t vxhd[16] = {};
+            uint32_t vc = (uint32_t)nverts;
+            memcpy(vxhd + 8, &vc, 4);
+            memcpy(vxhd + 12, &stride, 4);
+            ChnkPart rp[2] = {{kVXHD, vxhd, 16}, {kVXDT, vraw, (uint32_t)vlen}};
+            ChnkPart fp[2] = {{kVXHD, vxhd, 16}, {kVXDT, vflt, (uint32_t)vlen}};
+            size_t cap = vlen + 256;
+            uint8_t* cr = (uint8_t*)malloc(cap);
+            uint8_t* cf = (uint8_t*)malloc(cap);
+            size_t sz = build_chnk(cr, cap, rp, 2);
+            size_t sz2 = build_chnk(cf, cap, fp, 2);
+            CHECK(sz > 0 && sz == sz2);
+            CHECK(zstd_unfilter_f1(cf, sz));
+            CHECK(memcmp(cr, cf, sz) == 0);
+            // Also verify reversed sibling order (VXDT before VXHD).
+            ChnkPart rp_rev[2] = {{kVXDT, vraw, (uint32_t)vlen}, {kVXHD, vxhd, 16}};
+            ChnkPart fp_rev[2] = {{kVXDT, vflt, (uint32_t)vlen}, {kVXHD, vxhd, 16}};
+            sz = build_chnk(cr, cap, rp_rev, 2);
+            sz2 = build_chnk(cf, cap, fp_rev, 2);
+            CHECK(sz > 0 && sz == sz2 && zstd_unfilter_f1(cf, sz) && memcmp(cr, cf, sz) == 0);
+            free(cr);
+            free(cf);
+            free(vraw);
+            free(vflt);
+        }
+    }
+    // VXDT passthrough: invalid stride (1, 257), non-multiple length, missing VXHD.
+    {
+        uint8_t vdat[30];
+        fill_rng(vdat, sizeof vdat);
+        static const uint32_t kBadStrides[] = {0u, 1u, 257u, 16u};
+        for (uint32_t bad_stride : kBadStrides) {
+            uint8_t vxhd[16] = {};
+            memcpy(vxhd + 12, &bad_stride, 4);
+            ChnkPart p[2] = {{kVXHD, vxhd, 16}, {kVXDT, vdat, sizeof vdat}};
+            uint8_t c1[256], c2[256];
+            size_t sz = build_chnk(c1, sizeof c1, p, bad_stride ? 2 : 1);
+            memcpy(c2, c1, sz);
+            CHECK(zstd_unfilter_f1(c2, sz) && memcmp(c1, c2, sz) == 0);
+        }
+    }
+
+    // 3. IXDT: u16 wrap-around edge cases (0 <-> 65535, 0 <-> 32768, 32767 <-> 32768) & passthrough.
+    {
+        static const uint16_t edge_ix[] = {
+            0, 65535, 0, 65535, 65534, 1, 0, 32768, 0, 32767, 32768, 65535, 32767, 1000, 1001, 1002, 500, 501,
+        };
+        const size_t nidx = sizeof edge_ix / sizeof edge_ix[0];
+        uint8_t iraw[sizeof edge_ix], iflt[sizeof edge_ix];
+        for (size_t i = 0; i < nidx; i++) {
+            iraw[2 * i] = (uint8_t)(edge_ix[i] & 0xFFu);
+            iraw[2 * i + 1] = (uint8_t)(edge_ix[i] >> 8);
+        }
+        f1_forward_ixdt(iraw, iflt, nidx);
+        uint8_t ixhd[24] = {};
+        uint32_t icnt = (uint32_t)nidx, isz = 2u;
+        memcpy(ixhd + 8, &icnt, 4);
+        memcpy(ixhd + 12, &isz, 4);
+        ChnkPart rp[2] = {{kIXHD, ixhd, 24}, {kIXDT, iraw, (uint32_t)sizeof iraw}};
+        ChnkPart fp[2] = {{kIXHD, ixhd, 24}, {kIXDT, iflt, (uint32_t)sizeof iflt}};
+        uint8_t c1[512], c2[512];
+        size_t sz = build_chnk(c1, sizeof c1, rp, 2);
+        size_t sz2 = build_chnk(c2, sizeof c2, fp, 2);
+        CHECK(sz > 0 && sz == sz2 && memcmp(c1, c2, sz) != 0);
+        CHECK(zstd_unfilter_f1(c2, sz) && memcmp(c1, c2, sz) == 0);
+
+        // Passthrough for index_size == 4 and odd byte length.
+        uint32_t isz4 = 4u;
+        memcpy(ixhd + 12, &isz4, 4);
+        ChnkPart p4[2] = {{kIXHD, ixhd, 24}, {kIXDT, iraw, (uint32_t)sizeof iraw}};
+        sz = build_chnk(c1, sizeof c1, p4, 2);
+        memcpy(c2, c1, sz);
+        CHECK(zstd_unfilter_f1(c2, sz) && memcmp(c1, c2, sz) == 0);
+        memcpy(ixhd + 12, &isz, 4);
+        ChnkPart podd[2] = {{kIXHD, ixhd, 24}, {kIXDT, iraw, 7}};
+        sz = build_chnk(c1, sizeof c1, podd, 2);
+        memcpy(c2, c1, sz);
+        CHECK(zstd_unfilter_f1(c2, sz) && memcmp(c1, c2, sz) == 0);
+    }
+
+    // 4. Reusable F1Scratch callback + simulated OOM failure + trailing name/pad preservation.
+    {
+        struct TestScratch {
+            uint8_t buf[1024];
+            size_t calls;
+            bool fail;
+            static uint8_t* ensure(void* ctx, size_t need)
+            {
+                auto* s = (TestScratch*)ctx;
+                s->calls++;
+                if (s->fail || need > sizeof s->buf) return nullptr;
+                return s->buf;
+            }
+        } ts = {{}, 0, false};
+        F1Scratch cb = {TestScratch::ensure, &ts};
+        uint8_t d1_raw[128 + 32] = {}, d1_flt[128 + 32] = {};
+        memcpy(d1_raw, "DDS ", 4);
+        memcpy(d1_raw + 84, "DXT1", 4);
+        fill_rng(d1_raw + 128, 32);
+        memcpy(d1_flt, d1_raw, 128);
+        f1_forward_dxt1(d1_raw + 128, d1_flt + 128, 4);
+        ChnkPart rp[1] = {{kDXTC, d1_raw, sizeof d1_raw}};
+        ChnkPart fp[1] = {{kDXTC, d1_flt, sizeof d1_flt}};
+        uint8_t c1[512], c2[512];
+        size_t sz = build_chnk(c1, sizeof c1, rp, 1);
+        size_t sz2 = build_chnk(c2, sizeof c2, fp, 1);
+        // Append trailing entry name + padding after root total_size.
+        memcpy(c1 + sz, "CAR_NAME>>>>", 12);
+        memcpy(c2 + sz2, "CAR_NAME>>>>", 12);
+        ts.fail = true;
+        CHECK(!zstd_unfilter_f1(c2, sz2 + 12, &cb));
+        ts.fail = false;
+        ts.calls = 0;
+        CHECK(zstd_unfilter_f1(c2, sz2 + 12, &cb) && ts.calls == 1);
+        CHECK(memcmp(c1, c2, sz + 12) == 0);
+    }
+
+    // 5. Nesting depth limit (depth 16 ok, depth 17 rejected) & malformed CHNK rejection.
+    {
+        auto build_nested = [&](int depth, uint8_t* out, size_t cap) -> size_t {
+            uint8_t cur[2048], nxt[2048];
+            size_t cur_sz = build_chnk(cur, sizeof cur, nullptr, 0);
+            for (int d = 0; d < depth; d++) {
+                ChnkPart p = {kMDXN, cur, (uint32_t)cur_sz};
+                cur_sz = build_chnk(nxt, sizeof nxt, &p, 1);
+                memcpy(cur, nxt, cur_sz);
+            }
+            if (cur_sz > cap) return 0;
+            memcpy(out, cur, cur_sz);
+            return cur_sz;
+        };
+        uint8_t nbuf[2048];
+        size_t sz16 = build_nested(16, nbuf, sizeof nbuf);
+        CHECK(sz16 > 0 && zstd_unfilter_f1(nbuf, sz16));
+        size_t sz17 = build_nested(17, nbuf, sizeof nbuf);
+        CHECK(sz17 > 0 && !zstd_unfilter_f1(nbuf, sz17));
+
+        // Bad magic, short buffer, LZW version flag, total > buf_size, count overflow, OOB child, table overlap.
+        uint8_t bad[64] = {};
+        CHECK(!zstd_unfilter_f1(nullptr, 16));
+        CHECK(!zstd_unfilter_f1(bad, 15));
+        CHECK(!zstd_unfilter_f1(bad, 16));  // zero magic
+        uint32_t kC = make_tag('C', 'H', 'N', 'K');
+        // LZW bit set
+        memcpy(bad, &kC, 4);
+        *(uint32_t*)(bad + 4) = 16;
+        *(uint32_t*)(bad + 8) = 0;
+        *(uint32_t*)(bad + 12) = 0x80000003u;
+        CHECK(!zstd_unfilter_f1(bad, 16));
+        // total > span
+        *(uint32_t*)(bad + 4) = 32;
+        *(uint32_t*)(bad + 12) = 3;
+        CHECK(!zstd_unfilter_f1(bad, 16));
+        // count 32-bit wrap overflow (0x10000001 * 16 == 16 mod 2^32)
+        *(uint32_t*)(bad + 4) = 64;
+        *(uint32_t*)(bad + 8) = 0x10000001u;
+        CHECK(!zstd_unfilter_f1(bad, 64));
+        // Child offset + size past total
+        *(uint32_t*)(bad + 4) = 48;
+        *(uint32_t*)(bad + 8) = 1;
+        *(uint32_t*)(bad + 16) = kTEXC;
+        *(uint32_t*)(bad + 20) = 32;
+        *(uint32_t*)(bad + 28) = 32;  // 32 + 32 = 64 > 48
+        CHECK(!zstd_unfilter_f1(bad, 64));
+        // Child 32-bit wrap (offset = 0xFFFFFFF0, size = 0x20)
+        *(uint32_t*)(bad + 20) = 0xFFFFFFF0u;
+        *(uint32_t*)(bad + 28) = 0x20u;
+        CHECK(!zstd_unfilter_f1(bad, 64));
+        // Child overlapping parent entry table (offset = 16 < table_end = 32)
+        *(uint32_t*)(bad + 20) = 16;
+        *(uint32_t*)(bad + 28) = 16;
+        CHECK(!zstd_unfilter_f1(bad, 64));
+    }
+    (void)kVXCK;
+    (void)kIXCK;
+    printf("f1 unfilter selftest: ok\n");
+}
+
 // The process heap usually sits inside 0x00400000..0x01DC0000 by the time
 // main runs, so the test starts itself suspended and reserves the range in
 // the child first.
-static int spawn_child(const char* exe, const char* mode)
+static int spawn_child_args(const char* exe, const char* args)
 {
-    char cmd[2 * MAX_PATH + 48], self[MAX_PATH];
+    char cmd[4096], self[MAX_PATH];
     GetModuleFileNameA(nullptr, self, MAX_PATH);
-    _snprintf_s(cmd, sizeof cmd, _TRUNCATE, "\"%s\" --child \"%s\" %s", self, exe, mode);
+    _snprintf_s(cmd, sizeof cmd, _TRUNCATE, "\"%s\" --child \"%s\" %s", self, exe, args);
     STARTUPINFOA si = {sizeof si};
     PROCESS_INFORMATION pi;
     if (!CreateProcessA(self, cmd, nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr, nullptr, &si, &pi)) {
@@ -206,6 +613,11 @@ static int spawn_child(const char* exe, const char* mode)
     DWORD code = 2;
     GetExitCodeProcess(pi.hProcess, &code);
     return (int)code;
+}
+
+static int spawn_child(const char* exe, const char* mode)
+{
+    return spawn_child_args(exe, mode);
 }
 
 // All-or-nothing patch sets: one changed byte at the last site of a set must
@@ -278,6 +690,16 @@ static int dsfe_test()
 
 int main(int argc, char** argv)
 {
+    if (argc >= 5 && strcmp(argv[1], "--dsfz-check") == 0) {
+        // Usage: offline.exe --dsfz-check <Driver.exe> <dsfz.sp> <plain.sp> [...]
+        char args[3500] = "dsfz-check";
+        for (int i = 3; i < argc; i++) {
+            strcat_s(args, " \"");
+            strcat_s(args, argv[i]);
+            strcat_s(args, "\"");
+        }
+        return spawn_child_args(argv[2], args);
+    }
     if (argc < 2 || strcmp(argv[1], "--child") != 0) {
         char env_exe[4096];
         const char* exe = nullptr;
@@ -312,6 +734,14 @@ int main(int argc, char** argv)
     dsf_core_init();
     if (argc > 3 && strcmp(argv[3], "mismatch") == 0) return mismatch_test();
     if (argc > 3 && strcmp(argv[3], "dsfe") == 0) return dsfe_test();
+    if (argc > 3 && strcmp(argv[3], "dsfz-check") == 0) {
+        mod_archive_init();
+        int rc = 0;
+        for (int i = 4; i + 1 < argc; i += 2) {
+            rc |= mod_archive_dsfz_check_file(argv[i], argv[i + 1]);
+        }
+        return rc;
+    }
 #define DSF_MODULE(name) printf("init %s\n", #name); mod_##name##_init();
 #include "../src/modules.h"
 #undef DSF_MODULE
@@ -521,6 +951,10 @@ int main(int argc, char** argv)
     CHECK(mod_hands_selftest() == 0);
     CHECK(mod_dash_selftest() == 0);
     // Car packages ([archive] packages): list, checks, injection, reads, SSLP/VSCT copies, the sites.
+    CHECK(strstr(DSF_CAPABILITIES, "archive.compressed_packages") != nullptr);
+    CHECK(strstr(DSF_CAPABILITIES, "archive.compressed_packages_v2") != nullptr);
+    crc32_slicing_test();
+    f1_unfilter_test();
     CHECK(mod_archive_pkg_selftest(dsf_plugin_dir()) == 0);
     // Runtime localized strings ([locale]): UTF-8/escape parsing and ID:n hooks.
     CHECK(mod_locale_selftest(dsf_plugin_dir()) == 0);

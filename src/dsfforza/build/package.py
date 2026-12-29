@@ -7,7 +7,7 @@ The zip holds the git-tracked files a player's install needs (the Python package
 pyproject.toml and uv.lock, tools/install.ps1, the registration Lua, the car lists,
 the launcher) plus:
 
-    plugin/dsfcars.asi, plugin/dsfcars.ini, plugin/dsfcars.build.json
+    plugin/dsfcars.asi, plugin/dsfcars.ini, plugin/dsfcars.build.json, plugin/LICENSE.zstd
     plugin/dsff_accel.dll, plugin/dsff_accel.build.json
     assets/PUT-YOUR-FORZA-ISOS-HERE.txt
 
@@ -40,6 +40,7 @@ FILES = (
     ".python-version",
     "tools/install.ps1",
     "tools/asi/dsfcars.ini",
+    "tools/asi/src/LICENSE.zstd",
     "tools/game/lua/player/bootstrap.lua",
     "tools/game/lua/dsfcars/register.lua",
     "research/forza-roster.tsv",
@@ -158,6 +159,7 @@ def build_zip(
             z.write(repo / f, f"{name}/{f}")
         z.write(asi, f"{name}/plugin/dsfcars.asi")
         z.write(repo / "tools" / "asi" / "dsfcars.ini", f"{name}/plugin/dsfcars.ini")
+        z.write(repo / "tools" / "asi" / "src" / "LICENSE.zstd", f"{name}/plugin/LICENSE.zstd")
         if accel_path is not None and accel_stamp is not None:
             z.write(accel_path, f"{name}/plugin/dsff_accel.dll")
             z.writestr(

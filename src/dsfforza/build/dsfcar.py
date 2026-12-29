@@ -118,6 +118,7 @@ CAPABILITIES = {
     vehicle_spool.CAPABILITY,
     vehicle_spool.CAPABILITY_V2,
     car_compression.CAPABILITY,
+    "archive.compressed_packages_v2",  # DSFZ v2 car.sp with Zstd (codec 2) and Zstd + F1 unfilter (codec 3)
     "archive.trim_shaders_v1",
     "archive.wheel_shaders_v1",
     "archive.dash_shaders_v1",
