@@ -431,7 +431,7 @@ class _BodyTriangles(NamedTuple):
     cls: np.ndarray
     names: list[str]
     feat: np.ndarray
-    # First triangle in the unsliced body -> (vertex pool, full subsection indices).
+    # First triangle in the unsliced body -> (vertex pool, full subsection indices, source technique).
     art: dict[int, tuple]
     original: np.ndarray | None = None
 
@@ -466,7 +466,7 @@ def _body_triangles_arrays(sections, lod: int, place):
                 continue
             pool = s.vertices_for(sub)
             if kind == "dsf_trim_art":
-                art[len(name_list)] = pool, t_arr
+                art[len(name_list)] = pool, t_arr, fm.technique_source(sub.material).lower()
             pos_arr = pool_arrays(pool)[0]
             pts = pos_arr[t_arr]
             dsf = np.empty_like(pts)
@@ -811,6 +811,21 @@ def pocket_ray(dm: DepthMap, start: tuple[int, int], step: tuple[int, int], limi
     return limit + 1, "open", 0.0
 
 
+def _seed_tilt(dm: DepthMap, i: int, j: int, ground: float, face_down: float) -> float | None:
+    """Slope of a possible floor. Textured seeds still need a continuous trim chart along the rays."""
+    if not VANILLA_PLATE_GROUND[0] <= float(dm.y_of(i)) - ground <= VANILLA_PLATE_GROUND[1]:
+        return None
+    if dm.cls[i, j] not in SURFACE_CLASSES and not (dm.cls[i, j] == CLASS["textured"] and dm.art is not None):
+        return None
+    if dm.feat[i, j] in (FEAT_LAMP, FEAT_GRILLE, FEAT_EXHAUST):
+        return None
+    column = dm.depth[i - 2 : i + 3, j]
+    if not np.isfinite(column).all() or float(np.abs(np.diff(column)).max()) > RECESS_STEP:
+        return None  # on a wall or an edge, not a floor
+    tilt = float(np.polyfit(dm.y_of(np.arange(i - 2, i + 3)), column, 1)[0])
+    return tilt if -face_down <= tilt <= MAX_TILT else None
+
+
 def pockets(dm: DepthMap, ground: float, face_down: float = FACE_DOWN) -> list[Pocket]:
     """Plate pockets of an end: from each paint or trim cell on the centre line, rays
     left, right, up and down; a pocket has walls left and right and a wall above or
@@ -822,16 +837,8 @@ def pockets(dm: DepthMap, ground: float, face_down: float = FACE_DOWN) -> list[P
     reach_s, reach_y = (int(round(r / PX)) for r in POCKET_REACH)
     seeds: list = []  # (pocket, top row, bottom row)
     for i in range(2, height - 2):
-        y = float(dm.y_of(i))
-        if not VANILLA_PLATE_GROUND[0] <= y - ground <= VANILLA_PLATE_GROUND[1]:
-            continue
-        if dm.cls[i, j0] not in SURFACE_CLASSES or dm.feat[i, j0] in (FEAT_LAMP, FEAT_GRILLE, FEAT_EXHAUST):
-            continue
-        column = dm.depth[i - 2 : i + 3, j0]
-        if not np.isfinite(column).all() or float(np.abs(np.diff(column)).max()) > RECESS_STEP:
-            continue  # on a wall or an edge, not a floor
-        tilt = float(np.polyfit(dm.y_of(np.arange(i - 2, i + 3)), column, 1)[0])
-        if not -face_down <= tilt <= MAX_TILT:
+        tilt = _seed_tilt(dm, i, j0, ground, face_down)
+        if tilt is None:
             continue
         kl, left, rl = pocket_ray(dm, (i, j0), (0, -1), reach_s, 0.0)
         kr, right, rr = pocket_ray(dm, (i, j0), (0, 1), reach_s, 0.0)
@@ -852,6 +859,15 @@ def pockets(dm: DepthMap, ground: float, face_down: float = FACE_DOWN) -> list[P
             or centre[1] + VANILLA_MIN_PLATE[1] / 2 - ground > VANILLA_PLATE_GROUND[1]
         ):
             continue
+        if dm.cls[i, j0] == CLASS["textured"]:
+            # One moulded trim chart must form the floor and the first cell
+            # of every wall. A gap ends the panel just before that cell (#1306).
+            across = dm.art.winner[i, j0 - kl : j0 + kr + 1]
+            top = i - ku if up == "wall" else i - ku + 1
+            bottom = i + kd if down == "wall" else i + kd - 1
+            vertical = dm.art.winner[top : bottom + 1, j0]
+            if not dm.art.one_trim_chart(np.concatenate((across, vertical))):
+                continue
         inside = dm.cls[i - ku + 1 : i + kd, j0 - kl + 1 : j0 + kr]
         pocket = Pocket(
             centre, size, (left, right, up, down), tilt, float(np.mean(inside == CLASS["paint"])), (rl, rr, ru, rd)
@@ -1287,7 +1303,7 @@ def _in_bounds_window(
 
 @dataclass
 class _RearArt:
-    """Resolve visible trim charts lazily, only for otherwise uniform rear fallbacks."""
+    """Resolve visible trim charts lazily for pocket rays and uniform rear fallbacks."""
 
     tris: _BodyTriangles
     winner: np.ndarray
@@ -1318,20 +1334,37 @@ class _RearArt:
             self.depths[key] = depth_map(part, dm.end, (dm.s0, dm.s0 + w * PX), (dm.y1 - h * PX, dm.y1)).depth
         return self.depths[key]
 
-    def mixed(self, dm, rows, cols):
-        """Fraction outside the largest chart if one visible chart backs all others."""
+    def _visible_chart_ids(self, visible, *, trim_only=False):
+        from dsfforza.convert import trim_art
+
+        if np.any(visible < 0):
+            return None
         original = self.tris.original
-        visible = self.winner[rows, cols]
         if original is not None:
             visible = original[visible]
         lo, hi = visible.min(), visible.max()
-        for start, (pool, indices) in self.tris.art.items():
+        for start, (pool, indices, source) in self.tris.art.items():
             if start <= lo and hi < start + len(indices):
+                if trim_only and source not in trim_art.BASE_RGB_TRIMS:
+                    return None
                 ids = self._chart_ids(start, pool, indices)
-                break
-        else:
+                return start, ids, ids[visible - start]
+        return None
+
+    def one_trim_chart(self, visible):
+        """All winners on one connected source trim chart, irrespective of its colours."""
+        charts = self._visible_chart_ids(visible, trim_only=True)
+        if charts is None:
+            return False
+        _, _, labels = charts
+        return bool(np.all(labels == labels.flat[0]))
+
+    def mixed(self, dm, rows, cols):
+        """Fraction outside the largest chart if one visible chart backs all others."""
+        visible = self._visible_chart_ids(self.winner[rows, cols])
+        if visible is None:
             return 0.0
-        labels = ids[visible - start]
+        start, ids, labels = visible
         if np.all(labels == labels[0, 0]):
             return 0.0
         charts, counts = np.unique(labels, return_counts=True)
@@ -1742,6 +1775,14 @@ def _plan_scene_locator(tris, end: str, host: HostPlate, scene_locator) -> Plate
     return Plate(end, (cs, cy), size, tilt, depth, "forza-locator", surface, note=note, bend=bend)
 
 
+def _pocket_fit(dm, rows, cols, full_fit):
+    """Refit on the floor under the plate. A single trim chart can support the whole rectangle."""
+    surface = np.isin(dm.cls[rows, cols], SURFACE_CLASSES)
+    if surface.all() or (dm.art is not None and dm.art.one_trim_chart(dm.art.winner[rows, cols])):
+        return full_fit
+    return fit_plane(dm, rows, cols, surface)
+
+
 def plan_end(
     tris,
     end: str,
@@ -1802,14 +1843,15 @@ def plan_end(
             max(0, int(round(dm.row(cy + size[1] / 2)))), min(height, int(round(dm.row(cy - size[1] / 2))) + 1)
         )
         cols = slice(max(0, int(round(dm.col(cs - size[0] / 2)))), min(width, int(round(dm.col(cs + size[0] / 2))) + 1))
-    if fit_plane(dm, rows, cols) is None:
+    full_fit = fit_plane(dm, rows, cols)
+    if full_fit is None:
         raise ValueError(f"{end} plate: no body surface at y {cy:.2f}")
     win = dm.depth[rows, cols]
     ok = np.isfinite(win)
     bend = 0.0
     if source == "pocket":
         # The floor under the plate itself (the seed's column saw a few cells of it).
-        fit = fit_plane(dm, rows, cols, ok & np.isin(dm.cls[rows, cols], SURFACE_CLASSES))
+        fit = _pocket_fit(dm, rows, cols, full_fit)
         if fit is not None:
             b = float(np.clip(fit[0], -face_down, MAX_TILT))
     if source == "host":
