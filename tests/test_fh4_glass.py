@@ -735,3 +735,80 @@ class DriverDraws(unittest.TestCase):
                 self.assertEqual(glass.slot_for(name, pt, normal, "window"), ("side_rear", name.lower() + "/side_rear"))
             self.assertEqual(glass_link(links, name, [pt], [normal], b"fixed"), b"fixed")
             self.assertEqual(glass_link(links, "body", [pt], [normal], b"fixed"), links["front" if z > 0 else "rear"])
+
+    def test_hood_tach_needle_binds_via_sibling_gauge_face_without_emitted_cover(self):
+        # AMC_Rebel_70: tach_a_LODS0 on boneTach (child of boneHood) shares its
+        # Modelbin with an int_gauges face on boneHood and an omitted gls_clear cover (#1304).
+        transform = np.eye(4)
+        transform[3, 1:3] = (0.6335, 0.9803)
+        hood = SimpleNamespace(name="boneHood", parent_index=-1, transform=transform)
+        tach = SimpleNamespace(name="boneTach", parent_index=0, transform=np.eye(4))
+        needle = SimpleNamespace(
+            name="tach_a_LODS0",
+            bone_index=1,
+            skinning_elements_count=0,
+            levels_of_detail=3,
+            material_id=0,
+            render_pass=0x11,
+        )
+        face = SimpleNamespace(
+            name="TachPod_a_LODS0|TachPod_label_a_LODS0",
+            bone_index=0,
+            skinning_elements_count=0,
+            levels_of_detail=3,
+            material_id=1,
+            render_pass=0x38,
+        )
+        omitted_cover = SimpleNamespace(
+            name="glassTachPod_a_LODS0",
+            bone_index=0,
+            skinning_elements_count=0,
+            levels_of_detail=3,
+            material_id=2,
+            render_pass=0x1C,
+        )
+        needle_mat = material("needle_orange", "ch1emissive_difnorm")
+        face_mat = material("int_gauges", "int_gauges")
+        face_mat.params.parameters[fh4.DIFFUSE] = SimpleNamespace(path="amc_rebel_70_gauges_diff")
+        cover_mat = material("gls_clear", "int_gls_ch1glossopacityemissive")
+        model = SimpleNamespace(
+            skeleton=SimpleNamespace(bones=[hood, tach]),
+            meshes=[needle, face, omitted_cover],
+            materials=[needle_mat, face_mat, cover_mat],
+        )
+        expected = ("hood", "bonehood", tuple(map(tuple, transform)))
+
+        def bind(kind="Hood", section="body", part="tach", aero=None):
+            return fh4._lid_bind(kind, section, "dsf_trim_art", model, needle, part=part, aero=aero)
+
+        self.assertEqual(bind(), expected)
+        # An omitted cover alone (without an emitted int_gauges face) never binds.
+        model.meshes = [needle, omitted_cover]
+        self.assertIsNone(bind())
+        model.meshes = [needle, face, omitted_cover]
+        # Non-Hood attachments (cockpit Dash/Gauges, Trunk) and non-tach parts stay unbound.
+        for kind in ("Dash", "Gauges", "Trunk"):
+            self.assertIsNone(bind(kind=kind), kind)
+        self.assertIsNone(bind(part="tachpod"))
+        # Active-aero tracks on either bone exclude the needle from static lid binding.
+        for active in ("boneTach", "boneHood"):
+            self.assertIsNone(bind(aero=SimpleNamespace(affected_bones={active})), active)
+        self.assertEqual(bind(aero=SimpleNamespace(affected_bones={"boneWing"})), expected)
+        # Guard sibling pass, LOD overlap, rigid parent, damage prefix and parent bone identity.
+        face.render_pass = 0x09
+        self.assertIsNone(bind())
+        face.render_pass = 0x38
+        face.levels_of_detail = 4
+        self.assertIsNone(bind())
+        face.levels_of_detail = 3
+        face.skinning_elements_count = 1
+        self.assertIsNone(bind())
+        face.skinning_elements_count = 0
+        face.name = "damageTachPod_a_LODS0"
+        self.assertIsNone(bind())
+        face.name = "TachPod_a_LODS0|TachPod_label_a_LODS0"
+        hood.name = "root"
+        self.assertIsNone(bind())
+        hood.name = "boneHood"
+        tach.parent_index = -1
+        self.assertIsNone(bind())

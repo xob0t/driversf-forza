@@ -97,29 +97,47 @@ def _wing_lid(model, mesh, kind, aero):
     return index if bones[index].name.casefold() == "bone" + kind else None
 
 
-def _covered_tach_parent(model, mesh):
-    # The static hood tach needle and hub are children of the cover's
-    # boneHood. Require the same Modelbin, rigid parent and LOD (#1265).
+def _hood_tach_sibling(part, mat, render_pass):
+    # Accept a non-damage rigid gauge face (int_gauges) or clear hood cover
+    # (int_simpleglass) on boneHood, without relying on omitted gls_clear slots (#1265, #1304).
+    if part.startswith("damage"):
+        return False
+    tech = role("Hood", part, mat)
+    if tech is None:
+        return False
+    if mat.params.shader_name == "int_gauges":
+        return True
+    return tech == "dsf_trim_art" and hood_gauge_cover("Hood", part, mat, render_pass)
+
+
+def _hood_tach_parent(model, mesh, aero=None):
+    # The static hood tach needle and hub are direct children of boneHood.
+    # Require the same Modelbin, rigid boneHood parent, shared LOD, no active-aero
+    # track on either bone, and an emitted rigid hood gauge face or cover (#1265, #1304).
     bones = model.skeleton.bones
-    parent = bones[mesh.bone_index].parent_index
+    bone = bones[mesh.bone_index]
+    parent = bone.parent_index
     if not 0 <= parent < len(bones) or bones[parent].name.casefold() != "bonehood":
         return None
-    for cover in model.meshes:
+    if aero and {bone.name.casefold(), "bonehood"} & {n.casefold() for n in aero.affected_bones}:
+        return None
+    for sibling in model.meshes:
         if (
-            cover.bone_index == parent
-            and not cover.skinning_elements_count
-            and cover.levels_of_detail & mesh.levels_of_detail
-            and cover.material_id >= 0
+            sibling.bone_index == parent
+            and not sibling.skinning_elements_count
+            and sibling.levels_of_detail & mesh.levels_of_detail
+            and sibling.render_pass & 16
+            and sibling.material_id >= 0
         ):
-            mat = model.materials[cover.material_id]
-            part = cover.name.split("_")[0].strip().lower()
-            if hood_gauge_cover("Hood", part, mat, cover.render_pass) and role("Hood", part, mat) == "dsf_trim_art":
+            mat = model.materials[sibling.material_id]
+            part = sibling.name.split("_")[0].strip().lower()
+            if _hood_tach_sibling(part, mat, sibling.render_pass):
                 return bones[parent]
     return None
 
 
 def _lid_bind(kind, name, tech, model, mesh, *, part="", aero=None):
-    """Rigid lids (#1161), covered tach needles (#1265) and single-lid wings (#1218)."""
+    """Rigid lids (#1161), hood tach needles (#1265, #1304) and single-lid wings (#1218)."""
     kind = kind.casefold()
     if kind not in ("hood", "trunk") or name not in ("body", "hooda", "trunk"):
         return None
@@ -135,8 +153,8 @@ def _lid_bind(kind, name, tech, model, mesh, *, part="", aero=None):
     if index is None or not 0 <= index < len(bones):
         return None
     bone = bones[index]
-    if kind == "hood" and part == "tach" and bone.name == "boneTach":
-        bone = _covered_tach_parent(model, mesh)
+    if kind == "hood" and part == "tach" and bone.name.casefold() == "bonetach":
+        bone = _hood_tach_parent(model, mesh, aero)
         if bone is None:
             return None
     key = bone.name.casefold()

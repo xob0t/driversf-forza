@@ -1532,3 +1532,98 @@ lighting mode. The close-up at (0.39, 0.316, 0.955) looking along
 (-0.018, -0.097, 0.33), horizontal FOV 37°, shows the scale, red
 needle and Buick lettering. See `out/1265` for the replay, packed
 checks and images. No runtime damage test.
+
+## Hood tach needles without an emitted glass cover (#1304, confirmed static)
+
+On stock `AMC_Rebel_70`, `Hood/hoodliner_a.modelbin` puts the bonnet
+tachometer pod (`TachPod_a_LODS0`, 29 + 104 tris) and printed scale
+(`TachPod_a_LODS0|TachPod_label_a_LODS0`, `int_gauges`, pass `0x38`,
+30 tris) directly on `boneHood` (27), whose transform
+`[5.1388e-9, 0.6335, 0.9803]` matches `hood_a.modelbin`'s `boneHood`
+(27) bit-for-bit. `Animations/hood_open.gr2` rotates `boneHood` by
+33.00° at constant position `[0.0, -1.0739, -0.2711]`. The 10
+`needle_orange` triangles on `Hood/tach_a_LODS0` bind to `boneTach`
+(29), a direct child of `boneHood` (27) in the same `Modelbin`
+(`Animations/tachometer.gr2` sweeps `boneTach` 174.17° in FH4; the
+port leaves non-Dash needles static). Because `glassTachPod_a_LODS0`
+(28 tris) is an omitted `gls_clear` slot on
+`int_gls_ch1glossopacityemissive`, `#1265`'s `_covered_tach_parent`
+(which checked only `hood_gauge_cover`) returned `None` and left the
+needle on chassis `(0, 0)`.
+
+### 759-car skeleton-parent audit and replay
+
+Auditing all 759 stock FH4 player scenes (607,249 selected draws) for
+all `Hood` and `Trunk` draws on child bones of `boneHood` / `boneTrunk`
+and all lid-attached dial/tach/gauge/needle draws confirms:
+
+* **Exactly two cars** have a `Hood` draw on `boneTach` with direct
+  parent `boneHood`:
+  * `BUI_GSX_70` (`Hood/hoodcustom_a.modelbin`, `boneTach(19)` ->
+    `boneHood(18)`, `hood_open.gr2` 40.00°): 2 `tach_a_LODS0` draws
+    (`red_needle` 10 tris, `alum_clc_rgh_003` 40 tris, LOD 1), already
+    bound in `#1265`, accompanied by both `gaugeFace_a_LODS0`
+    (`int_gauges`, pass `0x38`) and `glassTachCluster_a_LODS0`
+    (`int_simpleglass`, pass `0x1c`) on `boneHood(18)`.
+  * `AMC_Rebel_70` (`Hood/hoodliner_a.modelbin`, `boneTach(29)` ->
+    `boneHood(27)`, `hood_open.gr2` 33.00°): 1 `tach_a_LODS0` draw
+    (`needle_orange` 10 tris, LOD 1), accompanied by
+    `TachPod_a_LODS0|TachPod_label_a_LODS0` (`int_gauges`, pass `0x38`,
+    30 tris) on `boneHood(27)`.
+* **Zero** other cars have a `Hood` or `Trunk` dial/needle child bone:
+  `PON_GTOJudge_69` mounts its un-boned `hoodGaugeCluster_a_LODS0` on
+  `root` and its `tach_a_LODS0` in `Dash/needlescustom_a.modelbin` on
+  `boneTach` under `root`; `PON_Firebird_68` has no stock hood tach;
+  `BEN_TurboR_92`'s `Trunk/trunkLiner_label_a_LODS0` (`int_gauges`, 2
+  tris) is already directly on `boneTrunk`. All other non-aero child
+  bones of `boneHood` / `boneTrunk` are hinges, latches, struts, rear
+  wipers, parcel-shelf strings, or split panels.
+
+Generalize `_covered_tach_parent` to `_hood_tach_parent` in
+`src/dsfforza/convert/fh4/lids.py`: resolve an unskinned `Hood`
+`part == "tach"` draw on `boneTach` to its direct `boneHood` parent
+when neither bone is in `aero.affected_bones` and the same `Modelbin`
+carries an emitted, non-damage, unskinned sibling on that parent at a
+shared LOD and visible pass (`render_pass & 0x10`) using either the
+printed gauge shader (`int_gauges`) or the clear hood cover
+(`hood_gauge_cover`). Do not alter the omitted `gls_clear` cover.
+Replaying all 759 player scenes (607,249 selected draws) against
+`5a0d3753` increases `_lid_bind` matches from `23,305` to `23,306`
+(`+1` draw, `1` car: `AMC_Rebel_70` `Hood/tach_a_LODS0`
+`needle_orange`, 10 tris, LOD 1 -> `('hood', 'bonehood')`). Zero
+cockpit dials, zero active-aero tracks, and zero other cars change.
+
+### Paired builds and packed verification
+
+Paired host-free `fh4 fleet` builds at `5a0d3753` on `AMC_Rebel_70`,
+`BUI_GSX_70`, `PON_GTOJudge_69`, `BMW_2002Turbo_73`, and `MAZ_RX7_97`
+all pass `dsfcar.validate`. The four control packages (`BUI_GSX_70`,
+`PON_GTOJudge_69`, `BMW_2002Turbo_73`, `MAZ_RX7_97`) are byte-for-byte
+identical across all archive members and `render_diff.vehc_digest`.
+
+On `AMC_Rebel_70`:
+* `entry[0]` (full) and `entry[1]` (`kind 1` cockpit) are byte-identical;
+  `entry[2]` (`kind 2` clean exterior) keeps identical uncompressed
+  `.chnk` size (`23,560,192` bytes).
+* `report["damage"]["sections"]["1"]["body"]` moves exactly 10
+  triangles from `'0,0 chassis'` (`41,416 -> 41,406`) to
+  `'15,17 bonnet'` (`5,624 -> 5,634`).
+* In `kind 2` `VXDT` (`vb=f012076580c55c2d`), all 20 vertices of
+  `tach_a_LODS0` (`[0.2581..0.2937, 0.2761..0.2788, 1.4236..1.4258]` m)
+  move from `s9 = (0, 0)` (`v=49139..49158`) to `s9 = (15, 17)`
+  (`v=68659..68678`).
+* Paired builds at `03e42d6d~1` (prior to `#1336`'s `fh4_forzavista`
+  `mask == 2` replacement, which separately drops `AMC_Rebel_70`'s
+  `hoodliner_a.modelbin` dial face and needle from `kind 2` `IXDT`;
+  filed as `#1345`) confirm unique 3-corner matches for all `10`
+  `needle_orange` (`max_err = 0.1212 mm`), `30` `int_gauges` face
+  (`0.1404 mm`), and `29 + 104` plastic pod (`0.1327 / 0.1404 mm`)
+  triangles in `kind 2`, with the 10 needle triangles moving from
+  `s9 = (0, 0)` to `(15, 17)` while the face and pod stay on `(15, 17)`.
+* Intact exterior renders across all five standard `render_compare`
+  views (`front3q`, `rear3q`, `side`, `front`, `rear`, `day` and
+  `day_lit`, `800 × 450`) have `0` differing pixels (`max_rgb_diff = 0`)
+  at both `5a0d3753` and `03e42d6d~1`. Rotating all `s9 = (15, 17)`
+  vertices by the packed UPVH bonnet hinge angle (`hinge[12]`, pivot
+  `[0.0, 0.28345, 1.13745]`, axis `[-1, 0, 0]`, `32.40°`) reduces the
+  needle-to-pod separation from `160.5 mm` to `0.0 mm`. No in-game test.
