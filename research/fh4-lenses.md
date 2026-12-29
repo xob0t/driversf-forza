@@ -1000,6 +1000,115 @@ Both side crops match pixel for pixel between builds with brakes off
 and on at every packed LOD (1, 3, 4, 5). The centre housing has zero
 brake response at all four. See `out/1289/{pixels.log,coverage.jsonl}`.
 
+## CH3 buckets and textured reflector fallback (#1244, confirmed-static)
+
+Disassemble the Steam `_library/Shaders.zip` versions of
+`<shader>CarLightScenario.pc.pso` with D3DDisassemble. Match CB0[0]
+to the shaderbin CBMP records as in Source tint above. These are
+inputs to the existing [v5 lamp programs](fh4-emitters.md#native-fh4-lamp-programs-v5-1243-1244).
+
+### Unlit material
+
+In `ch3_nonmetallightbuckets` lines 113–121, `ine` and `ieq` form
+the branch predicates from [11]. IsMetal is [11].x (hash 2560295535,
+byte 176). The two outputs are diffuse and normal-incidence reflectance.
+
+```text
+if_nz r3.x
+  mov r4.xyz, l(0,0,0,0)
+  mov r5.xyz, CB0[0][1].xyzx
+else
+  mov r4.xyz, CB0[0][0].xyzx
+  mov r5.xyz, l(0.040000,0.040000,0.040000,0)
+endif
+```
+
+Use [1].rgb (2475239088) for metal and [0].rgb (1472405926)
+for dielectric. Gloss is [8].y (1391041955, byte 132), used in the
+environment calculation at lines 1227–1229. For `AUD_RS2_95`
+`taillightc`, predict sRGB (196,197,196) from (.549585,.556114,.554256)
+instead of (15,15,15) from .004777 diffuse. Both `chrome_polished`
+and `lbk_smoothchrome_custom_break` give that result, gloss .948.
+
+Emission has its own branch at lines 148–179. [11].w selects the
+T6[17] sample with [10].x controller and both gains, or the three
+T7[18] channels with [10].yzw controllers. [11].z selects RGB versus
+red times [2].rgb on the first path. All 150 stock draws select
+the first path, including black plastic bezels. 66 use Offset_Null
+(70), 84 use other indices. Neither IsMetal nor the index proves
+the sampled mask emits. Preserve existing DSF assignments pending
+mask decoding (see [emitter exclusions](fh4-emitters.md), #926).
+
+In `lighting_flashinglights_001`, gloss is [4].x (2982486073,
+byte 64). Lines 1151–1159 use it for the environment term with
+[1].rgb (2475239088). No stock draws use this program.
+
+### Constant colour when a texture cannot be baked
+
+RTNT_TexSwitch (259058124) selects between a texture expression and
+[0].rgb (237580586). The two LBK programs apply [1].rgb **after**
+that selection. Multiply in linear space before encoding the sheet.
+
+| Program and lines | Switch | Textured | Constant |
+| --- | --- | --- | --- |
+| lighting_ch1normlitertint 133–138 | [8].y | T7[19].rgb | [0].rgb |
+| lbk_ch1normal_ch1illumination 160–169 | [10].y | (T8[20] + T9[21]) × [1] | [0] × [1] (2475239088) |
+| lbk_ch1normal_ch3illumination 160–169 | [10].y | (T8[20] + T9[21]) × [1] | [0] × [1] (530277512) |
+
+Use the shader's constant branch as the converter fallback for a
+missing T7/T8 or an unrepresentable UV window. A fitted colour map
+overwrites this RGB. A separate emission mask may still fit when
+the colour map is absent. Its alpha survives. Emission colour
+3272132913 has no role in the F0 expression. Keep this fallback
+local to lamp cells so it cannot alter marker or cockpit trim.
+
+### Stock replay and packed verification
+
+On ocean, replay the 759 `fh4 stock --all --host-free` specifications
+against 7a01325b. Count each selected mesh once across LODs, including
+the driver view. Compare lamp collection, backing parameters, map
+resolution and UV window placement before rasterizing the cells.
+
+| CH3 result | Draws | Cars |
+| --- | ---: | ---: |
+| All buckets | 150 | 16 |
+| Metal swatches changed from (15,15,15) to encoded F0 | 115 | 12 |
+| Dielectric swatches unchanged | 35 | 5 |
+| New `fh4_reflector` draws, previously trim or chrome | 147 | 14 |
+
+112 metal and 35 dielectric draws now use `FORZA_FH4LampBacking`
+without a new emitter. Two `FER_365GTB4_68` door-jamb draws and one
+`PAG_Huayra_12` centre-stack draw retain black glass and interior
+respectively. Only their swatches change. The sheet gains 39 cells
+over 14,310. No existing window loses its fit. The grid reduces
+38 mapped windows on AUD_RS2_95 (2), BMW_Z8Bond_99 (4), INF_Q50ER_14
+(11), POR_Cayenne_12 (14) and for_focusrs_03 (7). No change to
+lamp allocation on the other 743 cars outside the bucket family.
+
+Of 2,289 textured RTNT draws on 202 cars, 2,250 have lamp cells.
+All load and fit, including the 394 on 40 cars whose emission swatch
+was black. The other 39 are 38 unresolved marker draws and one
+interior draw. Zero stock cells need the fallback. Checking the
+constant expression on all 2,250 yields nonblack RGB on all 394.
+Offline fixtures exercise missing maps, UV overflow, a surviving
+emission mask and successful textured baking.
+
+The five paired host-free packages pass validation and archive lint.
+`render_compare diff` finds only rear lamps on AUD_RS2_95 and front
+lamps on BMW_E46M3_05. CAD_ATSV_16, FOR_MustangGT_18 and
+BMW_2002Turbo_73 have identical drawn digests. In unlit daytime
+physical renders of the packed exterior at 1080 × 540, compare
+displayed RGB before resizing. Coordinates are DSF metres.
+
+| Car | Target | Eye offset | Horizontal FOV | Changed pixels |
+| --- | --- | --- | ---: | ---: |
+| AUD_RS2_95 | .54, .04, -2.03 | .38, .10, -.91 | 34° | 145,357 |
+| BMW_E46M3_05 | .54, -.089, 1.99 | .32, .075, .95 | 33° | 126,877 |
+
+Still open under #1244 are the lit emission gain pending runtime
+capture of CB2[3][1141].z, RGB emission maps and the LBK view-projected
+T9[21] reflectance and T6[18] illumination terms.
+
 ## Remaining work
 
 FH4 normal maps, other shader layers and view-dependent coefficients

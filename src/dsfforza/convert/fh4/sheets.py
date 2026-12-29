@@ -403,7 +403,9 @@ class Sheets:
         for i, (key, group) in enumerate(lamps.items()):
             _, _, mat, lens = group[0]
             x, y = (i % columns) * cw, (i // columns) * ch
-            rgb = swatch(self.ns, mat)
+            # Use the shader's constant F0 branch if T7/T8 is missing or the
+            # UV window cannot fit. A fitted colour map replaces RGB below.
+            rgb = swatch(self.ns, mat, texture_fallback=True)
             if rgb is None:
                 continue
             maps, colour_map = self._lamp_maps(mat, lens=lens)
