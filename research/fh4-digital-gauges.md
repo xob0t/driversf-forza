@@ -2686,3 +2686,144 @@ Still open in #935 are LineHeight overrides (AUD_RS3_11, AUD_RS4Avant_13,
 AUD_RS4_06), automatic Horizon_A height (AUD_RS6_09, HOL_HSVGTS_11,
 INF_Q60_16), kerning, automatic width and Rank 3 (constant gear position
 tracks, paint-inert IsEnabled, out-of-bounds sampling and composite wipes).
+
+## Constant position tracks, paint-inert `IsEnabled`, OOB sampler addressing, and composite v3 wipes (Part 9E / Rank 3, #935, confirmed-static)
+
+`convert.fh4_gauges` implements the verified Rank 3 XAML/storyboard rules and
+isolated composite `v3` wipes (`storyboards.py`, `tach.py`, `digits.py`,
+`canvas.py`, `__init__.py`) with zero fitted thresholds, zero shader ABI
+changes, and zero per-car exceptions, advancing live FH4 digital dash panels
+across all 485 single-XAML player pages from **156 -> 161** (**+5 new**,
+**+1 upgraded**, **155 / 156 existing panels byte-identical**, **0 lost**,
+**0 regressed**, **0 BC3 4 × 4 atlas block overlaps**).
+
+### Confirmed-static rules and sampler RE
+
+1. **No-op constant `Canvas.Top` / `Canvas.Left` storyboard tracks
+   (`storyboards.py`: `_is_noop_canvas_pos`, `+3` new)**:
+   - On `AST_V12Vantages_14`, `AST_VantageGT12_16`, and
+     `AST_VanquishZagato_18`, `Gear Analog` animates `Shift_R` and `Shift_N`
+     with a single `KeyTime="0"` `(Canvas.Top)` keyframe identically equal to
+     each element's static `Canvas.Top` (`8.167` / `8`).
+   - When a `DoubleAnimationUsingKeyFrames` / `DoubleAnimation` targets
+     `Canvas.Top` or `Canvas.Left` on a unique element (with no `Style`
+     ambiguity, no `By`/`EasingFunction`/`KeySpline`/`IsAdditive`/`IsCumulative`,
+     and every keyframe identically equal to the static base value), the track
+     produces zero motion across the timeline and is excluded from
+     `geom_targets` / `anim_map["other"]`. Real animated `ScaleX`/`ScaleY`
+     envelopes (`0.5..0.8` and `0.65..1`) remain in `geom_targets`/`anim_map`
+     and the targets stay in `all_targets`, so off-crop `DG4_PF_Ronda_Seven`
+     live gear unlocks while the PRND centered-Speed island stays blocked.
+2. **Paint-inert `IsEnabled` on plain `<Rectangle>`
+   (`storyboards.py`: `_is_inert_rect_enabled`, `+2` new)**:
+   - In WPF (`System.Windows.Shapes.Shape`) and AVUI (`AVUI::Shape`),
+     `UIElement.IsEnabled` governs input hit-testing/routing only;
+     `Shape.OnRender` paints `<Rectangle>` `Fill`/`Stroke` unconditionally
+     unless a `Trigger`, `DataTrigger`, `MultiTrigger`, `Style`,
+     `ControlTemplate`, non-empty `VisualState`, or `{Binding}` observes
+     `IsEnabled`.
+   - On `FER_599XX_10` and `FER_599XXEvolution_12`, `Hatch_6` is a plain
+     unstyled `<Rectangle>` with no children, no page-level property/data
+     triggers, no `Style` targeting `Rectangle`/`Shape`/`UIElement`, only
+     empty `Day`/`Night` `VisualState` markers, and no `IsEnabled` /
+     `ElementName` bindings. Ignoring only proven paint-inert `IsEnabled`
+     tracks while keeping `Hatch_6`'s `Visibility` track intact unlocks
+     **6 islands / 12 layers** at `512 × 512` (`MaxRpm=10000`) on both cars.
+3. **Out-of-bounds UV sampler addressing (`FER_812Superfast_18`, skipped —
+   confirmed-static `WRAP`, not `CLAMP`)**:
+   - Disassembling all 8 PC pixel shaders for `digitalgauge` and
+     `digitalgauge_clearcoat` in Steam `media/_library/Shaders.zip`
+     (`CarLightScenario`, `CarLOD15LightScenario`, `SimpleCarLightScenario`,
+     `CarDebugLightingLightScenario`) confirms `DigitalGaugeTexture`
+     (`T4[12]` / `T3[12]` / `T1[12]`) is always sampled with **`S1[1]`** (`s1`,
+     space 0) from raw VS output `mad o0.xy, v2.xyxx, CB0[1][1].ywyy,
+     CB0[1][1].xzxx` (no `saturate` or clamp in VS or PS).
+   - Across all embedded World/Car DXBC shaders with `RDEF` in
+     `ForzaHorizon4.exe` sharing the exact same global root signature
+     (`s0..s11`, `t1=SpecularCubeMap`, `t8=SSAOMap`, `t108..114=PSSM/CSM`,
+     `t115=g_CloudShadow`, `t117=g_CloudShadowCube`, `t123=AOVolumeTexture`;
+     e.g. file offsets `0x5695ef0`, `0x56d0820`, `0x57f3d90`):
+     - **`s0` = `g_samplerLinearClamp`** (`16 / 16`; used by `digitalgauge` PS
+       for `T3[8]` `SSAOMap` and `T20[123]` `AOVolumeTexture`);
+     - **`s1` = `g_samplerLinearWrap`** (`18 / 18`; used by `digitalgauge` PS
+       for `T18[115]` `g_CloudShadow`, `T19[117]` `g_CloudShadowCube`, and
+       **`T4[12]` `DigitalGaugeTexture`**).
+   - Because FH4 samples `DigitalGaugeTexture` with **`WRAP` addressing**
+     (`g_samplerLinearWrap`), `FER_812Superfast_18`'s bottom composite
+     (`y = 720..723.758`, `v = 1.0..1.00522`) wraps to canvas rows
+     `y = 0..3.758` rather than repeating row `719`. Clamped edge-padded OOB
+     rendering is therefore **skipped**; both OOB UV guards stay intact,
+     keeping `FER_812Superfast_18`, `FER_F12_13`, and `FER_F12tdf_15`
+     byte-identical until wrap-aware OOB evaluation is added.
+4. **Isolated composite `v3` wipe (`tach.py`, `digits.py`, `__init__.py`,
+   `+1` upgrade)**:
+   - Enables isolated single-wipe `Rectangle` evaluation inside composite tach
+     islands (`_eval_wipe` with `_build_wipe` still enforcing strictly one
+     dynamic op on the island, `_layer_key` in `_eval_composite_backing_tach`,
+     and post-needle wipe annulus clearance in `_check_needle_z_clear`).
+   - Removes the single-speed-island cap inside `_collect_tach_composites` so
+     cars with two physical MFDs sharing the same `Speed` + `Gear` + wipe
+     canvas region (`FOR_HooniganFiestaWRC_17`: center-console `comp 12` and
+     driver-dash `comp 21`) bind both screens live onto `2048 × 2048`
+     `FORZA_DashboardWipe2K` (`archive.dash_shaders_v3`, `MaxRpm=9000`,
+     `10 -> 12` layers = `10` shift-light LED layers + `2` isolated wipe
+     layers + `Horizon_A` live gear + `Horizon_A` km/h live speed across
+     both MFDs).
+   - `MIN_JCWBuggy_18` (unverified `Horizon_A` skew pivot) and
+     `KTM_XBowGT4_18` (unbounded `FuelText` fails BC3 clearance at gear) stay
+     cleanly blocked.
+5. **PR #1374 review cleanup (`canvas.py`)**:
+   - Tightens `_text_layout` singular skew guard from `== 90` to `>= 89.999`
+     (matching `geometry.py:_parse_affine_leaf`) and guards non-finite /
+     singular `sy`, `shear`, and `slope` in `_speed_geometry` /
+     `_speed_block_box`.
+
+### 485-page replay and paired `--host-free` verification (Part 9E)
+
+Full replay across all 485 single-XAML FH4 player pages on `ocean` (`nice -n
+19`, `/srv/dsfforza/runs/part9e/{before,after}.json`, `f514185f` before vs
+Part 9E after; `470` with display meshes, `0` errors, `0` BC3 4 × 4 block
+overlaps across all `161` live panels):
+
+- **Coverage**: **156 -> 161** (`+5` new, `+1` upgraded, `0` lost, `0`
+  regressed, **`155 / 156` existing panels byte-identical**):
+  - **+3 new (constant `Canvas.Top`)**: `AST_V12Vantages_14` (`1024 × 1024`,
+    `DG4_PF_Ronda_Seven` `1.0×` gear), `AST_VantageGT12_16` (`1024 × 1024`,
+    tight `DG4_PF_Ronda_Seven` `1.0×` gear), `AST_VanquishZagato_18`
+    (`1024 × 1024`, tight `DG4_PF_Ronda_Seven` `1.0×` gear).
+  - **+2 new (paint-inert `IsEnabled`)**: `FER_599XX_10`,
+    `FER_599XXEvolution_12` (`512 × 512`, `6` tach islands / `12` layers,
+    `MaxRpm=10000`).
+  - **+1 upgraded (isolated composite `v3` wipe)**: `FOR_HooniganFiestaWRC_17`
+    (`512 × 512` `20i / 10L` -> `2048 × 2048` `FORZA_DashboardWipe2K`
+    `22i / 12L` [`2` wipe layers, `MaxRpm=9000`] + dual-MFD `Horizon_A` gear
+    + `Horizon_A` km/h speed at `1.0×`).
+  - **Blocked / controls unchanged**: all 6 conditional Rank 2 cars
+    (`AUD_RS3_11`, `AUD_RS4Avant_13`, `AUD_RS4_06`, `AUD_RS6_09`,
+    `HOL_HSVGTS_11`, `INF_Q60_16`), `KTM_XBowGT4_18` (`None`), and
+    `MIN_JCWBuggy_18`, `FER_812Superfast_18`, `FER_F12_13`, `FER_F12tdf_15`
+    (all byte-identical).
+
+Matched 6-car paired `--host-free` builds on `ocean`
+(`/srv/dsfforza/runs/part9e/{pkg_before,pkg_after}`, shared manifest
+`specifications.json`, `12 / 12` `dsfcar.validate == []`; offline `1280 × 720`
+physical `DAY` DriverEye renders via `car_render.load_scene` +
+`render_compare.cockpit_camera`):
+
+| Car | Delta | VEHC kind 1 delta | `requires` delta | Changed DriverEye px |
+| --- | --- | ---: | --- | ---: |
+| `AST_V12Vantages_14` | NEW `DG4_PF_Ronda_Seven` live gear (`1024 × 1024`) | `+1,052,672 B` | unchanged (Volt) | `366` |
+| `FER_599XX_10` | NEW `6i / 12L` tach LEDs (`512 × 512`) | `+274,432 B` | `+dash_shaders_v1` | `135` |
+| `FOR_HooniganFiestaWRC_17` | UPGRADED `20i/10L -> 22i/12L` (`v3` wipe + dual-MFD gear/km/h, `2048 × 2048`) | `+3,948,544 B` | `v1 -> v3` | `5,826` |
+| `FER_812Superfast_18` | CONTROL (OOB wrap guard) | `+0 B` (identical) | unchanged | `0` |
+| `FER_F12_13` | CONTROL (`2048 × 2048` v2) | `+0 B` (identical) | unchanged | `0` |
+| `MAZ_MX5_16` | CONTROL (`512 × 512` Volt) | `+0 B` (identical) | unchanged | `0` |
+
+All 3 changed cars leave VEHC kinds `0` and `2` byte-identical; all 3 controls
+are 100% byte-identical across all `.dsfcar` members and VEHC kinds `0 / 1 / 2`.
+
+Still open in #935: wrap-aware OOB UV sampling (`FER_812Superfast_18`),
+`LineHeight` overrides (`AUD_RS3_11`, `AUD_RS4Avant_13`, `AUD_RS4_06`),
+automatic `Horizon_A` height (`AUD_RS6_09`, `HOL_HSVGTS_11`, `INF_Q60_16`,
+`MIN_JCWBuggy_18`), kerning, automatic width, and non-DSF telemetry channels
+(fuel, temperature, odometer, trip, clock).

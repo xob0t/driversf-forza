@@ -74,6 +74,7 @@ from dsfforza.convert.fh4_gauges.tach import (
     _apply_static_op_srgb,
     _build_tach_island_layers,
     _eval_tach_node,
+    _layer_key,
     _TachEvalState,
 )
 from dsfforza.formats import carbin
@@ -1436,7 +1437,7 @@ def _eval_composite_backing_tach(
             if out is None:
                 return None
             st, tst, (base_rgb, layers) = out
-            sig = tuple((box, tr.pack(), tile.shape, tile.tobytes()) for box, tr, tile in layers)
+            sig = tuple(map(_layer_key, layers))
             if ref_layer_sig is None:
                 ref_layer_sig = sig
             elif sig != ref_layer_sig:
@@ -1593,6 +1594,12 @@ def _check_needle_z_clear(
                         float((ox + px1) * step),
                         float((oy + py1) * step),
                     )
+                    if not _box_clear_of_annulus(obox, piv_x, piv_y, r_min, r_max, pad=1.0 / scale):
+                        return False
+                elif op.kind == "wipe":
+                    bar, offset, _, _ = op.payload
+                    b0, b1 = bar.bounds(offset, 0), bar.bounds(offset, -1)
+                    obox = (min(b0[0], b1[0]), min(b0[1], b1[1]), max(b0[2], b1[2]), max(b0[3], b1[3]))
                     if not _box_clear_of_annulus(obox, piv_x, piv_y, r_min, r_max, pad=1.0 / scale):
                         return False
     return True

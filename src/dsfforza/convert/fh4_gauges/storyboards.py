@@ -14,6 +14,29 @@ from dsfforza.convert.fh4_gauges.resources import _LOCAL, _NAME, _TARGET_REF, _U
 _OPACITY_PROPS = frozenset({"(UIElement.Opacity)", "Opacity"})
 _VISIBILITY_PROPS = frozenset({"(UIElement.Visibility)", "Visibility"})
 _VIS_OR_OPACITY_PROPS = _OPACITY_PROPS | _VISIBILITY_PROPS
+_CANVAS_POS_PROPS = {
+    "(Canvas.Top)": "Canvas.Top",
+    "Canvas.Top": "Canvas.Top",
+    "(Canvas.Left)": "Canvas.Left",
+    "Canvas.Left": "Canvas.Left",
+}
+_IS_ENABLED_PROPS = frozenset({"(UIElement.IsEnabled)", "IsEnabled"})
+_IS_ENABLED_TRACK_TAGS = frozenset(
+    {
+        f"{_UI}BooleanAnimationUsingKeyFrames",
+        f"{_UI}ObjectAnimationUsingKeyFrames",
+        f"{_UI}BooleanAnimation",
+    }
+)
+_RECT_ALLOWED_CHILDREN = frozenset(
+    {
+        f"{_UI}Rectangle.RenderTransform",
+        f"{_UI}Rectangle.Fill",
+    }
+)
+_TRIGGER_OR_TEMPLATE_TAGS = frozenset({"Trigger", "DataTrigger", "MultiTrigger", "MultiDataTrigger", "ControlTemplate"})
+_UNSAFE_BINDING_TAGS = frozenset({"MultiBinding", "PriorityBinding", "TemplateBinding", "RelativeSource"})
+_RECT_STYLE_TYPES = ("Rectangle", "Shape", "FrameworkElement", "UIElement", "Visual", "DependencyObject")
 _VIS_VALUES = {
     "Visible": "Visible",
     "Hidden": "Hidden",
@@ -199,7 +222,102 @@ def _page_gear_range(page: ET.Element) -> tuple[int, int] | None:
     return (lo, hi) if hi > lo else None
 
 
-def _other_sbs_compatible(page: ET.Element, sb_key: str, tracks: dict, controlled_sbs: set[str]) -> bool:
+def _named_nodes(page: ET.Element) -> dict[str, list[ET.Element]]:
+    """Index all elements on `page` by `x:Name` or unqualified `Name`."""
+    nodes: dict[str, list[ET.Element]] = {}
+    for el in page.iter():
+        name = el.get(_NAME) or el.get("Name")
+        if name:
+            nodes.setdefault(name, []).append(el)
+    return nodes
+
+
+def _is_noop_canvas_pos(track: ET.Element, target: str, prop: str, named_nodes: dict[str, list[ET.Element]]) -> bool:
+    """True when a Canvas.Left/Top track stays identically equal to the unique target's explicit static base value."""
+    attr = _CANVAS_POS_PROPS.get(prop)
+    if attr is None or track.tag not in {f"{_UI}DoubleAnimationUsingKeyFrames", f"{_UI}DoubleAnimation"}:
+        return False
+    nodes = named_nodes.get(target)
+    if not nodes or len(nodes) != 1:
+        return False
+    raw = nodes[0].get(attr)
+    if raw is None:
+        return False
+    try:
+        base = float(raw)
+    except ValueError:
+        return False
+    if not math.isfinite(base):
+        return False
+    if track.tag == f"{_UI}DoubleAnimationUsingKeyFrames" and any(
+        _parse_keytime_any(k.get("KeyTime")) is None for k in track
+    ):
+        return False
+    vals = _track_values(track)
+    return vals is not None and all(v == base for v in vals)
+
+
+def _style_targets_rect_or_enabled(style: ET.Element) -> bool:
+    tt = style.get("TargetType", "")
+    if not tt or any(kind in tt for kind in _RECT_STYLE_TYPES):
+        return True
+    return any("IsEnabled" in s.get("Property", "") for s in style.findall(f".//{_UI}Setter"))
+
+
+def _elem_observes_is_enabled(el: ET.Element, target: str) -> bool:
+    ltag = el.tag.split("}")[-1]
+    if ltag in _TRIGGER_OR_TEMPLATE_TAGS or ltag in _UNSAFE_BINDING_TAGS:
+        return True
+    if ltag == "Style" and _style_targets_rect_or_enabled(el):
+        return True
+    if ltag == "VisualState" and (len(el) > 0 or bool(el.attrib.keys() - {_NAME, "Name"})):
+        return True
+    text = el.text or ""
+    if "IsEnabled" in text or (ltag.endswith(("ElementName", "Reference")) and target in text):
+        return True
+    for k, v in el.attrib.items():
+        if k == "Storyboard.TargetProperty" and el.tag in _IS_ENABLED_TRACK_TAGS and v in _IS_ENABLED_PROPS:
+            continue
+        if "IsEnabled" in k or "IsEnabled" in v or "RelativeSource" in k or "RelativeSource" in v:
+            return True
+        if ("ElementName" in k or "ElementName" in v or "Reference" in k or "x:Reference" in v) and target in v:
+            return True
+    return False
+
+
+def _page_observes_is_enabled(page: ET.Element, target: str) -> bool:
+    """True when any Trigger, Style, VisualState, or Binding on `page` could observe `IsEnabled` on `target`."""
+    return any(_elem_observes_is_enabled(el, target) for el in page.iter())
+
+
+def _is_inert_rect_enabled(
+    page: ET.Element, track: ET.Element, target: str, prop: str, named_nodes: dict[str, list[ET.Element]]
+) -> bool:
+    """True when an IsEnabled track targets a plain unstyled <Rectangle> with no observing Trigger/Style/VisualState.
+
+    In WPF/AVUI, UIElement.IsEnabled controls hit-testing/input routing only; Shape.OnRender paints
+    Rectangle Fill and Stroke unconditionally unless a Trigger, Style, VisualState, or Binding observes it.
+    """
+    if prop not in _IS_ENABLED_PROPS or track.tag not in _IS_ENABLED_TRACK_TAGS:
+        return False
+    nodes = named_nodes.get(target)
+    if not nodes or len(nodes) != 1:
+        return False
+    node = nodes[0]
+    if node.tag != _UI + "Rectangle" or any(k.endswith(("Style", "OpacityMask", "Effect")) for k in node.attrib):
+        return False
+    if any(c.tag not in _RECT_ALLOWED_CHILDREN for c in node):
+        return False
+    return not _page_observes_is_enabled(page, target)
+
+
+def _other_sbs_compatible(
+    page: ET.Element,
+    sb_key: str,
+    tracks: dict,
+    controlled_sbs: set[str],
+    named_nodes: dict[str, list[ET.Element]],
+) -> bool:
     """Confirm no other storyboard conflicts with AnalogGear targets (allows overridden single-play startup)."""
     for other_sb in page.findall(f".//{_UI}Storyboard"):
         okey = other_sb.get(f"{_X}Key", "")
@@ -210,9 +328,11 @@ def _other_sbs_compatible(page: ET.Element, sb_key: str, tracks: dict, controlle
             tn = next((v for k, v in tr.items() if k.endswith("TargetName")), None)
             if tn not in tracks:
                 continue
+            prop = tr.get("Storyboard.TargetProperty", "")
+            if _is_inert_rect_enabled(page, tr, tn, prop, named_nodes):
+                continue
             if is_ctrl or not (_is_single_play(other_sb) and _is_single_play(tr)):
                 return False
-            prop = tr.get("Storyboard.TargetProperty", "")
             pk = "vis" if prop in _VISIBILITY_PROPS else ("op" if prop in _OPACITY_PROPS else None)
             if pk is None or pk not in tracks[tn] or tracks[tn][pk][0][0] != 0.0:
                 return False
@@ -252,7 +372,7 @@ def _parse_analog_gear(page: ET.Element) -> _AnalogGearPlan | None:
         for c in page.findall(f".//{_LOCAL}StoryboardController")
         if (m := _TARGET_REF.search(c.get("Target", ""))) is not None
     }
-    if not _other_sbs_compatible(page, sb_key, tracks, controlled_sbs):
+    if not _other_sbs_compatible(page, sb_key, tracks, controlled_sbs, _named_nodes(page)):
         return None
     return _AnalogGearPlan(sb_key, gear_range[0], gear_range[1], tracks)
 
@@ -387,7 +507,12 @@ def _parse_loaded_flash(
 
 
 def _tach_other_sbs_compatible(
-    page: ET.Element, own_sbs: set[str], managed: set[str], tracks: dict, controlled_sbs: set[str]
+    page: ET.Element,
+    own_sbs: set[str],
+    managed: set[str],
+    tracks: dict,
+    controlled_sbs: set[str],
+    named_nodes: dict[str, list[ET.Element]],
 ) -> set[str]:
     """Return subset of `managed` targets conflicted by another storyboard (allows overridden single-play startup)."""
     bad: set[str] = set()
@@ -400,10 +525,12 @@ def _tach_other_sbs_compatible(
             tn = next((v for k, v in tr.items() if k.endswith("TargetName")), None)
             if tn not in managed:
                 continue
+            prop = tr.get("Storyboard.TargetProperty", "")
+            if _is_inert_rect_enabled(page, tr, tn, prop, named_nodes):
+                continue
             if is_ctrl or not (_is_single_play(other_sb) and _is_single_play(tr)):
                 bad.add(tn)
                 continue
-            prop = tr.get("Storyboard.TargetProperty", "")
             pk = "vis" if prop in _VISIBILITY_PROPS else ("op" if prop in _OPACITY_PROPS else None)
             if pk is None or tn not in tracks or pk not in tracks[tn] or tracks[tn][pk][0][0] != 0.0:
                 bad.add(tn)
@@ -468,7 +595,11 @@ def _parse_wipe(page: ET.Element, name: str, tracks: list[ET.Element]) -> wipe.W
 
 
 def _collect_tach_sbs(
-    ctrls: list[ET.Element], sbs: dict[str, ET.Element], dup_keys: set[str]
+    page: ET.Element,
+    ctrls: list[ET.Element],
+    sbs: dict[str, ET.Element],
+    dup_keys: set[str],
+    named_nodes: dict[str, list[ET.Element]],
 ) -> tuple[set[str], dict, set[str], dict[str, list[ET.Element]]] | None:
     sb_keys: set[str] = set()
     tracks: dict[str, dict[str, tuple[tuple[float, str | float, bool], ...]]] = {}
@@ -491,7 +622,9 @@ def _collect_tach_sbs(
             tn = next((v for k, v in tr.items() if k.endswith("TargetName")), None)
             parsed = _parse_vis_op_track(tr)
             if parsed is None:
-                if tn:
+                if tn and not _is_inert_rect_enabled(
+                    page, tr, tn, tr.get("Storyboard.TargetProperty", ""), named_nodes
+                ):
                     other.setdefault(tn, []).append(tr)
                 continue
             ptn, pk, kfs = parsed
@@ -518,7 +651,8 @@ def _parse_tach_plan(page: ET.Element) -> _TachPlan | None:
         if k in sbs:
             dup_keys.add(k)
         sbs[k] = sb
-    collected = _collect_tach_sbs(ctrls, sbs, dup_keys)
+    named_nodes = _named_nodes(page)
+    collected = _collect_tach_sbs(page, ctrls, sbs, dup_keys, named_nodes)
     if collected is None:
         return None
     sb_keys, tracks, unsupported, other = collected
@@ -547,7 +681,9 @@ def _parse_tach_plan(page: ET.Element) -> _TachPlan | None:
             unsupported.add(tn)
             flash_t0.pop(tn, None)
     managed = set(tracks) | set(flash_t0) | set(wipes)
-    unsupported.update(_tach_other_sbs_compatible(page, sb_keys | flash_sbs, managed, tracks, controlled_sbs))
+    unsupported.update(
+        _tach_other_sbs_compatible(page, sb_keys | flash_sbs, managed, tracks, controlled_sbs, named_nodes)
+    )
     for tn in unsupported:
         tracks.pop(tn, None)
         wipes.pop(tn, None)
@@ -778,6 +914,7 @@ def _page_context(page: ET.Element):
         if match := _TARGET_REF.search(ctrl.get("Target", "")):
             controlled_sbs.add(match.group(1).strip())
     all_targets = {v for e in page.iter() for k, v in e.items() if k.endswith("TargetName")}
+    named_nodes = _named_nodes(page)
     active_zero_targets: set[str] = set()
     geom_targets: set[str] = set()
     anim_map: dict[str, dict] = {}
@@ -788,7 +925,10 @@ def _page_context(page: ET.Element):
             if target is None:
                 continue
             prop = e.get("Storyboard.TargetProperty", "")
-            if prop not in _VIS_OR_OPACITY_PROPS:
+            if prop not in _VIS_OR_OPACITY_PROPS and not (
+                _is_noop_canvas_pos(e, target, prop, named_nodes)
+                or _is_inert_rect_enabled(page, e, target, prop, named_nodes)
+            ):
                 geom_targets.add(target)
                 _record_geom_anim(anim_map, target, e, prop)
             if is_controlled or not _opacity_ends_zero(e, sb):

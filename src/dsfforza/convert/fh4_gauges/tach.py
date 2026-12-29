@@ -291,7 +291,6 @@ def _eval_wipe(node, px, py, name, vis, op, anc_chain, tst, parent_m=None):
     col = _xaml_colour(node.get("Fill"))
     if (
         parent_m is not None
-        or tst.composite
         or anc_chain
         or not tst.has_base
         or vis != "Visible"
