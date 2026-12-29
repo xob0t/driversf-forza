@@ -32,10 +32,10 @@ _RECT_ALLOWED_CHILDREN = frozenset(
     {
         f"{_UI}Rectangle.RenderTransform",
         f"{_UI}Rectangle.Fill",
-        f"{_UI}Rectangle.OpacityMask",
     }
 )
 _TRIGGER_OR_TEMPLATE_TAGS = frozenset({"Trigger", "DataTrigger", "MultiTrigger", "MultiDataTrigger", "ControlTemplate"})
+_UNSAFE_BINDING_TAGS = frozenset({"MultiBinding", "PriorityBinding", "TemplateBinding", "RelativeSource"})
 _RECT_STYLE_TYPES = ("Rectangle", "Shape", "FrameworkElement", "UIElement", "Visual", "DependencyObject")
 _VIS_VALUES = {
     "Visible": "Visible",
@@ -233,18 +233,18 @@ def _named_nodes(page: ET.Element) -> dict[str, list[ET.Element]]:
 
 
 def _is_noop_canvas_pos(track: ET.Element, target: str, prop: str, named_nodes: dict[str, list[ET.Element]]) -> bool:
-    """True when a Canvas.Left/Top track stays identically equal to the unique target's static base value."""
+    """True when a Canvas.Left/Top track stays identically equal to the unique target's explicit static base value."""
     attr = _CANVAS_POS_PROPS.get(prop)
     if attr is None or track.tag not in {f"{_UI}DoubleAnimationUsingKeyFrames", f"{_UI}DoubleAnimation"}:
         return False
     nodes = named_nodes.get(target)
     if not nodes or len(nodes) != 1:
         return False
-    node = nodes[0]
-    if attr not in node.attrib and "Style" in node.attrib:
+    raw = nodes[0].get(attr)
+    if raw is None:
         return False
     try:
-        base = float(node.get(attr, 0.0))
+        base = float(raw)
     except ValueError:
         return False
     if not math.isfinite(base):
@@ -264,24 +264,30 @@ def _style_targets_rect_or_enabled(style: ET.Element) -> bool:
     return any("IsEnabled" in s.get("Property", "") for s in style.findall(f".//{_UI}Setter"))
 
 
+def _elem_observes_is_enabled(el: ET.Element, target: str) -> bool:
+    ltag = el.tag.split("}")[-1]
+    if ltag in _TRIGGER_OR_TEMPLATE_TAGS or ltag in _UNSAFE_BINDING_TAGS:
+        return True
+    if ltag == "Style" and _style_targets_rect_or_enabled(el):
+        return True
+    if ltag == "VisualState" and (len(el) > 0 or bool(el.attrib.keys() - {_NAME, "Name"})):
+        return True
+    text = el.text or ""
+    if "IsEnabled" in text or (ltag.endswith(("ElementName", "Reference")) and target in text):
+        return True
+    for k, v in el.attrib.items():
+        if k == "Storyboard.TargetProperty" and el.tag in _IS_ENABLED_TRACK_TAGS and v in _IS_ENABLED_PROPS:
+            continue
+        if "IsEnabled" in k or "IsEnabled" in v or "RelativeSource" in k or "RelativeSource" in v:
+            return True
+        if ("ElementName" in k or "ElementName" in v or "Reference" in k or "x:Reference" in v) and target in v:
+            return True
+    return False
+
+
 def _page_observes_is_enabled(page: ET.Element, target: str) -> bool:
     """True when any Trigger, Style, VisualState, or Binding on `page` could observe `IsEnabled` on `target`."""
-    for el in page.iter():
-        ltag = el.tag.split("}")[-1]
-        if ltag in _TRIGGER_OR_TEMPLATE_TAGS:
-            return True
-        if ltag == "Style" and _style_targets_rect_or_enabled(el):
-            return True
-        if ltag == "VisualState" and (len(el) > 0 or bool(el.attrib.keys() - {_NAME, "Name"})):
-            return True
-        for k, v in el.attrib.items():
-            if k == "Storyboard.TargetProperty" and el.tag in _IS_ENABLED_TRACK_TAGS and v in _IS_ENABLED_PROPS:
-                continue
-            if "IsEnabled" in k or "IsEnabled" in v:
-                return True
-            if "ElementName" in v and target in v:
-                return True
-    return False
+    return any(_elem_observes_is_enabled(el, target) for el in page.iter())
 
 
 def _is_inert_rect_enabled(
@@ -298,7 +304,7 @@ def _is_inert_rect_enabled(
     if not nodes or len(nodes) != 1:
         return False
     node = nodes[0]
-    if node.tag != _UI + "Rectangle" or "Style" in node.attrib:
+    if node.tag != _UI + "Rectangle" or any(k.endswith(("Style", "OpacityMask", "Effect")) for k in node.attrib):
         return False
     if any(c.tag not in _RECT_ALLOWED_CHILDREN for c in node):
         return False

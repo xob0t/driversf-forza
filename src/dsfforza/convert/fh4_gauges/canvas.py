@@ -1297,6 +1297,8 @@ def _text_layout(node, px, py, st, props, parent_m):
         return None
     # _vfont_glyph_xy applies ScaleX about W/2. Shift its anchor for other origins.
     left += (1 - sx) * (origin[0] - 0.5) * w
+    if not math.isfinite(left):
+        return None
     if sy != 1 or angle != 0:
         if origin[1] != 0 and h is None:
             return None
@@ -1307,6 +1309,8 @@ def _text_layout(node, px, py, st, props, parent_m):
         shear = math.tan(math.radians(angle)) * sy
         local = np.array(((1, shear, -shear * pivot), (0, sy, (1 - sy) * pivot), (0, 0, 1)))
         parent_m = local if parent_m is None else parent_m @ local
+        if not np.isfinite(parent_m).all():
+            return None
     return font, left, top, w, sz, align, sx, parent_m, fg
 
 
@@ -1485,11 +1489,12 @@ def _speed_geometry(block: _SpeedBlock, metrics: _SpeedFontMetrics):
     centre = w / 2.0
     x = left + centre + sx * (round(w - step) - centre)
     x, baseline = _transform_xy(x, top + sz * font.ascent, transform)
+    x, baseline = float(x), float(baseline)
     # With x' = x + shear*y + tx, y' = sy*y + ty, cancelling the glyph's
     # intrinsic slant requires shear + slope*sy = sx*slant_em.
     sy = 1.0 if transform is None else float(transform[1, 1])
     shear = 0.0 if transform is None else float(transform[0, 1])
-    if not (math.isfinite(sy) and sy != 0.0 and math.isfinite(shear)):
+    if not (math.isfinite(x) and math.isfinite(baseline) and math.isfinite(sy) and sy != 0.0 and math.isfinite(shear)):
         raise ValueError("Non-finite or singular speed transform")
     slope = (sx * metrics.slant_em - shear) / sy
     if not math.isfinite(slope):
@@ -1498,7 +1503,10 @@ def _speed_geometry(block: _SpeedBlock, metrics: _SpeedFontMetrics):
     lo = origin + sx * sz * (metrics.u_min - metrics.gap_em / 2.0)
     hi = origin + sx * sz * (metrics.u_max + metrics.gap_em / 2.0)
     edges = (lo - 2.0 * sx * step, lo - sx * step, lo, hi)
-    return baseline - sy * sz * metrics.y_max, baseline - sy * sz * metrics.y_min, slope, edges
+    y_top, y_bot = baseline - sy * sz * metrics.y_max, baseline - sy * sz * metrics.y_min
+    if not all(math.isfinite(v) for v in (y_top, y_bot, slope, *edges)):
+        raise ValueError("Non-finite speed geometry")
+    return y_top, y_bot, slope, edges
 
 
 def _speed_block_box(block: _SpeedBlock) -> tuple[float, float, float, float] | None:
@@ -1510,6 +1518,8 @@ def _speed_block_box(block: _SpeedBlock) -> tuple[float, float, float, float] | 
     except ValueError:
         return None
     xs = [s - slope * y for s in (edges[0], edges[3]) for y in (y_top, y_bot)]
+    if not all(math.isfinite(v) for v in (*xs, y_top, y_bot)):
+        return None
     return min(xs), y_top, max(xs), y_bot
 
 

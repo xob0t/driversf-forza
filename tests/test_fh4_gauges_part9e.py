@@ -166,6 +166,32 @@ class ConstantCanvasPosTrackTests(unittest.TestCase):
         page = self._aston_page(top_kfs=top_track, extra_body=extra_gear)
         self.assertIsNone(fixtures._find(page, sub, uv, ix, fonts=self.fonts, images={"shift_r": self.img}))
 
+    def test_omitted_canvas_top_with_implicit_style_fails_closed(self):
+        # Implicit <Style TargetType="Image"> sets Canvas.Top="60", while the storyboard moves it to 0 at t=1s.
+        # Omitted Canvas.Top must never be assumed to be 0.0.
+        _, sub, uv, ix = _island_mesh(1060.0, 540.0, 1170.0, 660.0)
+        sb = (
+            '<Style TargetType="Image"><Setter Property="Canvas.Top" Value="60"/></Style>'
+            '<Storyboard x:Key="Gear Analog">'
+            '<DoubleAnimationUsingKeyFrames Storyboard.TargetName="Shift_R" Storyboard.TargetProperty="(Canvas.Top)">'
+            '<EasingDoubleKeyFrame KeyTime="0:0:1" Value="0"/>'
+            "</DoubleAnimationUsingKeyFrames>"
+            "</Storyboard>"
+        )
+        body = (
+            '<f:StoryboardController SeekPct="{Binding AnalogGear}" Target="{StaticResource Gear Analog}"/>'
+            '<Canvas Canvas.Left="200" Canvas.Top="500">'
+            '<Image x:Name="Shift_R" Canvas.Left="66.163" Width="35" Height="35" '
+            'Source="game:/media/cars/TEST/UI/shift_r.png" Stretch="Fill"/>'
+            "</Canvas>"
+            '<f:FastTextBlock Text="{Binding Gear}" FontFamily="DG4_PF_Ronda_Seven" Foreground="White" '
+            'TextAlignment="Center" Canvas.Left="1080" Canvas.Top="560" Width="60" FontSize="48"/>'
+        )
+        page = fixtures._page(body, resources=sb, min_gear=-1, max_gear=6)
+        _, _, _, _, anim_map, _, _ = storyboards._page_context(page)
+        self.assertIn("other", anim_map["Shift_R"])
+        self.assertIsNone(fixtures._find(page, sub, uv, ix, fonts=self.fonts, images={"shift_r": self.img}))
+
 
 class InertRectIsEnabledTests(unittest.TestCase):
     def _page_with_enabled(
@@ -234,10 +260,47 @@ class InertRectIsEnabledTests(unittest.TestCase):
                 '<VisualState x:Name="Disabled"><Storyboard/></VisualState>'
                 "</VisualStateGroup></VisualStateManager.VisualStateGroups>",
             },
-            # Another element binds ElementName=Hatch_6
+            # Another element binds ElementName=Hatch_6 via markup extension
             {
                 "extra_body": '<Rectangle Fill="White" Opacity="{Binding IsEnabled, ElementName=Hatch_6}" '
                 'Canvas.Left="500" Canvas.Top="500" Width="10" Height="10"/>',
+            },
+            # Element-form <Binding ElementName="Hatch_6"><Binding.Path>IsEnabled</Binding.Path></Binding>
+            {
+                "extra_body": '<Rectangle Fill="White" Canvas.Left="500" Canvas.Top="500" Width="10" Height="10">'
+                '<Rectangle.Opacity><Binding ElementName="Hatch_6"><Binding.Path>IsEnabled</Binding.Path></Binding>'
+                "</Rectangle.Opacity></Rectangle>",
+            },
+            # Element-form <Binding> with child <Binding.ElementName>
+            {
+                "extra_body": '<Rectangle Fill="White" Canvas.Left="500" Canvas.Top="500" Width="10" Height="10">'
+                "<Rectangle.Opacity><Binding><Binding.ElementName>Hatch_6</Binding.ElementName></Binding>"
+                "</Rectangle.Opacity></Rectangle>",
+            },
+            # Element-form <Binding> inside a referenced brush resource
+            {
+                "extra_resources": '<SolidColorBrush x:Key="BoundBrush" Color="White">'
+                '<SolidColorBrush.Opacity><Binding ElementName="Hatch_6"><Binding.Path>IsEnabled</Binding.Path>'
+                "</Binding></SolidColorBrush.Opacity></SolidColorBrush>",
+            },
+            # Static OpacityMask attribute on Hatch_6
+            {
+                "target_xml": '<Rectangle x:Name="Hatch_6" Fill="#FFF4F4F5" OpacityMask="#00000000" '
+                'Canvas.Left="104" Canvas.Top="133" Width="20" Height="20" Visibility="Hidden"/>',
+            },
+            # Static <Rectangle.OpacityMask> property-element child on Hatch_6
+            {
+                "target_xml": '<Rectangle x:Name="Hatch_6" Fill="#FFF4F4F5" '
+                'Canvas.Left="104" Canvas.Top="133" Width="20" Height="20" Visibility="Hidden">'
+                '<Rectangle.OpacityMask><SolidColorBrush Color="#00000000"/></Rectangle.OpacityMask></Rectangle>',
+            },
+            # Bound <Rectangle.OpacityMask> on Hatch_6
+            {
+                "target_xml": '<Rectangle x:Name="Hatch_6" Fill="#FFF4F4F5" '
+                'Canvas.Left="104" Canvas.Top="133" Width="20" Height="20" Visibility="Hidden">'
+                '<Rectangle.OpacityMask><SolidColorBrush Color="White">'
+                '<SolidColorBrush.Opacity><Binding RelativeSource="{RelativeSource Self}" Path="IsEnabled"/>'
+                "</SolidColorBrush.Opacity></SolidColorBrush></Rectangle.OpacityMask></Rectangle>",
             },
         )
         for idx, kw in enumerate(cases):
@@ -449,6 +512,8 @@ class TextGuardCleanupTests(unittest.TestCase):
             self.assertIsNone(canvas._text_layout(node, 0, 0, st, {}, None), bad_angle)
         ok_node = t_9d._block("1", '<SkewTransform AngleX="89.0"/>')
         self.assertIsNotNone(canvas._text_layout(ok_node, 0, 0, st, {}, None))
+        overflow_node = t_9d._block("1", '<ScaleTransform ScaleY="1e308"/>')
+        self.assertIsNone(canvas._text_layout(overflow_node, 0, 0, st, {}, None))
 
     def test_speed_geometry_rejects_singular_or_nonfinite_slope(self):
         f = t_9d._font()
@@ -459,6 +524,7 @@ class TextGuardCleanupTests(unittest.TestCase):
             np.array(((1.0, math.inf, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))),
             np.array(((1.0, math.nan, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))),
             np.array(((1.0, 1e200, 0.0), (0.0, 1e-200, 0.0), (0.0, 0.0, 1.0))),
+            np.array(((1.0, 0.0, 0.0), (0.0, 1e308, 0.0), (0.0, 0.0, 1.0))),
         ):
             block = (f, 30.0, 40.0, 110.0, 32.0, 1.0, bad_m)
             with self.assertRaises(ValueError):
