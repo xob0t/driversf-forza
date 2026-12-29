@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert import glass
+from dsfforza.convert.cockpit.body_art import plan_cockpit_decals, split_tri_mask
 from dsfforza.convert.cockpit.geometry import (
     DIGITAL_TECHNIQUES,
     DISPLAY_COLOUR,
@@ -315,6 +316,29 @@ class CockpitBinding:
             return self.materials.textured
         return shared.get(kind)
 
+    def _split_route(self, sub):
+        """Return `Route` for an opaque (`clip < 0`) body-artwork route whose triangles
+        split between `FORZA_Decal_LOD1` (`selected`) and `INTERIOR_PAINT` (`~selected`)."""
+        if self.decal_plan is None:
+            return None
+        sid = id(sub)
+        route = self.decals.get(sid)
+        if route is None or route.selected.all():
+            return None
+        info = self.decal_plan.sub_info.get(sid)
+        if info is None or self.decal_plan.materials[info[0]][1].clip >= 0:
+            return None
+        return route
+
+    def sub_tri_materials(self, _section, sub, material: bytes, _lamps, ks=None) -> dict[bytes, object] | None:
+        route = self._split_route(sub)
+        if route is None:
+            return None
+        paint = self.materials.shared.get("paint") if self.materials is not None else None
+        if paint is None or paint == material:
+            return None
+        return split_tri_mask(route.selected, ks, material, paint)
+
     def sub_uv_fn(self, section, sub):
         if sub.material.lower() in DIGITAL_TECHNIQUES:
             key = ("display",) + DISPLAY_COLOUR
@@ -327,6 +351,11 @@ class CockpitBinding:
         if self.decal_plan is not None and (info := self.decal_plan.sub_info.get(id(sub))) is not None:
             lay = self.decal_plan.layout_for(info)
             xf = sub.uv_transform
+            if (route := self._split_route(sub)) is not None:
+                sel, puv = route.selected, self._paint_uv
+                return lambda k, raw, _lay=lay, _xf=xf, _sel=sel, _puv=puv: (
+                    _lay.map_single(raw, _xf) if _sel[k] else ([_puv] * len(raw), None)
+                )
             return lambda _k, raw, _lay=lay, _xf=xf: _lay.map_single(raw, _xf)
         if self.texturing.material(section, sub) == fm.TRIM and not self._chrome(section, sub):
             key = ("flat",) + self._flat_colour(section, sub)
@@ -342,6 +371,8 @@ class CockpitBinding:
             key = ("flat",) + self._flat_colour(section, sub)
             return None, self.texturing.solid_uv(key), None, (key,)
         if self.decal_plan is not None and (info := self.decal_plan.sub_info.get(id(sub))) is not None:
+            if (route := self._split_route(sub)) is not None and len(k_arr) and not route.selected[k_arr[0]]:
+                return None, self._paint_uv, None, (None,)
             return self.decal_plan.layout_for(info).map_batch(raw_uv0, sub.uv_transform)
         if self.texturing.material(section, sub) == fm.TRIM and not self._chrome(section, sub):
             key = ("flat",) + self._flat_colour(section, sub)
@@ -356,6 +387,8 @@ class CockpitBinding:
             key = ("flat",) + self._flat_colour(section, sub)
             return [self.texturing.solid_uv(key)] * len(raw_uvs), key
         if self.decal_plan is not None and (info := self.decal_plan.sub_info.get(id(sub))) is not None:
+            if (route := self._split_route(sub)) is not None and not route.selected[triangle_index]:
+                return [self._paint_uv] * len(raw_uvs), None
             return self.decal_plan.layout_for(info).map_single(raw_uvs, sub.uv_transform)
         if self.texturing.material(section, sub) == fm.TRIM and not self._chrome(section, sub):
             key = ("flat",) + self._flat_colour(section, sub)
@@ -2127,9 +2160,7 @@ def convert_interior(
         active_shell_ids.update(id(s) for s in cur_shell)
         decal_plan = None
         if use_decals:
-            from dsfforza.convert import decals
-
-            decal_plan = decals.plan_cockpit(
+            decal_plan = plan_cockpit_decals(
                 car.folder,
                 (*current, *chase_current),
                 atlases=atlases,
@@ -2168,6 +2199,8 @@ def convert_interior(
                             max_subs += 1 + (3 * nt) // (0xFFFF - 3)
             decal_tex_sizes = tuple(decal_plan.min_bytes.values()) if decal_plan is not None else ()
             decal_mat_count = len(decal_plan.materials) if decal_plan is not None else 0
+            if decal_plan is not None:
+                max_subs += sum(1 for r in decal_plan.routes.values() if not r.selected.all())
             probe_mdxn_upper, probe_read_upper = _probe_size_upper(
                 stream,
                 interior,

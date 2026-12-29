@@ -900,6 +900,7 @@ class ChaseBinding:
         self.inner, self.texturing, self.flats = inner, inner.texturing, flats
         self.swatches = swatches or {}
         self.atlas_triangles = self.flat_triangles = 0  # textured triangles drawn, from the atlas / flat
+        self._partial_masks: dict[int, object] = {}
 
     @staticmethod
     def _source(section, sub):
@@ -951,6 +952,45 @@ class ChaseBinding:
             )
         return self.inner.material(src_section, src_sub, shared)
 
+    def _culled_paint_mask(self, section, sub, src_sub):
+        """Boolean paint-artwork mask for a lazily-culled chase copy of a split body route."""
+        mask = self._partial_masks.get(id(sub))
+        if mask is not None:
+            return mask
+        plan = getattr(self.inner, "decal_plan", None)
+        if plan is None:
+            return None
+        info = plan.sub_info.get(id(src_sub))
+        if info is None:
+            return None
+        cached = getattr(plan, "alpha_pos_masks", {}).get(info[1])
+        if cached is None:
+            return None
+        from dsfforza.convert import decals
+
+        summed_pos, alpha_pos = cached
+        mask = decals.paint_mask(decals.source_uv(section, sub), summed_pos, alpha_pos)
+        self._partial_masks[id(sub)] = mask
+        return mask
+
+    def sub_tri_materials(self, section, sub, material, lamps, ks=None):
+        src_section, src_sub = self._source(section, sub)
+        if id(sub) == id(src_sub):
+            fn = getattr(self.inner, "sub_tri_materials", None)
+            return fn(src_section, src_sub, material, lamps, ks) if fn is not None else None
+        split_fn = getattr(self.inner, "_split_route", None)
+        if split_fn is None or split_fn(src_sub) is None:
+            return None
+        paint = self.inner.materials.shared.get("paint") if getattr(self.inner, "materials", None) is not None else None
+        if paint is None or paint == material:
+            return None
+        mask = self._culled_paint_mask(section, sub, src_sub)
+        if mask is None:
+            return None
+        from dsfforza.convert.cockpit.body_art import split_tri_mask
+
+        return split_tri_mask(mask, ks, material, paint)
+
     def sub_uv_fn(self, section, sub):
         from dsfforza.convert import dsf_materials as dm
 
@@ -962,6 +1002,14 @@ class ChaseBinding:
             if found and swatch_key is not None:
                 suv = t.solid_uv(swatch_key)
                 return lambda _k, raw, _suv=suv, _key=swatch_key: ([_suv] * len(raw), _key)
+            if (mask := self._partial_masks.get(id(sub))) is not None:
+                info = self.inner.decal_plan.sub_info[id(src_sub)]
+                lay = self.inner.decal_plan.layout_for(info)
+                xf = sub.uv_transform
+                puv = self.inner.paint_uv
+                return lambda k, raw, _lay=lay, _xf=xf, _m=mask, _puv=puv: (
+                    _lay.map_single(raw, _xf) if _m[k] else ([_puv] * len(raw), None)
+                )
             return self.inner.sub_uv_fn(src_section, src_sub)
         family = m.family
         size = t.src_sizes[family]
@@ -1006,6 +1054,15 @@ class ChaseBinding:
 
         return _chase_fn
 
+    def _partial_batch(self, sub, src_sub, k_arr, raw_uv0):
+        mask = self._partial_masks.get(id(sub))
+        if mask is None:
+            return None
+        if len(k_arr) and not mask[k_arr[0]]:
+            return None, self.inner.paint_uv, None, (None,)
+        info = self.inner.decal_plan.sub_info[id(src_sub)]
+        return self.inner.decal_plan.layout_for(info).map_batch(raw_uv0, sub.uv_transform)
+
     def sub_uv_batch(self, section, sub, k_arr, raw_uv0):
         import numpy as np
 
@@ -1018,6 +1075,8 @@ class ChaseBinding:
             found, swatch_key = self._swatch_key(section, sub)
             if found and swatch_key is not None:
                 return None, t.solid_uv(swatch_key), None, (swatch_key,)
+            if (partial := self._partial_batch(sub, src_sub, k_arr, raw_uv0)) is not None:
+                return partial
             return self.inner.sub_uv_batch(src_section, src_sub, k_arr, raw_uv0)
         if isinstance(m, dm.TileWrapped):
             return None
@@ -1092,6 +1151,11 @@ class ChaseBinding:
             found, swatch_key = self._swatch_key(section, sub)
             if found and swatch_key is not None:
                 return [t.solid_uv(swatch_key)] * len(raw_uvs), swatch_key
+            if (mask := self._partial_masks.get(id(sub))) is not None:
+                if not mask[triangle_index]:
+                    return [self.inner.paint_uv] * len(raw_uvs), None
+                info = self.inner.decal_plan.sub_info[id(src_sub)]
+                return self.inner.decal_plan.layout_for(info).map_single(raw_uvs, sub.uv_transform)
             return self.inner.triangle_uvs(src_section, src_sub, triangle_index, raw_uvs)
         uvs = dm.triangle_uv(m, raw_uvs)
         r = region_of(t, m.family, uvs)
