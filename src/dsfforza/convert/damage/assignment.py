@@ -26,6 +26,105 @@ from dsfforza.convert.damage.parts import CARD_DEPTH, PART_MARGIN, in_door_card,
 _KEEP_HEAD_MOUNT_ROLES = frozenset({37, 50, 51})
 
 
+def _skin_edges(triangles):
+    for tri in triangles.tolist():
+        a, b, c = map(tuple, tri)
+        yield ((a, b), (b, c), (c, a))
+
+
+def _wing_strips(triangles, owners, contacts, chassis, wings):
+    """A return must straddle a split inside one oriented paint surface (#966)."""
+    edges = list(_skin_edges(triangles))
+    groups = part_components([[frozenset(edge) for edge in tri] for tri in edges])
+    candidates = set()
+    for hits in contacts:
+        group = groups[hits[0]]
+        if all(groups[i] == group for i in hits):
+            candidates.add(group)
+    islands = defaultdict(list)
+    for i, group in enumerate(groups):
+        if group in candidates:
+            islands[group].append(i)
+    for indices in islands.values():
+        # Group by undirected edge first so a third incidence or duplicate
+        # winding vetoes the entire island, including the remote end of a split.
+        directed = [edge for i in indices for edge in edges[i]]
+        if len(set(directed)) != len(directed) or any(a == b for a, b in directed):
+            continue
+        pairs = {owners[i] for i in indices}
+        if len(pairs) != 2 or chassis not in pairs:
+            continue
+        (wing,) = pairs - {chassis}
+        if wing not in wings or not (triangles[indices, :, 0] * wings[wing] > 0).all():
+            continue
+        yield wing, indices
+
+
+def _arch_contacts(backing, lod, assign, chassis, wings):
+    draws = defaultdict(list)
+    for piece in backing:
+        if piece.lod != lod or piece.required_role is not None or not piece.contacts:
+            continue
+        sub = piece.contacts[0][0]
+        if sub.material != "body_fh4" or any(s is not sub for s, _ in piece.contacts):
+            continue
+        hits = [k for _, k in piece.contacts]
+        pairs = {assign.get((id(sub), k)) for k in hits}
+        if len(pairs) == 2 and chassis in pairs and pairs - {chassis} <= wings.keys():
+            draws[id(sub)].append(hits)
+    return draws
+
+
+def _packed_edges(place, triangles):
+    from dsfforza.convert.damage.core import POSITION_UNITS
+    from dsfforza.convert.damage.seam_cells import _pack_raw_codes
+
+    xyz = place.points_array(triangles.reshape(-1, 3))
+    # SHORT4 position, as in forza2dsf.vertices.encode_vertices_batch.
+    raw = np.clip(np.rint(xyz * POSITION_UNITS), -32768, 32767)
+    for a, b, c in _pack_raw_codes(raw).reshape(-1, 3).tolist():
+        yield ((min(a, b), max(a, b)), (min(b, c), max(b, c)), (min(c, a), max(c, a)))
+
+
+def _arch_clear(place, sections, lod, backing, assign, wing, island, triangles):
+    """Packed coincidence can veto a move, never supply a join.
+
+    Include the free sides of every newly drawn or transferred return. Even
+    an unambiguous paint contact can leave the other edge on fixed trim.
+    """
+    changed = {edge for tri in _packed_edges(place, triangles) for edge in tri}
+    fixed = set()
+    for piece in backing:
+        if piece.lod != lod:
+            continue
+        before = piece.owner(assign)
+        keys = {(id(s), k) for s, k in piece.contacts}
+        after = {wing if key in island else assign.get(key) for key in keys}
+        if before is not None and len(after) != 1:
+            return False
+        if len(after) != 1 or before == wing:
+            continue
+        if after == {wing} and not keys <= island:
+            return False
+        target = changed if after == {wing} else fixed
+        target.update(edge for tri in _packed_edges(place, piece.positions[piece.triangles]) for edge in tri)
+    return fixed.isdisjoint(changed) and not _crosses_panel(place, sections, lod, assign, wing, island, changed)
+
+
+def _crosses_panel(place, sections, lod, assign, wing, island, changed):
+    from dsfforza.formats.carbin import pool_arrays
+
+    for section in sections:
+        for sub in section.subsections:
+            if sub.lod != lod:
+                continue
+            xyz = pool_arrays(section.vertices_for(sub))[0]
+            for k, tri in enumerate(_packed_edges(place, xyz[sub.tri_array()])):
+                if not changed.isdisjoint(tri) and (id(sub), k) not in island and assign.get((id(sub), k)) != wing:
+                    return True
+    return False
+
+
 class _AssignmentMixin:
     def _side_panel(self, roles, centroid) -> tuple | None:
         """The record of `roles` on the section's side (or a centred one: a
@@ -110,7 +209,51 @@ class _AssignmentMixin:
         self.report.setdefault("sections", {})[str(lod)] = sec_rep
         return out
 
+    def _assign_arch_strips(self, sections, lod, out, members, sec_rep):
+        from dsfforza.formats.carbin import pool_arrays
+
+        if not self._host_free_mesh:
+            return
+        backing = getattr(getattr(self.car, "scene", None), "exterior_backing", ())
+        if not backing:
+            return
+        # Leave the finest level's shut lines, collision boxes and swing
+        # decisions intact. Forza x is reversed in DSF (core.ROLES 33/34).
+        if not any(0 < sub.lod < lod for s in sections for sub in s.subsections):
+            return
+        wings = {p: -1 if self.panels[p].role == 33 else 1 for p in self.swinging if self.panels[p].role in (33, 34)}
+        contacts = _arch_contacts(backing, lod, out, self.chassis, wings)
+        if not contacts:
+            return
+        for section in sections:
+            for sub in section.subsections:
+                if id(sub) not in contacts:
+                    continue
+                xyz = pool_arrays(section.vertices_for(sub))[0][sub.tri_array()]
+                owners = [out[id(sub), i] for i in range(len(xyz))]
+                for wing, indices in _wing_strips(xyz, owners, contacts[id(sub)], self.chassis, wings):
+                    island = {(id(sub), i) for i in indices}
+                    moved = [i for i in indices if owners[i] == self.chassis]
+                    if not _arch_clear(self.place, sections, lod, backing, out, wing, island, xyz[moved]):
+                        continue
+                    # The full entry can start at this coarse LOD. Preserve its
+                    # original collision and hinge inputs across both sides.
+                    if id(sub) not in out.box_votes:
+                        out.box_votes[id(sub)] = out.sub_pairs_ks(id(sub), len(xyz))
+                    for i in moved:
+                        out[id(sub), i] = wing
+                    counts = sec_rep[section.name]
+                    counts[self.label(wing)] += len(moved)
+                    counts[self.label(self.chassis)] -= len(moved)
+                    if not counts[self.label(self.chassis)]:
+                        del counts[self.label(self.chassis)]
+                        members[self.chassis].discard(id(section))
+                        if not members[self.chassis]:
+                            del members[self.chassis]
+
     def _assign_cache_put(self, sections, lod: int, out, members, sec_rep) -> None:
+        # Always finalize after part_trim, including builds without a host cache.
+        self._assign_arch_strips(sections, lod, out, members, sec_rep)
         hc = self._host_cache
         if hc is None:
             return

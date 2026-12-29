@@ -405,6 +405,86 @@ def _quad_section(name: str, quads: list) -> carbin.Section:
     return carbin.Section(name, (0, 0, 0), (0, 0, 0), (1, 1, 1), verts, [], subs)
 
 
+class FenderStrips(unittest.TestCase):
+    wing = (13, 15)
+    chassis = (0, 0)
+
+    def _fixture(self, *, split=False, gap=0.0, reverse=True, side=-1.0):
+        import numpy as np
+
+        from dsfforza.convert import fh4_backing
+        from dsfforza.convert.damage.assign_map import _AssignMap
+        from dsfforza.convert.dsf_common import Placement
+
+        # Separate indices on the shared B-C edge, as at an FH4 UV split.
+        a, b, c, d = [(-1, 0, 0), (-1, 0, 1), (-1, 1, 1), (-1, 1, 0)]
+        e, f = (side, 0, 2), (side, 1, 2)
+        strip = [(-1, 0, 1 + gap), e, f, (-1, 1, 1 + gap)]
+        if not reverse:
+            strip.reverse()
+        body = _quad_section("body", [("body_fh4", [a, b, c, d]), ("body_fh4", strip)])
+        paint, other = body.subsections
+        paint.lod = other.lod = 3
+        if not split:
+            paint.indices.extend(other.indices)
+            body.subsections.pop()
+        body.subsections.append(carbin.SubSection("body_fh4", 1, 4, (), [0, 1, 2]))
+        points = np.array([a, b, e, (-0.9, 0, 1)])
+        piece = fh4_backing.Backing(
+            3,
+            points,
+            points,
+            np.array([[1, 0, 3], [2, 1, 3]]),
+            (0, 0, 0),
+            [(paint, 0), (other, 0) if split else (paint, 2)],
+        )
+        plan = _plan({}, {self.chassis: 38, self.wing: 33})
+        plan.car = SimpleNamespace(scene=SimpleNamespace(exterior_backing=[piece]))
+        plan._host_free_mesh = True
+        plan._host_cache = None
+        plan.place = Placement(0, 0)
+        plan.swinging = {self.wing}
+        out = _AssignMap()
+        out.set_sub_labels(id(paint), [self.wing] * 2 + [self.chassis] * 2, 0, 2 if split else 4)
+        if split:
+            out.set_sub_uniform(id(other), self.chassis, 2)
+        return plan, body, piece, out
+
+    def _finish(self, plan, body, piece, out):
+        self.assertIsNone(piece.owner(out))
+        members = out.members_by_owner({id(sub): id(body) for sub in body.subsections})
+        rep = {"body": {plan.label(self.wing): 2, plan.label(self.chassis): len(out) - 2}}
+        plan._assign_cache_put([body], 3, out, members, rep)
+        counts = {p: sum(v == p for v in out.values()) for p in set(out.values())}
+        self.assertEqual(rep["body"], {plan.label(p): n for p, n in counts.items()})
+        self.assertEqual(dict(members), {p: {id(body)} for p in counts})
+        return piece.owner(out)
+
+    def test_reversed_edge_moves_the_whole_strip(self):
+        plan, body, piece, out = self._fixture()
+        self.assertEqual(self._finish(plan, body, piece, out), self.wing)
+        votes = out.box_votes[id(body.subsections[0])]
+        self.assertEqual(votes[self.chassis].tolist(), [2, 3])
+        self.assertEqual(votes[self.wing].tolist(), [0, 1])
+
+    def test_shut_lines_and_ambiguous_skins_stay_split(self):
+        for kwargs in ({"split": True}, {"gap": 1e-6}, {"reverse": False}, {"side": 1.0}):
+            with self.subTest(**kwargs):
+                self.assertIsNone(self._finish(*self._fixture(**kwargs)))
+        plan, body, piece, out = self._fixture()
+        plan.swinging.clear()
+        self.assertIsNone(self._finish(plan, body, piece, out))
+
+    def test_free_return_edge_at_fixed_trim_vetoes_reassignment(self):
+        plan, body, piece, out = self._fixture()
+        # A different draw spans E to the free corner of the lining.
+        body.lod_vertices.append(carbin.Vertex((-0.9, 0, 1), (0, 0), (0, 0), (0, 1, 0)))
+        trim = carbin.SubSection("dsf_trim_art", 3, 4, (), [5, 8, 3])
+        body.subsections.append(trim)
+        out.set_sub_uniform(id(trim), self.chassis, 1)
+        self.assertIsNone(self._finish(plan, body, piece, out))
+
+
 class ExposedVisible(unittest.TestCase):
     """split_exposed's zones say only that a trim lies under a cover or inward of a
     bumper skin. FER_355Challenge_95's black tail panel lies under the rear edge of
