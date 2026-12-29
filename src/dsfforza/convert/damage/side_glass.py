@@ -16,6 +16,11 @@ from dsfforza.convert.glass import _SIDE_SECTIONS
 from dsfforza.formats import upvh
 
 _LID_ROLES = (("hood", 4), ("trunk", 5))
+_OPAQUE_GLASS = frozenset({"black_glass", "black_glass_breakable"})
+
+
+def _is_glazing(material: str) -> bool:
+    return fm.classify(material)[0] == fm.GLASS or fm.technique_source(material) in _OPAQUE_GLASS
 
 
 def _packed_tri_edges(triangles):
@@ -72,7 +77,7 @@ def _windows(plan, section, lod, pool_cache, sizes):
         if sub.lod != lod:
             continue
         glass = fm.classify(sub.material)[0] == fm.GLASS
-        if not glass and fm.technique_source(sub.material) not in ("black_glass", "black_glass_breakable"):
+        if not glass and fm.technique_source(sub.material) not in _OPAQUE_GLASS:
             continue
         _, pool = plan._get_placed_pool(section, sub, pool_cache, plan.place.dy, plan.place.dz)
         indices = sub.tri_array()
@@ -89,6 +94,158 @@ def _windows(plan, section, lod, pool_cache, sizes):
         pane = [i for i in indices if clear[i]]
         vote = pane or indices
         yield bool(pane), triangles[vote], triangles[indices], [refs[i] for i in vote], [refs[i] for i in indices]
+
+
+def _trim_components(plan, section, lod, pool_cache, sizes):
+    """Yield `(tris, edge_set, refs)` per packed-edge connected component of non-glass trim
+    subsections in a side-window section (#1379)."""
+    refs, chunks = [], []
+    for sub in section.subsections:
+        if sub.lod != lod or _is_glazing(sub.material):
+            continue
+        indices = sub.tri_array()
+        if not len(indices):
+            continue
+        _, pool = plan._get_placed_pool(section, sub, pool_cache, plan.place.dy, plan.place.dz)
+        chunks.append(pool[1][indices])
+        sizes[id(sub)] = len(indices)
+        refs.extend((id(sub), k) for k in range(len(indices)))
+    if not refs:
+        return
+    triangles = np.concatenate(chunks)
+    edge_keys = _packed_tri_edges(triangles)
+    comps = defaultdict(list)
+    for i, group in enumerate(part_components(edge_keys)):
+        comps[group].append(i)
+    for indices in comps.values():
+        yield triangles[indices], {e for i in indices for e in edge_keys[i]}, [refs[i] for i in indices]
+
+
+def _glazing_surfaces_and_edges(plan, windows, lod, pool_cache, assigned):
+    """Collect resolved clear-containing and opaque-only glazing assemblies and their
+    per-section packed edges at `lod`."""
+    clear_asm, opaque_asm = [], []
+    clear_edges: dict[str, dict] = defaultdict(lambda: defaultdict(set))
+    opaque_edges: dict[str, dict] = defaultdict(lambda: defaultdict(set))
+    for section in windows:
+        for has_clear, _, whole, vote_refs, _ in _windows(plan, section, lod, pool_cache, {}):
+            pair = assigned[vote_refs[0]]
+            edges_map = clear_edges[section.name] if has_clear else opaque_edges[section.name]
+            (clear_asm if has_clear else opaque_asm).append((whole, pair))
+            for tri_edges in _packed_tri_edges(whole):
+                for edge in tri_edges:
+                    edges_map[edge].add(pair)
+    return clear_asm, opaque_asm, clear_edges, opaque_edges
+
+
+def _finest_trim_surfaces(plan, windows, finest, pool_cache, assigned):
+    """Collect resolved nonzero-area trim components at `finest` for coarse-LOD projection."""
+    surfaces = []
+    for section in windows:
+        for tris, _, refs in _trim_components(plan, section, finest, pool_cache, {}):
+            if not _areas(tris).sum():
+                continue
+            owners = {assigned[ref] for ref in refs}
+            if len(owners) == 1:
+                surfaces.append((tris, next(iter(owners))))
+    return surfaces
+
+
+def _hingeless_door(plan, pair, boxes) -> bool:
+    return not plan._host_free_mesh and pair in plan.swinging and pair not in boxes
+
+
+def _project_allowed(tris, surface_groups, plan, boxes):
+    if not (plan._host_free_mesh or boxes):
+        return None
+    for surfaces in surface_groups:
+        if not surfaces:
+            continue
+        owner = _projected_owner(tris, surfaces)
+        if owner == plan.chassis or owner in boxes:
+            return owner
+    return None
+
+
+def _edge_owner(comp_edges, edge_map, plan, boxes):
+    hits = {pair for edge in comp_edges for pair in edge_map.get(edge, ())}
+    if len(hits) != 1:
+        return None
+    cand = next(iter(hits))
+    return None if _hingeless_door(plan, cand, boxes) else cand
+
+
+def _resolve_trim_glazing(
+    tris, comp_edges, sec_clear_edges, sec_opaque_edges, clear_groups, opaque_groups, plan, boxes
+):
+    """Resolve a trim component against clear-containing glazing first, then opaque-only glazing."""
+    owner = _edge_owner(comp_edges, sec_clear_edges, plan, boxes)
+    if owner is not None:
+        return owner
+    owner = _project_allowed(tris, clear_groups, plan, boxes)
+    if owner is not None:
+        return owner
+    owner = _edge_owner(comp_edges, sec_opaque_edges, plan, boxes)
+    if owner is not None:
+        return owner
+    return _project_allowed(tris, opaque_groups, plan, boxes)
+
+
+def _resolve_trim_disconnected(tris, labels, trim_groups, plan, boxes, supported, carried):
+    """Resolve trim that neither shares edges with nor projects onto glazing."""
+    owner = _project_allowed(tris, trim_groups, plan, boxes)
+    if owner is not None:
+        return owner
+    if len(set(labels)) <= 1:
+        return None
+    pair = _owner(tris, labels, boxes, plan.chassis)
+    if pair is None:
+        return None
+    if _hingeless_door(plan, pair, boxes):
+        pair = plan.chassis
+    area = _areas(tris).sum()
+    if pair in boxes and plan.chassis in labels and supported[pair] > area and not _inside_z(tris, *carried[pair]):
+        pair = plan.chassis
+    return pair
+
+
+def _bind_side_trim(plan, windows, lod, finest, pool_cache, out, per_section, boxes, supported, carried, fine_assigned):
+    """Consolidate connected non-glass trim components in `_SIDE_SECTIONS` onto their glazing
+    pane's panel (or resolved trim / area-centroid panel when disconnected) (#1379)."""
+    cur_clear, cur_opaque, clear_edges, opaque_edges = _glazing_surfaces_and_edges(plan, windows, lod, pool_cache, out)
+    fine_clear, fine_opaque, fine_trim = [], [], []
+    if fine_assigned is not None:
+        fine_clear, fine_opaque, _, _ = _glazing_surfaces_and_edges(plan, windows, finest, pool_cache, fine_assigned)
+        fine_trim = _finest_trim_surfaces(plan, windows, finest, pool_cache, fine_assigned)
+    clear_groups = (cur_clear, fine_clear)
+    opaque_groups = (cur_opaque, fine_opaque)
+    sizes = {}
+    for section in windows:
+        resolved_sec_trim, unresolved = [], []
+        for tris, comp_edges, refs in _trim_components(plan, section, lod, pool_cache, sizes):
+            if not _areas(tris).sum():
+                continue
+            owner = _resolve_trim_glazing(
+                tris,
+                comp_edges,
+                clear_edges[section.name],
+                opaque_edges[section.name],
+                clear_groups,
+                opaque_groups,
+                plan,
+                boxes,
+            )
+            if owner is not None:
+                _bind(out, refs, sizes, owner, per_section[section.name])
+                resolved_sec_trim.append((tris, owner))
+            else:
+                unresolved.append((tris, refs))
+        trim_groups = (resolved_sec_trim, fine_trim)
+        for tris, refs in unresolved:
+            labels = [out[ref] for ref in refs]
+            owner = _resolve_trim_disconnected(tris, labels, trim_groups, plan, boxes, supported, carried)
+            if owner is not None:
+                _bind(out, refs, sizes, owner, per_section[section.name])
 
 
 def _projected_owner(tris, surfaces):
@@ -185,16 +342,42 @@ def _door_boxes(plan, sections, finest, pool_cache, assigned):
     return _legacy_door_boxes(plan, sections, finest, pool_cache, assigned)
 
 
+def _has_trim(windows, lod) -> bool:
+    return any(
+        not _is_glazing(sub.material) and len(sub.tri_array())
+        for section in windows
+        for sub in section.subsections
+        if sub.lod == lod
+    )
+
+
+def _resolve_pending_panes(plan, pending, boxes, supported, carried, out, sizes, per_section):
+    # A lower corner of the skin can extend under a separate quarter light.
+    # If the door already carries a larger pane wholly over its skin, keep
+    # a split insert crossing beyond that door and its supported glazing
+    # assembly fixed (#1323, #1330).
+    for name, pair, tris, labels, refs, area in pending:
+        # A donor can have a slot and win a shut line without a hinge
+        # (281 rear doors). Never extend such a vote across a split pane.
+        if _hingeless_door(plan, pair, boxes):
+            pair = plan.chassis
+        if pair in boxes and plan.chassis in labels and supported[pair] > area and not _inside_z(tris, *carried[pair]):
+            pair = plan.chassis
+        _bind(out, refs, sizes, pair, per_section[name])
+
+
 def bind_panes(plan, sections, lod, pool_cache, out, per_section, *, finest=None):
-    """Keep pane ownership across LODs, preserving the original box votes."""
+    """Keep pane and side-trim ownership across LODs, preserving the original box votes."""
     independent = plan.independent.sections if getattr(plan, "independent", None) else ()
     windows = [s for s in sections if fm.glass_name(s.name) in _SIDE_SECTIONS and s.name not in independent]
+    has_trim = _has_trim(windows, lod)
     openings, assemblies = [], []
     assigned = out
+    fine_assigned = None
     if finest is not None and lod != finest:
-        assigned = plan._assign[id(sections), finest]
+        assigned = fine_assigned = plan._assign[id(sections), finest]
         openings, assemblies = _finest_surfaces(plan, windows, finest, pool_cache, assigned)
-    if not assemblies and not any(len(per_section.get(s.name, {})) > 1 for s in windows):
+    if not assemblies and not has_trim and not any(len(per_section.get(s.name, {})) > 1 for s in windows):
         return
     boxes = _door_boxes(plan, sections, finest or lod, pool_cache, assigned)
     sizes, supported, pending = {}, Counter(), []
@@ -225,18 +408,11 @@ def bind_panes(plan, sections, lod, pool_cache, out, per_section, *, finest=None
             if len({out[ref] for ref in refs}) > 1:
                 pending.append((section.name, pair, tris, labels, refs, area))
 
-    # A lower corner of the skin can extend under a separate quarter light.
-    # If the door already carries a larger pane wholly over its skin, keep
-    # a split insert crossing beyond that door and its supported glazing
-    # assembly fixed (#1323, #1330).
-    for name, pair, tris, labels, refs, area in pending:
-        # A donor can have a slot and win a shut line without a hinge
-        # (281 rear doors). Never extend such a vote across a split pane.
-        if not plan._host_free_mesh and pair in plan.swinging and pair not in boxes:
-            pair = plan.chassis
-        if pair in boxes and plan.chassis in labels and supported[pair] > area and not _inside_z(tris, *carried[pair]):
-            pair = plan.chassis
-        _bind(out, refs, sizes, pair, per_section[name])
+    _resolve_pending_panes(plan, pending, boxes, supported, carried, out, sizes, per_section)
+    if has_trim:
+        _bind_side_trim(
+            plan, windows, lod, finest, pool_cache, out, per_section, boxes, supported, carried, fine_assigned
+        )
 
 
 def _bind(out, refs, sizes, pair, counts):

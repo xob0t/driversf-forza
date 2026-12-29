@@ -49,9 +49,9 @@ def test_only_a_shared_drawn_edge_connects_two_triangles():
 
 
 def test_two_panes_in_one_section_keep_separate_owners_and_original_box_votes():
-    pts = np.vstack((_quad(-0.5), _quad(-1.2))).reshape(-1, 3)
+    pts = np.vstack((_quad(-0.5), _quad(-1.2), _quad(-1.6)[:1])).reshape(-1, 3)
     draw = SimpleNamespace(material="window", lod=2, tri_array=lambda: np.arange(12).reshape(-1, 3))
-    badge = SimpleNamespace(material="badge", lod=2)
+    badge = SimpleNamespace(material="badge", lod=2, tri_array=lambda: np.arange(12, 15).reshape(-1, 3))
     section = SimpleNamespace(name="lexanLR", subsections=[draw, badge])
     plan = SimpleNamespace(
         _host_free_mesh=True,
@@ -214,13 +214,12 @@ def test_only_frit_connected_to_a_glass_edge_follows_the_clear_pane():
             [
                 ("lexanLF", "window", clear, [DOOR, DOOR]),
                 ("lexanLF", material, np.vstack((adjacent, isolated)), [BODY, BODY, BODY, DOOR]),
-                ("lexanLF", "badge", adjacent, [BODY, BODY]),
+                ("lexanLF", "badge", np.vstack((adjacent, isolated)), [BODY, BODY, BODY, BODY]),
             ]
         )
-        # Edge-connected frit follows the clear pane onto DOOR; disconnected
-        # opaque insert outside the door resolves to BODY on its own geometry;
-        # unrelated trim stays untouched (#1323, #1330).
-        assert result == [[DOOR, DOOR], [DOOR, DOOR, BODY, BODY], [BODY, BODY]]
+        # Edge-connected frit and trim follow the clear pane onto DOOR; disconnected
+        # opaque inserts and trim outside the door stay on BODY (#1323, #1330, #1379).
+        assert result == [[DOOR, DOOR], [DOOR, DOOR, BODY, BODY], [DOOR, DOOR, BODY, BODY]]
 
 
 def test_disconnected_opaque_blanking_panel_unifies_on_chassis():
@@ -601,3 +600,124 @@ def test_lid_embedded_glass_t_binds_to_hood_and_trunk_while_shared_and_roof_stay
     plan_ind.car = SimpleNamespace(body=secs_no_bonnet, scene=None)
     assigned_ind = plan_ind.assignment(secs_no_bonnet, 1)
     assert [assigned_ind[id(hood_only_gt.subsections[0]), k] for k in range(2)] == [custom, custom]
+
+
+def test_edge_connected_side_trim_follows_its_glazing_pane_including_chassis_deflectors():
+    """Connected non-glass trim in a side-glass section follows its edge-connected
+    clear glazing pane — moving door bezels onto DOOR and keeping fixed cowl deflector
+    bezels (like SLR Stirling Moss) on BODY even inside the door Z-box (#1379)."""
+    pane = _quad(-0.5)
+    bezel = _quad(-0.3)  # shares packed edge at z=-0.4 with pane, wholly inside door BOX [-1, 0]
+    # Split bezel and unanimous-BODY bezel around a DOOR pane both move to DOOR.
+    assert _resolve([("glassLF", "window", pane, [DOOR, DOOR]), ("glassLF", "chrome_2", bezel, [BODY, DOOR])]) == [
+        [DOOR, DOOR],
+        [DOOR, DOOR],
+    ]
+    assert _resolve([("glassLF", "window", pane, [DOOR, DOOR]), ("glassLF", "chrome_2", bezel, [BODY, BODY])]) == [
+        [DOOR, DOOR],
+        [DOOR, DOOR],
+    ]
+    # Fixed cowl deflector pane on BODY keeps its edge-connected chrome bezel on BODY
+    # even though both lie inside the door's Z-span [-1, 0].
+    assert _resolve([("lexanLF", "window", pane, [BODY, BODY]), ("lexanLF", "chrome", bezel, [DOOR, BODY])]) == [
+        [BODY, BODY],
+        [BODY, BODY],
+    ]
+
+
+def test_projected_side_trim_follows_overlapped_glazing_pane_without_shared_edges():
+    """Disconnected side-glass trim (latches, scoops, weatherstrips) projects along X
+    onto the resolved clear glazing pane — moving door latches onto DOOR and keeping
+    fixed quarter-window trim (e.g. California / 911 GT3 Cup) on BODY even inside the
+    door Z-box (#1379)."""
+    # Offset in X by 5 mm so there are no shared packed edges, strictly overlapping in YZ.
+    pane = _quad(-0.5)
+    latch = _quad(-0.5) * [1, 0.5, 1] + [0.005, 0.25, 0]
+    latch[:, :, 2] = -0.5 + (latch[:, :, 2] + 0.5) * 0.5
+    # Door latch: both split and unanimous-BODY move to DOOR.
+    assert _resolve([("glassLF", "window", pane, [DOOR, DOOR]), ("glassLF", "chrome", latch, [BODY, DOOR])]) == [
+        [DOOR, DOOR],
+        [DOOR, DOOR],
+    ]
+    assert _resolve([("glassLF", "window", pane, [DOOR, DOOR]), ("glassLF", "chrome", latch, [BODY, BODY])]) == [
+        [DOOR, DOOR],
+        [DOOR, DOOR],
+    ]
+    # Fixed quarter-window weatherstrip overlapping a BODY pane inside door Z-box stays BODY.
+    assert _resolve([("glassLR", "window", pane, [BODY, BODY]), ("glassLR", "plastic2", latch, [BODY, DOOR])]) == [
+        [BODY, BODY],
+        [BODY, BODY],
+    ]
+    assert _resolve([("glassLR", "window", pane, [BODY, BODY]), ("glassLR", "black", latch, [DOOR, DOOR])]) == [
+        [BODY, BODY],
+        [BODY, BODY],
+    ]
+
+
+def test_trim_prefers_clear_glazing_over_stray_opaque_strip_and_resolves_fasteners_on_bezel():
+    """Trim projecting onto a DOOR clear assembly follows DOOR even if it touches a stray
+    unanimous-BODY opaque-only strip (787B pattern), and disconnected fasteners projecting
+    onto a resolved bezel follow that bezel even past the door skin box (B09 pattern) (#1379)."""
+    clear = _quad(-0.5)
+    # Stray opaque-only strip sitting at the top edge of clear (disconnected from clear,
+    # unanimous BODY), sharing an edge with the bezel trim.
+    stray_opaque = _quad(-0.3) + [0.005, 0, 0]
+    bezel = _quad(-0.5) + [0.005, 0, 0]  # shares z=-0.4 edge with stray_opaque, projects onto clear
+    assert _resolve(
+        [
+            ("lexanLF", "window", clear, [DOOR, DOOR]),
+            ("lexanLF", "black_glass", stray_opaque, [BODY, BODY]),
+            ("lexanLF", "matte_colors", bezel, [BODY, DOOR]),
+        ]
+    ) == [[DOOR, DOOR], [BODY, BODY], [DOOR, DOOR]]
+
+    # Bezel extends past BOX.hi[2] = 0.0 (e.g. z in [-0.4, +0.2]) and shares edge at z=-0.4
+    # with DOOR clear pane; disconnected bolt sits on the bezel at z in [0.05, 0.15] (> BOX.hi[2]).
+    a, b, c, d = [(0.7, y, z) for y, z in [(0.4, -0.4), (0.4, 0.2), (0.7, -0.4), (0.7, 0.2)]]
+    long_bezel = np.array([[a, b, c], [c, b, d]])
+    ba, bb, bc, bd = [(0.705, y, z) for y, z in [(0.5, 0.05), (0.5, 0.15), (0.6, 0.05), (0.6, 0.15)]]
+    bolt = np.array([[ba, bb, bc], [bc, bb, bd]])
+    assert _resolve(
+        [
+            ("lexanLF", "window", clear, [DOOR, DOOR]),
+            ("lexanLF", "matte_colors", long_bezel, [BODY, DOOR]),
+            ("lexanLF", "misc", bolt, [BODY, DOOR]),
+        ]
+    ) == [[DOOR, DOOR], [DOOR, DOOR], [DOOR, DOOR]]
+
+
+def test_coarse_glassless_trim_projects_onto_finest_and_hingeless_donor_stays_chassis():
+    """Glass-less side sections (e.g. Viper ACR-X window net) project coarse trim onto
+    finest-LOD trim, and legacy hinge-less swinging donor doors never capture split trim (#1379)."""
+    plan = _lid_glass_plan({BODY: 38, DOOR: 31})
+    plan._hf_panel_boxes = {31: BOX}
+    plan.swinging = {DOOR}
+    net = _quad(-0.5)
+    fine = _section_from_tris("glassLF", [("grille2", net)])
+    coarse = _section_from_tris("glassLF", [("grille2", net + [0.002, 0, 0])])
+    coarse.subsections[0].lod = 5
+    sections = [fine, coarse]
+    base = _AssignMap()
+    base.set_sub_uniform(id(fine.subsections[0]), DOOR, 2)
+    plan._assign[id(sections), 1] = base
+    assigned = _AssignMap()
+    sid = id(coarse.subsections[0])
+    assigned.set_sub_uniform(sid, BODY, 2)
+    counts = {coarse.name: Counter({BODY: 2})}
+    bind_panes(plan, sections, 5, {}, assigned, counts, finest=1)
+    assert [assigned[sid, k] for k in range(2)] == [DOOR, DOOR]
+    assert assigned.box_votes[sid][BODY].tolist() == [0, 1]
+
+    # Legacy donor with a hinge-less swinging door (Vandura 200 role 53): split trim must
+    # resolve to BODY rather than extending the hinge-less door slot.
+    legacy = _lid_glass_plan({BODY: 38, DOOR: 53}, host_free=False)
+    legacy.panels[DOOR].records = [_donor_record(hinge=-1)]
+    legacy.swinging = {DOOR}
+    trim_sec = _section_from_tris("glassRF", [("chrome", _quad(-0.5) * [-1, 1, 1])])
+    tsid = id(trim_sec.subsections[0])
+    leg_assign = _AssignMap()
+    leg_assign[tsid, 0], leg_assign[tsid, 1] = DOOR, BODY
+    leg_counts = {trim_sec.name: Counter([DOOR, BODY])}
+    bind_panes(legacy, [trim_sec], 1, {}, leg_assign, leg_counts, finest=1)
+    assert leg_counts[trim_sec.name] == {BODY: 2}
+    assert leg_assign.box_votes[tsid][DOOR].tolist() == [0]
