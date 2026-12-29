@@ -208,7 +208,9 @@ def _vb_normals(vb, cache: dict) -> np.ndarray | None:
     return nrm_v
 
 
-def _submodel_triangles(mesh, sub, cache: dict, *, fibre=None, positions_only: bool = False, upright_offsets=None):
+def _submodel_triangles(
+    mesh, sub, cache: dict, *, fibre=None, tangent=None, positions_only: bool = False, upright_offsets=None
+):
     """(pos, nrm, uv, ao) per triangle corner of one submodel: (n, 3, ...)."""
     vb = mesh.vertex_buffers[sub.vertex_buffer]
     idx = np.frombuffer(mesh.index_buffers[sub.index_buffer], "<u2")[
@@ -234,6 +236,13 @@ def _submodel_triangles(mesh, sub, cache: dict, *, fibre=None, positions_only: b
         axis = np.column_stack((np.cos(phi), np.zeros_like(phi), -np.sin(phi)))
         polar = np.cross(axis, nrm.reshape(-1, 3))
         fibre.append((polar * np.cos(a) + axis * np.sin(a)).reshape(-1, 3, 3))
+    if tangent is not None:
+        # s12.xyzw carries the DSF-space unit tangent (T.xyz) and handedness (+/-1).
+        s12 = _vb_semantic(vb, cache, 12)
+        if s12 is not None and s12.shape[1] >= 4:
+            tangent.append(s12[idx, :4].reshape(-1, 3, 4))
+        else:
+            tangent.append(np.zeros((len(idx) // 3, 3, 4), np.float32))
     return pos, nrm, uv, ao
 
 

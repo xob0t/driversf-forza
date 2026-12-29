@@ -141,6 +141,7 @@ from dsfforza.game.car_render.model import (
     TRIM_UIDS,
     VANILLA_CAMERA,
     Camera,
+    Emboss,
     LampInfo,
     Lens,
     Material,
@@ -180,6 +181,7 @@ from dsfforza.game.car_render.paint import paint_colour, picture_paint
 from dsfforza.game.car_render.physical import _channel as _channel
 from dsfforza.game.car_render.physical import _decal_base as _decal_base
 from dsfforza.game.car_render.physical import _decal_rgb as _decal_rgb
+from dsfforza.game.car_render.physical import _shade_emboss as _shade_emboss
 from dsfforza.game.car_render.physical import _shade_glass as _shade_glass
 from dsfforza.game.car_render.physical import _shade_lens as _shade_lens
 from dsfforza.game.car_render.physical import _shade_paint as _shade_paint
@@ -283,6 +285,7 @@ __all__ = [
     "VANILLA_CAMERA",
     "WHEEL_BLUR_UIDS",
     "Camera",
+    "Emboss",
     "Frame",
     "LampInfo",
     "Lens",

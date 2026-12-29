@@ -563,3 +563,111 @@ The BMW has a CLC draw on `boneSteeringWheelSpindle`. The 1966 Beetle and
 Category 1 remains open in #1313. The Cobra R's normal-only emboss uses
 `int_ch1_normdiffuseopacity` with `94634471=False` and has no colour badge
 draw for this path.
+
+## `FORZA_CockpitEmboss_LOD1` shader ABI (#1313 Category 1, PR 1, confirmed-static)
+
+To render FH4's normal-only embossed steering-wheel and cabin logos (116
+steering-wheel draws across 105 cars; 703 cabin+steering-wheel draws across
+316 cars) without baking synthetic lighting into `_Interior`, `decal_shaders.py`
+defines a dedicated `kind 1` tangent-space normal-mapped GPCH program:
+
+* **GPCH identity & capability:** `FORZA_CockpitEmboss_LOD1`, UID
+  `{0xF024A081, 100}` (`81a024f064000000`), gated by capability
+  `archive.cockpit_emboss_v1` in `tools/asi/src/patch.h`, `dsfcar.CAPABILITIES`,
+  and `dsfcar.shader_requirements` / `_shader_problems`. Compiled to `fx_2_0`
+  (`vs_3_0` / `ps_3_0`) with zero warnings under both `d3dx9_36.dll` and
+  `d3dcompiler_47.dll`, and mirrored into `tools/asi/src/lamp_shaders_data.h`
+  (`kLampGpchCount = 27`) for runtime SSIC injection (`ssic_optics.cpp`).
+* **Vertex format (`GPVD_STANDARD`, stride 32, `kind 1` only):**
+  Reuses DSF's 5-element stride-32 declaration (`POSITION` `short4 / 4096` with
+  sky AO in `.w`, `TEXCOORD0` `half4` `(UV0.xy, UV1.zw)`, `TEXCOORD1` `ubyte4`
+  `s9`, `NORMAL` `ubyte4n` spherical angles, `TEXCOORD4` `half4` `s12`).
+  Because `kind 1` never runs crush morphing (`g_fDamageEnabled = 0`), `s12`
+  carries `(T_dsf.x, T_dsf.y, T_dsf.z, h_dsf)` where `T_dsf` is the DSF-space
+  unit tangent and `h_dsf in {-1, +1}` is the DSF-space bitangent handedness.
+  The vertex shader never lerps position toward `s12`; it transforms `pos`,
+  unpacked spherical `N`, and `T` by `g_PanelTransforms[panel.x * 3 .. +2]`
+  so embossed steering-wheel relief rotates cleanly with the wheel.
+* **Textures & uniforms:**
+  * `g_texDiffuseMap` (sRGB `DXT5`, `dwCaps |= 0x8000`): linear diffuse/F0
+    (multiplied by authored local AO `T7[18].a` only when `3900104140=True`) in
+    RGB and linear coverage in alpha; clipped via `clip(t.a - g_fAlphaClip)`
+    (`g_fAlphaClip = 0.5` for cutouts, `-1.0` for opaque draws).
+  * `g_texNormalMap` (linear `DXT5_NM`, `dwCaps & 0x8000 == 0`): `A = nx`,
+    `G = ny`, `R = B = 0` (`Driver.exe` 1.04 supports `DXT1`–`DXT5` only).
+  * `g_fNormalScale` (`float`): signed relief scale from FH4 hash `4005214566`
+    (`+2.0` on `FOR_MustangSVTCobraR_93`; spans `-8.0..+8.0` roster-wide, with
+    negative values inverting emboss relief).
+  * `g_v4EmbossGloss` (`float4`): `(spec_intensity, spec_power, F0,
+    FresnelScalar)` matching `FORZA_Decal_LOD1` / `GPCH 169` (`_Interior`
+    default `(0.03, 24.0, 0.04, 0.0)`).
+  * `g_v4EmbossTint` (`float4`): `(tint_lin.rgb, 0.0)` linear diffuse scale
+    (default `(1, 1, 1, 0)`).
+
+### Exact handedness & tangent-frame sign derivation
+
+In FH4 (`int_ch1_normdiffuseopacityCarLightScenario.pc.vso` L360–368 and `.pso`
+L135–153), post-bone normal `N_f`, unpacked tangent `T_f = normalize(v2.xyz * 2 - 1)`,
+and handedness `h_f = v2.w * 2 - 1 in {-1, +1}` form:
+
+```hlsl
+B_f      = normalize(cross(N_f, T_f) * h_f)
+N_bump_f = normalize(nz * N_f + (scale * nx) * T_f + (scale * -ny) * B_f)
+```
+
+where `nx = 2 * nrm.a - 1`, `ny = 2 * nrm.g - 1`, and
+`nz = sqrt(saturate(1 - nx^2 - ny^2))` with D3D top-down UV coordinates
+(undoing the ForzaTech reader's Blender V flip).
+
+Converting geometry from FH4 post-bone space to DSF car space applies two
+linear maps:
+
+1. `fh4/mesh.py` (`_geometry`): `M_1 = diag(+1, +1, -1)` (`z *= -1`,
+   `det(M_1) = -1`, triangle winding reversed `[0, 2, 1]`).
+2. `dsf_common.Placement`: `M_2 = diag(-1, +1, -1)` (180-degree proper rotation
+   about `+Y`, `det(M_2) = +1`, winding preserved).
+
+Their composition is `M = M_2 M_1 = diag(-1, +1, +1)` (an improper orthogonal
+reflection across YZ with `det(M) = -1`, and `M^{-T} = M`). For any orthogonal
+`M`, `cross(M u, M v) = det(M) * M * cross(u, v)`. Transforming both `N_f` and
+`T_f` by `M` (`N_dsf = M N_f`, `T_dsf = M T_f`) therefore satisfies:
+
+```text
+M B_f = M (cross(N_f, T_f) * h_f) = cross(N_dsf, T_dsf) * (det(M) * h_f)
+                                  = cross(N_dsf, T_dsf) * (-h_f).
+```
+
+Under any subsequent proper panel rotation `R` (`g_PanelTransforms`, `det(R) = +1`),
+`cross(R N_dsf, R T_dsf) = R cross(N_dsf, T_dsf)`, so DSF-space handedness
+`h_dsf` is invariant. `FORZA_CockpitEmboss_LOD1` therefore stores DSF-space
+`(T_dsf.xyz, h_dsf)` in `s12` and evaluates the canonical PSO equation directly
+in DSF space:
+
+```hlsl
+N = normalize(inN);
+T = normalize(inT - dot(inT, N) * N);
+B = normalize(cross(N, T) * (h_dsf >= 0.0 ? 1.0 : -1.0));
+N_bump = normalize(nz * N + (g_fNormalScale * nx) * T + (g_fNormalScale * -ny) * B);
+```
+
+Exporters converting from FH4 Modelbin through `M = diag(-1, +1, +1)` pack
+`h_dsf = -h_f` (more generally `sign(det(M_total)) * h_f` if a model/bone
+matrix also reflects), so `M N_bump_f == N_bump_dsf` identically on both
+positive and negative handedness meshes and convex/concave relief matches FH4.
+
+### Four-term DSF lighting (`FORZA_CockpitEmboss_LOD1` & `car_render`)
+
+`N_bump` drives all four DSF lighting terms (matching `GPCH 169` /
+`FORZA_Decal_LOD1`, plus software parity in `car_render.physical._shade_emboss`):
+
+1. **Hemisphere ambient:** `amb * (Upper + dot(N_bump, -AmbDir) * Lower)` with
+   `amb = (lm.x * 0.4 + 0.6) * ao` — preserves embossed relief inside
+   PSSM-shadowed cabins where `dir -> 0`.
+2. **Directional diffuse:** `dir * max(0, dot(N_bump, -LightDir)) * LightCol`
+   with `dir = sunlight(world, saturate(2 * lm.y)) * (1 + 0.66 * (ao - 1))`.
+3. **Specular highlight:** `dir * SpecCol * gloss.x * pow(max(1e-4, dot(E, reflect(SpecDir, N_bump))), gloss.y)`
+   (algebraically identical to `dot(-SpecDir, reflect(-E, N_bump))`).
+4. **Spherical environment reflection:** transforms `N_bump` into camera space
+   via `(float3x3)g_WorldToCam`, reflects `-vc` across `nc`, samples
+   `g_samSphericalEnvMap`, and blends via Schlick Fresnel
+   `F = saturate(gloss.w * lerp(gloss.z, 1, (1 - saturate(dot(N_bump, E)))^5))`.

@@ -953,6 +953,7 @@ int main(int argc, char** argv)
     // Car packages ([archive] packages): list, checks, injection, reads, SSLP/VSCT copies, the sites.
     CHECK(strstr(DSF_CAPABILITIES, "archive.compressed_packages") != nullptr);
     CHECK(strstr(DSF_CAPABILITIES, "archive.compressed_packages_v2") != nullptr);
+    CHECK(strstr(DSF_CAPABILITIES, "archive.cockpit_emboss_v1") != nullptr);
     crc32_slicing_test();
     f1_unfilter_test();
     CHECK(mod_archive_pkg_selftest(dsf_plugin_dir()) == 0);

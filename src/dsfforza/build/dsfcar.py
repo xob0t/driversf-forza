@@ -121,6 +121,7 @@ CAPABILITIES = {
     car_compression.CAPABILITY_V2,  # DSFZ v2 car.sp with Zstd (codec 2) and Zstd + F1 unfilter (codec 3)
     "archive.trim_shaders_v1",
     "archive.wheel_shaders_v1",
+    "archive.cockpit_emboss_v1",
     "archive.dash_shaders_v1",
     "archive.dash_shaders_v2",
     "archive.dash_shaders_v3",
@@ -1296,6 +1297,12 @@ def _shader_problems(
         out.append(f"{CAR}: uses trim GPCH shaders but manifest.requires lacks 'archive.trim_shaders_v1'")
     if (
         requires is not None
+        and uids.intersection(decal_shaders.EMBOSS_UIDS.values())
+        and (not isinstance(requires, list) or decal_shaders.EMBOSS_CAPABILITY not in requires)
+    ):
+        out.append(f"{CAR}: uses cockpit emboss GPCH shader but manifest.requires lacks 'archive.cockpit_emboss_v1'")
+    if (
+        requires is not None
         and uids.intersection(wheel_shaders.UIDS.values())
         and (not isinstance(requires, list) or wheel_shaders.CAPABILITY not in requires)
     ):
@@ -1339,6 +1346,8 @@ def shader_requirements(car_sp: bytes, *, summary: CarSpSummary | None = None) -
         requires.append(decal_shaders.CAPABILITY)
     if uids.intersection(decal_shaders.TRIM_UIDS.values()):
         requires.append(decal_shaders.TRIM_CAPABILITY)
+    if uids.intersection(decal_shaders.EMBOSS_UIDS.values()):
+        requires.append(decal_shaders.EMBOSS_CAPABILITY)
     if uids.intersection(wheel_shaders.UIDS.values()):
         requires.append(wheel_shaders.CAPABILITY)
     for uid, cap in dash_shader.CAPABILITIES.items():

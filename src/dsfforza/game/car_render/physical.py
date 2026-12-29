@@ -119,6 +119,56 @@ def _shade_trim(mat, view, light, nn, uv, occlusion, rr, lighting, fibre):
     return lit + np.clip(f * s.reflection, 0, 1) * (env - lit), f[:, 0]
 
 
+def _shade_emboss(mat: Material, view: _View, light, nn, uv, occlusion, rr, lighting: Lighting, tangent):
+    """FORZA_CockpitEmboss_LOD1: tangent-space normal perturbation across all four DSF lighting terms."""
+    emb = mat.emboss
+    t = _sample(mat.texture, uv) if mat.texture is not None else None
+    if t is not None:
+        base = _decal_rgb(mat, t) * np.asarray(emb.tint[:3], np.float32)
+    else:
+        base = np.broadcast_to(np.asarray(emb.tint[:3], np.float32), nn.shape)
+
+    n_unit = nn / np.maximum(np.linalg.norm(nn, axis=1, keepdims=True), 1e-9)
+    bump = n_unit
+    if mat.normal_map is not None and tangent is not None:
+        nrm_s = _sample(mat.normal_map, uv)
+        nx = 2.0 * nrm_s[:, 3:4] - 1.0
+        ny = 2.0 * nrm_s[:, 1:2] - 1.0
+        nz = np.sqrt(np.clip(1.0 - nx * nx - ny * ny, 0.0, 1.0))
+        t_in = tangent[:, :3]
+        t_proj = t_in - np.einsum("ni,ni->n", t_in, n_unit)[:, None] * n_unit
+        t_len = np.linalg.norm(t_proj, axis=1, keepdims=True)
+        t_vec = np.where(t_len > 1e-6, t_proj / np.maximum(t_len, 1e-9), 0.0)
+        handed = np.where(tangent[:, 3:4] >= 0.0, 1.0, -1.0)
+        b_raw = np.cross(n_unit, t_vec) * handed
+        b_len = np.linalg.norm(b_raw, axis=1, keepdims=True)
+        b_vec = np.where(b_len > 1e-6, b_raw / np.maximum(b_len, 1e-9), 0.0)
+        scale = float(emb.normal_scale)
+        raw_bump = nz * n_unit + (scale * nx) * t_vec + (scale * -ny) * b_vec
+        rb_len = np.linalg.norm(raw_bump, axis=1, keepdims=True)
+        bump = np.where(rb_len > 1e-6, raw_bump / np.maximum(rb_len, 1e-9), n_unit).astype(np.float32)
+
+    occ = occlusion[:, None]
+    exposure = np.clip(occ * 1.6, 0.0, 1.0)
+    # 1. Hemisphere ambient using N_bump (keeps emboss relief crisp in cabin shadow).
+    ambient = (GROUND_AMBIENT + (SKY_AMBIENT - GROUND_AMBIENT) * (1.0 + bump[:, 1:2]) / 2.0) * occ * lighting.ambient
+    # 2. Directional diffuse using N_bump.
+    direct = np.maximum(bump @ light, 0.0)[:, None] * KEY_POWER * lighting.key * exposure
+    # 3. Specular highlight using reflect(-E, N_bump) (rr = -E).
+    refl = rr - 2.0 * np.einsum("ni,ni->n", rr, bump)[:, None] * bump
+    spec_amt, spec_pow, f0, f_scalar = emb.gloss
+    pw = max(float(spec_pow), 1e-4)
+    lobe = np.maximum(refl @ light, 0.0) ** pw + SUN_POWER * np.maximum(refl @ _sun(view), 0.0) ** pw
+    spec = lobe[:, None] * lighting.key * (DSF_SPECULAR * spec_amt) * occ
+    # 4. Environment reflection using N_bump and Fresnel using dot(N_bump, E).
+    cos_v = np.clip(-np.einsum("ni,ni->n", bump, rr), 0.0, 1.0)
+    f = np.clip(f_scalar * (f0 + (1.0 - f0) * (1.0 - cos_v) ** 5), 0.0, 1.0)
+    env = np.clip(_environment(refl) * lighting.env, 0.0, 1.0) * exposure
+    lit = base * (ambient + direct) + spec
+    out = lit + f[:, None] * (env - lit)
+    return out.astype(np.float32), f.astype(np.float32)
+
+
 def _shade_physical(mat: Material, view: _View, light, nn, uv, occlusion, rr, lighting: Lighting):
     """A material with its own Shading (dsf_shading, forza_render): light x base plus
     Phong specular and a Fresnel reflection, each masked by a texel channel."""

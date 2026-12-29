@@ -15,6 +15,7 @@ from dsfforza.game.car_render.model import (
     PAINT_KINDS,
     PAINT_UIDS,
     TRIM_UIDS,
+    Emboss,
     Material,
     Optics,
     Shading,
@@ -237,6 +238,7 @@ _OPTICS_MARP_PARAMS = frozenset(
     {
         "g_v4DecalMode",
         "g_v4TrimMode",
+        "g_fNormalScale",
         "g_v4LensFilterScale",
         "g_v4LensFresnel",
         "g_v4CoverGlassColor",
@@ -264,6 +266,19 @@ def _configure_vehicle_material(m, uid, info, name, texture_of, car_paint, *, ph
             1.0,
         )
         m.alpha_test = clip > 0.0
+    elif "g_fNormalScale" in info.get("floats", {}):
+        v = info.get("vec4s", {})
+        fl = info["floats"]
+        clip = fl.get("g_fAlphaClip", -1.0)
+        m.name, m.uid, m.program = info["path"], uid, "emboss"
+        m.kind = "textured"
+        m.emboss = Emboss(
+            clip=clip,
+            normal_scale=fl["g_fNormalScale"],
+            gloss=v.get("g_v4EmbossGloss", (0.03, 24.0, 0.04, 0.0)),
+            tint=v.get("g_v4EmbossTint", (1.0, 1.0, 1.0, 0.0)),
+        )
+        m.alpha_test = clip >= 0.0
     elif "g_v4DecalMode" in info.get("vec4s", {}):
         mode = info["vec4s"]["g_v4DecalMode"]
         tint = info["vec4s"]["g_v4DecalTint"]

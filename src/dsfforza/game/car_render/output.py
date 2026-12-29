@@ -137,6 +137,14 @@ def shade(
             ids = tri[hit[on]]
             lam = _barycentrics(view, sx, sy, sw, hit[on], ids)
             fibres[on] = np.einsum("ni,nij->nj", lam, scene.fibre[ids])
+        tangents = None
+        if scene.tangent is not None:
+            tangents = np.zeros((len(hit), 4), np.float32)
+            on = np.flatnonzero(np.array([m.emboss is not None for m in scene.materials])[scene.mat[tri[hit]]])
+            if len(on):
+                ids = tri[hit[on]]
+                lam = _barycentrics(view, sx, sy, sw, hit[on], ids)
+                tangents[on] = np.einsum("ni,nij->nj", lam, scene.tangent[ids])
         c, _ = _shade(
             scene,
             view,
@@ -151,6 +159,7 @@ def shade(
             lamp_rgb,
             forza_state=forza_state,
             fibres=fibres,
+            tangents=tangents,
         )
         colour[hit] = c
         alpha[hit] = 1
