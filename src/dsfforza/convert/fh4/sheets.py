@@ -23,10 +23,13 @@ from dsfforza.convert import (
 )
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.fh4_dials import (
+    DialAlphaSheet,
     PrivateGauge,
     _mark_triangle,
     _padded_bounds,
     black_mask,
+    decode_face_alpha_image,
+    footprint_cutout,
     joint_gauge_window,
 )
 from dsfforza.formats import dds
@@ -1050,6 +1053,8 @@ class Sheets:
         self.unresolved = set()
         self.printed_gauges = {}
         self.printed_gauge_placements = {}
+        self.dial_alpha_cells = {}
+        self.dial_alpha_sheets = {}
         self.shift_patterns = {}
         self.label_art = {}
         self.surfaces = {}
@@ -1115,11 +1120,17 @@ class Sheets:
         # a normal allocation claim a shared material without their UVs.
         door_ids = {id(mat) for _, _, mat in doors}
         other_mats.update(id(d[2]) for d in (*gauges, *auxiliary) if d and id(d[2]) in door_ids)
+        all_aux = list(auxiliary)
         if not other_gayge and all(g is not None and id(g[2]) not in other_mats for g in gauges):
             auxiliary = [d for d in auxiliary if id(d[2]) not in other_mats]
             doors = [d for d in doors if id(d[2]) not in other_mats]
             if doors or any(not gauge_art(mat) for _, _, mat in (*gauges, *auxiliary)):
                 self.plan_gauges(gauges, auxiliary, paths, doors)
+        self.plan_dial_alpha(
+            [*(g for g in gauges if g is not None), *all_aux],
+            paths,
+            other_gayge=other_gayge,
+        )
         self.plan_shift_patterns(patterns, paths)
         remaining_cells = self.plan_surfaces(surfaces, paths, reserve=self._opaque_label_count(interior_labels))
         self.counts.update({name: len(group) for name, group in paths.items()})
@@ -1861,6 +1872,67 @@ class Sheets:
             group, image, chosen_path, window = trial, trial_image, trial_path, trial_window
         placements = self._split_gauge_windows(group, image, distinct.values(), cache) if distinct else None
         return placements or [(group, image, window, ART["gayge_001"][1:3])], chosen_path
+
+    def plan_dial_alpha(self, draws, paths, *, other_gayge=False):
+        """Route uncovered alpha-cutout int_gauges overlays to kind-1 z_gauge_emissive_alpha (#986).
+
+        When gayge_001 is vacant and the padded periodic window fits inside an
+        ALIGN (4 px) transparent moat, place it in gayge_001 so decals.plan_cockpit
+        shares fm.INTERIOR's FORZA_Decal_LOD1 DXT5 sheet. Oversized 1024^2 overlays
+        and draws on cars whose gayge_001 is already occupied carry a dedicated
+        DialAlphaSheet packed by decals.plan_cockpit's wrapped layout.
+        """
+        from dsfforza.convert.dsf_materials import PAINT_THROUGH_ALPHA
+
+        by_path = defaultdict(list)
+        raw_paths = {}
+        for model, mesh, mat in draws:
+            if (
+                getattr(model, "process_mesh", None) is None
+                or getattr(mat.params, "shader_name", None) != "int_gauges"
+                or id(mat) in self.printed_gauges
+                or gauge_art(mat)
+                or (self.private_gauge is not None and mesh is self.private_gauge.mesh)
+                or mat.name.lower().split("|")[0] == "gayge_001"
+            ):
+                continue
+            path = self._gauge_path(mesh, mat)
+            if path is None:
+                continue
+            key = path.casefold()
+            raw_paths.setdefault(key, path)
+            by_path[key].append((model, mesh, mat))
+        if not by_path:
+            return
+        cache = {}
+        gayge_free = (
+            not other_gayge and "gayge_001" not in paths and not self.printed_gauges and self.private_gauge is None
+        )
+        inset = _inset_cell(ART["gayge_001"][1:])
+        for key, group in by_path.items():
+            tex = _load_texture(self.ns, raw_paths[key], cache)
+            if tex is None:
+                continue
+            decoded = decode_face_alpha_image(tex.buffer, (SIZE, SIZE))
+            if decoded is None:
+                continue
+            image, alpha = decoded
+            admitted = [(m, mesh) for m, mesh, _ in group if footprint_cutout(alpha, [(m, mesh)], PAINT_THROUGH_ALPHA)]
+            if not admitted:
+                continue
+            if gayge_free and inset is not None:
+                window = joint_gauge_window(admitted, image.size, inset[2:])
+                if window is not None:
+                    pos = inset[:2]
+                    self.images[pos] = window.repeat(image)
+                    paths["gayge_001"] = {key}
+                    gayge_free = False
+                    for model, mesh in admitted:
+                        self.dial_alpha_cells[id(model), id(mesh)] = (window, pos)
+                    continue
+            sheet = DialAlphaSheet(key, np.asarray(image, dtype=np.uint8).copy())
+            for model, mesh in admitted:
+                self.dial_alpha_sheets[id(model), id(mesh)] = sheet
 
     def plan_lenses(self, existing, candidates, trim_filters, black_filters):
         fits = set()

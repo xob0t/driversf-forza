@@ -26,7 +26,17 @@ from dsfforza.formats import carbin
 
 from .clips import dial_bindings
 from .lids import LidSection, RootLidTracker, _lid_bind
-from .materials import COCKPIT, EXTERIOR, PANELS, WINDSCREEN_LIVERY, _mesh_role, inner_panes, pane_position, part_type
+from .materials import (
+    COCKPIT,
+    EXTERIOR,
+    PANELS,
+    SIZE,
+    WINDSCREEN_LIVERY,
+    _mesh_role,
+    inner_panes,
+    pane_position,
+    part_type,
+)
 from .mesh import _MeshPool, decode, indicator_faces, mesh_data, section_for_mesh
 from .scene import stock
 from .selection import DRIVER_PANELS, driver_binding, insert_panels, selected_meshes
@@ -301,7 +311,19 @@ class _DriverMeshes:
         self.root_links = []
 
     def add(
-        self, section, material, model, mesh, vertices, indices, *, origin=None, dial=None, lid_bind=None, root_ext=None
+        self,
+        section,
+        material,
+        model,
+        mesh,
+        vertices,
+        indices,
+        *,
+        origin=None,
+        dial=None,
+        dial_alpha=None,
+        lid_bind=None,
+        root_ext=None,
     ):
         if section == "glassgaugepod_fh4":
             self.pods.append(GaugeCover.read(model, mesh, vertices, indices))
@@ -331,6 +353,8 @@ class _DriverMeshes:
         _add_mesh(self.cabin, section, 0, material, vertices, indices, origin=origin, dial=dial, lid_bind=lid_bind)
         if emb_data is not None:
             self.cabin[section].subsections[-1].emboss = emb_data
+        if dial_alpha is not None:
+            self.cabin[section].subsections[-1].dial_alpha = dial_alpha
         if restored:
             # A previously suppressed slot adds points to the hub. These
             # must not affect the rim fit shared with the exterior.
@@ -386,6 +410,92 @@ def _door_origin(bindings, door_bones, kind, model, mesh, part, mat, *, dial=Non
     if door_bones is not None:
         return fh4_doors.door_origin(bindings, kind, model, mesh, part, mat)
     return fh4_glass.door_origin(bindings, kind, model, mesh, part, mat)
+
+
+def _dial_alpha_vertices(model, decoded, vertices, *, cell, sheet):
+    """Build DriverEye vertex pool with UV0 mapped to gayge_001 (cell) or native unwrapped t16 (sheet)."""
+    start = decoded[2]
+    xyz, nrm = carbin.pool_arrays(vertices)[:2]
+    if (
+        len(xyz) != len(decoded[0])
+        or not getattr(model, "uvs", None)
+        or start < 0
+        or start + len(xyz) > len(model.uvs[0])
+    ):
+        return None
+    raw_uv = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=float)
+    if raw_uv.ndim != 2 or raw_uv.shape != (len(xyz), 2) or not np.isfinite(raw_uv).all():
+        return None
+    if cell is not None:
+        window, pos = cell
+        uv = (window.pixels(raw_uv) + pos) / SIZE
+    elif sheet is not None:
+        # Undo the reader's V flip into source texture coordinates for decals.plan_cockpit.
+        uv = np.column_stack((raw_uv[:, 0], 1.0 - raw_uv[:, 1]))
+    else:
+        return None
+    if not np.isfinite(uv).all():
+        return None
+    return _MeshPool((xyz, nrm, uv, uv, None), np.ones((len(xyz), 2), dtype=bool))
+
+
+def _driver_dial_alpha(model, mesh, decoded, vertices, sheets, material):
+    """Override DriverEye vertices and material when (model, mesh) is a planned alpha-cutout dial."""
+    key = (id(model), id(mesh))
+    cell = sheets.dial_alpha_cells.get(key)
+    sheet = sheets.dial_alpha_sheets.get(key)
+    if (cell is None and sheet is None) or decoded is None:
+        return material, vertices, None
+    alpha_verts = _dial_alpha_vertices(model, decoded, vertices, cell=cell, sheet=sheet)
+    if alpha_verts is None:
+        return material, vertices, None
+    return "z_gauge_emissive_alpha", alpha_verts, sheet
+
+
+def _emit_driver_mesh(
+    driver_meshes,
+    cabin,
+    displays,
+    *,
+    kind,
+    part,
+    mat,
+    name,
+    tech,
+    model,
+    mesh,
+    xyz,
+    vertices,
+    indices,
+    decoded,
+    sheets,
+    origin,
+    dial,
+    lid_bind,
+    root_ext,
+    digital,
+):
+    section, material = driver_binding(kind, part, mat, name, tech, render_pass=mesh.render_pass, source=(model, mesh))
+    drv_vertices, drv_dial_alpha = vertices, None
+    if dial is None:
+        material, drv_vertices, drv_dial_alpha = _driver_dial_alpha(model, mesh, decoded, vertices, sheets, material)
+    driver_meshes.add(
+        section,
+        material,
+        model,
+        mesh,
+        drv_vertices,
+        indices,
+        origin=origin,
+        dial=dial,
+        dial_alpha=drv_dial_alpha,
+        lid_bind=lid_bind,
+        root_ext=root_ext,
+    )
+    if digital and (kind == "Gauges" or (section == "interior" and origin is None)):
+        start = decoded[2]
+        uv = np.asarray(model.uvs[0][start : start + len(xyz)])
+        displays.append((section, cabin[section].subsections[-1], uv, indices))
 
 
 def _emit_deferred_cockpit(deferred_cockpit, driver_meshes, sheets, hubs, bindings, door_bones):
@@ -565,7 +675,10 @@ def read_parts(
                 and tech == "interior"
                 and lods == [1]
             )
-            decoded = decode(model, mesh, shift) if digital or private else None
+            has_dial_alpha = driver and (
+                (id(model), id(mesh)) in sheets.dial_alpha_cells or (id(model), id(mesh)) in sheets.dial_alpha_sheets
+            )
+            decoded = decode(model, mesh, shift) if digital or private or has_dial_alpha else None
             # Exterior decals read UV1. Reuse chrome's unused UV0 placeholder
             # unless this draw also needs a real swatch in the driver view.
             xyz, vertices, indices, badge = mesh_data(
@@ -624,25 +737,28 @@ def read_parts(
                 _add_mesh(cabin, part + "_min", 0, tech, vertices, indices)
                 continue
             if driver:
-                section, material = driver_binding(
-                    kind, part, mat, name, tech, render_pass=mesh.render_pass, source=(model, mesh)
-                )
-                driver_meshes.add(
-                    section,
-                    material,
-                    model,
-                    mesh,
-                    vertices,
-                    indices,
+                _emit_driver_mesh(
+                    driver_meshes,
+                    cabin,
+                    displays,
+                    kind=kind,
+                    part=part,
+                    mat=mat,
+                    name=name,
+                    tech=tech,
+                    model=model,
+                    mesh=mesh,
+                    xyz=xyz,
+                    vertices=vertices,
+                    indices=indices,
+                    decoded=decoded,
+                    sheets=sheets,
                     origin=origin,
                     dial=dial,
                     lid_bind=lid_bind,
                     root_ext=root_ext,
+                    digital=digital,
                 )
-                if digital and (kind == "Gauges" or (section == "interior" and origin is None)):
-                    start = decoded[2]
-                    uv = np.asarray(model.uvs[0][start : start + len(xyz)])
-                    displays.append((section, cabin[section].subsections[-1], uv, indices))
         backing.extend(fh4_backing.collect(kind, model, mask, sections.get(backing_section), first))
     _emit_deferred_cockpit(deferred_cockpit, driver_meshes, sheets, hubs, bindings, door_bones)
     driver_meshes.finish()

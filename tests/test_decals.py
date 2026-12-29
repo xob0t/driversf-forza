@@ -1152,3 +1152,101 @@ class DecalTests(unittest.TestCase):
             out_ref, f_ref = cr._shade_physical(ref, view, light, nn, uv, occ, rr, lighting)
             np.testing.assert_allclose(out_ref, out_built, atol=1e-6, err_msg=tech)
             np.testing.assert_allclose(f_ref, f_built, atol=1e-6, err_msg=tech)
+
+    def test_plan_cockpit_dial_alpha_sheet_wrapped_layout_and_fail_closed(self):
+        import tempfile
+        from pathlib import Path
+
+        from dsfforza.convert import fh4_dials
+        from dsfforza.convert import forza_materials as fm
+        from dsfforza.formats import carbin, dds
+
+        xform = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
+        # 64x64 already-sRGB dial overlay: opaque patch wrapping across v=1.0 -> [0..8] and [56..64].
+        img = np.zeros((64, 64, 4), dtype=np.uint8)
+        img[:8, 8:24] = (128, 64, 200, 255)
+        img[56:, 8:24] = (128, 64, 200, 255)
+        sheet = fh4_dials.DialAlphaSheet("shared_dial.swatchbin", img)
+
+        # Triangle straddling v=1.0 (0.94..1.06) on interior + another triangle on steering_wheel,
+        # plus an all-transparent triangle and a malformed DialAlphaSheet (fail closed).
+        v_wrap = [
+            carbin.Vertex((0.0, 0.0, 0.0), (12 / 64, 60 / 64), (0.0, 0.0), (0.0, 1.0, 0.0)),
+            carbin.Vertex((0.1, 0.0, 0.0), (20 / 64, 60 / 64), (0.0, 0.0), (0.0, 1.0, 0.0)),
+            carbin.Vertex((0.0, 0.1, 0.0), (16 / 64, 68 / 64), (0.0, 0.0), (0.0, 1.0, 0.0)),
+        ]
+        v_empty = [
+            carbin.Vertex((0.0, 0.0, 0.0), (36 / 64, 30 / 64), (0.0, 0.0), (0.0, 1.0, 0.0)),
+            carbin.Vertex((0.1, 0.0, 0.0), (44 / 64, 30 / 64), (0.0, 0.0), (0.0, 1.0, 0.0)),
+            carbin.Vertex((0.0, 0.1, 0.0), (40 / 64, 38 / 64), (0.0, 0.0), (0.0, 1.0, 0.0)),
+        ]
+        sub_int = carbin.SubSection("z_gauge_emissive_alpha", 0, 4, xform, [0, 1, 2])
+        sub_int.dial_alpha = sheet
+        sub_sw = carbin.SubSection("z_gauge_emissive_alpha", 0, 4, xform, [0, 1, 2])
+        sub_sw.dial_alpha = sheet
+        sub_empty = carbin.SubSection("z_gauge_emissive_alpha", 0, 4, xform, [0, 1, 2])
+        sub_empty.dial_alpha = sheet
+        sub_bad = carbin.SubSection("z_gauge_emissive_alpha", 0, 4, xform, [0, 1, 2])
+        sub_bad.dial_alpha = fh4_dials.DialAlphaSheet("bad", np.zeros((4, 4, 3), dtype=np.uint8))
+
+        sec_int = carbin.Section("interior", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, [], v_wrap, [sub_int, sub_bad])
+        sec_sw = carbin.Section("steering_wheel", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, [], v_wrap, [sub_sw])
+        sec_emp = carbin.Section("interior_2", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, [], v_empty, [sub_empty])
+
+        class _NoAtlases:
+            def get(self, _fam):
+                raise AssertionError("dial_alpha should not read fm.INTERIOR atlas")
+
+        with tempfile.TemporaryDirectory() as td:
+            plan = decals.plan_cockpit(
+                Path(td),
+                [sec_int, sec_sw, sec_emp],
+                atlases=_NoAtlases(),
+                classifier=fm.classify_cockpit,
+                outside=lambda _s: False,
+                settings={},
+                lod0=True,
+            )
+            # Both valid subsections share ONE dial_alpha_0 DXT5 family & material.
+            self.assertEqual(list(plan.textures), ["dial_alpha_0"])
+            self.assertEqual(list(plan.materials), ["cabin_z_gauge_emissive_alpha_0"])
+            self.assertEqual(plan.materials["cabin_z_gauge_emissive_alpha_0"][1].clip, 0.5)
+            self.assertIn(id(sub_int), plan.sub_info)
+            self.assertIn(id(sub_sw), plan.sub_info)
+            self.assertIn(id(sub_empty), plan.empty_subs)
+            self.assertNotIn(id(sub_bad), plan.sub_info)
+            self.assertIn(("interior", "z_gauge_emissive_alpha"), plan.routed_keys)
+            self.assertIn(("steering_wheel", "z_gauge_emissive_alpha"), plan.routed_keys)
+            blob = plan.textures["dial_alpha_0"]
+            self.assertEqual(blob[84:88], b"DXT5")
+            self.assertTrue(struct.unpack_from("<I", blob, 108)[0] & 0x8000)
+            w, h, raw = dds.decode_dds(blob)
+            dec = np.frombuffer(raw, np.uint8).reshape(h, w, 4)
+            lay = plan.layouts["dial_alpha_0"]
+            self.assertTrue(lay.wrapped)
+            # Verify wrapped triangle maps onto the sRGB (128, 64, 200, 255) patch with NO PWL distortion.
+            raw_u = np.array([[[12 / 64, 60 / 64], [20 / 64, 60 / 64], [16 / 64, 68 / 64]]], dtype=np.float64)
+            _, mapped, _, _ = lay.map_batch(raw_u, xform)
+            for corner in mapped[0]:
+                cx, cy = int(corner[0] * w), int(corner[1] * h)
+                self.assertTrue(0 <= cx < w and 0 <= cy < h)
+                px = dec[cy, cx]
+                self.assertLessEqual(abs(int(px[0]) - 128), 4)
+                self.assertLessEqual(abs(int(px[1]) - 64), 4)
+                self.assertGreaterEqual(int(px[3]), 250)
+
+            # Two-stage encode via cockpit.body_art.plan_cockpit_decals (encode=False -> _encode_cockpit_plan)
+            # must preserve inline_images and never fall through to atlases.get("dial_alpha_0").
+            from dsfforza.convert.cockpit import body_art
+
+            plan2 = body_art.plan_cockpit_decals(
+                Path(td),
+                [sec_int, sec_sw, sec_emp],
+                atlases=_NoAtlases(),
+                classifier=fm.classify_cockpit,
+                outside=lambda _s: False,
+                settings={},
+                lod0=True,
+            )
+            self.assertEqual(plan2.textures["dial_alpha_0"], blob)
+            self.assertIsNone(decals._cockpit_family_image(_NoAtlases(), {}, "dial_alpha_99"))
