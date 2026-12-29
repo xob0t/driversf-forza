@@ -1053,6 +1053,120 @@ intact and the Mazda centred clear of the upper lip. Zero pixels changed
 outside the two plate silhouettes in each view. See `out/trace.log`,
 `out/{audit,final,software}.jsonl` and `out/rc/1306/`.
 
+### Preferring solid mounting surfaces over grilles (#1367, confirmed-static)
+
+Player report #1367 reported that FM4 `CHR_300_12` (2012 Chrysler 300 SRT8,
+FM4 May Top Gear Car Pack) placed its front licence plate in the middle of
+the black upper grille (`y = 0.583 m`, `dy = +19 cm` above `prior_y = 0.393 m`)
+instead of the 10 cm tall painted front bumper bar right below it
+(`y = 0.405..0.505 m`, `d = -2.448 m`, protruding `5.3..10.5 cm` ahead of the
+grille).
+
+- **Root cause (`window_search` & `fallback_height`):** `plates.py` defines
+  solid mounting faces as `SURFACE_CLASSES = (1, 2)` (paint, solid trim,
+  chrome) and marks grilles (`FEAT_GRILLE`: `grille1*`, `grille2*`,
+  `dsf_trim_detail`) as non-mounting faces (*"a plate may cross one on a
+  bracket, as on the real cars, but a grille is no mounting face"*). Two
+  places contradicted that rule:
+  1. `window_search` accepted `((dm.cls == 1) | (dm.cls == 2))` without
+     excluding `FEAT_GRILLE`, so Forza's `grille1`/`grille2` meshes (which
+     classify as `TRIM`, `cls = 2`, `feat = FEAT_GRILLE`) qualified as
+     recess/flat mounting faces (e.g. `fm4/BEN_PMContinental_11` upper
+     Bentley grille `recess` at `y = 0.790 m`).
+  2. `fallback_height` computed `mixed` over all backed `face_cells`
+     (`sc_ok = sec_cls[r, c_][ok_backed]`), rewarding flat textured grille
+     sheets (`cls = 4`, e.g. `CHR_300_12`'s `dsf_trim_art@0.75~plastic2`
+     upper grille: `gap = 0.9 mm`, `mixed = 0.00`, `cost = 0.0209`) over
+     curved or narrow solid painted/chrome bumper bars (`CHR_300_12` bumper
+     at `y = 0.453 m`, `k = 0.9`: `gap = 4.5 mm`, `mixed = 0.17` across
+     paint + trim bevel, `cost = 0.0367`).
+- **Derived, parameter-free fix (`_mounting_surface_mask` & `_unbacked_fraction`,
+  zero new constants/weights/thresholds):**
+  1. Define `_mounting_surface_mask(dm) = np.isin(dm.cls, SURFACE_CLASSES) & (dm.feat != FEAT_GRILLE)`.
+     `window_search` uses `all_surf = _mounting_surface_mask(dm) & np.isfinite(dm.depth)`
+     (and reuses `all_surf[i, j]` in its coplanar walk `on()`), leaving
+     `FEAT_WING` untouched so `FOR_SVTRaptor_12` and `JEE_Wrangler_12`
+     stay intact.
+  2. In `fallback_height`, distinguish front air intakes/grilles from rear
+     textured trim panels (consistent with `POCKET_ENDS = ("rear",)` and
+     `_RearArt` `#1284`): on the front, `mount = _mounting_surface_mask(dm)`;
+     on the rear, `mount = dm.feat != FEAT_GRILLE` (preserving rear
+     `dsf_trim_art` panels such as `#1284`'s `MAS_MC12Corsa_08`,
+     `LOT_2Eleven_09`, and `BMW_98_325iFD_89` while still excluding
+     `FEAT_GRILLE` meshes).
+  3. Keep unbacked air (`> OPENING` behind the rested plane, `#1297`)
+     strictly more costly than a backed grille/textured face by adding
+     `unbacked_ok = 1.0 - ok_backed.sum() / ok.sum()` to the existing
+     `MIX_COST` term (`MIX_COST * (mixed + unbacked_ok)`), so a partially
+     floating paint lip cannot outrank a backed grille (`AUD_TTRS_10`,
+     `DET_Pantera_71`).
+  4. Share `_unbacked_fraction(...)` between `fallback_height` and
+     `_rest_fallback`, and rank `(round(cover, 1), unbacked < UNBACKED_DROP, -(cost + HIDE_COST * hide))`
+     so a candidate that `_rest_fallback` would drop (`>= UNBACKED_DROP`)
+     never beats a backed candidate at the same `cover` (`QDA_VTech_77`
+     front, `BMW_98_325iFD_89` rear, `MAS_GranSport_06` front), while
+     preserving `#277` LMP drops (`round(cover, 1)` stays primary) and
+     `HIDE_COST * hide` badge/lamp clearance.
+- **1,481-car host-free replay (`5cbda24f` vs fix, 722 Xbox + 759 FH4 player
+  cars, 0 errors, 0 drops; native-vs-software accel parity verified):**
+  - *Xbox (722 cars: 173 FH1 + 549 FM4):* **200 front + 16 rear = 216**
+    plates change (**0 drops**, **+1 recovery**: `fm4/MAS_GranSport_06`
+    front `none -> host` at `y = 0.563 m`, `0.0%` unbacked, `82%` solid).
+    Mean front solid mounting coverage rises `69.3% -> 88.8%` (`+19.5 pp`).
+    Rear `badge > 2%` stays `2 -> 2` with `0` rear unbacked regressions
+    (`fh1/MAS_MC12Corsa_08` `#1284` exact `y = 0.6046 m`, `fh1/LOT_2Eleven_09`
+    exact `y = 0.6892 m`; all 12 `FEAT_GRILLE` rear changes move onto
+    `91..100%` solid bumpers with `0.0%` unbacked, and the 4 rear `unbacked_ok`
+    shifts on `PEU_908`/`POR_26_GT1_98`/`PAG_ZondaR_10` all reduce unbacked
+    area). Notable fixes: `fm4/CHR_300_12` (`y = 0.583 -> 0.453 m`,
+    `solid 0% -> 100%`, `gap 4.2 mm`), `fm4/BEN_PMContinental_11`
+    (`recess 0.790 -> host 0.519 m`), `fh1/BMW_M3E92_08` (`0.311 -> 0.451 m`),
+    `fm4/CHE_CamaroZ28_69` (`0.651 -> 0.401 m`), `fh1/DOD_ChargerSRT8_12`
+    (`0.332 -> 0.462 m`), `fm4/CAD_CTSV_09`, `fm4/MER_C63AMG_10`,
+    `fm4/DET_Pantera_71` (`0.0%` unbacked, badge `8.3% -> 7.6%`), plus rear
+    grille-to-bumper fixes on `fh1/FER_F40_87`, `fh1/FER_California_09`,
+    `fm4/FER_F430_04`, `fm4/VIP_91_Viper_13`.
+  - *FH4 (759 player cars, `nice -n 19` on `ocean`):* **232 front + 1 rear =
+    233** plates change (**0 drops**, **0 recoveries**, `badge > 2%` stays
+    `0 -> 0` on both ends). Mean front solid mounting coverage rises
+    `54.1% -> 70.8%` (`+16.7 pp`). `QDA_VTech_77` front (`y = 0.3646 m`,
+    `0.0%` open), `BMW_98_325iFD_89` rear (`y = 0.3022 m`, `0.0%` open), and
+    `AUD_TTRS_10` front (`y = 0.5618 m`, `23.9%` open) all stay cleanly
+    placed; `BMW_98_325iFD_89` front improves (`0% -> 82%` solid) and the
+    sole rear change (`MAS_8CTF_39`) improves (`open 8.3% -> 6.1%`).
+  - *Reviewed misses / trade-offs (contact sheets in `out/issue1367/`):*
+    - Xbox front badge trade-offs (`badge > 2%`: `5 -> 8`, `+3` including
+      recovered `MAS_GranSport_06`): `fm4/MCL_F1_93` moves from `18.2%`
+      bottom-lip overhang (`y = 0.191`, `gap 41.5 mm`) to flush nose
+      (`y = 0.251`, `0.0%` unbacked, `gap 11.5 mm`, clipping the nose badge
+      `10.3%`), `fh1/RAD_SR8LM_10` moves from `28.0%` chin overhang
+      (`y = 0.163`) to `y = 0.203` (`0.8%` unbacked, badge `4.5%`), and
+      recovered `fm4/MAS_GranSport_06` clips the top tip of its trident
+      (`4.5%`).
+    - Xbox front minor placement misses: `fm4/BMW_M3GTR_05` (kidney slats),
+      `fh1/BMW_M5_12` & `fm4/BMW_M5Design_12` (`open 12.2%`, touching kidney
+      bottom), `fm4/FOR_Coupe_40` / `fm4/EAG_Talon_98` / `fm4/ALF_GTV6_86` /
+      `fh1/MAZ_MX5SL_10` (`open 9.1%` along bumper edge while moving from
+      `0..17%` grille onto `82..92%` solid bumper), `fm4/SHE_Series1_99`
+      (`open 5.3%`, lower lip).
+    - Xbox rear: `fm4/CHE_CorvetteGrandSport_96` (factory recess backing
+      classified `dsf_trim_detail`, moved to lower bumper), `fm4/TOY_MRS_02`
+      (lower lip), `fh1/FER_F430Scuderia_07` (narrow upper lip `gap 15 mm`).
+    - FH4 front: `FOR_Transit_65` (bumper classifies `cls = 4`, moved onto
+      bonnet `y = 0.925`, `open 20.1%`), `BMW_M3GTR_05` (lower chin lip
+      `open 18.2%`), `FOR_GT40_64` & `AH_3000_65` (`open 18.2%`), plus
+      textured-bumper classics (`CHE_NovaSS_69`, `TOY_Sprinter_85`,
+      `ROV_SD1_84`, `MER_Unimog_17`) shifting onto the solid nose above the
+      bumper.
+- **Paired 6-car `port_batch` & `render_compare diff` (`out/rc/plates-1367`):**
+  All 6 cars build and pass lint (`6/6 ok`), and native vs software accel
+  plans match identically on all 6 (and on all 6 additional regression
+  controls including `MAS_MC12Corsa_08` and `LOT_2Eleven_09`). All 4 changed
+  cars (`CHR_300_12`, `BEN_PMContinental_11`, `BMW_M3E92_08`,
+  `CHE_CamaroZ28_69`) differ strictly inside the front plate region (`100%`
+  of changed pixels in `plates`, 0 new findings); both controls (`CHR_300C_08`,
+  `BMW_M3E30_91`) are byte-identical at `.chnk` level.
+
 ### Left fitted or unknown, with their issues
 
 | Rule | Value | Class | Why it stays | Issue |
