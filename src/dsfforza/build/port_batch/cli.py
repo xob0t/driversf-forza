@@ -44,7 +44,7 @@ batch get IDs 1..61 (garage-visible), the rest 304 upwards (traffic, Shift and
 scripts, but never the garage). --id-policy high puts every car at 304+
 (the range confirmed in game); --first-id moves the high range.
 --id-policy asi is for installs with dsfcars.asi (tools/asi, research/asi.md):
-its garage module lists IDs up to 999 in up to 120 maker groups and keeps the
+its garage module lists IDs up to 2200 in up to 256 maker groups and keeps the
 save flags of IDs 304+ in a side file, so every car can be in the garage. Cars
 get every free ID in order: 1..61, the 92 IDs in 62..303 the vanilla archive
 leaves unused, then --first-id up; cars that won't fit a maker group get a note.

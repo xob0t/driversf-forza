@@ -235,6 +235,17 @@ def forza_car_id(media: str) -> int | None:
 
 # Forza maker names (List_CarMake, upper-case) that are the same badge in DSF.
 MAKE_ALIASES = {
+    # Disc/media fallbacks and legacy packages vs List_CarMake and DSF's
+    # localized ManufacturerName strings (research/garage.md, #1320).
+    "POR": "PORSCHE",
+    "LIN": "LINCOLN",
+    "TES": "TESLA",
+    "CITROEN": "CITROËN",
+    "ALFA": "ALFA ROMEO",
+    "ALFAROMEO": "ALFA ROMEO",
+    "ASTON": "ASTON MARTIN",
+    "ASTONMARTIN": "ASTON MARTIN",
+    "MERCEDESBENZ": "MERCEDES-BENZ",
     "SRT": "DODGE",
     "VIPER": "DODGE",
     "VW": "VOLKSWAGEN",

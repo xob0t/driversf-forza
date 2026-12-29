@@ -17,7 +17,7 @@ HIGH_FIRST_ID = 304
 # register.lua checks the real table again at runtime.
 GARAGE_GROUP_CAP = 20 - 1
 GARAGE_GROUPS_CAP = 40 - 1
-ASI_GROUPS_CAP = 120 - 1  # dsfcars.asi [garage] max_groups (default 120)
+ASI_GROUPS_CAP = 256 - 1  # tools/asi/dsfcars.ini [garage] max_groups, same mod margin as vanilla
 ASI_GROUP_CAP = 1000  # dsfcars.asi [garage] max_cars: a maker group holds all its cars
 # --id-policy asi: the low IDs first. 62..303 holds 150 vanilla cars (and spool IDs without
 # a vehicleStats entry: 123, 131, 277, 289); the 92 others appear in no traffic set,
