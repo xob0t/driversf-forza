@@ -386,6 +386,10 @@ class LexanGlass(unittest.TestCase):
         for suffix in ("F", "R", "LF", "RF", "LR", "RR", "LM", "RM", "T", "LHL", "RHL", "LTL", "RTL"):
             self.assertEqual(rule("lexan" + suffix), rule("glass" + suffix), suffix)
         self.assertEqual(rule("lexanF"), ("glass", ("front",)))
+        self.assertEqual(rule("glassT"), ("fixed", (38,)))
+        self.assertEqual(rule("lexanT"), ("fixed", (38,)))
+        for suffix in ("LF", "RF", "LM", "RM", "LR", "RR"):
+            self.assertEqual(rule("glass" + suffix), ("majority", damage.host.DOORS + (38,)), suffix)
         self.assertEqual(damage.glass_name("lexanLF"), "glasslf")
         self.assertEqual(damage.glass_name("body"), "body")
 
