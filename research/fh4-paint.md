@@ -1098,3 +1098,84 @@ In the physical offline viewer the Mustang's wheel and button panels
 lose their solid white areas and its red rims become grey. Hiding the
 M4 hood (UPVH role 4, model 17) exposes engine artwork on the former
 white plane in kind 2. The kind 0 view still has the detailed engine.
+
+## Exterior CH1 and CH2-lerp metal swatches (#1240 PR 1, confirmed-static)
+
+Disassembled the three remaining exterior/wheel/brake metal shaders in
+Steam `media/_library/Shaders.zip` (`CarLightScenario.pc.pso` with
+`tools/re/gpch.py`'s `disassemble`) and matched their `.shaderbin` CBMP
+and TXMP tables:
+
+| Shader | CBMP / TXMP | Switches | Tint / mask | PS lines |
+| --- | --- | --- | --- | --- |
+| `m_ch1normglossalphaemissive` | `0x764` / `0xa94` | `[14].yz` (`259058124`, `1898331831`), `[15].z` (`200487307`) | `T18[28]` (`1284940182`) / `T7[17].r` (`2837404023`) | 152–198, 819–845 |
+| `m_ch1normglossalphaemissive_updated` | `0x824` / `0xb80` | `[15].xyz` (`259058124`, `1898331831`, `2361114463`), `[16].w` (`200487307`) | `T18[28]` (`1284940182`) / `T7[17].r` (`2837404023`) | 143–163, 838–849 |
+| `m_ch1norm_ch2gloss_sch1lerp` | `0x764` / `0x9d0` | `[12].x` (`1870714593`, unconditional `T17.r` lerp) | `T17[28]` (`1284940182`) / `T6[17].r` (`2837404023`) | 139–149, 800–828 |
+
+* `m_ch1normglossalphaemissive`: Previously fell through in
+  `fh4/materials.py:swatch` to `[3]` (`3272132913`, usually white), even
+  when `[15].z` (`200487307`) was off and PS 833–845 bypassed `[3]`. With
+  `[15].z` explicitly false, clean diffuse is zero and normal-incidence
+  reflectance is `F0 = colour * [2]` (where `colour` is `T28` if `[14].y`
+  else `[1]`), linearly blended from `[0]` (`2434032491`) by `T17.r` when
+  `[14].z` is set. When `[15].z` is true (86 active lamp/marker draws
+  across 5 cars), preserve `[3]`. When `[15].z` is false on any
+  emission-gated metal shader, never fall through to `3272132913`.
+* `m_ch1normglossalphaemissive_updated`: Shifts the metal registers by one
+  (`[1]` low, `[2]` tint, `[3]` multiplier, `[4]` emission) and adds
+  dielectric override `[15].z` (`2361114463`). At PS 158–163, when
+  `2361114463` is true, `D = [0]` (`915893291`, type 1) and `F0 = 0.04`
+  (overriding `r7`), giving `R = D * 0.96 + 0.04`; otherwise the metal
+  branch matches `m_ch1normglossalphaemissive`.
+* `m_ch1norm_ch2gloss_sch1lerp`: No `3272132913` emission term; PS 139–149
+  unconditionally evaluates `F0 = [0] + T17.r * (colour * [2] - [0])` on
+  shared `TEXCOORD1 * [8].xy` (`2675727233`, `3810360922`), with `[12].x`
+  selecting `T28` over `[1]`. When `[12].x` is true, evaluate per-texel on
+  the finer grid before area averaging. Decoding honors D3D11 hardware
+  sRGB-to-linear transfer on `DXGI 29/72/75/78/99` (including the two
+  `BC7_UNORM_SRGB` `T17` maps where linear red mean is `0.1805`/`0.2472`
+  vs raw `0.4117`/`0.4850`) and zero-filled missing channels on `BC4`
+  (`(R, 0, 0)`) and `BC5` (`(R, G, 0)`), rather than Pillow's greyscale
+  expansion.
+
+### 759-car stock replay and paired fleet builds
+
+Replayed all 759 stock FH4 player scenes (`b2b3d4ef` vs after, counting
+active swatch-consuming selected draws across numbered exterior LODs and
+driver views):
+
+| Shader | Changed cars | Changed draws | Trim | Wheels | Rotor edge | Ext-int | Driver (`driver=True`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `m_ch1normglossalphaemissive` | 737 | 14,442 | 723 / 12,762 | 239 / 1,186 | 76 / 212 | 116 / 282 | 544 / 2,544 (114 cabin) |
+| `m_ch1normglossalphaemissive_updated` | 17 | 77 | 12 / 37 | 7 / 40 | 0 / 0 | 0 / 0 | 3 / 4 |
+| `m_ch1norm_ch2gloss_sch1lerp` | 645 | 3,565 | 205 / 1,175 | 2 / 6 | 623 / 2,351 | 13 / 33 | 19 / 40 (10 cabin) |
+| **Union** | **753** | **18,084** | **734 / 13,974** | **245 / 1,232** | **638 / 2,563** | **126 / 315** | — |
+
+* Unresolved car/slot pairs dropped `5,208 → 4,333` (`-875`) and unresolved
+  draws dropped `17,478 → 13,913` (`-3,565`, resolving 100% of
+  `m_ch1norm_ch2gloss_sch1lerp` draws).
+* Zero errors across all 759 cars, max `Sheets.cells` solid swatches
+  `61 → 68` (well under the 128-cell atlas limit), zero lamp-cell changes,
+  zero badge-count changes, and zero active-emission (`[15].z=True`)
+  changes.
+* Only 6 cars have zero draws of all three shaders (`JEE_WillysMB_45`,
+  `LEG_911Turbo_75`, `LEG_Chiron_19`, `LEG_Cooper_67`, `LEG_F40_19`,
+  `LEG_Senna_19`).
+* `ACU_IntegraR_01`: `Steel` (`bumperFrameR`) `None (255) → (57, 57, 57)`,
+  `rotor_edge` `None (255) → (174, 175, 175)`, `trunkemblem` `chrome_alpha`
+  `(255, 255, 255) → (196, 197, 196)`.
+
+Paired `--host-free` fleet builds (`out/rc/pr1-1240`, before at `b2b3d4ef`
+vs after) for 7 affected cars (`ACU_IntegraR_01`, `BMW_2002Turbo_73`,
+`GMC_Vandura_83`, `TAL_SunbeamLotus_79`, `JAG_XFRS_15`, `BMW_M5E28_88`,
+`CHE_DebertiDriftTruck_18`) plus 2 controls (`JEE_WillysMB_45`,
+`LEG_F40_19`) passed `dsfcar.validate` on all 18 packages with `+0 B`
+chunk delta on every car. Both controls matched byte for byte in `car.sp`
+and all VEHC digests. ClearDay physical renders (`pr1-1240-exterior.jpg`,
+`pr1-1240-details.jpg`) confirm blown-out white grilles (`JAG_XFRS_15`
+`255 → 89`, 6,672 changed px), satin trim (`BMW_M5E28_88` `255 → 90`,
+1,451 changed px), updated dielectric wheel badge (`CHE_DebertiDriftTruck_18`
+`255 → (159, 246, 75)`, 881 changed px), cockpit `steel_embossed` trim
+(`GMC_Vandura_83`, 81 changed px), under-rear `Steel` + `rotor_edge`
+(`ACU_IntegraR_01`, 98 changed px), and `bodygascap` + `rotor_edge`
+(`TAL_SunbeamLotus_79`, 49 changed px).
