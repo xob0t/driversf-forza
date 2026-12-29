@@ -1082,3 +1082,216 @@ class PipePanelRouting(unittest.TestCase):
             fh4.section_for_mesh("Trunk", "trunkbadge", wiper_model, wiper_draw, {}, articulated=False),
             "trunk",
         )
+
+
+class SteeringWheelRouting(unittest.TestCase):
+    """Rigid Dash steering-assembly draws on boneSteeringWheelSpindle route to steering_wheel (#1332)."""
+
+    def _route(
+        self,
+        kind,
+        part,
+        mesh_name,
+        path,
+        *,
+        bone="boneSteeringWheelSpindle",
+        bone_index=0,
+        skin=0,
+        morph=0,
+    ):
+        model = SimpleNamespace(
+            attachment=(0, path) if path is not None else None,
+            skeleton=SimpleNamespace(bones=[SimpleNamespace(name=bone)]),
+        )
+        mesh = SimpleNamespace(
+            name=mesh_name,
+            bone_index=bone_index,
+            skinning_elements_count=skin,
+            morph_weights_count=morph,
+        )
+        return fh4.section_for_mesh(kind, part, model, mesh, {}, articulated=False)
+
+    def test_pipe_joined_and_non_pipe_steering_assembly_draws_route_to_steering_wheel(self):
+        cases = (
+            # Pipe-joined steeringWheel merges on boneSteeringWheelSpindle (#1332).
+            (
+                "Dash",
+                "paddleshifterl",
+                "paddleShifterL_a_LODS0|paddleShifterL_label_a_LODS0|paddleShifterR_a_LODS0|paddleShifterR_label_a_LODS0|steeringWheel_a_LODS0",
+                "scene/Interior/Dash/steeringwheel_a.modelbin",
+            ),
+            (
+                "Dash",
+                "paddleshifterl",
+                "paddleShifterL_a_LODS0|steeringWheel_a_LODS0",
+                "scene/Interior/Dash/steeringwheel_a.modelbin",
+            ),
+            (
+                "Dash",
+                "paddleshiftdown",
+                "paddleShiftDown_a_LODS0|paddleShiftUp_a_LODS0|steeringWheel_a_LODS0",
+                "scene/Interior/Dash/steeringwheel_a.modelbin",
+            ),
+            (
+                "Dash",
+                "paddleshifterl",
+                "paddleShifterL_a_LODS0|paddleShifterR_a_LODS0|steeringWheel_a_LODS0",
+                "scene/Interior/Dash/steeringwheel_a.modelbin",
+            ),
+            (
+                "Dash",
+                "nav",
+                "nav_a_LODS0|steeringWheel_a_LODS0",
+                "scene/Interior/Dash/steeringcolumn_a.modelbin",
+            ),
+            # Pipe-joined steeringWheel fallback even without attachment metadata.
+            ("Dash", "nav", "nav_label_a_LODS0|steeringWheel_a_LODS0", None),
+            # Non-pipe rigid steering-assembly draws on boneSteeringWheelSpindle.
+            (
+                "Dash",
+                "steeringwheelbadge",
+                "steeringWheelBadge_a_LODS0",
+                "scene/Interior/Dash/steeringcolumn_a.modelbin",
+            ),
+            (
+                "Dash",
+                "steeringwheelcustom",
+                "steeringWheelCustom_a_LODS0",
+                "scene/Interior/Dash/steeringwheelcustom_a.modelbin",
+            ),
+            (
+                "Dash",
+                "steeringwheelcustom",
+                "steeringWheelCustom_a_LODS0",
+                "scene/Interior/Dash/steeringcolumn_b.modelbin",
+            ),
+            (
+                "Dash",
+                "glasssteeringwheel",
+                "glassSteeringWheel_a_LODS0",
+                "scene/Interior/Dash/steeringwheel_a.modelbin",
+            ),
+            (
+                "Dash",
+                "paddleshifterl",
+                "paddleShifterL_a_LODS0|paddleShifterR_a_LODS0",
+                "scene/Interior/Dash/steeringcolumn_a.modelbin",
+            ),
+            ("Dash", "paddleshifterr", "paddleShifterR_label_a_LODS0", "scene/Interior/Dash/steeringwheel_a.modelbin"),
+            ("Dash", "nav", "nav_a_LODS0", "scene/Interior/Dash/steeringcolumn_a.modelbin"),
+            ("Dash", "gaugecluster", "gaugeCluster_a_LODS0", "scene/Interior/Dash/steeringwheel_a.modelbin"),
+            # Lowercase kind alias and JAG_XK120_54 steering_wheel_a_LODS0 spelling.
+            (
+                "dash",
+                "steeringwheelbadge",
+                "steeringWheelBadge_a_LODS0",
+                "scene/Interior/Dash/steeringcolumn_a.modelbin",
+            ),
+            ("Dash", "steering", "steering_wheel_a_LODS0", None),
+        )
+        for kind, part, mesh_name, path in cases:
+            with self.subTest(kind=kind, mesh=mesh_name, path=path):
+                self.assertEqual(self._route(kind, part, mesh_name, path), "steering_wheel")
+
+    def test_jesko_gauge_pod_and_non_spindle_or_non_rigid_draws_stay_interior(self):
+        cases = (
+            # KOE_Jesko_20 SmartCluster gaugepod_a / gaugecluster_a stay off steering_wheel.
+            (
+                "Dash",
+                "gaugepod",
+                "gaugePod_a_LODS0",
+                "scene/Interior/Dash/gaugepod_a.modelbin",
+                "boneSteeringWheelSpindle",
+                0,
+                0,
+                0,
+            ),
+            (
+                "Gauges",
+                "gaugecluster",
+                "gaugeCluster_a_LODS0",
+                "scene/Interior/Gauges/gaugecluster_a.modelbin",
+                "boneSteeringWheelSpindle",
+                0,
+                0,
+                0,
+            ),
+            # Separate paddle-shifter bones and root-bound meshes stay on interior.
+            (
+                "Dash",
+                "paddleshifterl",
+                "paddleShifterL_a_LODS0",
+                "scene/Interior/Dash/steeringwheel_a.modelbin",
+                "bonePaddleShifterL",
+                0,
+                0,
+                0,
+            ),
+            (
+                "Dash",
+                "steeringwheelbadge",
+                "steeringWheelBadge_a_LODS0",
+                "scene/Interior/Dash/steeringcolumn_a.modelbin",
+                "root",
+                0,
+                0,
+                0,
+            ),
+            (
+                "Dash",
+                "paddleshifterl",
+                "paddleShifterL_a_LODS0|steeringWheel_a_LODS0",
+                "scene/Interior/Dash/steeringwheel_a.modelbin",
+                "root",
+                0,
+                0,
+                0,
+            ),
+            # Skinned, morphed, or out-of-range bone draws stay on interior.
+            (
+                "Dash",
+                "paddleshifterl",
+                "paddleShifterL_a_LODS0|steeringWheel_a_LODS0",
+                "scene/Interior/Dash/steeringwheel_a.modelbin",
+                "boneSteeringWheelSpindle",
+                0,
+                1,
+                0,
+            ),
+            (
+                "Dash",
+                "paddleshifterl",
+                "paddleShifterL_a_LODS0|steeringWheel_a_LODS0",
+                "scene/Interior/Dash/steeringwheel_a.modelbin",
+                "boneSteeringWheelSpindle",
+                0,
+                0,
+                1,
+            ),
+            (
+                "Dash",
+                "paddleshifterl",
+                "paddleShifterL_a_LODS0|steeringWheel_a_LODS0",
+                "scene/Interior/Dash/steeringwheel_a.modelbin",
+                "boneSteeringWheelSpindle",
+                -1,
+                0,
+                0,
+            ),
+            (
+                "Dash",
+                "paddleshifterl",
+                "paddleShifterL_a_LODS0|steeringWheel_a_LODS0",
+                "scene/Interior/Dash/steeringwheel_a.modelbin",
+                "boneSteeringWheelSpindle",
+                1,
+                0,
+                0,
+            ),
+        )
+        for kind, part, mesh_name, path, bone, bone_index, skin, morph in cases:
+            with self.subTest(kind=kind, mesh=mesh_name, bone=bone, bone_index=bone_index, skin=skin, morph=morph):
+                self.assertEqual(
+                    self._route(kind, part, mesh_name, path, bone=bone, bone_index=bone_index, skin=skin, morph=morph),
+                    "interior",
+                )
