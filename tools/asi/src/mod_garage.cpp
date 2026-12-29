@@ -41,6 +41,8 @@ const uint32_t kMagic = 8000000;  // GetVehicleUnlocked(kMagic + k) queries; the
                                      // floats, so the value must stay below 2^23
 const uint32_t kMagicSpan = 0x5000;  // k = 0 .. 0x4FFF (magic_query)
 const int kVanillaGroups = 40;
+const int kDefaultGroups = 256;  // dsfcars.ini: 153 groups in the mixed roster, see research/garage.md
+const int kMaxGroups = 1000;     // configured ceiling, also bounds the per-group arrays below
 const int kGroupSize = 0x6C;     // one maker group: 20 IDs, count, name[16], badge, manufacturer
 const int kGroupCars = 20;
 const uint32_t kGarageSize = 0x3728;  // operator new size of the garage object
@@ -614,7 +616,7 @@ struct Over {
     char name[16];
     int32_t* ids;  // IDs 21.. of the group (kExtMax - 20 entries)
 };
-Over g_over[1000];
+Over g_over[kMaxGroups];
 int g_over_n = 0;
 
 int32_t* over_ids(const int32_t* group, bool create)
@@ -700,7 +702,7 @@ struct View {
 View g_view;
 bool g_window_on = false;   // [garage] max_cars > 20 and the screen hooks applied (groups of 20 or more get the window)
 int g_margin_back = 2, g_margin_ahead = 8;
-int g_listed[1000];          // listed cars per maker menu entry, as FUN_006C6940 wrote them
+int g_listed[kMaxGroups];    // listed cars per maker menu entry, as FUN_006C6940 wrote them
 int g_listed_n = 0;
 bool g_menu_debug = false;
 
@@ -1635,9 +1637,9 @@ void mod_garage_init()
     if (max_id < kVanillaIds) max_id = kVanillaIds;
     if (max_id > kExtMax) max_id = kExtMax;
     g_max_id = max_id;
-    int groups = cfg_int("garage", "max_groups", 120);
+    int groups = cfg_int("garage", "max_groups", kDefaultGroups);
     if (groups < kVanillaGroups) groups = kVanillaGroups;
-    if (groups > 1000) groups = 1000;
+    if (groups > kMaxGroups) groups = kMaxGroups;
 
     if (!cfg_bool("garage", "list", true)) {
         dsf_log("garage: [garage] list=0, garage list unchanged");
@@ -1670,6 +1672,41 @@ void mod_garage_init()
 int garage_card_limit() { return g_window_on ? garage_card_limit_impl() : 20; }
 
 #ifdef DSF_OFFLINE_TEST
+// Synthetic MmDk lists using Driver's element classifier, like the four lists in fill_makers.
+int mod_garage_lists_selftest()
+{
+    if (!g_maker_index || g_max_groups != kDefaultGroups) return 1;
+    const int last = g_max_groups - 1;
+    g_maker_index[g_max_groups] = last;
+    int fails = screen_group(nullptr, g_max_groups) != last || screen_group(nullptr, g_max_groups + 1) != -1;
+    static int lists[4][5];  // type +8, length +0xC, data +0x10
+    static void* original[4][kVanillaGroups];
+    static uint8_t proto[8];
+    for (int i = 0; i < 4; i++) {
+        int* list = lists[i];
+        list[2] = i < 2 ? 0 : 0x0C;  // object pointers, then integer values (FUN_00ABD990)
+        if (i < 2) original[i][0] = proto;
+        list_data(list) = original[i];
+        list_len(list) = kVanillaGroups;
+        if (list_grow(list, g_max_groups, "offline") != g_max_groups) return 1;
+        void** data = list_data(list);
+        fails += list_len(list) != g_max_groups || data[0] != original[i][0];
+        if (i < 2) {
+            uint8_t* elem = (uint8_t*)data[last];
+            fails += !elem || elem == data[last - 1] || *(uint8_t**)elem != elem + 8 || elem[4] ||
+                     *(int16_t*)(elem + 6) < 16;
+        } else if (i == 2) {
+            data[last] = (void*)(intptr_t)(kGroupCars + 1);
+            numlist_window(list);
+            fails += g_listed_n != g_max_groups || g_listed[last] != kGroupCars + 1 ||
+                     (intptr_t)data[last] != kWindowCards;
+        }
+        list_len(list) = kVanillaGroups;  // trimmed on the last fill
+        fails += list_grow(list, g_max_groups, "offline") != g_max_groups || list_data(list) != data;
+    }
+    return fails;
+}
+
 // Offline check (tools/asi/test/offline.cpp): the card browser's key wraps across menus, as
 // each world load makes a new one (issue #574). Returns the number of failed checks.
 int mod_garage_keys_selftest()

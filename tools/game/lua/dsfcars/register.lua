@@ -135,6 +135,8 @@ end
 -- k = 0x4000 + id: the package of that ID is loaded (archive_package_loaded).
 local ASI = { save = asiQuery(0), garage = asiQuery(1), packages = asiQuery(2) }
 if ASI.garage then
+	-- Query the active table (256 by default). Older plugins, custom INIs and a
+	-- failed relocation can all advertise less. Keep the search inside this query range.
 	ASI.groups = asiLimit(0x1000, 40, 4000)   -- k = 0x1000 + n: n <= max groups
 	ASI.maxId = asiLimit(0x2000, 303, 4000)   -- k = 0x2000 + id: id is listed
 	ASI.cars = asiLimit(0x3000, 20, 4000)     -- k = 0x3000 + n: n <= cars per maker group (nil: 20)
@@ -486,7 +488,8 @@ end
 
 -- Returns the ManufacturerName to use (the car's own, or a shared ADDED CARS group
 -- when its make has no room), or nil when the car can't be listed. Same rule
--- as src/dsfforza/build/port_batch.py garage_group; one group slot is kept for ADDED CARS.
+-- as build/port_batch/ids.py garage_group; one group slot is kept for ADDED CARS.
+-- car_gui resolves package aliases before assigning ManufacturerName string IDs.
 local function garageGroup(name, counts)
 	local key = groupKey(name)
 	local groups = 0

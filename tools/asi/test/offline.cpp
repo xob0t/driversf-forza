@@ -21,6 +21,7 @@ void dsf_core_init();
 int mod_hands_selftest();
 int mod_dash_selftest();
 int mod_garage_keys_selftest();
+int mod_garage_lists_selftest();
 int mod_hud_cards_selftest();
 int mod_archive_pkg_selftest(const char* dir);
 int mod_locale_selftest(const char* dir);
@@ -333,7 +334,9 @@ int main(int argc, char** argv)
     CHECK(slot(list, nullptr, 320) == list + 0x38 / 4 + 10 && test(list, nullptr, 320, 0) == 1);
     CHECK(test(list, nullptr, 8000000, 0) == 1);      // save hooks active
     CHECK(test(list, nullptr, 8000000 + 1, 0) == 1);  // garage list active
-    CHECK(test(list, nullptr, 8000000 + 0x1000 + 41, 0) == 1);
+    const unsigned groups = 256;  // shipped [garage] max_groups, queried by register.lua
+    CHECK(test(list, nullptr, 8000000 + 0x1000 + groups, 0) == 1);
+    CHECK(test(list, nullptr, 8000000 + 0x1000 + groups + 1, 0) == 0);
     CHECK(test(list, nullptr, 8000000 + 0x2000 + 999, 0) == 1);
     CHECK(test(list, nullptr, 8000000 + 0x2000 + 1000, 0) == 1);
     CHECK(test(list, nullptr, 8000000 + 0x2000 + 2200, 0) == 1);
@@ -384,8 +387,11 @@ int main(int argc, char** argv)
         typedef void(__fastcall * AddFn)(void* garage, void*, int* group, int id);
         typedef int(__fastcall * CarFn)(void* garage, void*, int g, int i);
         typedef void(__fastcall * CopyFn)(void* garage, void*, int g, int* out);
-        static int garage[0x8000 / 4];
+        const unsigned count = 0x3728 + groups * 0x6C;
+        static int garage[((count + 4 + 15) & ~15u) / 4];
         unsigned table = *(unsigned*)(0x006C54C2 + 2);   // relocated table offset
+        CHECK(table == 0x3728 && *(unsigned*)(0x006C7D90 + 1) == sizeof garage);
+        CHECK(*(unsigned*)(0x006C6983 + 2) == count && *(unsigned*)(0x006C7BE0 + 2) == count - table);
         int* g0 = (int*)((char*)garage + table);
         int* g1 = g0 + 0x6C / 4;
         strcpy_s((char*)g0 + 0x54, 16, "OFFLINE A");
@@ -403,6 +409,17 @@ int main(int argc, char** argv)
         CHECK(copy[20] == 30 && copy[0] == 1 && strcmp((char*)copy + 0x54, "OFFLINE A") == 0);
         for (int id = 153; id <= 2200; id++) add(garage, nullptr, g0, id);
         CHECK(g0[20] == 2078 && car(garage, nullptr, 0, 2077) == 2200);
+
+        // Insert into the final slot, then exercise the full-table guard (FUN_006C7BB0).
+        typedef void(__fastcall * InsertFn)(int* table, void*, int** result, int* pos, int* group);
+        InsertFn insert = (InsertFn)0x006C7BB0;
+        int* last = g0 + (groups - 1) * (0x6C / 4);
+        int* result = nullptr;
+        garage[count / 4] = groups - 1;
+        insert(g0, nullptr, &result, last, g1);
+        CHECK(result == last && garage[count / 4] == groups && car(garage, nullptr, groups - 1, 14) == 45);
+        insert(g0, nullptr, &result, last, g0);
+        CHECK(garage[count / 4] == groups && last[20] == 15);
     }
 
     // The maker menu's per-car check (call at 0x007111D1 to FUN_00710DA0) for car i of a
@@ -486,7 +503,11 @@ int main(int argc, char** argv)
     {
         unsigned name_set = 0x006C6AC8 + 5 + *(int*)0x006C6AC9, badge_set = 0x006C6AE2 + 5 + *(int*)0x006C6AE3;
         CHECK(name_set != 0x00ACE110 && badge_set != 0x00ACE110 && name_set != badge_set);
+        typedef void(__fastcall * SetFn)(void*, void*, const char*, int);
+        ((SetFn)name_set)(nullptr, nullptr, nullptr, 0);
+        ((SetFn)badge_set)(nullptr, nullptr, nullptr, 0);
     }
+    CHECK(mod_garage_lists_selftest() == 0);
     // Card browser keys: every world's menu gets its Right/Left wrapped (issue #574).
     CHECK(mod_garage_keys_selftest() == 0);
     lua_heap_test();

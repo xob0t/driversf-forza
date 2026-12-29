@@ -155,6 +155,28 @@ def _image(data: bytes, kind: str):
     return image
 
 
+def _maker_groups(cars: list[dict], makes: dict) -> tuple[dict[int, str], dict[str, Path]]:
+    """Normalize declared groups before assigning string IDs, including old packages.
+
+    In ID order, take the first badge for the canonical spelling in preference to
+    an alias's text badge (e.g. FM4 "POR"). Keep the latter if it's all we have.
+    """
+    g = _gui()
+    groups, badges, fallback = {}, {}, {}
+    for car in cars:
+        names = car["manifest"]["names"]
+        declared = names["maker_group"].upper()
+        group = g.dsf_make(declared, names["model"])
+        groups[car["id"]] = group
+        if group in makes or group in badges:
+            continue
+        paths = badges if declared == group else fallback
+        path = Path(car["folder"]) / "badge.png"
+        if group not in paths and path.is_file():
+            paths[group] = path
+    return groups, fallback | badges
+
+
 def _plan_entries(
     cars: list[dict],
     strings: dict[int, str],
@@ -175,18 +197,20 @@ def _plan_entries(
     picture_paths: dict[str, Path] = {}
     hud: dict[int, dict] = {}
     emblem_map = emblem if isinstance(emblem, dict) else dict.fromkeys(emblem, 1)
-    for car in sorted(cars, key=lambda c: c["id"]):
+    ordered = sorted(cars, key=lambda c: c["id"])
+    groups, badges = _maker_groups(ordered, makes)
+    for car in ordered:
         n, folder = car["manifest"]["names"], Path(car["folder"])
         media = car["manifest"].get("source", {}).get("media") or car["key"].rsplit(".", 1)[-1]
-        group, model = n["maker_group"].upper(), n["model"].upper()
+        group, model = groups[car["id"]], n["model"].upper()
         entry: dict = {}
         if group in makes:
             entry["Manufacturer"], entry["ManufacturerName"] = makes[group]
         else:
             entry["ManufacturerName"] = names.id_of(group)
-            if group not in badge_codes and (folder / "badge.png").exists():
+            if group not in badge_codes and group in badges:
                 badge_codes[group], code = code, code + 1
-                glyph_paths[badge_codes[group]] = ("badge", folder / "badge.png")
+                glyph_paths[badge_codes[group]] = ("badge", badges[group])
             if group in badge_codes:
                 entry["ManufacturerGlyph"] = badge_codes[group]
         vanilla = g.stock_model(models, group, model, norm_models)
