@@ -407,6 +407,161 @@ def _closed_returns(kind, model, meshes, body, first, lod, xyz, pieces, contacts
             yield np.vstack(missing), votes
 
 
+_EPS = 1e-12  # IEEE 754 float64 degeneracy guard for exact triangle intersection
+
+
+def _unit_normal(tri):
+    normal = np.cross(tri[1] - tri[0], tri[2] - tri[0])
+    length = float(np.linalg.norm(normal))
+    return None if length <= _EPS else normal / length
+
+
+def _plane_interval(dist, proj):
+    """Interval [min, max] where a plane-straddling triangle crosses dist == 0."""
+    ts = []
+    for i in range(3):
+        j = (i + 1) % 3
+        di, dj = dist[i], dist[j]
+        if di == 0.0:
+            ts.append(proj[i])
+        elif (di < 0.0) != (dj < 0.0):
+            ts.append(proj[i] + (proj[j] - proj[i]) * (di / (di - dj)))
+    return min(ts), max(ts)
+
+
+def _coplanar_overlap(a, b, normal):
+    """True when coplanar triangles a and b have overlapping 2D interiors."""
+    drop = int(np.argmax(np.abs(normal)))
+    axes = [k for k in range(3) if k != drop]
+    a2, b2 = a[:, axes], b[:, axes]
+    for tri in (a2, b2):
+        for i in range(3):
+            edge = tri[(i + 1) % 3] - tri[i]
+            length = float(np.hypot(edge[0], edge[1]))
+            if length <= _EPS:
+                continue
+            axis = np.array((-edge[1] / length, edge[0] / length))
+            pa, pb = a2 @ axis, b2 @ axis
+            if pa.max() <= pb.min() + _EPS or pb.max() <= pa.min() + _EPS:
+                return False
+    return True
+
+
+def _triangles_intersect(a, b):
+    """Exact strict interior intersection between two 3D triangles (Möller 1997)."""
+    na, nb = _unit_normal(a), _unit_normal(b)
+    if na is None or nb is None:
+        return False
+    da, db = (a - b[0]) @ nb, (b - a[0]) @ na
+    if da.min() > _EPS or da.max() < -_EPS or db.min() > _EPS or db.max() < -_EPS:
+        return False
+    line = np.cross(na, nb)
+    line_len = float(np.linalg.norm(line))
+    if line_len <= _EPS:
+        return _coplanar_overlap(a, b, na)
+    if da.min() >= -_EPS or da.max() <= _EPS or db.min() >= -_EPS or db.max() <= _EPS:
+        return False
+    line /= line_len
+    ta0, ta1 = _plane_interval(da, a @ line)
+    tb0, tb1 = _plane_interval(db, b @ line)
+    return max(ta0, tb0) + _EPS < min(ta1, tb1)
+
+
+def _intersects_shell(screen_tris, shell_tris, shell_lo, shell_hi):
+    """True if any triangle in screen_tris strictly intersects any triangle in shell_tris."""
+    screen_tris = np.asarray(screen_tris, dtype=np.float64)
+    grp_lo, grp_hi = screen_tris.min(axis=(0, 1)), screen_tris.max(axis=(0, 1))
+    cand = np.flatnonzero(np.all(shell_hi >= grp_lo, axis=1) & np.all(shell_lo <= grp_hi, axis=1))
+    if not len(cand):
+        return False
+    c_tris, c_lo, c_hi = shell_tris[cand], shell_lo[cand], shell_hi[cand]
+    for tri in screen_tris:
+        t_lo, t_hi = tri.min(axis=0), tri.max(axis=0)
+        hits = np.flatnonzero(np.all(c_hi >= t_lo, axis=1) & np.all(c_lo <= t_hi, axis=1))
+        if any(_triangles_intersect(tri, c_tris[j]) for j in hits):
+            return True
+    return False
+
+
+def _fender_shell(model, meshes, lod):
+    """Opaque unmerged non-backing fenders_a_LOD* bounds and triangles at this LOD."""
+    from dsfforza.convert import fh4
+
+    prefix = PREFIX["fenders"]
+    chunks = []
+    for mesh, _, mat, lods, _ in meshes:
+        if (
+            lod not in lods
+            or mesh.render_pass != 0x11
+            or not mesh.name.lower().startswith(prefix)
+            or "|" in mesh.name
+            or mat.name.casefold() == "backfacinggeo"
+        ):
+            continue
+        xyz, _, _, indices = fh4.decode(model, mesh)
+        if len(indices):
+            chunks.append(xyz[indices.reshape(-1, 3)])
+    if not chunks:
+        return None
+    tris = np.concatenate(chunks, axis=0).astype(np.float64)
+    return tris.min(axis=(0, 1)), tris.max(axis=(0, 1)), tris
+
+
+def _free_fender_screens(model, meshes, lod, xyz, pieces):
+    """Disconnected, centreline-straddling interior screens contained within fenders_a."""
+    from dsfforza.convert.damage.parts import part_components
+
+    if not pieces:
+        return
+    keys = [[frozenset(edge) for edge in edges] for _, edges in pieces]
+    groups = defaultdict(list)
+    for i, group in enumerate(part_components(keys)):
+        groups[group].append(i)
+    centred = []
+    for group in sorted(groups.values(), key=lambda members: members[-1]):
+        tris = np.vstack([pieces[i][0] for i in group])
+        pts = xyz[np.unique(tris)]
+        lo, hi = pts.min(axis=0), pts.max(axis=0)
+        if lo[0] < 0.0 < hi[0]:
+            centred.append((group, tris, lo, hi))
+    if not centred:
+        return
+    shell = _fender_shell(model, meshes, lod)
+    if shell is None:
+        return
+    shell_lo, shell_hi, shell_tris = shell
+    contained = [(g, t) for g, t, lo, hi in centred if np.all(lo >= shell_lo) and np.all(hi <= shell_hi)]
+    if not contained:
+        return
+    all_edges = {
+        i: [edge for tri in xyz[pieces[i][0]].tolist() for edge in _edges(tuple(map(tuple, tri)))]
+        for group, _ in contained
+        for i in group
+    }
+    wanted = {e for values in all_edges.values() for e in values}
+    wanted |= {(b, a) for a, b in wanted}
+    counts = Counter()
+    non_backing = set()
+    for edge, _, mat, _ in _source_edges(model, meshes, lod, wanted):
+        counts[edge] += 1
+        if mat.name.casefold() != "backfacinggeo":
+            non_backing.add(edge)
+    tri_lo, tri_hi = shell_tris.min(axis=1), shell_tris.max(axis=1)
+    for group, tris in contained:
+        boundary = Counter(edge for i in group for edge in pieces[i][1])
+        if any(n != 1 or (b, a) in non_backing for (a, b), n in boundary.items()):
+            continue
+        group_edges = [edge for i in group for edge in all_edges[i]]
+        if any(
+            counts[a, b] != 1 or counts[b, a] != (0 if boundary[a, b] and not boundary[b, a] else 1)
+            for a, b in group_edges
+        ):
+            continue
+        if _intersects_shell(xyz[tris], shell_tris, tri_lo, tri_hi):
+            continue
+        yield tris
+
+
 def bumper_panel(panels, role):
     """Require a single bumper with its own transform and detached part."""
     matches = [p for p in panels.values() if p.role == role]
@@ -427,6 +582,28 @@ def bumper_panel(panels, role):
         if other.part == panel.part or other.pair[0] == r.slot or other.pair[1] == r.model:
             return None
     return panel.pair
+
+
+def _collect_lod(kind, model, meshes, body, first, lod, xyz, normals, pieces, colour, *, platform, bumper):
+    contacts = dict(_contacts(body, body.subsections[first:], lod, pieces))
+    painted = set()
+    if not bumper:
+        for i, hits in contacts.items():
+            direct = [hit for hit in hits if hit]
+            materials = {sub.material for sub, _ in direct}
+            if materials == {"body_fh4"} or (platform and "body_fh4" in materials):
+                painted.add(i)
+                yield Backing(lod, xyz, normals, pieces[i][0], colour, direct, CHASSIS if platform else None)
+    if platform:
+        for tris, hits in _platform_trim(model, meshes, lod, xyz, pieces, contacts, painted):
+            yield Backing(lod, xyz, normals, tris, colour, hits, CHASSIS)
+        return
+    role = BUMPER_ROLES.get(kind, FRONT_STRUCTURE)
+    for tris, hits in _closed_returns(kind, model, meshes, body, first, lod, xyz, pieces, contacts, painted):
+        yield Backing(lod, xyz, normals, tris, colour, hits, role)
+    if not bumper:
+        for tris in _free_fender_screens(model, meshes, lod, xyz, pieces):
+            yield Backing(lod, xyz, normals, tris, colour, [], FRONT_STRUCTURE)
 
 
 def collect(kind, model, mask, body, first):
@@ -468,24 +645,18 @@ def collect(kind, model, mask, body, first):
         xyz, normals, _, indices = fh4.decode(model, mesh)
         pieces = list(_pieces(xyz, indices))
         for lod in lods:
-            contacts = dict(_contacts(body, body.subsections[first:], lod, pieces))
-            painted = set()
-            if not bumper:
-                for i, hits in contacts.items():
-                    direct = [hit for hit in hits if hit]
-                    materials = {sub.material for sub, _ in direct}
-                    if materials == {"body_fh4"} or (platform and "body_fh4" in materials):
-                        painted.add(i)
-                        yield Backing(lod, xyz, normals, pieces[i][0], colour, direct, CHASSIS if platform else None)
-            if platform:
-                for tris, hits in _platform_trim(model, meshes, lod, xyz, pieces, contacts, painted):
-                    yield Backing(lod, xyz, normals, tris, colour, hits, CHASSIS)
-            else:
-                role = BUMPER_ROLES.get(kind, FRONT_STRUCTURE)
-                for tris, hits in _closed_returns(
-                    kind, model, meshes, body, first, lod, xyz, pieces, contacts, painted
-                ):
-                    yield Backing(lod, xyz, normals, tris, colour, hits, role)
+            yield from _collect_lod(
+                kind, model, meshes, body, first, lod, xyz, normals, pieces, colour, platform=platform, bumper=bumper
+            )
+
+
+def _resolve_owner(piece, assign, roles):
+    if piece.contacts:
+        return piece.owner(assign)
+    if piece.required_role is None:
+        return None
+    matches = [pair for pair, role in roles.items() if role == piece.required_role]
+    return matches[0] if len(matches) == 1 else None
 
 
 def draw(backing, lod, sections, assign, builder, place, textures, roles):
@@ -499,7 +670,7 @@ def draw(backing, lod, sections, assign, builder, place, textures, roles):
         return
     groups = defaultdict(list)
     for piece in backing:
-        if piece.lod != lod or (pair := piece.owner(assign)) not in roles:
+        if piece.lod != lod or (pair := _resolve_owner(piece, assign, roles)) not in roles:
             continue
         role = roles[pair]
         if piece.required_role is not None and piece.required_role != role:

@@ -871,3 +871,161 @@ class BackingTests(unittest.TestCase):
         # Disallowed material or non-opaque pass on a 2-hop half is rejected.
         self.assertEqual(self.t_junction_bumper(half_mat="chrome"), [])
         self.assertEqual(self.t_junction_bumper(half_mat="metalPainted_001", half_pass=0x38), [])
+
+    def free_fender_screen(
+        self,
+        *,
+        kind="Fenders",
+        split=False,
+        one_sided=False,
+        outside_shell=False,
+        extra=None,
+        touch_skin=False,
+        shell_pass=0x11,
+        pierce_shell=False,
+        pierce_pass=0x11,
+    ):
+        # Fender shell AABB: x in [-1, 1], y in [0, 1], z in [-2, -1].
+        shell_pts = np.array(
+            [(-1.0, 0.0, -2.0), (1.0, 0.0, -2.0), (1.0, 1.0, -1.0), (-1.0, 1.0, -1.0)],
+            float,
+        )
+        shell_idx = [0, 1, 2, 0, 2, 3]
+        x0, x1 = (0.1, 0.6) if one_sided else (-0.6, 0.6)
+        z_front = -2.05 if outside_shell else -1.9
+        if split:
+            # Two split pieces sharing exact reversed seam along x=0 with distinct normals.
+            scr_pts = np.array(
+                [
+                    (x0, 0.2, z_front),
+                    (0.0, 0.2, z_front),
+                    (0.0, 0.5, z_front),
+                    (0.0, 0.2, z_front),
+                    (x1, 0.2, z_front),
+                    (0.0, 0.5, z_front),
+                ],
+                float,
+            )
+            scr_idx = [0, 1, 2, 3, 4, 5]
+            scr_nrm = np.tile([0.0, 0.0, -1.0], (6, 1))
+            scr_nrm[3:] = (0.1, 0.0, -0.995)
+        else:
+            scr_pts = np.array([(x0, 0.2, z_front), (x1, 0.2, z_front), (0.0, 0.5, z_front)], float)
+            scr_idx = [0, 1, 2]
+            scr_nrm = np.tile([0.0, 0.0, -1.0], (3, 1))
+
+        self.sections = {}
+        self.xyz = shell_pts
+        self.skin(shell_idx, "body_fh4")
+        if touch_skin:
+            # Add an opposing skin triangle on the screen's edge (1, 0) in non-backfacingGeo.
+            extra_skin = np.array([scr_pts[1], scr_pts[0], (0.0, 0.0, -1.5)], float)
+            verts = [carbin.Vertex(tuple(p), (0, 0), (0, 0), (0, 0, -1)) for p in extra_skin]
+            fh4.add(self.sections, "body", 1, "dsf_trim_art", verts, np.array([0, 1, 2]))
+        self.body = self.sections["body"]
+        if kind in ff.BUMPER_ROLES:
+            self.body.name = fh4.PANELS[kind.casefold()]
+
+        prefix_name = {"Fenders": "fenders_a_LODS0", "Platform": "body_a_LODS0", "BumperF": "bumperF_a_LODS0"}[kind]
+        draws = [
+            ("backfacingGeo", scr_pts, scr_nrm, np.array(scr_idx), 0x11),
+            ("carpaint", shell_pts, np.tile([0.0, 0.0, -1.0], (4, 1)), np.array(shell_idx), shell_pass),
+        ]
+        if pierce_shell:
+            # An opaque grille-surround triangle inside the fender AABB that crosses z=-1.9
+            # cleanly through the screen interior without sharing any edge or vertex.
+            pierce_pts = np.array([(-0.4, 0.3, -1.95), (0.4, 0.3, -1.95), (0.0, 0.3, -1.85)], float)
+            draws.append(
+                ("chrome_satin", pierce_pts, np.tile([0.0, 1.0, 0.0], (3, 1)), np.array([0, 1, 2]), pierce_pass)
+            )
+        if touch_skin:
+            draws.append(("rubbertrim", extra_skin, np.tile([0.0, 0.0, -1.0], (3, 1)), np.array([0, 1, 2]), 0x11))
+        if extra is not None:
+            draws.append(
+                ("backfacingGeo", extra, np.tile([0.0, 0.0, -1.0], (len(extra), 1)), np.arange(len(extra)), 0x11)
+            )
+
+        self.model.meshes = []
+        self.model.materials = []
+        for i, (mname, _, _, _, rpass) in enumerate(draws):
+            self.model.meshes.append(
+                Obj(**(vars(self.mesh) | {"name": prefix_name, "material_id": i, "render_pass": rpass}))
+            )
+            self.model.materials.append(Obj(name=mname, params=self.mat.params))
+
+        def decode(model, mesh):
+            _, p, n, idx, _ = draws[model.meshes.index(mesh)]
+            return p, n, 0, idx
+
+        with patch.object(fh4, "decode", decode):
+            return list(ff.collect(kind, self.model, 2, self.body, 0))
+
+    def test_free_fender_screen_requires_centreline_containment_and_clean_edges(self):
+        # Single-piece disconnected centreline-straddling screen inside fenders_a AABB.
+        (piece,) = self.free_fender_screen()
+        self.assertEqual(piece.required_role, ff.FRONT_STRUCTURE)
+        self.assertEqual(piece.contacts, [])
+        self.assertEqual(piece.triangles.tolist(), [[0, 1, 2]])
+
+        # Split multi-piece screen joined along an exact reversed seam preserves split normals.
+        (split_piece,) = self.free_fender_screen(split=True)
+        self.assertEqual(split_piece.required_role, ff.FRONT_STRUCTURE)
+        self.assertEqual(split_piece.contacts, [])
+        self.assertEqual(split_piece.triangles.tolist(), [[0, 1, 2], [3, 4, 5]])
+        self.assertFalse(np.array_equal(split_piece.normals[1], split_piece.normals[3]))
+
+        # One-sided, out-of-shell, non-opaque-shell, skin-touching, and non-fender cases are rejected.
+        self.assertEqual(self.free_fender_screen(one_sided=True), [])
+        self.assertEqual(self.free_fender_screen(outside_shell=True), [])
+        self.assertEqual(self.free_fender_screen(shell_pass=0x38), [])
+        self.assertEqual(self.free_fender_screen(touch_skin=True), [])
+        for other_kind in ("Platform", "BumperF"):
+            with self.subTest(kind=other_kind):
+                self.assertEqual(self.free_fender_screen(kind=other_kind), [])
+
+        # Extra same-direction or opposing face on an outer boundary or internal seam vetoes the screen.
+        extra_boundary = np.array([(0.6, 0.2, -1.9), (-0.6, 0.2, -1.9), (0.0, 0.1, -1.9)], float)
+        self.assertEqual(self.free_fender_screen(extra=extra_boundary), [])
+        extra_seam = np.array([(0.0, 0.2, -1.9), (0.0, 0.5, -1.9), (0.2, 0.4, -1.9)], float)
+        self.assertEqual(self.free_fender_screen(split=True, extra=extra_seam), [])
+
+    def test_free_fender_screen_rejects_opaque_shell_triangle_intersection(self):
+        # Screen inside the fender AABB that pierces an opaque grille-surround triangle is rejected,
+        # while the same screen without an opaque intersection remains accepted.
+        self.assertEqual(len(self.free_fender_screen()), 1)
+        self.assertEqual(self.free_fender_screen(pierce_shell=True), [])
+        self.assertEqual(self.free_fender_screen(split=True, pierce_shell=True), [])
+        # Non-opaque passes (0x38) are not part of the opaque fender shell.
+        self.assertEqual(len(self.free_fender_screen(pierce_shell=True, pierce_pass=0x38)), 1)
+
+        # Direct triangle-triangle exact intersection invariants (strict interior only).
+        base = np.array([(-0.5, 0.0, 0.0), (0.5, 0.0, 0.0), (0.0, 1.0, 0.0)], float)
+        piercing = np.array([(-0.2, 0.3, -0.1), (0.2, 0.3, -0.1), (0.0, 0.3, 0.1)], float)
+        disjoint = np.array([(-0.2, 0.3, -0.2), (0.2, 0.3, -0.2), (0.0, 0.3, -0.1)], float)
+        vertex_touch = np.array([(0.0, 0.5, 0.0), (-0.2, 0.5, 0.2), (0.2, 0.5, 0.2)], float)
+        coplanar_overlap = np.array([(-0.2, 0.1, 0.0), (0.2, 0.1, 0.0), (0.0, 0.8, 0.0)], float)
+        coplanar_adjacent = np.array([(-0.5, 0.0, 0.0), (0.5, 0.0, 0.0), (0.0, -1.0, 0.0)], float)
+        self.assertTrue(ff._triangles_intersect(base, piercing))
+        self.assertTrue(ff._triangles_intersect(base, coplanar_overlap))
+        self.assertFalse(ff._triangles_intersect(base, disjoint))
+        self.assertFalse(ff._triangles_intersect(base, vertex_touch))
+        self.assertFalse(ff._triangles_intersect(base, coplanar_adjacent))
+
+    def test_free_fender_screen_binds_only_to_unique_drawn_front_structure(self):
+        (piece,) = self.free_fender_screen()
+        front, front2, chassis = (0, 11), (0, 12), (0, 0)
+        mat = b"material"
+
+        def draw(roles):
+            builder = Builder(b"test", layout={mat: (32, 0)})
+            return list(ff.draw([piece], 1, [self.body], {}, builder, Placement(0, 0), self.backing_textures(), roles))
+
+        # Unique drawn role-37 panel receives the screen.
+        ((pair, sub),) = draw({chassis: 38, front: 37})
+        self.assertEqual((pair, sub.index_count), (front, 3))
+        # Missing role 37 (chassis only) or ambiguous multiple role-37 panels never draw it.
+        self.assertEqual(draw({chassis: 38}), [])
+        self.assertEqual(draw({chassis: 38, front: 37, front2: 37}), [])
+        # Late damage hook attaches to role 37 without modifying original box or falling back to chassis.
+        self.check_damage_hook(piece, front, Obj(role=37, records=[]), votes={})
+        self.check_damage_hook(piece, chassis, Obj(role=38, records=[]), votes={}, accepted=False)
