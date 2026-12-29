@@ -1324,10 +1324,94 @@ off) verifies clean transmission recovery:
 | `AUD_R8Plus_13` | Rear / Brake (`2`) | 2,571 -> 2,575 (`1,084` lit / `1,553` day diff px) | `rad_glm_ch2bump_ch1mask` |
 | `VW_SciroccoR_11` | Rear / Brake (`2`) | 1,213 -> 1,213 (`807` lit / `815` day diff px) | `glm_ch1_illuminatingglass`, `gls_ch1glossopacityemissive` |
 
-Still open under `#1243`: masked passive `ILLUMINATING_GLASS` covers blocked by
-the 3-cell `LENS_STRIP_X` / BC4-only / shared-key planner in `fh4/sheets.py`
-(`POR_CarreraGT_03` and ~130 cars), `Offset_MarkerLight` (`eo == 72`, pending
-RenderDoc capture), and per-texel opacity patterns / perturbed normals.
+Still open under `#1243`: `Offset_MarkerLight` (`eo == 72`, pending RenderDoc
+capture), Bucket 4 PR 2 (`gls_ch1normmaskglossch2norm`,
+`lighting_gls_2ch2maps_ch1lerp`, `lighting_gls_*`, `gls_litch2bump_ch1masktint`),
+Bucket 4 PR 3 (`gls_ch1norm_alphaknockout(_updated)`), and per-texel opacity
+patterns / perturbed normals.
+
+## Masked passive `ILLUMINATING_GLASS`, `blackGlass`, and bumper covers (#1243 Bucket 4 PR 1, confirmed-static)
+
+From `media/_library/Shaders.zip` (`CarLightScenario.pc.pso` DXBC for
+`glm_ch1_illuminatingglass`, `glm_ch1_illuminatingglass_ch1mask`, and
+`glm_ch2_illuminatingglass_ch1mask`):
+
+- When `LENS_MASK_ENABLED` (`3570293091`) is `True`, the shader samples
+  `T9[19].r` (`T8[18].r` on `glm_ch1_illuminatingglass`, TXMP `3243737750`) at
+  `v0.xy * CB0[0][3].xy` (`TEXCOORD0 * 4083908582`, `S1[1]` `LinearWrap`;
+  `glm_ch2_illuminatingglass_ch1mask` L120–123 also samples `T9[19]` on
+  `v0.xy` = `TEXCOORD0`), computing effective linear tint
+  `max(T_mask.r, LENS_MIN) * GLASS_TINT` (`4148941383`, `421910975`).
+- `T7[16].r` (`1770825295`) blends `opacity = lerp(3255745165, 691601806, T7[16].r)`.
+  Across all 2,599 `ILLUMINATING_GLASS` stock draws, `opacity <= 0.90` everywhere
+  (`(1 - opacity) >= 0.10`), and `_valid_lens_opacity` continues to guard
+  `GLASS_OPACITY < 1.0`.
+- Unorm DXGI formats (`28`, `29`, `71`–`78`, `80`, `98`, `99`) are bounded in
+  `[0, 1]`, with hardware sRGB-to-linear decode on `29`, `72`, `75`, `78`, `99`
+  and linear UNORM decode on `28`, `71`, `74`, `77`, `80`, `98` (float formats
+  such as `95` `BC6H_UF16` and signed `81` `BC4_SNORM` fail closed).
+
+Four zero-new-shader buckets route cleanly to existing `detail_glass_fh4`
+(`FORZA_LensMultiply` + `FORZA_LensReflect`, sharing the single `#1270`
+`FORZA_LensMultiply` MACO with `0` extra `mul` slots) while leaving all legacy
+`LENS_STRIP_X` allocations untouched:
+
+1. **`B1a` — Constant-region masked zero-emission `ILLUMINATING_GLASS`**:
+   - Non-BC4 UNORM (`DXGI 28`/`29`/`71`–`78`/`98`/`99`) with `LENS_MIN == 1.0`
+     (`AST_DB4GT_60`): `max(T_mask.r, 1.0) == 1.0` identically via generalized
+     `constant_transmission`.
+   - `LENS_TILING == (0.0, 0.0)` (`343_Warthog_15`, `MIT_Starion_88`,
+     `JAG_FTypeProject7_16`): samples wrapped `(0, 0)` once via `_sample_wrap`.
+   - Uniform triangle bilinear tap support (`max sRGB spread <= 1` over the
+     exact `L_inf <= 1` wrapped triangle footprint via `_mark_triangle`):
+     routes directly to a solid `detail_glass_fh4` swatch (`passive_lens_solids`
+     keyed by `(id(model), id(mesh))`) with zero atlas cells.
+2. **`B1b+c` — Varying masked zero-emission `ILLUMINATING_GLASS`**:
+   - Routes varying draws (including `POR_CarreraGT_03`, dark-frit lenses on
+     `ACU_IntegraR_01`/`HOL_HSVGTSR_96`/`por_944turbo_89`, `>256` masks on
+     `MAS_LevanteS_17`, and high-repeat masks on `BMW_850CSi_96`/`BMW_M1_81`)
+     through `Sheets.plan_lamps` dynamic `_surface_window` + periodic
+     `LinearWrap` `_passive_lens_image` in the `2048 × 1024` `Lights` sheet
+     (`passive_lens_cells` keyed by `(id(model), id(mesh))`, never registered
+     as opaque `backings`).
+   - UV-span clustering (`_cluster_passive_draws`) keeps wide-repeat outliers
+     (such as `POR_CarreraGT_03` `gls_ridgesch1_003` at U scale `21.28`) in
+     separate cells so inset `gls_red` draws retain native `256 × 256`
+     resolution without shared-key vetoes.
+3. **`B5` — `PrimaryLights`/`SecondaryLights` `blackGlass` passive covers**:
+   - Evaluates `passive_lamp_lens` for `slot == "blackglass"` inside
+     `PrimaryLights`/`SecondaryLights` (pass `0x3c`, proven passive shaders
+     only; `REN_AlpineA110_17`, `JAG_IPACE_18`, `BUG_Divo_19`,
+     `MAS_MC12Corsa_06`), leaving `car_limotintglass`, `gls_limotint`, and
+     non-lamp `blackGlass` untouched.
+4. **`B6` — Exterior `BumperF`/`BumperR` `glass*`/`lens*` covers**:
+   - Admits `part.casefold().startswith(("glass", "lens"))` in `BumperF`/
+     `BumperR` (`MCL_F1_93`, `NIS_510_70`, `AST_V12Vantages_14`,
+     `koe_regera_16`) inside `passive_lamp_lens`.
+
+### Stock replay and paired verification
+
+Replaying all 759 stock player scenes against `f2ffe765` (`0` read/plan/finish
+errors, `0` `Lights` atlas overlaps, `0` UV out-of-bounds, `0` legacy
+`LENS_STRIP_X` diffs, peak `9/128` solid swatches on `HOL_HSVGTSR_96`, `0`
+control changes on `eo == 72`, `damage*`, `Windows`, non-lamp `black_glass`,
+or driver-only draws) changes **2,415 exterior draws across 144 cars**
+(`623` LOD-1 draws):
+
+| Bucket | Draws | Cars | LOD-1 draws |
+| --- | ---: | ---: | ---: |
+| `B1a` (`passive_lens_solids` + UNORM `lmin=1.0`, incl. 4 `B5+B1a`) | 541 | 56 | 147 |
+| `B1b+c` (`plan_lamps` dynamic `Lights` cells) | 1,797 | 104 | 453 |
+| `B5` (`PrimaryLights`/`SecondaryLights` `blackGlass`, excl. 4 `B5+B1a`) | 67 | 9 | 18 |
+| `B6` (`BumperF`/`BumperR` `glass*`/`lens*`, unmasked) | 10 | 3 | 5 |
+| **Total** | **2,415** | **144** | **623** |
+
+Ten paired host-free `fh4 fleet` builds (8 affected cars + 2 unchanged
+controls: `MAZ_RX7_97` with legacy `LENS_STRIP_X` and `AUD_R8Plus_13`) pass
+`dsfcar.validate` (`0` errors) and `upvh._check_optics_modl` (`0` errors),
+keep `FORZA_LensMultiply` MACO count at `[1, 1] -> [1, 1]` and peak `MODL T`
+well below `16` (`T <= 7`; `POR_CarreraGT_03` `T = 5 -> 4`), and keep
+byte-identical `VEHC` digests and `0` changed pixels on both controls.
 
 ## Remaining work
 

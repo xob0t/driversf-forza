@@ -419,8 +419,8 @@ def _exterior_draw(tech, vertices, route):
     return route.material, _MeshPool((xyz, nrm, uv, route.uv, None), types)
 
 
-def _view_roles(kind, part, mesh, mat, lods, driver, inserts, sheets, routes):
-    tech, exterior, deferred = _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets)
+def _view_roles(kind, part, mesh, mat, lods, driver, inserts, sheets, routes, *, model=None):
+    tech, exterior, deferred = _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets, model=model)
     # Badge routes override DCC names independently in each view.
     route = routes.get(id(mesh))
     cockpit = tech if deferred else None
@@ -540,7 +540,7 @@ def read_parts(
         for mesh, part, mat, lods, driver in selected_meshes(kind, model, mask, panes):
             name = "rear_wheel" if rear else section_for_mesh(kind, part, model, mesh, pivots, articulated=has_clips)
             tech, lods, driver, deferred, route = _view_roles(
-                kind, part, mesh, mat, lods, driver, inserts, sheets, routes
+                kind, part, mesh, mat, lods, driver, inserts, sheets, routes, model=model
             )
             if panels and kind in ("Windows", "InteriorWindows") and tech == "window":
                 name = panels.get(pane_position(part, mat.params.shader_name), name)
