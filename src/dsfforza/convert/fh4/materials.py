@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import struct
+from dataclasses import dataclass
 from pathlib import PureWindowsPath
 
 import numpy as np
@@ -1234,8 +1235,9 @@ def _alpha_map_mean(ns, field) -> float | None:
     return averages[key]
 
 
-def _clc_weight(params) -> float | None:
-    val = getattr(params.get(CLC_CLEARCOAT_PARAMS), "value", None)
+def _vec_x(params, key) -> float | None:
+    """First component of a validated finite non-bool float sequence/1D array in [0, 1]."""
+    val = getattr(params.get(key), "value", None)
     if isinstance(val, np.ndarray):
         if val.ndim != 1 or not len(val) or val.dtype == np.bool_:
             return None
@@ -1248,6 +1250,146 @@ def _clc_weight(params) -> float | None:
         return None
     w = _rotor_num(items[0])
     return w if w is not None and 0.0 <= w <= 1.0 else None
+
+
+def _clc_weight(params) -> float | None:
+    return _vec_x(params, CLC_CLEARCOAT_PARAMS)
+
+
+def _unit_num(params, key) -> float | None:
+    """Finite non-bool scalar in [0, 1] from params[key].value."""
+    val = _rotor_num(getattr(params.get(key), "value", None))
+    return val if val is not None and 0.0 <= val <= 1.0 else None
+
+
+# carpaint_standardCarLightScenario.pc.pso CBMP & TXMP hashes
+# (research/fh4-paint.md, #1240 PR 5; CBMP 35 entries, TXMP 18 entries):
+# - Base & paint selection (PS 142-183):
+#     paint colour r7 selects [1] when [14].y else [2] (or T8[17] when [14].w);
+#     base colour r6 selects T8[17] or [0] when [15].x else r7 times [9].x;
+#     clean diffuse D clamps r6 to [0.0, 0.75].
+# - Metallic flake layer & gloss (PS 241-299, 895, 1808-1903, 1906-1925, 2003-2056):
+#     metallic weight w_m takes min(T22[31].r if [15].w else [10].y, 1.0);
+#     metallic F0 reads [3] (2752865311, type 0 vector skipped by carbin_importer);
+#     sub-clearcoat base reflectance is (1 - w_m) * D + w_m * (r7 * F0_m).
+#     Flake gloss [9].w (2580310449) and clearcoat gloss sat([11].y * [4].x)
+#     (418977416 * 1068103113) are retained on WheelPaint for PR 6 PBR lighting
+#     transfer; clearcoat Fresnel F_cc = 0.04 is a specular mirror layer and is
+#     not baked into DSF diffuse albedo.
+CARPAINT_STANDARD = "carpaint_standard"
+CARPAINT_UNIQUE_COLOUR = 3933310910  # CB0[0][0] UniqueBaseColorColorParam (type 1)
+CARPAINT_GROUP_COLOUR = 1352962  # CB0[0][1] PaintColorGroupColorParam (type 1)
+CARPAINT_BASE_COLOUR = 3234539552  # CB0[0][2] PaintColorColorParam (type 1)
+CARPAINT_METALLIC_F0 = 2752865311  # CB0[0][3] metallic/flake F0 vector (type 0)
+CARPAINT_CLEARCOAT_GLOSS = 1068103113  # CB0[0][4].x clearcoat gloss (type 1)
+CARPAINT_DIFFUSE_SCALE = 1948413061  # CB0[0][9].x DiffuseScale (type 2)
+CARPAINT_FLAKE_GLOSS = 2580310449  # CB0[0][9].w FlakeGloss_floatVal (type 2)
+CARPAINT_METALLIC_WEIGHT = 2263846833  # CB0[0][10].y metallic weight (type 2)
+CARPAINT_CLEARCOAT_SCALE = 418977416  # CB0[0][11].y clearcoat gloss scale (type 2)
+CARPAINT_UNIQUE_TEX_SWITCH = 2518010538  # CB0[0][14].x UniqueBaseTextureSwitchBool (type 3)
+CARPAINT_GROUP_SWITCH = 2013285020  # CB0[0][14].y ColorGroupSwitchBool (type 3)
+CARPAINT_DIFFUSE_TEX_SWITCH = 1902750849  # CB0[0][14].w CH1DiffuseTextureSwitchBool (type 3)
+CARPAINT_UNIQUE_COL_SWITCH = 3789039613  # CB0[0][15].x UniqueBaseColorSwitchBool (type 3)
+CARPAINT_METALLIC_MAP_SWITCH = 4030612271  # CB0[0][15].w metallic weight map switch (type 3)
+CARPAINT_METALLIC_MAP = 729748373  # T22[31].r metallic weight map (type 6)
+CARPAINT_DIFFUSE_MAX = 0.75  # PS 183 min r5.yzw, r5.yyzw, l(0, 0.75, 0.75, 0.75)
+
+
+@dataclass(frozen=True)
+class WheelPaint:
+    """Decoded carpaint_standard wheel finish (CarLightScenario.pc.pso)."""
+
+    base_reflectance: tuple[float, float, float]
+    diffuse: tuple[float, float, float]
+    metallic_f0: tuple[float, float, float]
+    diffuse_scale: float
+    metallic_weight: float
+    flake_gloss: float
+    clearcoat_gloss: float
+
+
+def bind_wheel_paint(ns) -> None:
+    """Retain carpaint_standard's type-0 metallic F0 vector (2752865311) skipped by carbin_importer."""
+    param_cls = ns.get("ShaderParameter") if isinstance(ns, dict) else None
+    if param_cls is None or getattr(param_cls, "_wheel_paint_bound", False):
+        return
+    original = param_cls.deserialize
+
+    def deserialize(self, stream):
+        original(self, stream)
+        if self.type == 0 and self.hash == CARPAINT_METALLIC_F0 and not hasattr(self, "value"):
+            end = stream.tell()
+            self.value = struct.unpack("<4f", stream[end - 16 : end])
+
+    param_cls.deserialize = deserialize
+    param_cls._wheel_paint_bound = True
+
+
+def _carpaint_switches(params: dict) -> tuple[bool, bool, bool, bool, bool] | None:
+    switches = (
+        getattr(params.get(CARPAINT_UNIQUE_TEX_SWITCH), "value", None),
+        getattr(params.get(CARPAINT_GROUP_SWITCH), "value", None),
+        getattr(params.get(CARPAINT_DIFFUSE_TEX_SWITCH), "value", None),
+        getattr(params.get(CARPAINT_UNIQUE_COL_SWITCH), "value", None),
+        getattr(params.get(CARPAINT_METALLIC_MAP_SWITCH), "value", None),
+    )
+    if any(not isinstance(s, bool) for s in switches):
+        return None
+    return switches
+
+
+def decode_carpaint_wheel(ns, mat) -> WheelPaint | None:
+    """Clean sub-clearcoat base reflectance and PBR gloss inputs for carpaint_standard wheels."""
+    mat_params = getattr(mat, "params", None)
+    params = getattr(mat_params, "parameters", None)
+    if getattr(mat_params, "shader_name", None) != CARPAINT_STANDARD or not isinstance(params, dict):
+        return None
+    switches = _carpaint_switches(params)
+    if switches is None:
+        return None
+    unique_tex, color_group, diff_tex, unique_col, metal_map = switches
+    if unique_tex or diff_tex:
+        return None
+    r7 = _rotor_vec(params, CARPAINT_GROUP_COLOUR if color_group else CARPAINT_BASE_COLOUR)
+    f0 = _rotor_vec(params, CARPAINT_METALLIC_F0)
+    flake_gloss = _unit_num(params, CARPAINT_FLAKE_GLOSS)
+    cc_base = _vec_x(params, CARPAINT_CLEARCOAT_GLOSS)
+    cc_scale = _unit_num(params, CARPAINT_CLEARCOAT_SCALE)
+    if r7 is None or f0 is None or flake_gloss is None or cc_base is None or cc_scale is None:
+        return None
+    if unique_col:
+        r6 = _rotor_vec(params, CARPAINT_UNIQUE_COLOUR)
+        if r6 is None:
+            return None
+        if CARPAINT_DIFFUSE_SCALE in params:
+            diffuse_scale = _unit_num(params, CARPAINT_DIFFUSE_SCALE)
+            if diffuse_scale is None:
+                return None
+        else:
+            diffuse_scale = 0.0
+    else:
+        diffuse_scale = _unit_num(params, CARPAINT_DIFFUSE_SCALE)
+        if diffuse_scale is None:
+            return None
+        r6 = r7 * diffuse_scale
+    if metal_map:
+        raw_w = _metal_map_mean(ns, params.get(CARPAINT_METALLIC_MAP), red_only=True)
+        w_m = raw_w if raw_w is not None and math.isfinite(raw_w) and 0.0 <= raw_w <= 1.0 else None
+    else:
+        w_m = _unit_num(params, CARPAINT_METALLIC_WEIGHT)
+    if w_m is None:
+        return None
+    d = np.clip(r6, 0.0, CARPAINT_DIFFUSE_MAX)
+    r_base = np.clip((1.0 - w_m) * d + w_m * (r7 * f0), 0.0, 1.0)
+    return WheelPaint(
+        base_reflectance=(float(r_base[0]), float(r_base[1]), float(r_base[2])),
+        diffuse=(float(d[0]), float(d[1]), float(d[2])),
+        metallic_f0=(float(f0[0]), float(f0[1]), float(f0[2])),
+        diffuse_scale=diffuse_scale,
+        metallic_weight=w_m,
+        flake_gloss=flake_gloss,
+        clearcoat_gloss=min(max(cc_base * cc_scale, 0.0), 1.0),
+    )
 
 
 def _ch2_norm_diffuse_swatch(ns, params):
@@ -1347,6 +1489,13 @@ def _derived_swatch(ns, mat, shader, params):
 
 
 def swatch(ns, mat, *, texture_fallback=False):
+    if getattr(mat, "wheel_carpaint", False):
+        wp = getattr(mat, "wheel_paint_pbr", None)
+        if not isinstance(wp, WheelPaint):
+            wp = decode_carpaint_wheel(ns, mat)
+        if wp is None:
+            return None
+        return tuple(round(paint.linear_to_srgb(x) * 255) for x in wp.base_reflectance)
     if (colour := getattr(mat, "wheel_paint", None)) is not None:
         return tuple(round(paint.linear_to_srgb(x) * 255) for x in colour[:3])
     shader = mat.params.shader_name

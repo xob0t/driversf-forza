@@ -1392,3 +1392,94 @@ metadata diffs):
   aluminum engines / dark carpeted trunk bays in Forzavista (`HON_CivicRS_74`
   `3,439` px, `AH_3000_65` `1,042` px, `FOR_EscortRS_86` `8,074` px,
   `fer_488gtb_16` `1,807` px).
+
+## Standard wheel paint metallic, diffuse-scale and gloss decoding (#1240 PR 5, confirmed-static)
+
+Disassembled `carpaint_standard/carpaint_standardCarLightScenario.pc.{vso,pso}`
+(2,616 PS instructions) from Steam `media/_library/Shaders.zip` (`tools/re/gpch.py`,
+`disassemble`) and matched its `carpaint_standard.shaderbin` `CBMP` (35 entries)
+and `TXMP` (18 entries) tables:
+
+| Register / Slot | Hash (dec) | Type | Role in `CarLightScenario.pc.pso` |
+| --- | ---: | ---: | --- |
+| `CB0[0][0].xyz` | `3933310910` | 1 (Color) | `UniqueBaseColorColorParam` (selected by `[15].x`, PS 165–167) |
+| `CB0[0][1].xyz` | `1352962` | 1 (Color) | `PaintColorGroupColorParam` (selected into `r7` by `[14].y`, PS 144) |
+| `CB0[0][2].xyz` | `3234539552` | 1 (Color) | `PaintColorColorParam` (default `r7`, PS 144) |
+| `CB0[0][3].xyz` | `2752865311` | 0 (Vector) | Metallic/flake F0 `r11.xyz` (skipped by `carbin_importer`; retained by `bind_wheel_paint`) |
+| `CB0[0][4].x` | `1068103113` | 1 (Color) | Clearcoat gloss base (`[4].x` only; `.yzw` differ on 3,697/3,716 rows; PS 895) |
+| `CB0[0][9].x` | `1948413061` | 2 (Float) | `DiffuseScale` (`r6 = r7 * [9].x` when `[15].x` is false, PS 167) |
+| `CB0[0][9].w` | `2580310449` | 2 (Float) | `FlakeGloss_floatVal` (PS 246–248) |
+| `CB0[0][10].y` | `2263846833` | 2 (Float) | Metallic weight `w_m` when `[15].w` is false (PS 253–255) |
+| `CB0[0][11].y` | `418977416` | 2 (Float) | Clearcoat gloss scale (`cc_gloss = sat([11].y * [4].x)`, PS 895) |
+| `CB0[0][14].x/y/w` | `2518010538` / `2013285020` / `1902750849` | 3 (Bool) | `UniqueBaseTextureSwitchBool`, `ColorGroupSwitchBool`, `CH1DiffuseTextureSwitchBool` |
+| `CB0[0][15].x/w` | `3789039613` / `4030612271` | 3 (Bool) | `UniqueBaseColorSwitchBool`, metallic weight map switch (`T22[31].r` `729748373`) |
+
+* **Clean sub-clearcoat base reflectance** (PS 142–183, 241–299, 895–898,
+  1808–1925, 2003–2056):
+  1. On solid non-textured wheel paint (`[14].x = False`, `[14].w = False`):
+     `r7 = [1]` if `[14].y` else `[2]`.
+  2. Base colour `r6 = [0]` if `[15].x` else `r7 * [9].x`, clamped to clean
+     diffuse `D = clamp(r6, 0.0, 0.75)` (PS 182–183).
+  3. Metallic weight `w_m = min(T22[31].r if [15].w else [10].y, 1.0)` (PS 250–255).
+  4. Sub-clearcoat base reflectance:
+     `R_base = (1 - w_m) * D + w_m * (r7 * F0_m)`, where `F0_m = CB0[0][3].rgb`
+     (e.g. gold `(1.0, 0.766, 0.336)` on `SUB_Impreza22b_98`, bronze
+     `(0.625, 0.425, 0.21)` on `FOR_BroncoBJ_75`, titanium `(0.55, 0.556, 0.554)`,
+     aluminum `(0.913, 0.921, 0.925)`).
+  5. Clearcoat Fresnel `F_cc = 0.04` is a sharp mirror specular layer whose
+     direct-sun contribution outside the narrow highlight is `0.96 * R_base`,
+     not an additive diffuse floor. DSF's `FORZA_WheelRim` already adds cubemap
+     reflection and specular on top of `tex.rgb`; baking `0.04` into DSF
+     diffuse albedo would lift 1,741 black wheel draws (e.g. `POR_911GT3RS_16`
+     `hub` sRGB `36 -> 67`, `BMW_M4_14` `rim2` `20 -> 61`) into grey. Using
+     `R_base` lifts zero black draws while preserving `flake_gloss` and
+     `clearcoat_gloss` on `WheelPaint` for PR 6's runtime-blocked PBR lighting
+     transfer.
+* **Gating and wheel-plan preservation**: Only unoverridden zero-mask
+  (`paint_flags[mat.name] == 0`), non-emblem, non-textured (`[14].x = [14].w =
+  False`) wheel `carpaint_standard` materials enter `decode_carpaint_wheel`,
+  failing closed (`None`) on any missing, `None`, non-bool switch, bool-in-numeric,
+  `NaN`/`Inf`, or out-of-range field. Non-zero-mask wheel rows (73 rows across
+  31 cars) carry placeholder colours overridden by `ManufacturerColors.bin` and
+  stay untouched. `dsf_materials/wheel_plan.py` needs no changes: `_scene_wheel_solids`
+  (`#1251`) already preserves per-subsection solid wheel swatches without
+  rescaling, keeping all 722 Xbox cars untouched.
+
+### 759-car stock replay and paired fleet builds
+
+Replayed all 759 stock FH4 player scenes (`0280f8c6` vs after, `nice -n 19` on
+`ocean`; 0 errors, 0 new `None` draws, 0 non-`carpaint_standard` wheel diffs,
+0 non-wheel / Forzavista / rotor / lamp / badge / cabin-art diffs):
+
+| Finish family | Changed cars | Changed wheel draws | Example (`before -> after` sRGB) |
+| --- | ---: | ---: | --- |
+| Gold metallic (`F0=(1.0, 0.766, 0.336)`) | 26 | 163 | `SUB_Impreza22b_98` `rim`: `(224,227,224) -> (224,202,137)` |
+| Bronze metallic (`F0=(0.625, 0.425, 0.21)`) | 22 | 52 | `FOR_BroncoBJ_75` `wheel_badge`: `(240,240,240) -> (195,164,119)` |
+| Dark metal / titanium (`F0=(0.22..0.55)`) | 28 | 142 | `FOR_BroncoBJ_75` `rim`: `(240,240,240) -> (166,167,167)` |
+| Silver aluminum (`DS=0`) | 214 | 1,558 | `POR_911GT3RS_16` `rim`: `(232,232,235) -> (170,171,174)` |
+| Satin / matte (`cc_gloss < 0.9`) | 167 | 1,144 | `APO_Intensa_18` `rim`: `(254,156,9) -> (221,136,7)` |
+| White diffuse clamp (`0.75`) | 36 | 269 | `HON_NSXR_92` `rim`: `(240,240,240) -> (228,228,228)` |
+| Other (`DS < 1`, `[14].y`, `[15].x`) | 339 | 2,945 | `FOR_MustangGT_18` `rim`: `(55,60,60) -> (46,51,51)` |
+| **Union (`carpaint_standard` wheels)** | **562** | **6,273** | **3,680,768 total tris / 2,526,582 LOD1 tris** |
+
+* Peak `Sheets.cells`: `72 -> 73` against the `128`-cell budget (`0` overflows).
+  All `197` unchanged cars (including matte-black `carpaint_standard` wheels
+  and non-`carpaint_standard` wheels) had zero diffs.
+* Paired `--host-free` fleet builds (`pr5-1240`, before at `0280f8c6` vs after)
+  for 6 affected cars (`SUB_Impreza22b_98`, `FOR_BroncoBJ_75`, `POR_911GT3RS_16`,
+  `APO_Intensa_18`, `FOR_MustangGT_18`, `HON_NSXR_92`) plus 2 unchanged controls
+  (`AST_Vanquish_13`, `AUD_R8Plus_13`) passed `dsfcar.validate == []` on all 16
+  packages with `+0 B` raw `car.sp` delta on every car (`-20 B` to `+136 B`
+  compressed DSFZ). Both controls were 100% byte-identical across all ZIP
+  members, `car.sp`, and all three VEHC kinds (`0` changed pixels). On all 6
+  affected cars, kind 1 interior was byte-identical and changes were strictly
+  confined to kinds 0 and 2. ClearDay front-wheel close-ups
+  (`pr5-1240-wheels.jpg`) confirm metallic gold on `SUB_Impreza22b_98`
+  (`50,645` px, max Δ `90`), dark gunmetal titanium + bronze hub detail on
+  `FOR_BroncoBJ_75` (`33,047` px, max Δ `123`), satin aluminum spokes with
+  preserved matte-black hub (`36 -> 36`) on `POR_911GT3RS_16` (`43,759` px,
+  max Δ `73`), anodized satin orange on `APO_Intensa_18` (`41,748` px,
+  max Δ `50`), `ColorGroupSwitchBool` dark alloy on `FOR_MustangGT_18`
+  (`19,404` px, max Δ `10`), and `0.75`-clamped Championship White on
+  `HON_NSXR_92` (`34,657` px, max Δ `17`), with calipers, rotors, tyres, and
+  badges untouched.

@@ -14,7 +14,14 @@ from dsfforza.convert.fh4_dials import DialSection
 from dsfforza.convert.forza2dsf.car import CarDims, tyre_centre, tyre_size
 from dsfforza.formats import carbin, panel_animation
 
-from .materials import EXTERIOR
+from .materials import (
+    CARPAINT_DIFFUSE_TEX_SWITCH,
+    CARPAINT_STANDARD,
+    CARPAINT_UNIQUE_TEX_SWITCH,
+    EXTERIOR,
+    bind_wheel_paint,
+    decode_carpaint_wheel,
+)
 from .mesh import _MeshPool
 from .scene import member
 from .selection import exterior_lods
@@ -28,6 +35,7 @@ def spindle(name):
 def _placeholders(lib, scene):
     # On all four three-wheelers a dummy binding supplies a badge only.
     # The real wheel can be on either side. See research/fh4-tyres.md.
+    bind_wheel_paint(getattr(lib, "ns", None))
     bindings = {spindle(m.bone_name): m for m in scene.part_wheels.models}
     hidden = set()
     for axle in ("F", "R"):
@@ -62,13 +70,48 @@ def _rotors(scene, bone):
             yield md
 
 
+def _decode_wheel_paints(ns, model, attachment) -> None:
+    """Decode unoverridden zero-mask carpaint_standard wheel finishes (research/fh4-paint.md, #1240 PR 5)."""
+    flags = getattr(attachment, "paint_flags", None)
+    if not flags:
+        return
+    for mat in model.materials:
+        if flags.get(mat.name) != 0 or getattr(mat, "wheel_emblem", None) is not None:
+            continue
+        mat_params = getattr(mat, "params", None)
+        if getattr(mat_params, "shader_name", None) != CARPAINT_STANDARD:
+            continue
+        params = getattr(mat_params, "parameters", None)
+        if not isinstance(params, dict):
+            mat.wheel_carpaint = True
+            if hasattr(mat, "wheel_paint"):
+                delattr(mat, "wheel_paint")
+            continue
+        # Leave textured diffuse paint paths (cutout livery/symbol decals outside fh4_emblems) untouched.
+        if (
+            getattr(params.get(CARPAINT_UNIQUE_TEX_SWITCH), "value", None) is True
+            or getattr(params.get(CARPAINT_DIFFUSE_TEX_SWITCH), "value", None) is True
+        ):
+            continue
+        mat.wheel_carpaint = True
+        wp = decode_carpaint_wheel(ns, mat)
+        if wp is not None:
+            mat.wheel_paint_pbr = wp
+            mat.wheel_paint = wp.base_reflectance
+        elif hasattr(mat, "wheel_paint"):
+            delattr(mat, "wheel_paint")
+
+
 def _wheel_models(lib, scene, source, size, hidden, *, rear, shared=False):
+    ns = getattr(lib, "ns", None)
+    bind_wheel_paint(ns)
     bone, single = _axle_binding(hidden, "R" if rear else "F")
     width, aspect, rim = size
     wheel = next(m for m in scene.part_wheels.models if spindle(m.bone_name) == bone)
     spindle_x = None
     if wheel.draw_groups & 1:
         model = fh4_paint.apply(lib, wheel, wheel=True)
+        _decode_wheel_paints(ns, model, wheel)
         # SetWheelAndTireTransforms attaches the rotor to the rim's local
         # spindle before applying the stock track. See research/fh4-tyres.md.
         if not single:
