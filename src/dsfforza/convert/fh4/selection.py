@@ -70,9 +70,58 @@ CLEAR_GAUGE_GLASS_CH2 = {
 }
 
 
-def _clear_gauge_glass(mat, render_pass: int | None) -> bool:
+# int_gls_ch1glossopacityemissive CBMP bytes 68, 112, 116, 120 and
+# TXMP t18 with tiling at byte 56 (research/fh4-lenses.md, #1373).
+CLUSTER_OPACITY = 3255745165
+CLUSTER_OPACITY_MAP = 1870311506
+CLUSTER_NORMAL_MAP = 1430086685
+CLUSTER_GLOSS_MAP = 3103923862
+CLUSTER_LIGHT = 1156339763
+CLUSTER_LIGHT_TILING = 763429556
+DEFAULT_LIGHT = "game:/media/_library/textures/swatches/defaultch1_lite_562303fa-94b9-44d0-aa78-7cdd8845774c.swatchbin"
+
+
+def _black_cluster_sample(params, model, mesh):
+    # Even with emission enabled, both controller paths multiply the t18
+    # sample. Verify the entire UV0 range, not just one vertex or the slot.
+    path = getattr(params.get(CLUSTER_LIGHT), "path", None)
+    if not isinstance(path, str) or path.replace("\\", "/").casefold() != DEFAULT_LIGHT:
+        return False
+    if getattr(params.get(CLUSTER_LIGHT_TILING), "value", None) != (1, 1):
+        return False
+    if not getattr(mesh, "uv_transforms", None) or not getattr(model, "vertex_layouts", None):
+        return False
+    layout = model.vertex_layouts[mesh.vertex_layout_id]
+    if getattr(layout.elements.get("TEXCOORD0"), "format", None) != 35:  # R16G16_UNORM
+        return False
+    # VS o0.xy = UV0 * scale + offset. The shared 256² BC7 map is black
+    # across rows 0..26. Stay between texel centres for bilinear filtering
+    # and require the whole draw to span at most one base texel per axis.
+    (u, du), (v, dv) = mesh.uv_transforms[0]
+    return 0 <= u <= u + du <= 1 and du <= 1 / 256 and 0 <= dv <= 1 / 256 and 0.5 / 256 <= v <= v + dv <= 26.5 / 256
+
+
+def _clear_ch1_cover(params, source):
+    opacity = getattr(params.get(CLUSTER_OPACITY), "value", None)
+    if not isinstance(opacity, float) or not 0 <= opacity < 1:
+        return False
+    if getattr(params.get(GLASS_TINT), "value", None) != (1, 1, 1, 1):
+        return False
+    if not all(
+        getattr(params.get(key), "value", None) is False
+        for key in (CLUSTER_OPACITY_MAP, CLUSTER_NORMAL_MAP, CLUSTER_GLOSS_MAP)
+    ):
+        return False
+    enabled = getattr(params.get(fh4_lamps.EMISSIVE_ENABLED), "value", None)
+    return enabled is False or (enabled is True and _black_cluster_sample(params, *source))
+
+
+def _clear_gauge_glass(mat, render_pass: int | None, *, named, source) -> bool:
     shader = mat.params.shader_name
     params = mat.params.parameters
+    if render_pass == 0x1C and shader == "int_gls_ch1glossopacityemissive":
+        # Neutral CH1 glass also occurs on opaque bezels and moving controls.
+        return named and source is not None and _fixed_instrument_cover(source) and _clear_ch1_cover(params, source)
     if render_pass == 0x3C and shader == "gls_ch2glossopacityemissive":
         return all(
             key in params and getattr(params[key], "value", None) == value
@@ -95,14 +144,15 @@ def _fixed_instrument_cover(source):
 
 
 def driver_binding(kind, part, mat, name, tech, *, render_pass=None, source=None):
+    named = (kind, part) in (("Gauges", "glassgaugecluster"), ("Dash", "glassgaugepod"))
     if (
         tech == "interior"
         and kind in ("Dash", "Gauges", "CenterStack", "CenterConsole")
-        and _clear_gauge_glass(mat, render_pass)
+        and _clear_gauge_glass(mat, render_pass, named=named, source=source)
     ):
         # Preserve the named pair for pod/cluster deduplication. Other
         # instrument covers get their own glass section, never a window link.
-        if (kind, part) in (("Gauges", "glassgaugecluster"), ("Dash", "glassgaugepod")):
+        if named:
             return part + "_fh4", "glass"
         if name == "interior" and source is not None and _fixed_instrument_cover(source):
             return f"glass_{part}_fh4", "glass"
