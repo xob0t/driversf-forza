@@ -3,9 +3,11 @@
 A little-endian u32 gives the byte length of the space-padded UTF-8 JSON
 header. The payload starts on the next 4-byte boundary with drawArrays
 triangles (position.xyz, normal.xyz, uv, AO as little-endian float32).
-Carbon draws alone then have a float32 tangent.xyz per vertex in draw order.
-Material first/count are in vertices. Texture offsets are in bytes from
-the start of the payload, with RGBA8 rows in the archive decoder's order.
+Carbon draws alone then have a float32 tangent.xyz per vertex in draw order,
+followed by emboss draws with a float32 tangent.xyzw (T.xyz, handedness) per
+vertex in draw order. Material first/count are in vertices. Texture offsets
+are in bytes from the start of the payload, with RGBA8 rows in the archive
+decoder's order.
 """
 
 from __future__ import annotations
@@ -75,6 +77,74 @@ def _driver_eye(upvh: bytes, vo3d: bytes) -> dict:
     }
 
 
+def _index_drsp_entries(stream, root_entries) -> tuple[dict[bytes, object], dict[bytes, object]]:
+    """Index local TEXC and MACO entries in ascending VEHC kind order (2 > 1 > 0)."""
+    texc_entries: dict[bytes, object] = {}
+    maco_entries: dict[bytes, object] = {}
+    for vehc_raw in root_entries[:3]:
+        vehc = chnk.parse_entry(stream, vehc_raw, depth=0)
+        mdxn = child(vehc, "MDXN", None)
+        if mdxn is None:
+            continue
+        mdxn = car_render._parse_drsp_shallow(stream, mdxn, need_mesh=False)
+        for drsp in mdxn.children:
+            if drsp.tag != "DRSP":
+                continue
+            for entry in drsp.children:
+                if entry.tag == "TEXC":
+                    texc_entries[payload(stream, child(entry, "UIDC"))[:8]] = entry
+                elif entry.tag == "MACO":
+                    maco_entries[payload(stream, child(entry, "MAHE"))[:8]] = entry
+    return texc_entries, maco_entries
+
+
+def _base_textures(chunk: Path, scene: car_render.Scene) -> dict[int, list[np.ndarray]]:
+    """Resolve g_texBase1..6 sheets for multi-base decal/trim materials in `scene`."""
+    from dsfforza.convert import decal_shaders as fx
+    from dsfforza.convert import dsf_materials as dm
+
+    targets = [(i, m) for i, m in enumerate(scene.materials) if m.uid and (m.decal or m.trim is not None)]
+    if not targets:
+        return {}
+    with chunk.open("rb") as raw, chnk.mapped_view(raw) as stream:
+        root = chnk.read_chunk(stream, 0, depth=0)
+        texc_entries, maco_entries = _index_drsp_entries(stream, root.entries)
+        decoded: dict[bytes, np.ndarray] = {}
+        multi: list[tuple[int, car_render.Material, bytes, dict[str, bytes]]] = []
+        extra_names = fx.BASE_TEXTURES[1:]
+        for idx, mat in targets:
+            maco = maco_entries.get(mat.uid)
+            if maco is None:
+                continue
+            maco = car_render._ensure_maco_parsed(stream, maco)
+            info = dm.material_info(stream, maco)
+            diffuse_uid = next(iter(info["textures"]), None)
+            if diffuse_uid is None:
+                continue
+            if mat.texture is not None:
+                decoded.setdefault(diffuse_uid, mat.texture)
+            _, _, tex_uids = car_render._marp_params(stream, maco)
+            if any(name in tex_uids for name in extra_names):
+                multi.append((idx, mat, diffuse_uid, tex_uids))
+        result: dict[int, list[np.ndarray]] = {}
+        for idx, mat, diffuse_uid, tex_uids in multi:
+            slots = [mat.texture]
+            for name in extra_names:
+                t_uid = tex_uids.get(name, diffuse_uid)
+                if t_uid == diffuse_uid:
+                    slots.append(mat.texture)
+                    continue
+                if t_uid not in decoded:
+                    te = texc_entries.get(t_uid)
+                    decoded[t_uid] = car_render._decode_texture(stream, te) if te is not None else mat.texture
+                slots.append(decoded[t_uid])
+            while len(slots) > 1 and slots[-1] is mat.texture:
+                slots.pop()
+            if len(slots) > 1:
+                result[idx] = slots
+        return result
+
+
 def _load(vanilla: Path, car_sp: Path, *, cockpit: bool) -> tuple[car_render.Scene, list[dict], dict | None]:
     def load(chunk: Path):
         camera = None
@@ -84,12 +154,23 @@ def _load(vanilla: Path, car_sp: Path, *, cockpit: bool) -> tuple[car_render.Sce
                 full = car_render._parse_vehc_nonr(stream, root.entries[0])
                 nonr = child(full, "NONR")
                 camera = _driver_eye(payload(stream, child(nonr, "UPVH")), payload(stream, child(nonr, "VO3D")))
+        palette = _palette(chunk)
         # Kind 1 alone has the driver-facing shell, glass and instruments.
         # Combining it with kind 2 would duplicate the chase cabin.
+        # Load sheet 0 as the base texture so multi-base draws index g_texBase1..6 cleanly.
         scene = car_render.load_scene(
-            (vanilla, chunk), 0, entry="interior" if cockpit else "exterior", interior=False, physical=False
+            (vanilla, chunk),
+            0,
+            entry="interior" if cockpit else "exterior",
+            interior=False,
+            physical=False,
+            base_index=0,
         )
-        return scene, _palette(chunk), camera
+        if any(entry["paint"].get("base_index", 0) for entry in palette):
+            base_maps = _base_textures(chunk, scene)
+            if base_maps:
+                scene.info = {**(scene.info or {}), "base_textures": base_maps}
+        return scene, palette, camera
 
     with car_sp.open("rb") as stream:
         compressed = car_compression.is_compressed(stream.read(4))
@@ -114,7 +195,7 @@ def _material(mat: car_render.Material) -> dict:
     elif mat.optics is not None:
         kind = "lights"
     shading = mat.shading or car_render.SHADING[kind]
-    return {
+    draw = {
         "kind": mat.kind,
         "colour": mat.colour.tolist(),
         "packed": mat.packed,
@@ -138,6 +219,9 @@ def _material(mat: car_render.Material) -> dict:
         if mat.decal
         else None,
     }
+    if mat.emboss is not None:
+        draw["emboss"] = asdict(mat.emboss)
+    return draw
 
 
 def _draw_ranges(scene: car_render.Scene, order: np.ndarray):
@@ -152,8 +236,9 @@ def _draw_ranges(scene: car_render.Scene, order: np.ndarray):
         split |= layers[1:] != layers[:-1]
     starts = np.r_[0, np.flatnonzero(split) + 1, len(order)]
     for start, end in pairwise(starts):
+        mat_idx = int(indices[start])
         layer = int(scene.trans_order[order[start]]) if scene.trans_order is not None else -1
-        yield scene.materials[indices[start]], int(end - start), layer
+        yield mat_idx, scene.materials[mat_idx], int(end - start), layer
 
 
 def pack(vanilla: Path, car_sp: Path, *, cockpit: bool = False) -> bytes:
@@ -169,33 +254,56 @@ def pack(vanilla: Path, car_sp: Path, *, cockpit: bool = False) -> bytes:
     materials = []
     first = 0
     offset = vertices.nbytes
-    textures = {}
+    textures: dict[int, dict[str, int]] = {}
     buffers = [vertices]
     if scene.fibre is not None:
         # Match the stable vertex order, omitting the zero-filled directions
         # on ordinary surfaces. load_scene sets weave for trim.mode[3].
         carbon = np.array([m.weave is not None for m in scene.materials])
         carbon_order = order[carbon[scene.mat[order]]]
-        tangents = np.ascontiguousarray(scene.fibre[carbon_order], dtype="<f4")
-        buffers.append(tangents)
-        offset += tangents.nbytes
-    for mat, triangles, layer in _draw_ranges(scene, order):
+        if len(carbon_order):
+            tangents = np.ascontiguousarray(scene.fibre[carbon_order], dtype="<f4")
+            buffers.append(tangents)
+            offset += tangents.nbytes
+    if scene.tangent is not None:
+        # Match the stable vertex order, packing s12 (T.xyz, handedness) only
+        # for FORZA_CockpitEmboss_LOD1 draws with a normal map.
+        emboss = np.array([m.emboss is not None and m.normal_map is not None for m in scene.materials])
+        emboss_order = order[emboss[scene.mat[order]]]
+        if len(emboss_order):
+            emboss_tangents = np.ascontiguousarray(scene.tangent[emboss_order], dtype="<f4")
+            buffers.append(emboss_tangents)
+            offset += emboss_tangents.nbytes
+
+    def add_texture(tex: np.ndarray) -> dict[str, int]:
+        nonlocal offset
+        # load_scene and _base_textures cache each decoded RGBA8 array by texture UID.
+        key = id(tex)
+        if key not in textures:
+            height, width, _ = tex.shape
+            textures[key] = {"offset": offset, "width": width, "height": height}
+            buffers.append(tex)
+            offset += tex.nbytes
+        return textures[key]
+
+    base_maps = (scene.info or {}).get("base_textures") or {}
+    for mat_idx, mat, triangles, layer in _draw_ranges(scene, order):
         draw = _material(mat)
         if layer >= 0:
             draw["layer"] = layer
         count = 3 * triangles
         draw.update(first=first, count=count)
         first += count
-        for name, tex in (("texture", mat.texture), ("weave", mat.weave)):
-            if tex is None:
-                continue
-            # load_scene caches each decoded RGBA8 array by texture UID.
-            if id(tex) not in textures:
-                height, width, _ = tex.shape
-                textures[id(tex)] = {"offset": offset, "width": width, "height": height}
-                buffers.append(tex)
-                offset += tex.nbytes
-            draw[name] = textures[id(tex)]
+        for name, tex in (
+            ("texture", mat.texture),
+            ("weave", mat.weave),
+            ("normalMap", mat.normal_map if mat.emboss is not None and scene.tangent is not None else None),
+        ):
+            if tex is not None:
+                draw[name] = add_texture(tex)
+        sheets = base_maps.get(mat_idx)
+        if sheets and len(sheets) > 1:
+            draw["baseTextures"] = [add_texture(tex) if tex is not None else None for tex in sheets]
         materials.append(draw)
 
     header = {
