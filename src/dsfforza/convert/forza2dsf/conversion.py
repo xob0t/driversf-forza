@@ -307,6 +307,36 @@ def _interior_glass_bindings(dmg, car: ForzaCar, opts: ConvertOptions, host_link
     return skin, doors or None
 
 
+def _interior_bonnet_binding(dmg, car: ForzaCar) -> tuple[bytes | None, frozenset[tuple]]:
+    """Return `(bonnet_s9, lid_owners)` for DriverEye kind-1 bonnet binding (#1303).
+
+    Binds only to an actual UPVH role-4 bonnet panel (matching `DamagePlan.assignment`
+    and `fh4.lid_accessories`, never falling back to role 37 front structure). For FH4
+    scenes, `lid_owners` is the set of `(bone, transform)` keys uniquely owned by
+    exterior `hooda`, so co-moving bonnet accessories follow role 4 while unrelated
+    `body`/`light_cover`/interior geometry stays on `(0, 0)`.
+    """
+    if dmg is None:
+        return None, frozenset()
+    pair = dmg._first((4,))
+    if pair is None:
+        return None, frozenset()
+    s9 = bytes((*dmg.bound(pair), 0, 1))
+    if getattr(car, "scene", None) is None:
+        return s9, frozenset()
+    from collections import defaultdict
+
+    from dsfforza.convert.fh4.lids import _LID_ROLES, LidSection
+
+    owners: dict[tuple, set[int]] = defaultdict(set)
+    for section in car.body:
+        if section.name in _LID_ROLES:
+            for sub in section.subsections:
+                if isinstance(sub, LidSection):
+                    owners[sub.lid_bind[1:]].add(_LID_ROLES[section.name])
+    return s9, frozenset(key for key, roles in owners.items() if roles == {4})
+
+
 def _cabin_reports(report):
     """Snapshot the reports that follow a recovered exterior (including its link draws).
 
@@ -1681,6 +1711,7 @@ def convert(
 
             paint_uv = tex_ext.paint_uv if tex_ext is not None else PAINT_UV
             g_skin, interior_links = _interior_glass_bindings(dmg, car, opts, links)
+            bonnet_s9, bonnet_lid_owners = _interior_bonnet_binding(dmg, car)
             g_skin_key = tuple(sorted(g_skin.items())) if g_skin else ()
             popup_key = (
                 tuple((p.slot, p.model, p.section) for p in cf.popup_panels),
@@ -1691,6 +1722,7 @@ def convert(
                 opts.exterior_lod,
                 paint_uv,
                 g_skin_key,
+                bonnet_s9,
                 tuple(sorted((interior_links or {}).items())),  # per-face redirects can differ for equal skins
                 popup_key,
                 bool(chase),
@@ -1716,6 +1748,8 @@ def convert(
                     log=log,
                     glass_links=interior_links,
                     glass_skin=g_skin,
+                    bonnet_skin=bonnet_s9,
+                    bonnet_lid_owners=bonnet_lid_owners,
                     layout=layout,
                     lights_template=lights_template(stream, full) if opts.textures else None,
                     chase=chase,

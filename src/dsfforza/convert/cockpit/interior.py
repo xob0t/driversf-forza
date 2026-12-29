@@ -275,6 +275,9 @@ class CockpitBinding:
     def _flat_colour(self, section, sub) -> tuple[int, int, int, int]:
         return self.flat_map.get((section.name, sub.lod, sub.material, sub.uv_transform)) or flat_colour(sub.material)
 
+    def _is_outside(self, section) -> bool:
+        return id(section) in self.shell_ids or self.outside(section)
+
     def material(self, section, sub, shared):
         from dsfforza.convert import dsf_materials as dm
         from dsfforza.convert import forza2dsf
@@ -295,14 +298,14 @@ class CockpitBinding:
         if (
             kind != fm.SKIP
             and shared.get("chrome")
-            and self.outside(section)
+            and self._is_outside(section)
             and fm.classify(sub.material)[0] == fm.CHROME
         ):
             return forza2dsf.CHROME  # GLOBAL_LOD_Chrome at CHROME_UV (#232)
         if (
             kind == fm.TRIM
             and shared.get("chrome")
-            and not self.outside(section)
+            and not self._is_outside(section)
             and fm.classify(sub.material)[0] == fm.CHROME
         ):
             return forza2dsf.CHROME  # tiling cockpit_chrome (ps 0xaa82c has no base texture)
@@ -364,7 +367,7 @@ class CockpitBinding:
             return True
         if fm.classify(sub.material)[0] != fm.CHROME:
             return False
-        return self.outside(section) or self.texturing.material(section, sub) == fm.TRIM
+        return self._is_outside(section) or self.texturing.material(section, sub) == fm.TRIM
 
     @property
     def paint_uv(self):
@@ -1570,6 +1573,116 @@ def _plan_chase_solids(t, texturing, current, chase_current, needle_colours, *, 
     return t, flats, swatches, packed
 
 
+def _is_bonnet_sub(section, sub, lid_owners: frozenset[tuple]) -> bool:
+    """True when `sub` belongs to the bonnet (UPVH role 4): any `hood*` section
+    (`damage/host.py` `section_rule`) or an FH4 `LidSection` whose `(bone, transform)`
+    is uniquely owned by exterior `hooda` (`fh4.lid_accessories`, #1303)."""
+    if section.name.lower().startswith("hood"):
+        return True
+    if not lid_owners:
+        return False
+    bind = getattr(sub, "lid_bind", None)
+    return bind is not None and bind[0] == "hood" and bind[1:] in lid_owners
+
+
+def _split_bonnet_sections(
+    sections: list,
+    lod: int,
+    lid_owners: frozenset[tuple],
+) -> tuple[list, list, dict[int, int]]:
+    """Split `sections` at `lod` into `(regular, bonnet, copied_from)` without renaming any
+    section, so `add_geometry` binds bonnet skins and co-moving role-4 `LidSection` draws to
+    the bonnet transform while keeping unrelated `body`/`light_cover` draws on `(0, 0)`."""
+    import copy
+
+    regular, bonnet, copied_from = [], [], {}
+    for sec in sections:
+        reg_subs, bon_subs = [], []
+        for sub in sec.subsections:
+            if sub.lod != lod:
+                continue
+            if _is_bonnet_sub(sec, sub, lid_owners):
+                bon_subs.append(sub)
+            else:
+                reg_subs.append(sub)
+        if not bon_subs:
+            regular.append(sec)
+        elif not reg_subs:
+            bonnet.append(sec)
+        else:
+            r_sec = copy.copy(sec)
+            r_sec.subsections = reg_subs
+            b_sec = copy.copy(sec)
+            b_sec.subsections = bon_subs
+            regular.append(r_sec)
+            bonnet.append(b_sec)
+            copied_from[id(r_sec)] = id(sec)
+            copied_from[id(b_sec)] = id(sec)
+    return regular, bonnet, copied_from
+
+
+def _add_cockpit_geometry(
+    builder,
+    sections: list,
+    lod: int,
+    place,
+    binding,
+    shared: dict,
+    skin: dict[str, bytes],
+    glass_links: dict | None,
+    host_glass,
+    sky_map: dict,
+    bonnet_skin: bytes | None,
+    bonnet_lid_owners: frozenset[tuple],
+) -> list:
+    """Add kind-1 cockpit or shell sections, binding bonnet skins and co-moving role-4
+    accessories to `bonnet_skin` without altering unrelated section bindings (#1303)."""
+    from dsfforza.convert import forza2dsf
+
+    if bonnet_skin is None:
+        regular, bonnet = sections, []
+    else:
+        regular, bonnet, copied_from = _split_bonnet_sections(sections, lod, bonnet_lid_owners)
+        extra = {cid for cid, oid in copied_from.items() if oid in binding.shell_ids}
+        if extra:
+            binding.shell_ids = binding.shell_ids | extra
+    subs = []
+    if regular:
+        subs += forza2dsf.add_geometry(
+            builder,
+            regular,
+            lod,
+            place,
+            wheel=False,
+            textures=binding,
+            merge=True,
+            shared=shared,
+            skin=skin,
+            glass_links=glass_links,
+            glass_rect=forza2dsf.INTERIOR_GLASS_RECT,
+            host_glass=host_glass,
+            sky_map=sky_map,
+        )
+    if bonnet:
+        bon_skin = {**skin, **{s.name: bonnet_skin for s in bonnet}}
+        subs += forza2dsf.add_geometry(
+            builder,
+            bonnet,
+            lod,
+            place,
+            wheel=False,
+            textures=binding,
+            merge=True,
+            shared=shared,
+            skin=bon_skin,
+            glass_links=glass_links,
+            glass_rect=forza2dsf.INTERIOR_GLASS_RECT,
+            host_glass=host_glass,
+            sky_map=sky_map,
+        )
+    return subs
+
+
 def convert_interior(
     stream,
     interior,
@@ -1583,6 +1696,8 @@ def convert_interior(
     log=print,
     glass_links: dict | None = None,
     glass_skin: dict | None = None,
+    bonnet_skin: bytes | None = None,
+    bonnet_lid_owners: frozenset[tuple] = frozenset(),
     layout: dict | None = None,
     lights_template=None,
     chase=None,
@@ -1909,36 +2024,34 @@ def convert_interior(
             decal_materials=decal_mats,
         )
         builder_cur = forza2dsf.Builder(resources.uid_prefix, counter=resources.counter, layout=pass_layout)
-        cabin = forza2dsf.add_geometry(
+        cabin = _add_cockpit_geometry(
             builder_cur,
             current_secs,
             0,
             place,
-            wheel=False,
-            textures=binding_cur,
-            merge=True,
-            shared=shared_cur,
-            skin={**(glass_skin or {}), **popup_skin, "steering_wheel": wheel_skin},
-            glass_links=glass_links,
-            glass_rect=forza2dsf.INTERIOR_GLASS_RECT,
-            host_glass=host_left,
-            sky_map=cur_sky,
+            binding_cur,
+            shared_cur,
+            {**(glass_skin or {}), **popup_skin, "steering_wheel": wheel_skin},
+            glass_links,
+            host_left,
+            cur_sky,
+            bonnet_skin,
+            bonnet_lid_owners,
         )
         if current_shell:
-            cabin += forza2dsf.add_geometry(
+            cabin += _add_cockpit_geometry(
                 builder_cur,
                 current_shell,
                 lod_cur,
                 place,
-                wheel=False,
-                textures=binding_cur,
-                merge=True,
-                shared=shared_cur,
-                glass_links=glass_links,
-                glass_rect=forza2dsf.INTERIOR_GLASS_RECT,
-                skin=shell_skin,
-                host_glass=host_left,
-                sky_map=shell_sky,
+                binding_cur,
+                shared_cur,
+                shell_skin,
+                glass_links,
+                host_left,
+                shell_sky,
+                bonnet_skin,
+                bonnet_lid_owners,
             )
         n_subs = []
         for family, g in animated.items():
