@@ -234,6 +234,10 @@ class _AssignmentMixin:
                     moved = [i for i in indices if owners[i] == self.chassis]
                     if not _arch_clear(self.place, sections, lod, backing, out, wing, island, xyz[moved]):
                         continue
+                    # The full entry can start at this coarse LOD. Preserve its
+                    # original collision and hinge inputs across both sides.
+                    if id(sub) not in out.box_votes:
+                        out.box_votes[id(sub)] = out.sub_pairs_ks(id(sub), len(xyz))
                     for i in moved:
                         out[id(sub), i] = wing
                     counts = sec_rep[section.name]

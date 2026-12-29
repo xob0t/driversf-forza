@@ -461,7 +461,11 @@ class FenderStrips(unittest.TestCase):
         return piece.owner(out)
 
     def test_reversed_edge_moves_the_whole_strip(self):
-        self.assertEqual(self._finish(*self._fixture()), self.wing)
+        plan, body, piece, out = self._fixture()
+        self.assertEqual(self._finish(plan, body, piece, out), self.wing)
+        votes = out.box_votes[id(body.subsections[0])]
+        self.assertEqual(votes[self.chassis].tolist(), [2, 3])
+        self.assertEqual(votes[self.wing].tolist(), [0, 1])
 
     def test_shut_lines_and_ambiguous_skins_stay_split(self):
         for kwargs in ({"split": True}, {"gap": 1e-6}, {"reverse": False}, {"side": 1.0}):
