@@ -1288,6 +1288,24 @@ def _leaf_view_fallback(stream, entry: Entry):
     return raw, 0, len(raw)
 
 
+def _decal_marc_params(marc, view) -> dict[str, bytes]:
+    params: dict[str, bytes] = {}
+    for e in marc.children:
+        if e.tag == "MARP":
+            pbuf, poff, _ = view(e)
+            pname = bytes(pbuf[poff : poff + 32]).split(b"\0", 1)[0].decode("latin-1", "replace")
+            params[pname] = bytes(pbuf[poff + 32 : poff + 48])
+    return params
+
+
+def _decal_rs_bad(params: dict[str, bytes], *, blended_grille: bool, is_colour: bool, want_grille_rs: dict) -> bool:
+    if blended_grille and is_colour:
+        unpack_2u32 = struct.Struct("<II").unpack_from
+        got_rs = {k: unpack_2u32(v)[1] for k, v in params.items() if k.startswith("rs_") or k == "SortMode"}
+        return got_rs != want_grille_rs
+    return any(k.startswith("rs_") for k in params)
+
+
 def _check_decal_maco(stream, kind, name, maco, gpch_uids, mdid_uids, get_view=None):
     from dsfforza.convert import decal_shaders as fx
     from dsfforza.convert import decals, trims
@@ -1297,7 +1315,8 @@ def _check_decal_maco(stream, kind, name, maco, gpch_uids, mdid_uids, get_view=N
     blended_grille = tech in trims.CLIPPED
     clipped = tech in decals.CUTOUT | decals.WHEEL | trims.CLIPPED
     if tech in trims.TECHNIQUES:
-        colour = fx.TRIM_UIDS[fx.TRIM_EXTERIOR if kind == 2 else fx.TRIM_FULL]
+        prog_name = fx.TRIM_EXTERIOR if kind == 2 else fx.TRIM_FULL
+        colour = fx.TRIM_UIDS[prog_name]
         required = {
             "g_v4TrimMode",
             "g_v4TrimTint",
@@ -1307,11 +1326,14 @@ def _check_decal_maco(stream, kind, name, maco, gpch_uids, mdid_uids, get_view=N
             "g_texWeaveMap",
         }
     else:
-        colour = fx.UIDS[fx.EXTERIOR if kind == 2 else fx.FULL]
+        prog_name = fx.EXTERIOR if kind == 2 else fx.FULL
+        colour = fx.UIDS[prog_name]
         required = {"g_v4DecalMode", "g_v4DecalTint", "g_v4DecalGloss"}
-    expected = dict.fromkeys(ls.COLOUR_PASSES, colour)
+    multi_colour = fx.MULTI_BASE_UIDS[fx.MULTI_BASE_NAMES[prog_name]]
+    multi_depth = fx.MULTI_BASE_UIDS[fx.MULTI_BASE_NAMES[fx.DEPTH]]
+    expected = dict.fromkeys(ls.COLOUR_PASSES, (colour, multi_colour))
     if clipped:
-        expected.update(dict.fromkeys((fx.CLEAN_DEPTH, fx.DAMAGED_DEPTH), fx.UIDS[fx.DEPTH]))
+        expected.update(dict.fromkeys((fx.CLEAN_DEPTH, fx.DAMAGED_DEPTH), (fx.UIDS[fx.DEPTH], multi_depth)))
     want_grille_rs = {
         "rs_alphablendenable": 1,
         "rs_srcblend": ls.RS_BLEND_SRCALPHA,
@@ -1325,9 +1347,8 @@ def _check_decal_maco(stream, kind, name, maco, gpch_uids, mdid_uids, get_view=N
         "SortMode": 1,
     }
     missing, bad = [], []
-    textures, normals = set(), set()
+    textures, base_sets, normals, multi_modes = set(), set(), set(), set()
     unpack_u32 = struct.Struct("<I").unpack_from
-    unpack_2u32 = struct.Struct("<II").unpack_from
     view = get_view or (lambda e: _leaf_view_fallback(stream, e))
     for marc in maco.children:
         if marc.tag != "MARC":
@@ -1339,35 +1360,36 @@ def _check_decal_maco(stream, kind, name, maco, gpch_uids, mdid_uids, get_view=N
         uid = bytes(hbuf[hoff + 16 : hoff + 24])
         if uid not in gpch_uids or uid not in mdid_uids:
             missing.append(f"{name} -> {uid.hex()}")
-        params: dict[str, bytes] = {}
-        for e in marc.children:
-            if e.tag == "MARP":
-                pbuf, poff, _ = view(e)
-                pname = bytes(pbuf[poff : poff + 32]).split(b"\0", 1)[0].decode("latin-1", "replace")
-                params[pname] = bytes(pbuf[poff + 32 : poff + 48])
+        params = _decal_marc_params(marc, view)
+        single_uid, multi_uid = expected.pop(pass_id)
+        is_multi = uid == multi_uid
+        multi_modes.add(is_multi)
         textures.add(params.get("g_texDiffuseMap"))
-        if uid == colour and tech in trims.CARBON:
+        if is_multi:
+            base_sets.add(tuple(params.get(t) for t in fx.BASE_TEXTURES))
+        is_colour = uid in (colour, multi_colour)
+        if is_colour and tech in trims.CARBON:
             normals.add(params.get("g_texWeaveMap"))
         damage = pass_id in ls.DAMAGED_COLOUR_PASSES or pass_id == fx.DAMAGED_DEPTH
-        is_colour = uid == colour
         want_clip = 0.0 if (blended_grille and is_colour) else (0.5 if clipped else -1.0)
-        if blended_grille and is_colour:
-            got_rs = {k: unpack_2u32(v)[1] for k, v in params.items() if k.startswith("rs_") or k == "SortMode"}
-            rs_bad = got_rs != want_grille_rs
-        else:
-            rs_bad = any(k.startswith("rs_") for k in params)
+        rs_bad = _decal_rs_bad(
+            params, blended_grille=blended_grille, is_colour=is_colour, want_grille_rs=want_grille_rs
+        )
         if (
-            uid != expected.pop(pass_id)
+            uid not in (single_uid, multi_uid)
             or params.get("g_fAlphaClip", b"")[:4] != struct.pack("<f", want_clip)
             or params.get("g_fDamageEnabled", b"")[:4] != struct.pack("<f", float(damage))
             or (is_colour and not required <= params.keys())
+            or (is_multi and not set(fx.BASE_TEXTURES) <= params.keys())
             or rs_bad
         ):
             bad.append(f"kind {kind} {name} pass {pass_id:#x}: decal program, parameters or states")
     if tech in trims.CARBON and (len(normals) != 1 or None in normals or normals & textures):
         bad.append(f"kind {kind} {name}: missing or inconsistent carbon normal map")
-    if expected or None in textures or len(textures) != 1:
+    if expected or None in textures or len(textures) != 1 or len(multi_modes) != 1:
         bad.append(f"kind {kind} {name}: missing passes or inconsistent textures")
+    elif True in multi_modes and (len(base_sets) != 1 or any(None in s for s in base_sets)):
+        bad.append(f"kind {kind} {name}: inconsistent multi-base texture bindings")
     return missing, bad
 
 

@@ -49,7 +49,7 @@ import re
 import sqlite3
 import struct
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -75,6 +75,7 @@ class ForzaColour:
     has_race_livery: bool = False
     source_stripe: tuple[int, int, int] | None = None  # StripeColors.ColorStripe, sRGB bytes
     atlas_matches: bool = True
+    base_index: int = 0  # zero-based unique BaseTexture index in first-Sequence order (#1209)
 
 
 def srgb_to_linear(c: float) -> float:
@@ -170,6 +171,24 @@ def _bound_atlas(folder: Path) -> str | None:
     return Path(filename).stem.lower() + ".tga" if isinstance(filename, str) else None
 
 
+def _available_atlases(folder: Path) -> set[str]:
+    """All factory main-sheet `.tga` names readable from `folder` (#1209).
+
+    Uses `forza_materials.available_base_sheets` when `.xds` files are present;
+    falls back to `_bound_atlas` for metadata-only folders without `.xds` files.
+    """
+    from dsfforza.convert import forza_materials as fm
+
+    sheets = fm.available_base_sheets(folder)
+    if sheets is None:
+        return set()
+    mains = {Path(name).stem + ".tga" for name in sheets if name.endswith(".xds") and not name.endswith("_lod0.xds")}
+    if mains:
+        return mains
+    bound = _bound_atlas(folder)
+    return {bound} if bound else set()
+
+
 def _factory_rows(db: sqlite3.Connection, media: str) -> list[sqlite3.Row]:
     """Allow older/reduced databases without artwork fields or the optional stripe table."""
     car_fields = {r[1].lower() for r in db.execute("PRAGMA table_info(Data_Car)")}
@@ -208,13 +227,13 @@ def forza_colours(gamedb: Path, media: str, folder: Path | None = None) -> list[
         return []
     if not rows:
         return []
-    # A DB-only query predicts a fresh extraction. A cache may still be
-    # bound to the old plain sheet, even when the DB names a variant.
-    atlas = _bound_atlas(folder) if folder is not None else rows[0]["base"]
+    # A DB-only query predicts a single-sheet default extraction. A folder with
+    # Phase-1 `base_textures/` (or loose named sheets) exposes all available bases (#1209).
+    available = _available_atlases(folder) if folder is not None else ({rows[0]["base"]} if rows[0]["base"] else set())
     out = []
     seen: dict[tuple, list[tuple[ForzaColour, tuple | None]]] = {}
     for ordinal, seq, rgb, metallic, cls, race, base, value in rows:
-        matches = bool(base and base == atlas)
+        matches = bool(base and base in available)
         stripe = _rgb_bytes(value) if value is not None else None
         colour = ForzaColour(
             seq,
@@ -238,11 +257,20 @@ def forza_colours(gamedb: Path, media: str, folder: Path | None = None) -> list[
     return out
 
 
-def _single_atlas_palette(colours: list[ForzaColour]) -> list[ForzaColour]:
-    """Project source finishes onto one TEXC before applying the 16-slot limit (#1209).
+def active_base_textures(colours: list[ForzaColour]) -> list[str]:
+    """Ordered unique available `BaseTexture` names in `colours` when multi-base is active (2..7)."""
+    from dsfforza.convert import decal_shaders as fx
 
-    A different sheet cannot add a paint choice by itself. Keep its body
-    finish only if no equivalent is available on the bound sheet.
+    ordered = list(dict.fromkeys(c.base_texture for c in colours if c.atlas_matches and c.base_texture))
+    ordered = ordered[: len(fx.BASE_TEXTURES)]
+    return ordered if len(ordered) >= 2 else []
+
+
+def _single_atlas_palette(colours: list[ForzaColour]) -> list[ForzaColour]:
+    """Project unavailable finishes onto available sheets before applying the 16-slot limit (#1209).
+
+    An unavailable sheet cannot add a paint choice by itself. Keep its body
+    finish only if no equivalent is available on an extracted sheet.
     """
     available: dict[tuple, list[tuple[ForzaColour, tuple | None]]] = {}
     out = []
@@ -257,10 +285,19 @@ def _single_atlas_palette(colours: list[ForzaColour]) -> list[ForzaColour]:
 
 
 def pick_colours(colours: list[ForzaColour], limit: int = MAX_COLOURS) -> list[ForzaColour]:
-    """Take distinct playable finishes in factory order (paint-re.md section 7)."""
+    """Take distinct playable finishes in factory order (paint-re.md section 7) and assign
+    zero-based `base_index` in first-Sequence order when 2+ base sheets are active (#1209)."""
     if any(not c.atlas_matches for c in colours):
         colours = _single_atlas_palette(colours)
-    return colours[: max(0, min(limit, MAX_COLOURS))]
+    picked = colours[: max(0, min(limit, MAX_COLOURS))]
+    bases = active_base_textures(picked)
+    if not bases:
+        return picked
+    index_of = {name: i for i, name in enumerate(bases)}
+    return [
+        replace(c, base_index=index_of[c.base_texture] if c.atlas_matches and c.base_texture in index_of else 0)
+        for c in picked
+    ]
 
 
 # --- MARP / SPSP ------------------------------------------------------------------
@@ -1112,7 +1149,7 @@ def shade(colour: ForzaColour) -> dict:
             stripe=None if colour.stripe is None else tuple(srgb_to_linear(c / 255) for c in colour.stripe),
         ),
         "g_vec3TintColour2": c2 + (1.0,),
-        "g_vec3TintColour3": c3 + (1.0,),
+        "g_vec3TintColour3": c3 + (1.0 + float(colour.base_index),),
         "g_fresnelpower": power,
         "g_fresnelbias": bias,
         **coat,
@@ -1151,7 +1188,9 @@ def install(stream, full: Entry, colours: list[ForzaColour], nonr_limit: int | N
     built = []
     with _stream_grade_context(stream):
         active_grade = grade_source() if grade_lut is _DEFAULT_GRADE_LUT else "custom"
-        for colour in pick_colours(colours):
+        picked = pick_colours(colours)
+        bases = active_base_textures(picked)
+        for colour in picked:
             params = shade(colour)
             spsp = copy.deepcopy(template)
             for p in spsp.children:
@@ -1172,6 +1211,7 @@ def install(stream, full: Entry, colours: list[ForzaColour], nonr_limit: int | N
             "host_count": host_count,
             "nonr": entry_size(nonr),
             "grade": active_grade,
+            **({"base_textures": bases} if bases else {}),
             "colours": [
                 {
                     "sequence": c.sequence,
@@ -1185,6 +1225,7 @@ def install(stream, full: Entry, colours: list[ForzaColour], nonr_limit: int | N
                         if c.ordinal is not None
                         else {}
                     ),
+                    **({"base_index": c.base_index} if bases else {}),
                     "rgb": "#{:02x}{:02x}{:02x}".format(*c.rgb),
                     "metallic": c.metallic,
                     **({"stripe": "#{:02x}{:02x}{:02x}".format(*c.stripe)} if c.stripe else {}),

@@ -48,9 +48,29 @@ def split_tri_mask(mask: np.ndarray, ks, true_uid: bytes, false_uid: bytes) -> d
     return {uid: arr for uid, arr in order if len(arr)}
 
 
-def _alpha_pos_mask(atlases, cache: dict[str, tuple[np.ndarray, np.ndarray]], family: str):
+def _alpha_pos_mask(
+    atlases,
+    cache: dict[str, tuple[np.ndarray, np.ndarray]],
+    family: str,
+    *,
+    folder=None,
+    base_textures=(),
+    lod0: bool = True,
+):
     cached = cache.get(family)
     if cached is not None:
+        return cached
+    paths = decals._cockpit_variant_paths(folder, family, base_textures, lod0=lod0) if folder is not None else None
+    if paths is not None:
+        by_path = {}
+        variant_imgs = []
+        for p in paths:
+            rp = p.resolve()
+            if rp not in by_path:
+                by_path[rp] = decals._decoded_image(p)
+            variant_imgs.append(by_path[rp])
+        cached = decals._union_alpha_mask(variant_imgs, threshold=1)
+        cache[family] = cached
         return cached
     try:
         w, h, raw = atlases.get(family)
@@ -118,9 +138,11 @@ def plan_cockpit_decals(
     shell=(),
     shell_lod: int = 1,
     encode: bool = True,
+    base_textures=(),
+    shared_textures: dict[str, list[bytes]] | None = None,
 ) -> decals.CockpitDecalPlan:
     """Plan kind-1 alpha cutouts, stock race liveries, and live paint-blending body
-    artwork on shared 1:1 DXT5 `FORZA_Decal_LOD1` sheets."""
+    artwork on shared 1:1 DXT5 `FORZA_Decal_LOD1` (or `FORZA_DecalMulti_LOD1`) sheets."""
     plan = decals.plan_cockpit(
         folder,
         sections,
@@ -133,6 +155,8 @@ def plan_cockpit_decals(
         shell=shell,
         shell_lod=shell_lod,
         encode=False,
+        base_textures=base_textures,
+        shared_textures=shared_textures,
     )
     alpha_pos_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     if not factory_livery and fm.decoded_atlas(folder) is None:
@@ -143,17 +167,17 @@ def plan_cockpit_decals(
             if sid in plan.routes or sid in plan.empty_subs:
                 continue
             eff_tech = "cockpit_body" if (not is_out and tech == "body" and "cockpit_body" in settings) else tech
+            cached = _alpha_pos_mask(
+                atlases, alpha_pos_cache, family, folder=folder, base_textures=base_textures, lod0=lod0
+            )
+            if cached is None:
+                continue
             if settings.get(eff_tech, {}).get("PaintScale", 1.0) == 1.0:
-                cached = _alpha_pos_mask(atlases, alpha_pos_cache, family)
-                if cached is None:
-                    continue
                 summed_pos, alpha_pos = cached
                 keep = decals.paint_mask(uv, summed_pos, alpha_pos)
                 if not keep.any():
                     continue
             else:
-                if _alpha_pos_mask(atlases, alpha_pos_cache, family) is None:
-                    continue
                 keep = np.ones(len(uv), dtype=bool)
             material = decals.spec(eff_tech, settings, factory_livery=False)
             mat_name = decals._cockpit_mat_name(eff_tech, family, is_out=is_out)
@@ -172,21 +196,14 @@ def plan_cockpit_decals(
         for sid, route in plan.routes.items():
             _, family = plan.sub_info[sid]
             fam_uvs.setdefault(family, []).append(route.uv[route.selected])
-        for family, chunks in fam_uvs.items():
-            cached_128 = decals._cockpit_family_image(atlases, images, family)
-            if cached_128 is None:
-                continue
-            img, summed_128, alpha_128 = cached_128
-            blob, min_sz, atlas_layout = decals._pack_cockpit_family(
-                folder,
-                family,
-                img,
-                np.concatenate(chunks, axis=0),
-                summed_128,
-                alpha_128,
-                lod0=lod0,
-            )
-            plan.textures[family] = blob
-            plan.min_bytes[family] = min_sz
-            plan.layouts[family] = atlas_layout
+        decals._encode_cockpit_plan(
+            plan,
+            folder,
+            atlases,
+            images,
+            fam_uvs,
+            lod0=lod0,
+            base_textures=base_textures,
+            shared_textures=shared_textures,
+        )
     return plan

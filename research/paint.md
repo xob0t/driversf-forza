@@ -140,5 +140,95 @@ overrides just the sheet. In a temporary FXX chunk with seven distinct
 kind-0 texture UIDs bound in all three kinds, palette indices 0–6
 selected 0, 5, 3, 6, 2, 4, 1 respectively in full, exterior and interior
 views (`out/render-probe.log`). This exercises texture resolution and
-the preview API. Actual Xbox emission, GPU timing and in-game instance,
-garage, Shift, damage and DriverEye checks remain for the converter PR.
+the preview API.
+
+## Phase 3 converter wiring (#1209, confirmed-runtime)
+
+### Palette and reachability
+
+`paint.forza_colours` treats every `BaseTexture` present on disk (loose
+at the car root, in `base_textures/`, or the canonical sheet recorded in
+`source.json`) as `atlas_matches = True`, keeping each row's own
+`StripeColors` and `ColorShaderSettings`. `paint.pick_colours` deduplicates
+and caps to DSF's 16-choice SPSS limit (`0x88C1E0`), then indexes the
+unique `BaseTexture` stems that actually appear in the kept choices in
+first-`Sequence` order. When two or more distinct stems are reachable,
+each `ForzaColour` records `base_index = i` and `paint.shade` writes
+`g_vec3TintColour3.w = 1.0 + i` while keeping `g_vec3TintColour2.w = 1.0`.
+Single-base cars (and any car whose first 16 finishes all reference one
+sheet) keep `base_index = 0`, single-base `FORZA_Decal*`/`FORZA_Trim*`
+shaders, and no `archive.multi_base_v1` requirement.
+
+Under DSF's 16-slot SPSS cap across all 53 multi-base Xbox cars (21 FH1,
+32 FM4):
+
+- 51 cars reach every `BaseTexture` in finishes 1–16.
+- `FER_599GTO_11` reaches 4 of its 5 sheets (`nodamage_white.tga` starts
+  at finish 17) and emits a 4-sheet multi-base package.
+- `DOD_ChargerRT_69` reaches only sheet 0 in finishes 1–16
+  (`nodamage_nostripe.tga` and `nodamage_white.tga` start at finishes 21
+  and 23) and remains single-base.
+
+On `KOE_Agera_11` (the only multi-base Xbox car with `HasRaceLivery=1`),
+`forza_materials.has_factory_livery(..., folder=folder)` enables stock
+baked RGB when `>= 2` factory sheets are extracted on disk, without
+stripe colour override.
+
+### Texture packing, union coverage and cross-kind TEXC sharing
+
+- **Union coverage**: `decals.plan` and `cockpit.body_art.plan_cockpit_decals`
+  union `alpha > 0` across all active variants `0..N-1` before selecting
+  decal/cutout/cockpit body artwork triangles, so badges or stripes that
+  only appear on variant `i > 0` are retained. Non-unit `PaintScale`
+  trims remain unconditionally covered.
+- **RGB-varying trims**: `trims.RGB` techniques whose RGB or alpha
+  differs across variants bind directly to the uncropped multi-base
+  `nodamage` sheet via `FORZA_TrimMulti_*` (zero extra `TEXC` bytes);
+  variant-invariant trims remain cropped single-base `FORZA_Trim_*`.
+- **Kind-0 `TEXC` sharing**: all `N` full main sheets (`1024x1024`, or
+  `512x512` on `TOY_RAV4Sport_04`) live once in `kind 0` (`nodamage`,
+  `nodamage#1`, ...). `kind 2` and retained main-shell parts of `kind 1`
+  (`nodamage*main`) reference those kind-0 `TEXC` UIDs directly.
+- **1:1 UV-packed LOD0 cockpit sheets**: `decals._encode_cockpit_plan`
+  computes one shared cropped layout (`decals._layout`) across the
+  cockpit artwork UVs, encodes each unique variant sheet into that
+  layout, and deduplicates identical DDS payloads. When a variant lacks
+  a `<stem>_LOD0.xds` member (`TOY_RAV4Sport_04`'s silver trim),
+  `forza_materials.resolve_base_paths(..., lod0=True)` falls back to the
+  plain LOD0 sheet and deduplication emits one single-base cockpit sheet.
+- **Validation**: `upvh._check_decal_maco` validates both single-base
+  and `MULTI_BASE_UIDS` passes, requiring all seven `fx.BASE_TEXTURES`
+  MARPs consistently across every pass of a multi-base MACO.
+
+### Roster audit and runtime verification
+
+- **53-car + 3-control build audit (`out/mb-all53`)**: all 56 packages
+  built cleanly with `0` `upvh.lint` findings, `0` `dsfcar.validate`
+  errors, and `0` mip skips. All 52 reachable multi-base cars emit
+  `archive.multi_base_v1` in `manifest.requires` and `uniq_w == N`
+  (150 active bases across 52 cars + 1 on `DOD_ChargerRT_69`). Peak
+  serialized `VEHC` read size across the entire roster is **17.84 MiB**
+  (`KOE_Agera_11` kind 1; kind 0 `17.31 MiB`, kind 2 `3.30 MiB`),
+  `14.16 MiB` under the `32 MiB` plugin cap.
+- **Single-base byte-identity (`out/mb-before` vs `out/mb-after`)**:
+  `BUG_VeyronSS_11` (`19,914,752 B`), `FOR_MustangGT_05`
+  (`15,122,432 B`), and `PAG_ZondaCinque_09` (`20,922,368 B`) are 100%
+  byte-identical (`+0 B`, no `archive.multi_base_v1`).
+- **`render_compare diff` (`out/rc/multi-base`)**: 3 controls unchanged;
+  `FOR_ShelbyGT500_13` unchanged at palette 0; `KOE_Agera_11` gains
+  previously dropped variant-only hood/wing `liveryBadge` coverage;
+  `PON_TransAm_73` shows only sub-1 dE mip rounding on rear badges from
+  uncropped vs cropped `nodamage`.
+- **In-game VM verification (`tools\wsb\run-series.ps1 -Vm` with
+  `dsfcars.asi`)**:
+  - `vm1-20261229-202146` (`before-p1`, `-Palette 1`),
+  - `vm1-20261229-202448` (`after-p1`, `-Palette 1`),
+  - `vm1-20261229-202825` (`after-p0`, `-Palette 0`).
+  All three runs finished cleanly (`stage=finished`, `crashed=False`,
+  peak GPU 408 MB, Driver.exe private 1354–1364 MB). Exterior grille,
+  deck and DriverEye cockpit views confirmed live sheet switching across
+  palette 0 and palette 1 on `KOE_Agera_11` (dark grey + cyan hood/console
+  stripe vs clean red), `PON_TransAm_73` (red + orange hood bird vs clean
+  red without bird), and `FOR_ShelbyGT500_13` (Grabber Blue + white
+  stripes vs Grabber Blue + black stripes), with `BUG_VeyronSS_11`
+  visually identical before and after.

@@ -946,9 +946,32 @@ def convert(
                 (exp_lods, (car.body, tuple(hf_plates), plate_rep, exposed_rep))
             )
 
+    paint_colours: list = []
+    active_bases: list[str] = []
+    shared_nodamage_uids: list[bytes] = []
+    if opts.paint:
+        from dsfforza.convert import paint
+
+        if car.scene is not None:
+            paint_colours = car.scene.colours
+        else:
+            gamedb = next((Path(g) for g in opts.gamedbs if g and Path(g).exists()), None) or paint.find_gamedb(
+                car.folder
+            )
+            paint_colours = paint.forza_colours(gamedb, car.name, car.folder) if gamedb else []
+            active_bases = paint.active_base_textures(paint.pick_colours(paint_colours))
+
     if opts.textures:
         # Plates and damage can replace subsections. Resolve the final UVs and triangle IDs.
-        artwork = decals.plan(car.folder, car.body, lods, wheels, factory_livery=car.factory_livery)
+        base_main_paths = fm.resolve_base_paths(car.folder, active_bases, lod0=False) if active_bases else None
+        artwork = decals.plan(
+            car.folder,
+            car.body,
+            lods,
+            wheels,
+            factory_livery=car.factory_livery,
+            base_paths=base_main_paths,
+        )
         if scene is not None:
             from dsfforza.convert import fh4_emblems, fh4_ext_badges
 
@@ -966,7 +989,7 @@ def convert(
         if scene is not None:
             fh4_ext_badges.bind(artwork, car.body, lods, fm.scene_sheets(car.folder))
         report["decals"] = artwork.report()
-        report["decals"]["uids"] = decals.install(
+        installed_decal_uids = decals.install(
             stream,
             full,
             exterior,
@@ -975,6 +998,9 @@ def convert(
             seed,
             trim_lods=(set(opts.lods.values()) | {opts.shadow_lod}, {opts.exterior_lod}),
         )
+        report["decals"]["uids"] = installed_decal_uids
+        if fm.NODAMAGE in artwork.multi_textures:
+            shared_nodamage_uids = [bytes.fromhex(installed_decal_uids[k]) for k in artwork.multi_textures[fm.NODAMAGE]]
         layout.update(tex_full.layout)
         layout.update(tex_ext.layout)
 
@@ -1656,15 +1682,8 @@ def convert(
     if opts.paint and not opts.skip_full:
         from dsfforza.convert import paint
 
-        if car.scene is not None:
-            colours = car.scene.colours
-        else:
-            gamedb = next((Path(g) for g in opts.gamedbs if g and Path(g).exists()), None) or paint.find_gamedb(
-                car.folder
-            )
-            colours = paint.forza_colours(gamedb, car.name, car.folder) if gamedb else []
         # Leave room under the NONR buffer for handling edits made after this.
-        report["paint"] = paint.install(stream, full, colours, nonr_limit=NONR_LIMIT[0] - 0x400)
+        report["paint"] = paint.install(stream, full, paint_colours, nonr_limit=NONR_LIMIT[0] - 0x400)
         log(f"paint: {report['paint'].get('installed')} factory colours (host had {report['paint'].get('host_count')})")
 
     # port_car first retries without optional damage geometry at the same detail.
@@ -1717,6 +1736,13 @@ def convert(
                 tuple((p.slot, p.model, p.section) for p in cf.popup_panels),
                 (cf.popup_swap.down_skin, cf.popup_swap.up_skin) if cf.popup_swap is not None else None,
             )
+            shared_decal_uids: dict[str, list[bytes]] | None = None
+            if shared_nodamage_uids:
+                from dsfforza.convert import forza_materials as fm
+
+                shared_decal_uids = {fm.COCKPIT_MAIN[fm.NODAMAGE]: shared_nodamage_uids}
+                if not cf.lod0_atlases:
+                    shared_decal_uids[fm.NODAMAGE] = shared_nodamage_uids
             int_key = (
                 "interior_built",
                 opts.exterior_lod,
@@ -1728,6 +1754,8 @@ def convert(
                 bool(chase),
                 bool(opts.textures),
                 bool(dmg is not None),
+                tuple(active_bases),
+                tuple(shared_nodamage_uids),
             )
             if rcache is not None and int_key in rcache:
                 saved_children, saved_report, saved_chase = rcache[int_key]
@@ -1760,6 +1788,8 @@ def convert(
                     vo3d_data=vo3d_data,
                     backing_vo3d_data=opts.backing_camera_vo3d,
                     native_trim_lods=exp_lods if opts.textures else frozenset(),
+                    base_textures=active_bases,
+                    shared_decal_uids=shared_decal_uids,
                 )
                 if dmg is not None:  # the shell's paint samples the decal atlas at UV1 too
                     dmg.interior_uv1(stream, interior)

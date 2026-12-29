@@ -1423,7 +1423,7 @@ def _probe_tex_mat_specs(
             n_tex += 1
         if decal_mat_count > 0:
             lt_maco = lights_template[0]
-            m_sz = max(entry_size(lt_maco), 12288)
+            m_sz = max(entry_size(lt_maco), 16384)
             specs.extend([(lt_maco.align_log2, len(lt_maco.name_raw), m_sz)] * decal_mat_count)
             n_mat += decal_mat_count
     if digital_pre is not None:
@@ -1737,6 +1737,8 @@ def convert_interior(
     vo3d_data: bytes | None = None,
     backing_vo3d_data: bytes | None = None,
     native_trim_lods=frozenset(),
+    base_textures=(),
+    shared_decal_uids: dict[str, list[bytes]] | None = None,
 ) -> dict:
     """Rebuild the interior entry (kind 1) from the Forza cockpit, in place.
 
@@ -2171,6 +2173,8 @@ def convert_interior(
                 lod0=cf.lod0_atlases,
                 shell=cur_shell,
                 shell_lod=lod,
+                base_textures=base_textures,
+                shared_textures=shared_decal_uids,
             )
         active_classifier = (
             _decal_skip_classifier(classifier, decal_plan.routed_keys)
