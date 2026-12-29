@@ -252,7 +252,6 @@ def _collect_tach_composites(
     atlas_h: int = _SIZE,
 ) -> list[_CompositeCandidate]:
     comp_cands: list[_CompositeCandidate] = []
-    has_speed = not allow_speed
     used_needle_families: set[str] = set()
     for item in unclaimed_rem:
         cand = _probe_composite_island(
@@ -265,7 +264,7 @@ def _collect_tach_composites(
             needle_plans={k: v for k, v in needle_plans.items() if v.family not in used_needle_families},
             tach_plan=tach_plan,
             allow_gear=allow_gear,
-            allow_speed=not has_speed,
+            allow_speed=allow_speed,
             max_scale=max_scale,
             atlas_w=atlas_w,
             atlas_h=atlas_h,
@@ -274,8 +273,6 @@ def _collect_tach_composites(
             not cand.tach_layers and cand.gear is None and cand.speed is None and not cand.needle_specs
         ):
             continue
-        if cand.speed is not None:
-            has_speed = True
         for plan, *_ in cand.needle_specs:
             used_needle_families.add(plan.family)
         comp_cands.append(cand)
