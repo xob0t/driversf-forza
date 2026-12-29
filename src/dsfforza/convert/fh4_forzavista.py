@@ -1462,15 +1462,65 @@ def _preserved_index(preserved: tuple[_Preserved, ...], replaced: set[str]):
     return index
 
 
-def _sub_lid_bone(sec, sub) -> str | None:
-    lid_bind = getattr(sub, "lid_bind", None)
-    if lid_bind is not None and len(lid_bind) >= 2:
-        return str(lid_bind[1]).casefold()
-    name = getattr(sec, "name", "").casefold()
-    if name == "hooda":
-        return "bonehood"
-    if name == "trunk":
-        return "bonetrunk"
+_LID_ROLE_TO_BONE = {4: "bonehood", 5: "bonetrunk"}
+_LID_SECTION_ROLES = {"hooda": 4, "trunk": 5}
+_LID_KIND_ROLES = {"hood": 4, "trunk": 5}
+
+
+def _assigned_lid_bone(damage, sub, k_arr) -> tuple[bool, str | None]:
+    """Return `(found, lid_bone)` from DamagePlan's resolved panel assignment."""
+    assigns = getattr(damage, "_assign", None)
+    panels = getattr(damage, "panels", None)
+    if not assigns or not panels or not len(k_arr):
+        return False, None
+    sid = id(sub)
+    k0 = int(k_arr[0])
+    sub_lod = getattr(sub, "lod", None)
+    for (_, entry_lod), assign in reversed(list(assigns.items())):
+        if sub_lod is not None and entry_lod != sub_lod:
+            continue
+        pair = assign.get((sid, k0))
+        if pair is None:
+            continue
+        role = getattr(panels.get(pair), "role", None)
+        return True, _LID_ROLE_TO_BONE.get(role)
+    return False, None
+
+
+def _lid_owners(sections) -> dict[tuple, set[int]]:
+    """Map `(bone, transform)` on `hooda`/`trunk` LidSections to UPVH roles (lids.py:169)."""
+    owners: dict[tuple, set[int]] = defaultdict(set)
+    for section in sections:
+        role = _LID_SECTION_ROLES.get(getattr(section, "name", "").casefold())
+        if role is None:
+            continue
+        for sub in section.subsections:
+            lid_bind = getattr(sub, "lid_bind", None)
+            if lid_bind is not None and len(lid_bind) >= 3:
+                owners[(str(lid_bind[1]).casefold(), lid_bind[2])].add(role)
+    return owners
+
+
+def _fallback_lid_bone(damage, sec, sub, lid_owners) -> str | None:
+    """Resolve lid bone from `hooda`/`trunk` transform ownership when `_assign` is absent."""
+    first = getattr(damage, "_first", None)
+    sec_name = getattr(sec, "name", "").casefold()
+    if sec_name in _LID_SECTION_ROLES:
+        role = _LID_SECTION_ROLES[sec_name]
+        if callable(first) and first((role,)) is None:
+            return None
+        return _LID_ROLE_TO_BONE[role]
+    if sec_name == "body":
+        lid_bind = getattr(sub, "lid_bind", None)
+        if lid_bind is not None and len(lid_bind) >= 3:
+            kind, bone, transform = lid_bind[0], str(lid_bind[1]).casefold(), lid_bind[2]
+            role = _LID_KIND_ROLES.get(str(kind).casefold())
+            if (
+                role is not None
+                and lid_owners.get((bone, transform)) == {role}
+                and (not callable(first) or first((role,)) is not None)
+            ):
+                return _LID_ROLE_TO_BONE[role]
     return None
 
 
@@ -1502,6 +1552,7 @@ class Replacement:
     cells: dict = field(default_factory=dict)
     artwork: list[tuple[list[Draw], _Texture]] = field(default_factory=list)
     preserved: tuple[_Preserved, ...] = ()
+    _damage: object | None = field(default=None, repr=False, compare=False)
 
     @staticmethod
     def original_draw_count(damage, builder, lod, kwargs):
@@ -1526,6 +1577,21 @@ class Replacement:
         plan.full_lod(probe, parts, 4, lod, **kwargs)
         return merged_count(parts, kwargs["textures"])
 
+    def _preserved_grids(self, kept, assembly, sec, sub, k_arr, sections, lid_cache):
+        grids = []
+        if (g := kept.get((assembly, None))) is not None:
+            grids.append(g)
+        if any(a == assembly and lb is not None for a, lb in kept):
+            found, lid = _assigned_lid_bone(self._damage, sub, k_arr)
+            if not found:
+                if "owners" not in lid_cache:
+                    body = getattr(getattr(self._damage, "car", None), "body", None) or sections
+                    lid_cache["owners"] = _lid_owners(body)
+                lid = _fallback_lid_bone(self._damage, sec, sub, lid_cache["owners"])
+            if lid is not None and (g := kept.get((assembly, lid))) is not None:
+                grids.append(g)
+        return grids
+
     def separate(self, sections, triangles):
         replaced = set(self.owners)
         if any(d.bundled_bay for d in self.draws):
@@ -1536,21 +1602,18 @@ class Replacement:
             return {sid: triangles.pop(sid) for sid in old.intersection(triangles)}
         coarse = {}
         xyz_cache = {}
+        lid_cache = {}
         for sec in sections:
             for sub in sec.subsections:
                 sid = id(sub)
                 assembly = getattr(sub, "assembly", None)
                 if sid not in triangles or assembly not in replaced:
                     continue
-                grids = []
-                if (g := kept.get((assembly, None))) is not None:
-                    grids.append(g)
-                if (lid := _sub_lid_bone(sec, sub)) is not None and (g := kept.get((assembly, lid))) is not None:
-                    grids.append(g)
+                k_arr, tri_arr = triangles[sid]
+                grids = self._preserved_grids(kept, assembly, sec, sub, k_arr, sections, lid_cache)
                 if not grids:
                     coarse[sid] = triangles.pop(sid)
                     continue
-                k_arr, tri_arr = triangles[sid]
                 pool = sec.vertices_for(sub)
                 pid = id(pool)
                 if pid not in xyz_cache:
@@ -1634,7 +1697,7 @@ def replacement(damage, mask, textures, *, full=None):
     if mask == 2 and textures is not None and full is not None:
         # Kind 2 has a merged body, no separate lid draws. Its s9 still
         # indexes the same UPVH panels. Only the coarse draw UIDs differ.
-        return replace(full, coarse=set(), exterior=True)
+        return replace(full, coarse=set(), exterior=True, _damage=damage)
     if mask != 4 or textures is None:
         return None
     items = getattr(damage.car.scene, "forzavista", ())
@@ -1652,4 +1715,4 @@ def replacement(damage, mask, textures, *, full=None):
     if any(d.bundled_bay for d in owned):
         active.add("enginebay")
     preserved = tuple(d for d in items if isinstance(d, _Preserved) and d.assembly in active)
-    return Replacement(owners, owned, preserved=preserved)
+    return Replacement(owners, owned, preserved=preserved, _damage=damage)

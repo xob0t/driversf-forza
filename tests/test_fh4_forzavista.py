@@ -1651,7 +1651,14 @@ def test_separate_preserves_shared_int_gauges_and_non_lid_bone_draws():
     ):
         vista.collect(lib, [("Hood", model, 0x3F, 0, False)], draws)
 
-    hood_bind = ("hood", "bonehood", ())
+    hood_xform = ((1.0, 0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0), (0.0, 0.0, 1.0, 0.0), (0.0, 0.5, 1.0, 1.0))
+    hood_bind = ("hood", "bonehood", hood_xform)
+    hood_sec = _section_with_tris(
+        "hooda",
+        None,
+        1,
+        [("dsf_paint", np.array([[0.0, 0.5, 1.0], [0.5, 0.5, 1.0], [0.0, 0.5, 1.5]]), hood_bind)],
+    )
     sec = _section_with_tris(
         "body",
         "hoodliner",
@@ -1669,11 +1676,13 @@ def test_separate_preserves_shared_int_gauges_and_non_lid_bone_draws():
         ],
     )
     # Apply rake pitch to both body section and forzavista items in lockstep.
-    fh4._apply_rake_pitch([sec], [], draws, {}, {}, 0.25, -0.4, 0.035)
+    fh4._apply_rake_pitch([hood_sec, sec], [], draws, {}, {}, 0.25, -0.4, 0.035)
+    car = _car(*draws)
+    car.body = [hood_sec, sec]
     plan = SimpleNamespace(
-        car=_car(*draws),
+        car=car,
         chassis=(0, 0),
-        panels={(0, 0): SimpleNamespace(part=1), (15, 17): SimpleNamespace(part=2)},
+        panels={(0, 0): SimpleNamespace(part=1, role=38), (15, 17): SimpleNamespace(part=2, role=4)},
         _first=lambda roles: (15, 17) if roles == (4,) else None,
     )
     full = vista.replacement(plan, 4, object())
@@ -1828,3 +1837,88 @@ def test_separate_checks_gr2_lid_ancestry_when_modelbin_parent_is_flattened():
     )
     assert vista._lid_ancestor(bones, 2, gr2) == "bonehood"
     assert vista._lid_ancestor(bones, 2, None) is None
+
+
+def test_separate_blocks_lid_section_with_mismatched_transform_on_chassis():
+    """A LidSection whose transform misses lids.py's exact match stays on chassis (0, 0) and must NOT be preserved."""
+    import math
+    from collections import Counter
+
+    from dsfforza.convert.damage.assign_map import _AssignMap
+
+    hood_xform = ((1.0, 0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0), (0.0, 0.0, 1.0, 0.0), (0.0, 0.5, 1.0, 1.0))
+    bad_xform = (
+        (1.0, 0.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0, 0.0),
+        (0.0, 0.0, 1.0, 0.0),
+        (0.0, math.nextafter(0.5, 1.0), 1.0, 1.0),
+    )
+    hood_bind = ("hood", "bonehood", hood_xform)
+    bad_bind = ("hood", "bonehood", bad_xform)
+    p_face = np.array([[0.21, 0.31, 1.41], [0.29, 0.31, 1.41], [0.25, 0.35, 1.41]])
+    p_needle = np.array([[0.22, 0.32, 1.42], [0.28, 0.32, 1.42], [0.25, 0.36, 1.42]])
+
+    hood_sec = _section_with_tris(
+        "hooda",
+        None,
+        1,
+        [("dsf_paint", np.array([[0.0, 0.5, 1.0], [0.5, 0.5, 1.0], [0.0, 0.5, 1.5]]), hood_bind)],
+    )
+    body_sec = _section_with_tris(
+        "body",
+        "hoodliner",
+        1,
+        [
+            ("gauge_emissive", p_face, hood_bind),  # exact transform -> bonnet (15, 17)
+            ("dsf_trim_art", p_needle, bad_bind),  # 1-ULP mismatch -> chassis (0, 0)
+        ],
+    )
+    s_good, s_bad = body_sec.subsections
+    preserved = (
+        vista._Preserved("hoodliner", p_face, np.zeros_like(p_face), np.array([0, 1, 2]), lid_bone="bonehood"),
+        vista._Preserved("hoodliner", p_needle, np.zeros_like(p_needle), np.array([0, 1, 2]), lid_bone="bonehood"),
+    )
+
+    # 1. Resolved DamagePlan._assign path (as run by DamagePlan._geometry after fh4.lid_accessories):
+    assign = _AssignMap()
+    assign.set_sub_uniform(id(s_good), (0, 0), 1)
+    assign.set_sub_uniform(id(s_bad), (0, 0), 1)
+    counts = Counter({(0, 0): 2})
+    reassigned = list(fh4.lid_accessories([hood_sec, body_sec], [hood_sec, body_sec], 1))
+    assert reassigned == [(s_good, 4)]
+    for sub, role in reassigned:
+        if role == 4:
+            assign.reassign_sub(sub, (15, 17), counts)
+
+    car = SimpleNamespace(body=[hood_sec, body_sec], scene=SimpleNamespace(forzavista=[_draw("hoodliner"), *preserved]))
+    plan = SimpleNamespace(
+        car=car,
+        chassis=(0, 0),
+        panels={(0, 0): SimpleNamespace(part=1, role=38), (15, 17): SimpleNamespace(part=2, role=4)},
+        _first=lambda roles: (15, 17) if roles == (4,) else None,
+        _assign={(id(car.body), 1): assign},
+    )
+    rep = vista.replacement(plan, 2, object(), full=vista.replacement(plan, 4, object()))
+
+    # Bonnet pass keeps s_good; chassis pass strips s_bad.
+    bonnet_tris = {id(s_good): (np.array([0]), s_good.tri_array())}
+    assert not rep.separate([body_sec], bonnet_tris)
+    assert set(bonnet_tris) == {id(s_good)}
+
+    chassis_tris = {id(s_bad): (np.array([0]), s_bad.tri_array())}
+    coarse = rep.separate([body_sec], chassis_tris)
+    assert not chassis_tris
+    assert set(coarse) == {id(s_bad)}
+
+    # 2. Fallback path without _assign still enforces exact (bone, transform) match against hooda:
+    plan_no_assign = SimpleNamespace(
+        car=car,
+        chassis=(0, 0),
+        panels=plan.panels,
+        _first=plan._first,
+    )
+    rep_fb = vista.replacement(plan_no_assign, 2, object(), full=vista.replacement(plan_no_assign, 4, object()))
+    both_tris = {id(s): (np.array([0]), s.tri_array()) for s in body_sec.subsections}
+    coarse_fb = rep_fb.separate([body_sec], both_tris)
+    assert set(both_tris) == {id(s_good)}
+    assert set(coarse_fb) == {id(s_bad)}
