@@ -567,7 +567,8 @@ def sidemarker_cover(kind, part):
 
 def passive_pattern_lens(kind, part, mat):
     # The mask blends two tints. The independent [15].z switch enables
-    # indexed emission. Require both switches explicitly off.
+    # indexed emission. Require both switches explicitly off and exclude
+    # unresolved Offset_MarkerLight (72) via pattern_emission_zero.
     fields = mat.params.parameters
     return (
         mat.params.shader_name == PATTERN_GLASS
@@ -576,6 +577,7 @@ def passive_pattern_lens(kind, part, mat):
         and valid_lens_tint(getattr(fields.get(PATTERN_TINT), "value", None)) is not None
         and getattr(fields.get(PATTERN_MASK_ENABLED), "value", None) is False
         and getattr(fields.get(fh4_lamps.EMISSIVE_ENABLED), "value", None) is False
+        and fh4_lamps.pattern_emission_zero(fields)
     )
 
 

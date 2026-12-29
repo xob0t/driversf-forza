@@ -61,6 +61,7 @@ from .materials import (
     SIZE,
     SRGB_MASK_FORMATS,
     UNORM_MASK_FORMATS,
+    _finite_nonbool,
     _passive_lamp_assembly,
     _pre_lens_role,
     _sample_wrap,
@@ -171,7 +172,10 @@ def _uv_window(draws, size, tiling, capacity):
         xyz, _, start, indices = decode(model, mesh)
         if not len(indices):
             continue
-        uv = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=float)[indices]
+        model_uvs = getattr(model, "uvs", None)
+        if not model_uvs or start < 0 or start + len(xyz) > len(model_uvs[0]):
+            return None
+        uv = np.asarray(model_uvs[0][start : start + len(xyz)], dtype=float)[indices]
         if not len(uv) or not np.isfinite(uv).all():
             return None
         uvs.append(uv * (1.0, -1.0) + (0.0, 1.0))
@@ -451,15 +455,24 @@ def _mip_plane_for_samples(plane: np.ndarray, pos: np.ndarray, samples: np.ndarr
         return plane
     p0, p1, p2 = pos[tris[:, 0], :2], pos[tris[:, 1], :2], pos[tris[:, 2], :2]
     s0, s1, s2 = samples[tris[:, 0]], samples[tris[:, 1]], samples[tris[:, 2]]
-    dp = np.concatenate((np.linalg.norm(p1 - p0, axis=1), np.linalg.norm(p2 - p0, axis=1)))
-    du = np.concatenate((np.abs(s1[:, 0] - s0[:, 0]), np.abs(s2[:, 0] - s0[:, 0])))
-    dv = np.concatenate((np.abs(s1[:, 1] - s0[:, 1]), np.abs(s2[:, 1] - s0[:, 1])))
-    valid = dp > 0.5
+    e1 = p1 - p0
+    e2 = p2 - p0
+    det = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
+    valid = np.abs(det) > 0.25
     if not valid.any():
         return plane
-    # Median periods per output pixel along each source texture axis.
-    pu = float(np.median(du[valid] / dp[valid]))
-    pv = float(np.median(dv[valid] / dp[valid]))
+    e1x, e1y = e1[valid, 0], e1[valid, 1]
+    e2x, e2y = e2[valid, 0], e2[valid, 1]
+    d = det[valid]
+    du1, dv1 = s1[valid, 0] - s0[valid, 0], s1[valid, 1] - s0[valid, 1]
+    du2, dv2 = s2[valid, 0] - s0[valid, 0], s2[valid, 1] - s0[valid, 1]
+    du_dx = (du1 * e2y - du2 * e1y) / d
+    du_dy = (e1x * du2 - e2x * du1) / d
+    dv_dx = (dv1 * e2y - dv2 * e1y) / d
+    dv_dy = (e1x * dv2 - e2x * dv1) / d
+    # Median exact 2x2 Jacobian gradient magnitude (periods per output pixel).
+    pu = float(np.median(np.hypot(du_dx, du_dy)))
+    pv = float(np.median(np.hypot(dv_dx, dv_dy)))
     out = plane
     for axis, periods_per_px in ((0, pu), (1, pv)):
         dim = out.shape[1 - axis]
@@ -480,24 +493,41 @@ def _project_uv_plane(window, draws, plane, tiling, *, channel: int = 1, rot_deg
     result = np.zeros(window.size[::-1], dtype=np.float64)
     if plane is None or not plane.size:
         return result
-    rad = rot_deg * 0.017453292519943295
+    sx = _finite_nonbool(tiling[0]) if isinstance(tiling, (tuple, list)) and len(tiling) == 2 else None
+    sy = _finite_nonbool(tiling[1]) if isinstance(tiling, (tuple, list)) and len(tiling) == 2 else None
+    rot_val = _finite_nonbool(rot_deg)
+    if sx is None or sy is None or rot_val is None:
+        return result
+    rad = rot_val * 0.017453292519943295
     sin_r, cos_r = math.sin(rad), math.cos(rad)
-    sx, sy = tiling
     for model, mesh in reversed(draws):
         xyz, _, start, indices = decode(model, mesh)
-        if not len(indices) or len(getattr(model, "uvs", ())) <= channel:
+        uvs = getattr(model, "uvs", None)
+        if (
+            not len(indices)
+            or len(indices) % 3
+            or not uvs
+            or len(uvs) <= channel
+            or start < 0
+            or start + len(xyz) > len(uvs[0])
+            or start + len(xyz) > len(uvs[channel])
+        ):
             continue
-        uv = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=np.float64)
-        uv_src = np.asarray(model.uvs[channel][start : start + len(xyz)], dtype=np.float64)
+        uv = np.asarray(uvs[0][start : start + len(xyz)], dtype=np.float64)
+        uv_src = np.asarray(uvs[channel][start : start + len(xyz)], dtype=np.float64)
+        if not (np.isfinite(uv).all() and np.isfinite(uv_src).all()):
+            continue
         pos = np.column_stack((window.pixels(uv), np.zeros(len(xyz))))
         su = uv_src[:, 0]
         sv = 1.0 - uv_src[:, 1]
-        if rot_deg:
+        if rot_val:
             ru = cos_r * su - sin_r * sv
             rv = cos_r * sv + sin_r * su
             samples = np.column_stack((ru * sx, rv * sy))
         else:
             samples = np.column_stack((su * sx, sv * sy))
+        if not np.isfinite(samples).all():
+            continue
         tris = indices.reshape(-1, 3)
         mip = _mip_plane_for_samples(plane, pos, samples, tris)
         idx, _, u, v = _zbuffer_fragments(pos[tris], samples[tris], 0, 0, *window.size, step_x=1, step_y=1)
@@ -512,10 +542,20 @@ def _b2_ch2_equal_uv0(draws, channel: int) -> bool:
         xyz, _, start, indices = decode(model, mesh)
         if not len(indices):
             continue
-        if len(getattr(model, "uvs", ())) <= channel:
+        uvs = getattr(model, "uvs", None)
+        if (
+            len(indices) % 3
+            or not uvs
+            or len(uvs) <= channel
+            or start < 0
+            or start + len(xyz) > len(uvs[0])
+            or start + len(xyz) > len(uvs[channel])
+        ):
             return False
-        uv0 = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=np.float64)[indices]
-        uvc = np.asarray(model.uvs[channel][start : start + len(xyz)], dtype=np.float64)[indices]
+        uv0 = np.asarray(uvs[0][start : start + len(xyz)], dtype=np.float64)[indices]
+        uvc = np.asarray(uvs[channel][start : start + len(xyz)], dtype=np.float64)[indices]
+        if not (np.isfinite(uv0).all() and np.isfinite(uvc).all()):
+            return False
         if not np.allclose(uv0, uvc, atol=1e-5):
             return False
     return bool(draws)
@@ -537,14 +577,21 @@ def _b2_emission_alpha(window, draws, ns, shader, fields, mask_lin, mask_cache):
     col_w = np.clip((e0 + w * (e1 - e0)) / e_max, 0.0, 1.0)
 
     def _rot(key):
-        val = getattr(fields.get(key), "value", 0.0)
-        return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) else 0.0
+        num = _finite_nonbool(getattr(fields.get(key), "value", 0.0))
+        return num if num is not None else 0.0
 
     def _tile(key):
         val = getattr(fields.get(key), "value", (1.0, 1.0))
-        if isinstance(val, (tuple, list)) and len(val) == 2:
-            return float(val[0]), float(val[1])
-        return 1.0, 1.0
+        if isinstance(val, np.ndarray):
+            if val.ndim != 1 or len(val) != 2 or val.dtype == np.bool_:
+                return 1.0, 1.0
+            items = val.tolist()
+        elif isinstance(val, (tuple, list)) and len(val) == 2:
+            items = val
+        else:
+            return 1.0, 1.0
+        sx, sy = _finite_nonbool(items[0]), _finite_nonbool(items[1])
+        return (sx, sy) if sx is not None and sy is not None else (1.0, 1.0)
 
     p24 = getattr(fields.get(2784679285), "path", None)
     plane24 = _decode_pattern_mask_red(ns, p24, mask_cache) if p24 else None
@@ -1991,7 +2038,7 @@ class Sheets:
                 return self.lens_uv(mat.params.parameters, samples)
             tint = lens_tint(mat)
             rgb = tuple(round(paint.linear_to_srgb(c) * 255) for c in tint[:3])
-            return self.solid(rgb, count)
+            return self._solid_fallback(rgb, count)
         if id(mat) in self.lamp_cells:
             return self.lamp_uv(mat, model, start, count)
         if id(mat) in self.printed_gauges:

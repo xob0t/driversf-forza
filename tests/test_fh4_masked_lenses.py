@@ -949,6 +949,118 @@ class B2B3FailClosedNegativeTests(unittest.TestCase):
             "dsf_trim_art",
         )
 
+    def test_passive_pattern_lens_rejects_eo72_even_when_emissive_disabled(self):
+        mesh = Obj(render_pass=0x3C)
+        mat = _b2_mat(pm=False, em=False, offset=72)
+        self.assertFalse(materials.passive_pattern_lens("PrimaryLights", "glasslhl", mat))
+        tech, _, _ = materials._mesh_role("PrimaryLights", "glasslhl", mesh, mat, [1], False, set(), None)
+        self.assertEqual(tech, "dsf_trim_art")
+
+    def test_mip_plane_exact_2x2_jacobian_and_degenerate_triangles(self):
+        # 64x64 plane mapped onto an axis-aligned 16x16 pixel quad with 2.0 U repeats and 1.0 V repeat:
+        # exact du/dx = 2/16 (rho_u = 8 -> 3 halvings -> width 8), dv/dy = 1/16 (rho_v = 4 -> 2 halvings -> height 16).
+        plane = np.linspace(0.0, 1.0, 64 * 64, dtype=np.float64).reshape(64, 64)
+        pos = np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [16.0, 0.0, 0.0],
+                [16.0, 16.0, 0.0],
+                [0.0, 16.0, 0.0],
+                # Degenerate collinear triangle with long edges (dp = 100, det = 0).
+                [0.0, 0.0, 0.0],
+                [50.0, 0.0, 0.0],
+                [100.0, 0.0, 0.0],
+            ]
+        )
+        samples = np.array(
+            [
+                [0.0, 0.0],
+                [2.0, 0.0],
+                [2.0, 1.0],
+                [0.0, 1.0],
+                [0.0, 0.0],
+                [0.0, 0.0],
+                [0.0, 0.0],
+            ]
+        )
+        tris = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6]], dtype=np.int32)
+        mip = fh4_sheets._mip_plane_for_samples(plane, pos, samples, tris)
+        self.assertEqual(mip.shape, (16, 8))
+        # All-degenerate input returns plane unchanged.
+        mip_deg = fh4_sheets._mip_plane_for_samples(plane, pos, samples, np.array([[4, 5, 6]], dtype=np.int32))
+        self.assertEqual(mip_deg.shape, (64, 64))
+
+    def test_b2_emission_alpha_and_project_uv_plane_fail_closed_on_malformed_inputs(self):
+        from dsfforza.convert.fh4_dials import GaugeWindow
+
+        rgba = np.full((8, 8, 4), 255, dtype=np.uint8)
+        dds_ok = _dds_rgba8(rgba, 28)
+        win = GaugeWindow((8.0, 8.0), (0, 0), (8, 8))
+
+        # Malformed _tile values (non-numeric, None, NaN, bool, bool ndarray) must not raise.
+        for bad_tile in (("bad", "x"), (None, 1.0), (float("nan"), 1.0), (True, 1.0), np.array([True, False])):
+            with self.subTest(bad_tile=bad_tile):
+                mat = _b2_mat(
+                    pm=True,
+                    em=True,
+                    offset=69,
+                    extra={
+                        2784679285: Obj(path="t24.swatchbin"),
+                        898915583: Obj(value=bad_tile),
+                        2625104304: Obj(path="t25.swatchbin"),
+                        3139132188: Obj(value=bad_tile),
+                    },
+                )
+                model = _quad_model([mat], [("glassltl_a", 0, (0.05, 0.05, 0.95, 0.95))])
+                model.uvs.append(list(model.uvs[0]))
+                sheets = _sheets_for({"mask.swatchbin": dds_ok, "t24.swatchbin": dds_ok, "t25.swatchbin": dds_ok})
+                mask_lin = fh4_sheets._decode_pattern_mask_bytes(dds_ok)
+                alpha = fh4_sheets._b2_emission_alpha(
+                    win,
+                    [(model, model.meshes[0])],
+                    sheets.ns,
+                    mat.params.shader_name,
+                    mat.params.parameters,
+                    mask_lin,
+                    {},
+                )
+                self.assertEqual(alpha.shape, (8, 8))
+                self.assertTrue(np.isfinite(alpha).all())
+
+        # Non-finite uv1 and short uv1 channel fail closed cleanly in _project_uv_plane & _b2_ch2_equal_uv0.
+        mat = _b2_mat(pm=True, em=True, offset=69)
+        plane = np.ones((8, 8), dtype=np.float64)
+        model_nan = _quad_model([mat], [("glassltl_a", 0, (0.05, 0.05, 0.95, 0.95))])
+        model_nan.uvs.append([(float("nan"), 0.5)] * 4)
+        out_nan = fh4_sheets._project_uv_plane(win, [(model_nan, model_nan.meshes[0])], plane, (1.0, 1.0), channel=1)
+        self.assertEqual(out_nan.shape, (8, 8))
+        self.assertEqual(float(out_nan.max()), 0.0)
+        self.assertFalse(fh4_sheets._b2_ch2_equal_uv0([(model_nan, model_nan.meshes[0])], 1))
+
+        model_short = _quad_model([mat], [("glassltl_a", 0, (0.05, 0.05, 0.95, 0.95))])
+        model_short.uvs.append([(0.5, 0.5)])  # shorter than len(xyz) == 4
+        out_short = fh4_sheets._project_uv_plane(
+            win, [(model_short, model_short.meshes[0])], plane, (1.0, 1.0), channel=1
+        )
+        self.assertEqual(float(out_short.max()), 0.0)
+        self.assertFalse(fh4_sheets._b2_ch2_equal_uv0([(model_short, model_short.meshes[0])], 1))
+
+    def test_uv_window_guards_empty_or_short_model_uvs(self):
+        mat = _b2_mat(pm=False, em=False)
+        for bad_uvs in ([], None, [[]]):
+            with self.subTest(bad_uvs=bad_uvs):
+                model = _quad_model([mat], [("glasslhl_a", 0, (0.05, 0.05, 0.95, 0.95))])
+                model.uvs = bad_uvs
+                self.assertIsNone(fh4_sheets._uv_window([(model, model.meshes[0])], (64, 64), (1, 1), (128, 128)))
+
+    def test_lamp_lens_uv_falls_back_when_solid_table_full(self):
+        mat = _b2_mat(c0=(1.0, 0.5, 0.25, 1.0), pm=False, em=False)
+        sheets = _sheets_for({})
+        for i in range(128):
+            sheets.solid((i, i, i), 1)
+        uvs = sheets.uv(mat, None, 0, 4, lamp_lens=True)
+        self.assertEqual(len(uvs), 4)
+
 
 if __name__ == "__main__":
     unittest.main()
