@@ -1,5 +1,6 @@
 """FH4 stock lamp controller bindings. See research/fh4-emitters.md."""
 
+import math
 import re
 import struct
 
@@ -12,6 +13,11 @@ EMISSIVE_OFFSET = 1227912096
 # 3,378 exterior draws across the 759 FH4 player scenes (research/fh4-emitters.md,
 # #926 PR 2). Retains 20/21 turn controllers when EMISSIVE_OFFSET is set to 70.
 EMISSIVE_OFFSET_ALT = 2019041490
+# gls_ch1normmaskglossch2norm (CBMP 0x764) and lighting_gls_2ch2maps_ch1lerp
+# (CBMP 0x794): CB0[0][12].x indexes CB3[4] when EMISSIVE_ENABLED is True,
+# and CB0[0][2..3].rgb are lerped by T_mask.r (3686404753).
+PATTERN_EMISSIVE_OFFSET = 3970273188
+PATTERN_EMISSION_COLOURS = (3519705867, 1210586378)
 EMISSIVE_ENABLED = 200487307
 # glm_ch1_illuminatingglass* and gls_ch1glossopacityemissive(_lego) CBMP.
 # See research/fh4-emitters.md.
@@ -53,6 +59,26 @@ GLASS_EMISSIVE_SHADERS = ILLUMINATING_GLASS | frozenset(
     {
         "gls_ch1glossopacityemissive",
         "gls_ch1glossopacityemissive_lego",
+    }
+)
+# B2 two-tint pattern glass shaders (CarLightScenario.pc.pso, #1243 PR 2):
+# emission gated by EMISSIVE_ENABLED, GLASS_EMISSION_GAINS, PATTERN_EMISSION_COLOURS,
+# and controller index PATTERN_EMISSIVE_OFFSET (3970273188).
+PATTERN_GLASS_SHADERS = frozenset(
+    {
+        "gls_ch1normmaskglossch2norm",
+        "lighting_gls_2ch2maps_ch1lerp",
+    }
+)
+# B3 lit glass shaders (CarLightScenario.pc.pso, #1243 PR 2): unconditional
+# indexed emission on EMISSIVE_OFFSET (1227912096) with GLASS_EMISSION_GAINS,
+# T11[21]/T12[22] (1156339763), and GLASS_EMISSION_RGB_MAP / GLASS_EMISSION_COLOUR.
+LIT_GLASS_SHADERS = frozenset(
+    {
+        "lighting_gls_ch2norm_ch1patternmask",
+        "lighting_gls_ch1diffuse_ch2norm",
+        "lighting_gls_ch1diffuse_ch1norm",
+        "gls_litch2bump_ch1masktint",
     }
 )
 
@@ -123,7 +149,12 @@ def bind(ns):
 
     def deserialize(self, stream):
         original(self, stream)
-        if self.type == 4 and self.hash in (LIGHT_OFFSET, EMISSIVE_OFFSET, EMISSIVE_OFFSET_ALT):
+        if self.type == 4 and self.hash in (
+            LIGHT_OFFSET,
+            EMISSIVE_OFFSET,
+            EMISSIVE_OFFSET_ALT,
+            PATTERN_EMISSIVE_OFFSET,
+        ):
             end = stream.tell()
             (self.value,) = struct.unpack("<I", stream[end - 4 : end])
 
@@ -253,26 +284,115 @@ def _glass_emissive_active(fields):
     return bool(colour and any(channel > 0 for channel in colour[:3]))
 
 
+def _finite_float(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    num = float(value)
+    return num if math.isfinite(num) else None
+
+
+def _rgb_triplet(colour) -> tuple[float, float, float] | None:
+    if not isinstance(colour, (tuple, list)) or len(colour) < 3:
+        return None
+    nums = [_finite_float(c) for c in colour[:3]]
+    if any(c is None or c < 0.0 for c in nums):
+        return None
+    return nums[0], nums[1], nums[2]
+
+
+def _positive_gains(fields, gains=GLASS_EMISSION_GAINS) -> bool:
+    for key in gains:
+        num = _finite_float(getattr(fields.get(key), "value", None))
+        if num is None or num <= 0.0:
+            return False
+    return True
+
+
+def _nonpositive_gain(fields, gains=GLASS_EMISSION_GAINS) -> bool:
+    for key in gains:
+        num = _finite_float(getattr(fields.get(key), "value", None))
+        if num is not None and num <= 0.0:
+            return True
+    return False
+
+
+def _pattern_emissive_offset(fields) -> int | None:
+    field = fields.get(PATTERN_EMISSIVE_OFFSET)
+    return field.value if getattr(field, "type", None) == 4 else None
+
+
+def pattern_emission_zero(fields) -> bool:
+    """Prove zero emission on gls_ch1normmaskglossch2norm / lighting_gls_2ch2maps_ch1lerp (#1243)."""
+    offset = _pattern_emissive_offset(fields)
+    if offset == 72:  # Offset_MarkerLight is unresolved, unlike Offset_Null (70).
+        return False
+    if getattr(fields.get(EMISSIVE_ENABLED), "value", None) is False or offset == 70:
+        return True
+    if _nonpositive_gain(fields):
+        return True
+    colours = [_rgb_triplet(getattr(fields.get(key), "value", None)) for key in PATTERN_EMISSION_COLOURS]
+    return all(c == (0.0, 0.0, 0.0) for c in colours)
+
+
+def _pattern_emissive_active(fields) -> bool:
+    """Require EMISSIVE_ENABLED, positive gains, and at least one nonzero emission endpoint."""
+    if getattr(fields.get(EMISSIVE_ENABLED), "value", None) is not True or not _positive_gains(fields):
+        return False
+    colours = [_rgb_triplet(getattr(fields.get(key), "value", None)) for key in PATTERN_EMISSION_COLOURS]
+    return all(c is not None for c in colours) and any(any(ch > 0.0 for ch in c) for c in colours)
+
+
+def lit_glass_emission_zero(fields) -> bool:
+    """Prove zero emission on B3 lighting_gls_* / gls_litch2bump_ch1masktint (#1243)."""
+    offset = _emissive_offset(fields, allow_alt_turn=True)
+    if offset == 72:
+        return False
+    if offset == 70 or _nonpositive_gain(fields):
+        return True
+    return black_scalar_emission(fields)
+
+
+def _lit_glass_emissive_active(fields) -> bool:
+    """Require positive gains and nonzero scalar emission (or RGB emission map) for B3 shaders."""
+    if not _positive_gains(fields):
+        return False
+    rgb_map = getattr(fields.get(GLASS_EMISSION_RGB_MAP), "value", None)
+    if rgb_map is True:
+        return True
+    if rgb_map is not False:
+        return False
+    colour = _rgb_triplet(getattr(fields.get(GLASS_EMISSION_COLOUR), "value", None))
+    return bool(colour and any(ch > 0.0 for ch in colour))
+
+
 EMITTING_LENS = "detail_glass_fh4_"
 
 
 def cover_function(kind, part, params, name=""):
     """Only live glass on a light assembly, with a controller for that end."""
-    if kind not in ("PrimaryLights", "SecondaryLights") or not (
-        part.startswith(("glass", "lens")) or part.endswith("glass")
-    ):
+    if kind not in ("PrimaryLights", "SecondaryLights") or part.startswith("damage"):
         return None
-    if params.shader_name not in ILLUMINATING_GLASS and params.shader_name != "gls_ch1glossopacityemissive":
-        return None
-    fields = params.parameters
-    if not _glass_emissive_active(fields):
-        return None
-    offset = _emissive_offset(fields, allow_alt_turn=True)
-    if offset in (20, 21):
-        return _glass_turn(kind, part, fields)
-    if offset == 70 and name and (side := COVER_SIDED.fullmatch(part)) and TURN.search(name):
-        return "indicator_left" if side[1] == "l" else "indicator_right"
-    return (FRONT if kind == "PrimaryLights" else REAR).get(offset)
+    shader, fields = params.shader_name, params.parameters
+    is_cover = part.startswith(("glass", "lens")) or part.endswith("glass")
+    table = FRONT if kind == "PrimaryLights" else REAR
+    if shader in ILLUMINATING_GLASS or shader == "gls_ch1glossopacityemissive":
+        if not is_cover or not _glass_emissive_active(fields):
+            return None
+        offset = _emissive_offset(fields, allow_alt_turn=True)
+        if offset in (20, 21):
+            return _glass_turn(kind, part, fields)
+        if offset == 70 and name and (side := COVER_SIDED.fullmatch(part)) and TURN.search(name):
+            return "indicator_left" if side[1] == "l" else "indicator_right"
+        return table.get(offset)
+    if shader in PATTERN_GLASS_SHADERS:
+        if not is_cover or not _pattern_emissive_active(fields):
+            return None
+        return table.get(_pattern_emissive_offset(fields))
+    if shader in LIT_GLASS_SHADERS:
+        if not _lit_glass_emissive_active(fields):
+            return None
+        return table.get(_emissive_offset(fields, allow_alt_turn=True))
+    return None
 
 
 def _active_offset(part, params, *, allow_alt_turn=False):

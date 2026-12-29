@@ -636,6 +636,7 @@ class LampLenses(unittest.TestCase):
         fields[3570293091].value = True
         fields[3243737750] = Obj(path="glass.swatchbin")
         dds = bytearray(132)
+        dds[12] = dds[16] = 32
         dds[84:88] = b"DX10"
         dds[128] = 80  # DXGI_FORMAT_BC4_UNORM
         sheets = fh4.Sheets({"Texture": Obj(from_path=lambda _: Obj(buffer=dds))})

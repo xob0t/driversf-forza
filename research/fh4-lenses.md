@@ -1413,6 +1413,95 @@ keep `FORZA_LensMultiply` MACO count at `[1, 1] -> [1, 1]` and peak `MODL T`
 well below `16` (`T <= 7`; `POR_CarreraGT_03` `T = 5 -> 4`), and keep
 byte-identical `VEHC` digests and `0` changed pixels on both controls.
 
+## Two-tint pattern glass (`B2`) and lit glass (`B3`) (#1243 Bucket 4 PR 2, confirmed-static)
+
+Disassembling `CarLightScenario.pc.pso` and `.vso` directly from
+`media/_library/Shaders.zip` (`d3dcompiler_47`) for all six programs resolves
+both transmission tint and spatial emission with zero new GPCH shaders and zero
+fitted constants, reusing the shared `#1270` `FORZA_LensMultiply` pass and
+existing `detail_glass_fh4` / `EMITTING_LENS` (`FORZA_EmissiveLensReflect` +
+`FORZA_LensMultiply`) pipelines:
+
+### Confirmed-static DXBC bindings (`CarLightScenario.pc.pso`)
+
+| Bucket / Shader | CBMP / TXMP | Transmission tint | Opacity floor | Emission index & mask |
+| --- | --- | --- | --- | --- |
+| `B2` `gls_ch1normmaskglossch2norm` | `0x764` / `0xaac` | `lerp(1833211687, 4104581414, T18[28].r)` (`3686404753`, `TEXCOORD0`, `S1[1]`) gated by `1037986871` (`[13].x`, L124–133) | `3255745165` (`[8].x`), lerped with `691601806` (`[8].z`) when `3869656548` (`[13].w`) is `True` | Gated by `200487307` (`[15].z`), index `3970273188` (`[12].x`, L1287–1291), gains `1866843633 * 325377669`, colours `lerp(3519705867, 1210586378, T18[28].r)`, spatial `lerp(T24(rot(uv1)*sc24), T25(rot(uv1)*sc25), T18[28].r)` × opt `T16[26](uv2)` (`1494378059`, gated by `71343150`) |
+| `B2` `lighting_gls_2ch2maps_ch1lerp` | `0x794` / `0xa40` | Unconditional `lerp(1833211687, 4104581414, T16[26].r)` (`3686404753`, L121–123) | Same (`3255745165` / `691601806` / `3869656548`) | Gated by `200487307` (`[14].y`), index `3970273188` (`[12].x`, L1202–1206), same gains & colours; `T25` gated by `2432376131` (else `0.0`) |
+| `B3` `lighting_gls_ch2norm_ch1patternmask` | `0x824` / `0xa0c` | Constant linear `1661209993` (`[0].rgb`, L3070) | `1769197932` (`[4].y`, L546–577) | Unconditional `1227912096` (`[7].x`, L1144–1163), gains `1866843633 * 325377669`, `T11[21]` (`1156339763` at `uv0 * 763429556`), `4285001346` / `2614023278` |
+| `B3` `lighting_gls_ch1diffuse_ch2norm` | `0x7c4` / `0x9d8` | Direct RGB `T8[18].rgb` (`2380495562`, unscaled `TEXCOORD0`, `S1[1]`, L120–121) | `1769197932` | Same unconditional `1227912096` emission (`T12[22]` `1156339763` at `763429556`) |
+| `B3` `lighting_gls_ch1diffuse_ch1norm` | `0x7c4` / `0x9c0` | Direct RGB `T8[18].rgb` (`2380495562`, L120–121) | `1769197932` | Same unconditional `1227912096` emission (`T12[22]` `1156339763` at `763429556`) |
+| `B3` `gls_litch2bump_ch1masktint` | `0x74c` / `0x98c` | `3234666774` (`[9].x`, L121–128) selects `T8[18].rgb` (`4008505140`) vs constant `1661209993` (`[0].rgb`) | `1769197932` | Same unconditional `1227912096` (`[8].x`) emission |
+
+Key details derived directly from source data and DXBC:
+
+- `fh4_lamps.bind` unpacks `PATTERN_EMISSIVE_OFFSET` (`3970273188`) for `type == 4`.
+- On `HON_NSXR_92` (`gls_sealedbeam_014unlit`), `EMISSIVE_ENABLED=True` and
+  `PATTERN_EMISSIVE_OFFSET=13`, but both `PATTERN_EMISSION_COLOURS` are
+  `(0, 0, 0)` (proven passive by `pattern_emission_zero`) and `T18[28]` is
+  `DXGI 81` (`BC4_SNORM`, `whitelightmap_mask`, `+1.0` everywhere); B2 pattern
+  mask decoding accepts `BC4_SNORM` via `fh4_badge_bake.signed_red` while
+  `ILLUMINATING_GLASS` and RGB diffuse decoding stay strictly on
+  `UNORM_MASK_FORMATS`.
+- `B2` active `EMITTING_LENS` cells project `T24`/`T25` (`TEXCOORD1`) and
+  optional `T16[26]` (`TEXCOORD2`, fast-pathed on `TEXCOORD0` when
+  `uv2 == uv0`, e.g. `FOR_EscortRSCosworth_92`) with triangle-Jacobian
+  power-of-two box-mip downsampling (`_mip_plane_for_samples`), preserving exact
+  spatial alpha on high-repeat micro-patterns (`NIS_240SX_94` `glasschmsl`).
+- `B3` `LIT_GLASS_SHADERS` admit non-`damage*` draws in `PrimaryLights`/
+  `SecondaryLights` in `cover_function`, routing inner active emitters such as
+  `HYU_VelosterN_19` `SecondaryLights/taillightc|l|r` (`off=69`) to
+  `detail_glass_fh4_taillight2S` instead of occluding lamps behind them.
+- `Sheets.unorm_mask_size` rejects `width <= 0` or `height <= 0` (fail-closed),
+  and `passive_pattern_lens` validates opacity and tint identically to
+  `_passive_b2_transmission`.
+
+### Stock replay and paired verification
+
+Replaying all 759 stock player scenes against `6f8df4cc` (`0` before/after
+errors, `0` `Lights` overlaps, `0` UV OOB, `0` `em_zero_alpha`, `0` legacy
+`LENS_STRIP_X` diffs, `0` other-shader diffs, `0` `eo == 72` / `damage*` /
+`Windows` / non-lamp control violations, peak `3` solid swatches on
+`LAM_DiabloSV_97`) changes **828 exterior draws across 49 cars (`193` LOD-1
+draws)**:
+
+| Bucket / Shader | Passive solid | Passive `Lights` cell | Active `EMITTING_LENS` | Total draws | Cars | LOD-1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `B2` `gls_ch1normmaskglossch2norm` | 212 (`39` unmasked + `154` `c0==c1` + `19` `spread<=1`) | 108 | 78 | 398 | 30 | 96 |
+| `B2` `lighting_gls_2ch2maps_ch1lerp` | 0 | 0 | 20 | 20 | 2 | 4 |
+| `B3` `lighting_gls_ch2norm_ch1patternmask` | 80 | 0 | 96 | 176 | 11 | 41 |
+| `B3` `lighting_gls_ch1diffuse_ch2norm` | 0 | 88 | 103 | 191 | 5 | 40 |
+| `B3` `lighting_gls_ch1diffuse_ch1norm` | 0 | 16 | 10 | 26 | 3 | 6 |
+| `B3` `gls_litch2bump_ch1masktint` | 8 | 6 | 3 | 17 | 3 | 6 |
+| **Total (`B2` `418`/32c + `B3` `410`/17c)** | **300** | **218** | **310** | **828** | **49** | **193** |
+
+Fourteen paired host-free `fh4 fleet` builds (12 representative changed cars
+spanning all 6 shaders + 2 unchanged controls `MAZ_RX7_97` and `AUD_R8Plus_13`)
+pass `dsfcar.validate` (`0` errors on all 28 packages), UPVH lint (`0
+problem(s)` on all 28), and `upvh._check_optics_modl` (`0` errors), keep
+`FORZA_LensMultiply` MACO count at `1/1 -> 1/1` and peak `MODL T <= 9 < 16`,
+and keep byte-identical `car.sp` / ZIP members and `0` changed pixels on both
+controls:
+
+| Car (End / Switch) | `MODL T` (0 / 2) | ClearDay diff px | DARK lit px (Before -> After) |
+| --- | :---: | ---: | ---: |
+| `BMW_M5_95` (rear / Brake+Tail+Rev) | `4->9` / `4->9` | 8,310 | 0 -> 2,615 |
+| `FOR_Capri_74` (rear / Brake+Tail+Rev) | `4->7` / `4->7` | 6,869 | 0 -> 1,520 |
+| `TOY_CelicaGT_74` (rear / Brake+Tail+Rev; front / Head) | `4->6` / `4->6` | 4,639 / 923 | 0 -> 2,263 / 2,980 -> 3,798 |
+| `FER_575_02` (rear / Brake+Tail+Rev) | `5->5` / `5->5` | 635 | 1,451 -> 1,669 |
+| `FOR_HooniganRS200_86` (rear / Brake+Tail+Rev) | `4->5` / `4->5` | 5,185 | 9 -> 1,868 |
+| `FOR_EscortRSCosworth_92` (rear / Brake+Tail+Fog) | `4->7` / `4->7` | 4,949 | 0 -> 2,220 |
+| `TRI_TR3_62` (rear / Brake+Tail) | `5->5` / `5->5` | 717 | 348 -> 655 |
+| `NIS_Titan_17` (front / Head+DRL+Fog) | `8->8` / `8->8` | 93 | 3,089 -> 3,182 |
+| `NIS_240SX_94` (rear / Brake+Tail+Rev) | `5->8` / `5->8` | 4,984 | 921 -> 4,116 |
+| `HYU_VelosterN_19` (rear / Brake+Tail+Rev) | `4->4` / `4->5` | 701 | 861 -> 1,399 |
+| `FOR_ShelbyGT350R_16` (front / Head+DRL) | `5->5` / `6->6` | 130 | 438 -> 438 (`87` lit diff px) |
+| `NIS_SentraNismo_18` (rear / Brake+Tail) | `4->5` / `6->7` | 233 | 790 -> 940 |
+| `MAZ_RX7_97` / `AUD_R8Plus_13` (controls) | `5->5` / `4->4` | 0 / 0 | 2,765 -> 2,765 / 1,592 -> 1,592 (`0` diff, byte-identical) |
+
+Remaining under `#1243`: Bucket 4 PR 3 (`B4` `gls_ch1norm_alphaknockout(_updated)`)
+and `N1` (`Offset_MarkerLight`, `eo == 72`).
+
 ## Remaining work
 
 FH4 normal maps, other shader layers and view-dependent coefficients
