@@ -156,9 +156,10 @@ class _Font:
 
 
 def _auto_height_em(header: bytes, family: str) -> float | None:
-    # Single-line pivot heights distinguished by shipped red planes, #935 Part 9D.
+    # Single-line pivot heights distinguished by shipped 640x360 red planes, #935 Part 9D / Part 9F
+    # (Horizon_A verified on MAS_LevanteS_17 116/117 w1 and BUG_Chiron_17: (1799 + 463) / 2048).
     # +156 is positive descent. The line gap at +160 does not enter ActualHeight.
-    if family not in {"DG2_LCD", "DG5_QuartzMS", "Moire"}:
+    if family not in {"DG2_LCD", "DG5_QuartzMS", "Moire", "Horizon_A"}:
         return None
     ascent, descent = struct.unpack_from("<ii", header, 152)
     (units,) = struct.unpack_from("<i", header, 188)

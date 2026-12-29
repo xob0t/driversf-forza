@@ -66,12 +66,12 @@ class TextLayoutTests(unittest.TestCase):
             ("DG2_LCD", (851, 51, 1000)),
             ("DG5_QuartzMS", (1900, 283, 2048)),
             ("Moire", (1966, 512, 2048)),
+            ("Horizon_A", (1799, 463, 2048)),
         ):
             font = _font(family, metrics)
             self.assertEqual(font.auto_height_em, (metrics[0] + metrics[1]) / metrics[2])
             self.assertEqual(font.ascent, 0.875)
         for font in (
-            _font("Horizon_A"),
             _font("DG4_PF_Ronda_Seven"),
             _font(metrics=(1900, 283, 0)),
             _font(metrics=(1900, -283, 2048)),

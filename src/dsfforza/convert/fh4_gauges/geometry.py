@@ -376,6 +376,30 @@ def _swept_bounds(corners: list[tuple[float, float]], angles: tuple[float, float
     return min(xs), min(ys), max(xs), max(ys)
 
 
+def _box_hull_for_params(
+    cx: float,
+    cy: float,
+    lx0: float,
+    ly0: float,
+    lx1: float,
+    ly1: float,
+    px: float,
+    py: float,
+    sx: float,
+    sy: float,
+    *,
+    angles: tuple[float, float] = (0.0, 0.0),
+) -> tuple[float, float, float, float]:
+    """Swept AABB of local box `[lx0, ly0, lx1, ly1]` under Scale->Rotate about local `(px, py)` at `(cx, cy)`."""
+    if angles != (0.0, 0.0):
+        corners = [((x - px) * sx, (y - py) * sy) for x in (lx0, lx1) for y in (ly0, ly1)]
+        x0, y0, x1, y1 = _swept_bounds(corners, angles)
+        return cx + px + x0, cy + py + y0, cx + px + x1, cy + py + y1
+    a, b = cx + px + (lx0 - px) * sx, cx + px + (lx1 - px) * sx
+    c, d = cy + py + (ly0 - py) * sy, cy + py + (ly1 - py) * sy
+    return min(a, b), min(c, d), max(a, b), max(c, d)
+
+
 def _hull_for_params(
     rx: float,
     ry: float,
@@ -388,15 +412,73 @@ def _hull_for_params(
     angles: tuple[float, float] = (0.0, 0.0),
     pad: float = 0.0,
 ):
-    px, py = rx + rto[0] * w, ry + rto[1] * h
-    lx0, ly0, lx1, ly1 = rx - pad, ry - pad, rx + w + pad, ry + h + pad
-    if angles != (0.0, 0.0):
-        corners = [((x - px) * sx, (y - py) * sy) for x in (lx0, lx1) for y in (ly0, ly1)]
-        x0, y0, x1, y1 = _swept_bounds(corners, angles)
-        return px + x0, py + y0, px + x1, py + y1
-    a, b = px + (lx0 - px) * sx, px + (lx1 - px) * sx
-    c, d = py + (ly0 - py) * sy, py + (ly1 - py) * sy
-    return min(a, b), min(c, d), max(a, b), max(c, d)
+    return _box_hull_for_params(rx, ry, -pad, -pad, w + pad, h + pad, rto[0] * w, rto[1] * h, sx, sy, angles=angles)
+
+
+def _animated_box_aabb(
+    cx: float,
+    cy: float,
+    rw: float,
+    rh: float,
+    tg: tuple[float, float, float, float, float],
+    rto: tuple[float, float],
+    anim: dict | None,
+    *,
+    local_box: tuple[float, float, float, float] | None = None,
+    include_self_rect: bool = True,
+    stroke_pad: float = 0.0,
+) -> tuple[float, float, float, float] | None:
+    """Conservative parent-space AABB over base transform and all storyboard keyframes.
+
+    When `local_box` is provided (e.g. union of drawable children of an animated `<Canvas>`),
+    sweeps `local_box` (unioned with `[0, w] x [0, h]` if `include_self_rect`) through the
+    element's `Scale -> Rotate -> Translate` envelope about `(rto[0] * w, rto[1] * h)`.
+    """
+    if anim and "other" in anim:
+        return None
+    base_sx, base_sy, base_tx, base_ty, angle = tg
+    rot = (angle, *(anim["rot"] if anim and "rot" in anim else ()))
+    angles = min(rot), max(rot)
+    sx_vals = {base_sx, *(anim["sx"] if anim and "sx" in anim else ())}
+    sy_vals = {base_sy, *(anim["sy"] if anim and "sy" in anim else ())}
+    tx_vals = {base_tx, *(anim["tx"] if anim and "tx" in anim else ())}
+    ty_vals = {base_ty, *(anim["ty"] if anim and "ty" in anim else ())}
+    w_vals = {rw, *(anim["w"] if anim and "w" in anim else ())}
+    h_vals = {rh, *(anim["h"] if anim and "h" in anim else ())}
+    if any(v < 0 for v in w_vals) or any(v < 0 for v in h_vals):
+        return None
+    w_ends = {min(w_vals), max(w_vals)}
+    h_ends = {min(h_vals), max(h_vals)}
+    sx_ends = {min(sx_vals), max(sx_vals)}
+    sy_ends = {min(sy_vals), max(sy_vals)}
+    # At any fixed angle each corner coordinate is affine in each size, scale,
+    # translation, and local coordinate separately, even with a size-dependent pivot.
+    # Their independent endpoint combinations therefore strictly enclose every pose.
+    hulls: list[tuple[float, float, float, float]] = []
+    for w in w_ends:
+        for h in h_ends:
+            if include_self_rect:
+                lx0, ly0, lx1, ly1 = -stroke_pad, -stroke_pad, w + stroke_pad, h + stroke_pad
+                if local_box is not None:
+                    lx0 = min(lx0, local_box[0])
+                    ly0 = min(ly0, local_box[1])
+                    lx1 = max(lx1, local_box[2])
+                    ly1 = max(ly1, local_box[3])
+            else:
+                if local_box is None:
+                    return None
+                lx0, ly0, lx1, ly1 = local_box
+            px, py = rto[0] * w, rto[1] * h
+            for sx in sx_ends:
+                for sy in sy_ends:
+                    hulls.append(_box_hull_for_params(cx, cy, lx0, ly0, lx1, ly1, px, py, sx, sy, angles=angles))
+    x0 = min(b[0] for b in hulls) + min(tx_vals)
+    y0 = min(b[1] for b in hulls) + min(ty_vals)
+    x1 = max(b[2] for b in hulls) + max(tx_vals)
+    y1 = max(b[3] for b in hulls) + max(ty_vals)
+    if not all(math.isfinite(v) for v in (x0, y0, x1, y1)):
+        return None
+    return x0, y0, x1, y1
 
 
 def _animated_outside(
@@ -413,35 +495,10 @@ def _animated_outside(
     parent_m: np.ndarray | None = None,
 ) -> bool:
     """True when an element stays strictly outside `box_n` over its base transform and all storyboard keyframes."""
-    if anim and "other" in anim:
+    aabb = _animated_box_aabb(rx, ry, rw, rh, tg, rto, anim, stroke_pad=stroke_pad)
+    if aabb is None:
         return False
-    base_sx, base_sy, base_tx, base_ty, angle = tg
-    rot = (angle, *(anim["rot"] if anim and "rot" in anim else ()))
-    angles = min(rot), max(rot)
-    sx_vals = {base_sx, *(anim["sx"] if anim and "sx" in anim else ())}
-    sy_vals = {base_sy, *(anim["sy"] if anim and "sy" in anim else ())}
-    tx_vals = {base_tx, *(anim["tx"] if anim and "tx" in anim else ())}
-    ty_vals = {base_ty, *(anim["ty"] if anim and "ty" in anim else ())}
-    w_vals = {rw, *(anim["w"] if anim and "w" in anim else ())}
-    h_vals = {rh, *(anim["h"] if anim and "h" in anim else ())}
-    if any(v < 0 for v in w_vals) or any(v < 0 for v in h_vals):
-        return False
-    # At any fixed angle each corner coordinate is affine in each size,
-    # scale and translation separately, even with a size-dependent pivot.
-    # Their independent endpoint combinations therefore enclose every pose.
-    hulls = [
-        _hull_for_params(rx, ry, w, h, rto, sx, sy, angles=angles, pad=stroke_pad)
-        for w in w_vals
-        for h in h_vals
-        for sx in sx_vals
-        for sy in sy_vals
-    ]
-    x0 = min(b[0] for b in hulls) + min(tx_vals)
-    y0 = min(b[1] for b in hulls) + min(ty_vals)
-    x1 = max(b[2] for b in hulls) + max(tx_vals)
-    y1 = max(b[3] for b in hulls) + max(ty_vals)
-    if parent_m is not None:
-        x0, y0, x1, y1 = _transform_box_aabb(parent_m, x0, y0, x1, y1)
+    x0, y0, x1, y1 = _transform_box_aabb(parent_m, *aabb) if parent_m is not None else aabb
     nx0, ny0, nx1, ny1 = box_n
     return x1 <= nx0 or x0 >= nx1 or y1 <= ny0 or y0 >= ny1
 
@@ -824,6 +881,46 @@ def _pad_clamped_rgb(
     ox, oy, x_end, y_end = crop_s
     rx0, ry0, rx1, ry1 = render_s
     return np.pad(rgb, ((ry0 - oy, y_end - ry1), (rx0 - ox, x_end - rx1), (0, 0)), mode="edge")
+
+
+def _wrapped_bc3_tiles(
+    lo_n: np.ndarray, hi_n: np.ndarray, scale: float, *, atlas_w: int = _SIZE, atlas_h: int = _SIZE
+) -> (
+    tuple[
+        tuple[int, int, int, int],
+        list[tuple[int, int, tuple[int, int, int, int], tuple[int, int, int, int], tuple[int, int, int, int]]],
+    ]
+    | None
+):
+    """Split an out-of-bounds BC3 crop modulo `(_PAGE * scale)` matching DX11 `g_samplerLinearWrap` (#935).
+
+    Returns `(crop_s, tiles)` where each tile is `(kx, ky, dst_s, src_s, box_n)` with `src_s`
+    strictly inside `[0, _PAGE * scale]` and `(0, 0)` present, or `None` if oversized/invalid.
+    """
+    if not (np.isfinite(lo_n).all() and np.isfinite(hi_n).all()):
+        return None
+    ox = (math.floor(float(lo_n[0] * scale) - 1.0) // 4) * 4
+    oy = (math.floor(float(lo_n[1] * scale) - 1.0) // 4) * 4
+    x_end = ((math.ceil(float(hi_n[0] * scale) + 1.0) + 3) // 4) * 4
+    y_end = ((math.ceil(float(hi_n[1] * scale) + 1.0) + 3) // 4) * 4
+    tw, th = x_end - ox, y_end - oy
+    if tw <= 0 or th <= 0 or tw > atlas_w or th > atlas_h:
+        return None
+    pw_s, ph_s = int(_PAGE[0] * scale), int(_PAGE[1] * scale)
+    step = round(1.0 / scale)
+    tiles: list[tuple[int, int, tuple[int, int, int, int], tuple[int, int, int, int], tuple[int, int, int, int]]] = []
+    has_primary = False
+    for ky in range(oy // ph_s, (y_end - 1) // ph_s + 1):
+        dy0, dy1 = max(oy, ky * ph_s), min(y_end, (ky + 1) * ph_s)
+        sy0, sy1 = dy0 - ky * ph_s, dy1 - ky * ph_s
+        for kx in range(ox // pw_s, (x_end - 1) // pw_s + 1):
+            dx0, dx1 = max(ox, kx * pw_s), min(x_end, (kx + 1) * pw_s)
+            sx0, sx1 = dx0 - kx * pw_s, dx1 - kx * pw_s
+            if kx == 0 and ky == 0:
+                has_primary = True
+            box_n = (sx0 * step, sy0 * step, sx1 * step, sy1 * step)
+            tiles.append((kx, ky, (dx0, dy0, dx1, dy1), (sx0, sy0, sx1, sy1), box_n))
+    return ((ox, oy, x_end, y_end), tiles) if has_primary else None
 
 
 def _locate_island(sections, isl) -> tuple[int, int] | None:

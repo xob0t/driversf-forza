@@ -35,6 +35,7 @@ from dsfforza.convert.fh4_gauges.geometry import (
     _slice_tris_into_cutouts,
     _slots_covered_by_triangles,
     _tri_area_3d,
+    _wrapped_bc3_tiles,
 )
 from dsfforza.convert.fh4_gauges.needle import (
     _build_needle_dict,
@@ -1300,6 +1301,19 @@ def _render_speed_cutout(
     return None
 
 
+def _dilate_mask_1px(mask: np.ndarray) -> np.ndarray:
+    """Expand a 2D boolean mask by 1 pixel in all 8 directions (covering bilinear filter support)."""
+    if not np.any(mask):
+        return mask
+    pad = np.pad(mask, ((1, 1), (1, 1)), mode="constant", constant_values=False)
+    h, w = mask.shape
+    out = np.zeros_like(mask)
+    for dy in (0, 1, 2):
+        for dx in (0, 1, 2):
+            out |= pad[dy : dy + h, dx : dx + w]
+    return out
+
+
 def _eval_composite_backing_nontach(
     root: ET.Element,
     page_ctx: tuple,
@@ -1315,6 +1329,7 @@ def _eval_composite_backing_nontach(
     needle_targets: frozenset[str],
     allow_gear: bool,
     allow_speed: bool,
+    tri_mask_override: np.ndarray | None = None,
 ):
     """Evaluate non-tach backing pass, optionally across 7 AnalogGear states."""
     if analog_gear is not None and allow_gear:
@@ -1351,7 +1366,11 @@ def _eval_composite_backing_nontach(
         diff_box = None
         if total_hits > 0 and len({t.tobytes() for t in tiles}) >= 2:
             rx0, ry0, rx1, ry1 = render_s
-            tri_mask = _mask(pts * scale - (rx0, ry0), rx1 - rx0, ry1 - ry0)
+            tri_mask = (
+                tri_mask_override
+                if tri_mask_override is not None
+                else _mask(pts * scale - (rx0, ry0), rx1 - rx0, ry1 - ry0)
+            )
             stack = np.stack(tiles, axis=0)
             live = np.any(stack != stack[0], axis=(0, 3)) & tri_mask
             if np.any(live):
@@ -1397,10 +1416,13 @@ def _eval_composite_backing_tach(
     needle_targets: frozenset[str],
     allow_gear: bool,
     allow_speed: bool,
+    tri_mask_override: np.ndarray | None = None,
 ):
     """Evaluate composite TachOp backing pass (with optional AnalogGear / Gear / Speed / Needles)."""
     rx0, ry0, rx1, ry1 = render_s
-    tri_mask = _mask(pts * scale - (rx0, ry0), rx1 - rx0, ry1 - ry0)
+    tri_mask = (
+        tri_mask_override if tri_mask_override is not None else _mask(pts * scale - (rx0, ry0), rx1 - rx0, ry1 - ry0)
+    )
 
     def run_one(ag_t: float | None):
         st = _make_eval_state(
@@ -1770,6 +1792,146 @@ def _build_composite_cutouts(
     return gear_cut, speed_cut
 
 
+def _eval_backing_pass(
+    root: ET.Element,
+    page_ctx: tuple,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    pts: np.ndarray,
+    render_s: tuple[int, int, int, int],
+    box_n: tuple[int, int, int, int],
+    scale: float,
+    *,
+    tach_plan: _TachPlan | None,
+    analog_gear: _AnalogGearPlan | None,
+    needle_targets: frozenset[str],
+    allow_gear: bool,
+    allow_speed: bool,
+    tri_mask_override: np.ndarray | None = None,
+):
+    if tach_plan is not None:
+        return _eval_composite_backing_tach(
+            root,
+            page_ctx,
+            resolve,
+            fonts,
+            all_fonts,
+            pts,
+            render_s,
+            box_n,
+            scale,
+            tach_plan,
+            analog_gear=analog_gear,
+            needle_targets=needle_targets,
+            allow_gear=allow_gear,
+            allow_speed=allow_speed,
+            tri_mask_override=tri_mask_override,
+        )
+    return _eval_composite_backing_nontach(
+        root,
+        page_ctx,
+        resolve,
+        fonts,
+        all_fonts,
+        pts,
+        render_s,
+        box_n,
+        scale,
+        analog_gear=analog_gear,
+        needle_targets=needle_targets,
+        allow_gear=allow_gear,
+        allow_speed=allow_speed,
+        tri_mask_override=tri_mask_override,
+    )
+
+
+def _eval_wrapped_oob_composite(
+    root: ET.Element,
+    page_ctx: tuple,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    pts: np.ndarray,
+    lo_n: np.ndarray,
+    hi_n: np.ndarray,
+    scale: float,
+    *,
+    tach_plan: _TachPlan | None,
+    analog_gear: _AnalogGearPlan | None,
+    needle_targets: frozenset[str],
+    allow_gear: bool,
+    allow_speed: bool,
+    atlas_w: int = _SIZE,
+    atlas_h: int = _SIZE,
+):
+    """Evaluate an out-of-bounds composite crop modulo `(_PAGE * scale)` (`g_samplerLinearWrap`, #935 Part 9F).
+
+    Fails closed if any wrapped `k != (0, 0)` strip fails evaluation or contains any live
+    gear/speed/needle/tach op overlapping wrapped triangle pixels (expanded by 1 px for bilinear).
+    """
+    wrapped = _wrapped_bc3_tiles(lo_n, hi_n, scale, atlas_w=atlas_w, atlas_h=atlas_h)
+    if wrapped is None:
+        return None
+    crop_s, tiles = wrapped
+    ox, oy, x_end, y_end = crop_s
+    primary = next(t for t in tiles if t[0] == 0 and t[1] == 0)
+    _, _, p_dst, p_src, p_box_n = primary
+    ev = _eval_backing_pass(
+        root,
+        page_ctx,
+        resolve,
+        fonts,
+        all_fonts,
+        pts,
+        p_src,
+        p_box_n,
+        scale,
+        tach_plan=tach_plan,
+        analog_gear=analog_gear,
+        needle_targets=needle_targets,
+        allow_gear=allow_gear,
+        allow_speed=allow_speed,
+    )
+    if ev is None:
+        return None
+    st, primary_rgb, diff_box, tach_layers, tst = ev
+    if not (st.gear_blocks or diff_box is not None or st.speed_blocks or st.needle_hits or tach_layers):
+        return None
+    full_rgb = np.zeros((y_end - oy, x_end - ox, 3), dtype=np.uint8)
+    full_rgb[p_dst[1] - oy : p_dst[3] - oy, p_dst[0] - ox : p_dst[2] - ox] = primary_rgb
+    for kx, ky, (dx0, dy0, dx1, dy1), src_s, box_n in tiles:
+        if kx == 0 and ky == 0:
+            continue
+        pts_shifted = pts - np.array([kx * _PAGE[0], ky * _PAGE[1]], dtype=float)
+        sx0, sy0, sx1, sy1 = src_s
+        sub_mask = _dilate_mask_1px(_mask(pts_shifted * scale - (sx0, sy0), sx1 - sx0, sy1 - sy0))
+        wev = _eval_backing_pass(
+            root,
+            page_ctx,
+            resolve,
+            fonts,
+            all_fonts,
+            pts_shifted,
+            src_s,
+            box_n,
+            scale,
+            tach_plan=tach_plan,
+            analog_gear=analog_gear,
+            needle_targets=needle_targets,
+            allow_gear=allow_gear,
+            allow_speed=allow_speed,
+            tri_mask_override=sub_mask,
+        )
+        if wev is None:
+            return None
+        wst, wrgb, w_diff_box, w_tach_layers, _ = wev
+        if wst.gear_blocks or wst.speed_blocks or wst.needle_hits or w_diff_box is not None or w_tach_layers:
+            return None
+        full_rgb[dy0 - oy : dy1 - oy, dx0 - ox : dx1 - ox] = wrgb
+    return crop_s, p_src, p_box_n, st, primary_rgb, full_rgb, diff_box, tach_layers, tst
+
+
 def _probe_composite_at_scale(
     root: ET.Element,
     page_ctx: tuple,
@@ -1791,34 +1953,41 @@ def _probe_composite_at_scale(
     atlas_w: int = _SIZE,
     atlas_h: int = _SIZE,
 ) -> _CompositeCandidate | None:
-    clamped = _clamped_bc3_crop(lo_n, hi_n, scale)
-    if clamped is None:
-        return None
-    crop_s, render_s, box_n = clamped
-    if crop_s[2] - crop_s[0] > atlas_w or crop_s[3] - crop_s[1] > atlas_h:
-        return None
     needle_targets = frozenset(needle_plans)
-    if tach_plan is not None:
-        if crop_s != render_s:
+    eff_allow_speed = allow_speed and use_mph is not None
+    oob = bool((lo_n < 0).any() or (hi_n > _PAGE).any())
+    if oob:
+        wrapped = _eval_wrapped_oob_composite(
+            root,
+            page_ctx,
+            resolve,
+            fonts,
+            all_fonts,
+            pts,
+            lo_n,
+            hi_n,
+            scale,
+            tach_plan=tach_plan,
+            analog_gear=analog_gear,
+            needle_targets=needle_targets,
+            allow_gear=allow_gear,
+            allow_speed=eff_allow_speed,
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
+        )
+        if wrapped is None:
             return None
-        ev = _eval_composite_backing_tach(
-            root,
-            page_ctx,
-            resolve,
-            fonts,
-            all_fonts,
-            pts,
-            render_s,
-            box_n,
-            scale,
-            tach_plan,
-            analog_gear=analog_gear,
-            needle_targets=needle_targets,
-            allow_gear=allow_gear,
-            allow_speed=allow_speed and use_mph is not None,
-        )
+        crop_s, render_s, box_n, st, raw_rgb, comp_pixels, diff_box, tach_layers, tst = wrapped
     else:
-        ev = _eval_composite_backing_nontach(
+        clamped = _clamped_bc3_crop(lo_n, hi_n, scale)
+        if clamped is None:
+            return None
+        crop_s, render_s, box_n = clamped
+        if crop_s[2] - crop_s[0] > atlas_w or crop_s[3] - crop_s[1] > atlas_h:
+            return None
+        if tach_plan is not None and crop_s != render_s:
+            return None
+        ev = _eval_backing_pass(
             root,
             page_ctx,
             resolve,
@@ -1828,14 +1997,16 @@ def _probe_composite_at_scale(
             render_s,
             box_n,
             scale,
+            tach_plan=tach_plan,
             analog_gear=analog_gear,
             needle_targets=needle_targets,
             allow_gear=allow_gear,
-            allow_speed=allow_speed and use_mph is not None,
+            allow_speed=eff_allow_speed,
         )
-    if ev is None:
-        return None
-    st, raw_rgb, diff_box, tach_layers, tst = ev
+        if ev is None:
+            return None
+        st, raw_rgb, diff_box, tach_layers, tst = ev
+        comp_pixels = _pad_clamped_rgb(raw_rgb, crop_s, render_s)
     gear_blocks = st.gear_blocks or []
     speed_blocks = st.speed_blocks or []
     if len(gear_blocks) > 1 or len(speed_blocks) > 1 or (gear_blocks and diff_box is not None):
@@ -1870,7 +2041,6 @@ def _probe_composite_at_scale(
     gear_cut, speed_cut = cutouts
     if not _check_composite_disjointness(st, scale, gear_cut, speed_cut, hit_map, tach_layers, tst):
         return None
-    comp_pixels = _pad_clamped_rgb(raw_rgb, crop_s, render_s)
     return _CompositeCandidate(item, scale, crop_s, comp_pixels, gear_cut, speed_cut, needle_specs, tach_layers)
 
 
@@ -1895,7 +2065,7 @@ def _probe_composite_island_inner(
         return None
     pts = xy[sel_tris]
     lo_n, hi_n = pts.min((0, 1)), pts.max((0, 1))
-    if (lo_n < 0).any() or (hi_n > _PAGE).any():
+    if not (np.isfinite(lo_n).all() and np.isfinite(hi_n).all()):
         return None
     (root,) = page.findall(_UI + "Canvas")
     page_ctx = _page_context(page)

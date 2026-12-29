@@ -311,10 +311,11 @@ class InertRectIsEnabledTests(unittest.TestCase):
 
 
 class OutOfBoundsWrapGuardTests(unittest.TestCase):
-    def test_oob_y_past_720_remains_blocked_for_wrap_sampler(self):
+    def test_oob_y_past_720_wraps_static_strip_and_blocks_live_wrapped_op(self):
         # FH4 digitalgauge/digitalgauge_clearcoat samples DigitalGaugeTexture (T4[12]) with S1[1]
-        # (g_samplerLinearWrap), not Clamp. An island extending to y=723.758 (FER_812Superfast_18
-        # pattern) must stay blocked rather than silently edge-padding row 719.
+        # (g_samplerLinearWrap), not Clamp. An island extending to y=723.758 wraps rows 720..724
+        # to y=0..4: accepted when y=0..4 is static (Part 9F Rank 4C), rejected when a live op
+        # intersects the wrapped strip.
         fonts = {"Horizon_A": t_8b._horizon_a_font()}
         _, sub, uv, ix = _island_mesh(10.0, 532.0, 600.0, 723.758)
         sb = f'<Storyboard x:Key="Tach">{_vis_track("Led")}</Storyboard>'
@@ -325,7 +326,18 @@ class OutOfBoundsWrapGuardTests(unittest.TestCase):
             'TextAlignment="Center" Canvas.Left="30" Canvas.Top="564" Width="72" FontSize="56"/>'
         )
         page = fixtures._page(body, resources=sb, max_rpm=9000, use_mph=False)
-        self.assertIsNone(fixtures._find(page, sub, uv, ix, fonts=fonts))
+        panel = fixtures._find(page, sub, uv, ix, fonts=fonts)
+        self.assertIsNotNone(panel)
+        atlas._assert_zero_atlas_overlap(self, panel)
+
+        # Placing a live tach LED on the wrapped strip y=0..4 must fail closed.
+        sb_live_wrap = f'<Storyboard x:Key="Tach">{_vis_track("Led")}{_vis_track("WrapLed")}</Storyboard>'
+        body_live_wrap = (
+            body
+            + '<Rectangle x:Name="WrapLed" Fill="#FFFF0000" Canvas.Left="100" Canvas.Top="0" Width="40" Height="8" Visibility="Hidden"/>'
+        )
+        page_live_wrap = fixtures._page(body_live_wrap, resources=sb_live_wrap, max_rpm=9000, use_mph=False)
+        self.assertIsNone(fixtures._find(page_live_wrap, sub, uv, ix, fonts=fonts))
 
 
 class CompositeWipeTests(unittest.TestCase):

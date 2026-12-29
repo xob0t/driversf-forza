@@ -716,9 +716,14 @@ def _opacity_ends_zero(track: ET.Element, sb: ET.Element) -> bool:
     return last_val is not None and float(last_val) == 0.0
 
 
+_BOUNDED_DOUBLE_KF_TAGS = frozenset({"LinearDoubleKeyFrame", "EasingDoubleKeyFrame", "DiscreteDoubleKeyFrame"})
+
+
 def _track_values(track: ET.Element) -> list[float] | None:
+    track_tag = track.tag.split("}")[-1]
     if (
-        "By" in track.attrib
+        track_tag not in {"DoubleAnimation", "DoubleAnimationUsingKeyFrames"}
+        or "By" in track.attrib
         or "EasingFunction" in track.attrib
         or track.get("IsAdditive", "False") != "False"
         or track.get("IsCumulative", "False") != "False"
@@ -727,8 +732,13 @@ def _track_values(track: ET.Element) -> list[float] | None:
     children = list(track)
     try:
         if children:
+            if track_tag != "DoubleAnimationUsingKeyFrames":
+                return None
             if any(
-                "KeyFrame" not in k.tag or len(k) > 0 or "KeySpline" in k.attrib or "EasingFunction" in k.attrib
+                k.tag.split("}")[-1] not in _BOUNDED_DOUBLE_KF_TAGS
+                or len(k) > 0
+                or "KeySpline" in k.attrib
+                or "EasingFunction" in k.attrib
                 for k in children
             ):
                 return None
