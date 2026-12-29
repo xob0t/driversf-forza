@@ -1,5 +1,6 @@
 """The door and fixed quarter pane can be two islands in one Xbox draw (#1323)."""
 
+import struct
 from collections import Counter
 from types import SimpleNamespace
 
@@ -7,7 +8,8 @@ import numpy as np
 
 from dsfforza.convert.damage.assign_map import _AssignMap
 from dsfforza.convert.damage.core import Box
-from dsfforza.convert.damage.side_glass import _owner, _panes, _projected_owner, bind_panes
+from dsfforza.convert.damage.side_glass import _legacy_door_boxes, _owner, _panes, _projected_owner, bind_panes
+from dsfforza.formats import upvh
 
 BODY = (0, 0)
 DOOR = (15, 18)
@@ -52,6 +54,7 @@ def test_two_panes_in_one_section_keep_separate_owners_and_original_box_votes():
     badge = SimpleNamespace(material="badge", lod=2)
     section = SimpleNamespace(name="lexanLR", subsections=[draw, badge])
     plan = SimpleNamespace(
+        _host_free_mesh=True,
         _hf_panel_boxes={54: BOX},
         panels={DOOR: SimpleNamespace(role=54)},
         swinging={DOOR},
@@ -154,6 +157,7 @@ def test_opaque_back_sheet_follows_the_window_surround_across_lods():
 
 def _resolve(draws):
     plan = SimpleNamespace(
+        _host_free_mesh=True,
         _hf_panel_boxes={31: BOX},
         panels={DOOR: SimpleNamespace(role=31)},
         swinging={DOOR},
@@ -456,6 +460,69 @@ def _lid_glass_plan(panels, *, host_free: bool = True):
     plan.opts = damage.DamageOptions()
     plan._nearest_pairs = lambda points, *_args: [BODY] * len(points)
     return plan
+
+
+def _donor_record(slot=DOOR[0], hinge=0, mask=0xFFFF, flags=None):
+    raw = bytearray(upvh.RECORD_SIZE)
+    if flags is None:
+        flags = upvh.record_flags(1, hinge_axis_bits=upvh.HINGE_AXIS_BITS["+Y"])
+    struct.pack_into("<I", raw, 0x10, flags)
+    struct.pack_into("<H", raw, 0x32, mask)
+    return SimpleNamespace(slot=slot, hinge=hinge, raw=raw)
+
+
+def test_donor_skin_needs_a_swinging_visible_hinged_door():
+    plan = _lid_glass_plan({BODY: 38, DOOR: 52}, host_free=False)
+    plan.place.dz = 0.25
+    skin = _quad(-0.5)
+    trim = _quad(-1.2) * [1, 0.5, 1]
+    body = _section_from_tris("body", [("body", np.vstack((skin, trim)))])
+    assigned = _AssignMap()
+    assigned.set_sub_uniform(id(body.subsections[0]), DOOR, 4)
+    panel = plan.panels[DOOR]
+    panel.records = [_donor_record()]
+    assert not _legacy_door_boxes(plan, [body], 1, {}, assigned)
+    plan.swinging = {DOOR}
+    box = _legacy_door_boxes(plan, [body], 1, {}, assigned)[DOOR]
+    np.testing.assert_allclose([box.lo[2], box.hi[2]], [-0.35, -0.15])
+    for record in (
+        _donor_record(slot=0),
+        _donor_record(hinge=-1),
+        _donor_record(mask=0),
+        _donor_record(flags=upvh.FLAG_CAN_OPEN),
+        _donor_record(flags=upvh.FLAG_HINGE_AXIS_MASK),
+    ):
+        panel.records = [record]
+        assert not _legacy_door_boxes(plan, [body], 1, {}, assigned)
+
+
+def test_donor_panes_follow_finest_shut_line_and_leave_hinge_votes_intact():
+    plan = _lid_glass_plan({BODY: 38, DOOR: 54}, host_free=False)
+    plan.panels[DOOR].records = [_donor_record()]
+    plan.swinging = {DOOR}
+    skin = _quad(-0.5)
+    skin[:, :, 2] = (skin[:, :, 2] + 0.5) * 5 - 0.5
+    body = _section_from_tris("body", [("body", skin)])
+    panes = np.vstack((_quad(-0.5), _quad(-1.1)))
+    glass = _section_from_tris("glassLR", [("window", panes), ("window", panes)])
+    fine, coarse = glass.subsections
+    coarse.lod = 3
+    sections = [body, glass]
+    assigned = _AssignMap()
+    assigned.set_sub_uniform(id(body.subsections[0]), DOOR, 2)
+    for k, pair in enumerate((BODY, DOOR, DOOR, BODY)):
+        assigned[id(fine), k] = pair
+    counts = {glass.name: Counter({DOOR: 2, BODY: 2})}
+    bind_panes(plan, sections, 1, {}, assigned, counts, finest=1)
+    assert [assigned[id(fine), k] for k in range(4)] == [DOOR, DOOR, BODY, BODY]
+    assert assigned.box_votes[id(fine)][DOOR].tolist() == [1, 2]
+    plan._assign[id(sections), 1] = assigned
+    coarse_map = _AssignMap()
+    coarse_map.set_sub_uniform(id(coarse), BODY, 4)
+    counts = {glass.name: Counter({BODY: 4})}
+    bind_panes(plan, sections, 3, {}, coarse_map, counts, finest=1)
+    assert [coarse_map[id(coarse), k] for k in range(4)] == [DOOR, DOOR, BODY, BODY]
+    assert coarse_map.box_votes[id(coarse)][BODY].tolist() == [0, 1, 2, 3]
 
 
 def test_lid_embedded_glass_t_binds_to_hood_and_trunk_while_shared_and_roof_stay_chassis():

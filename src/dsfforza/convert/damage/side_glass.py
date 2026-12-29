@@ -9,9 +9,11 @@ from itertools import combinations
 import numpy as np
 
 from dsfforza.convert import forza_materials as fm
-from dsfforza.convert.damage.core import DOORS, POSITION_UNITS
+from dsfforza.convert.damage.core import DOORS, POSITION_UNITS, Box
+from dsfforza.convert.damage.host import section_rule
 from dsfforza.convert.damage.parts import part_components
 from dsfforza.convert.glass import _SIDE_SECTIONS
+from dsfforza.formats import upvh
 
 _LID_ROLES = (("hood", 4), ("trunk", 5))
 
@@ -126,20 +128,77 @@ def _finest_surfaces(plan, windows, finest, pool_cache, assigned):
     return openings, assemblies
 
 
+def _opening_door(panel) -> bool:
+    # UPVH +0x10 gates damage opening on bit 0 and a signed hinge axis.
+    # A zero hinge *limit* is normal for doors (research/damage.md, #1329).
+    record = panel.record
+    flags = upvh.read_record_flags(record.raw)
+    return bool(
+        record.hinge >= 0
+        and record.slot > 0
+        and upvh.read_variant_mask(record.raw)
+        and flags & upvh.FLAG_CAN_OPEN
+        and flags & upvh.FLAG_HINGE_AXIS_MASK
+    )
+
+
+def _legacy_door_boxes(plan, sections, finest, pool_cache, assigned):
+    """Measure the actual door skin, excluding the glass and interior it will carry."""
+    doors = {p.pair for p in plan.panels_with(DOORS) if p.pair in plan.swinging and _opening_door(p)}
+    if not doors:
+        return {}
+    best, boxes = {}, {}
+    for section in sections:
+        if section_rule(section.name)[0] != "nearest":
+            continue
+        # As in part_spans, use the largest index-connected component by
+        # area. Measure its placed corners, not centroids padded for trim.
+        groups = defaultdict(list)
+        for sub in section.subsections:
+            if sub.lod != finest:
+                continue
+            tris = sub.tri_array()
+            votes = assigned.sub_pairs_ks(id(sub), len(tris))
+            for pair in doors.intersection(votes):
+                pid, _ = plan._get_placed_pool(section, sub, pool_cache, plan.place.dy, plan.place.dz)
+                groups[pair, pid].append(tris[votes[pair]])
+        for (pair, pid), chunks in groups.items():
+            indices = np.concatenate(chunks)
+            triangles = pool_cache[pid][1][indices]
+            components = np.asarray(part_components(indices.tolist()))
+            areas = np.bincount(components, weights=_areas(triangles))
+            i = areas.argmax()
+            if areas[i] > best.get(pair, 0):
+                best[pair] = areas[i]
+                points = triangles[components == i].reshape(-1, 3)
+                boxes[pair] = Box(tuple(points.min(axis=0)), tuple(points.max(axis=0)))
+    return boxes
+
+
+def _door_boxes(plan, sections, finest, pool_cache, assigned):
+    if plan._host_free_mesh:
+        return {
+            pair: plan._hf_panel_boxes[panel.role]
+            for pair, panel in plan.panels.items()
+            if panel.role in DOORS and panel.role in plan._hf_panel_boxes and pair in plan.swinging
+        }
+    return _legacy_door_boxes(plan, sections, finest, pool_cache, assigned)
+
+
 def bind_panes(plan, sections, lod, pool_cache, out, per_section, *, finest=None):
     """Keep pane ownership across LODs, preserving the original box votes."""
     independent = plan.independent.sections if getattr(plan, "independent", None) else ()
     windows = [s for s in sections if fm.glass_name(s.name) in _SIDE_SECTIONS and s.name not in independent]
     openings, assemblies = [], []
+    assigned = out
     if finest is not None and lod != finest:
-        openings, assemblies = _finest_surfaces(plan, windows, finest, pool_cache, plan._assign[id(sections), finest])
+        assigned = plan._assign[id(sections), finest]
+        openings, assemblies = _finest_surfaces(plan, windows, finest, pool_cache, assigned)
     if not assemblies and not any(len(per_section.get(s.name, {})) > 1 for s in windows):
         return
-    boxes = {
-        pair: plan._hf_panel_boxes[panel.role]
-        for pair, panel in plan.panels.items()
-        if panel.role in DOORS and panel.role in plan._hf_panel_boxes and pair in plan.swinging
-    }
+    boxes = _door_boxes(plan, sections, finest or lod, pool_cache, assigned)
+    if not plan._host_free_mesh and not boxes:
+        return
     sizes, supported, pending = {}, Counter(), []
     carried = {pair: (box.lo[2], box.hi[2]) for pair, box in boxes.items()}
     for section in windows:
