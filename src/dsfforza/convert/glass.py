@@ -271,6 +271,14 @@ LIFT = 0.002  # cracks and shards sit this far inside the glass (m)
 MIN_WINDOW_AREA = 0.02  # smaller panes (and lamp covers) get the surface only
 RIM_BINS = 180  # directions round a window's centre in which its rim is measured (2 degrees each)
 SIDE_SPLIT = 0.2  # m: a vanilla side-glass record with triangles this far out on both sides holds two panes
+# Exact two-sided Moller-Trumbore ray-trimming tolerances for windscreen daylight opening
+# from eye_dsf (pure numerical tolerances, zero fitted constants; tile grid is spatial-only).
+_RAY_DET_MIN = 1e-12
+_RAY_BARY_EPS = 1e-7
+_RAY_T_MIN = 1e-4
+_RAY_T_MAX = 1.0 - 1e-4
+_RAY_TILE_X = 32
+_RAY_TILE_Y = 16
 # Host crack and shard triangles that share a vertex move as one piece. Interior
 # positions are int16 x, y, z in steps of 1/4096 m (vehicle_mesh.POSITION_SCALE). Two
 # corners are one vertex when no coordinate differs by more than one step: on vanilla
@@ -940,16 +948,339 @@ def _rotate(d, angle):
     return (d[0] * c - d[1] * s, d[0] * s + d[1] * c)
 
 
+def _moller_trumbore_blocked(eye, dirs, occ_tris):
+    """Exact two-sided single-origin Moller-Trumbore ray-segment test from `eye` along
+    `dirs` (R, 3) against `occ_tris` (T, 3, 3): True where any triangle intersects
+    `t in (_RAY_T_MIN, _RAY_T_MAX)` (strictly ahead of `eye` and strictly closer than
+    the ray endpoint on the windscreen glass). Precomputes per-triangle triple-product
+    vectors once (`nrm = e1 x e2`, `e2 x T`, `T x e1`) so each ray-triangle test is a
+    dot product without per-pair cross products."""
+    import numpy as np
+
+    r_count = len(dirs)
+    blocked = np.zeros(r_count, dtype=bool)
+    if r_count == 0 or len(occ_tris) == 0:
+        return blocked
+    a = occ_tris[:, 0, :]
+    e1 = occ_tris[:, 1, :] - a
+    e2 = occ_tris[:, 2, :] - a
+    t_vec = eye[None, :] - a
+    nrm = np.cross(e1, e2)
+    num_t = np.einsum("ij,ij->i", t_vec, nrm)
+    nz = np.abs(num_t) > 1e-16
+    if not np.any(nz):
+        return blocked
+    e1, e2, t_vec, nrm, num_t = e1[nz], e2[nz], t_vec[nz], nrm[nz], num_t[nz]
+    e2_x_t = np.cross(e2, t_vec)
+    t_x_e1 = np.cross(t_vec, e1)
+    active = np.arange(r_count, dtype=np.int32)
+    chunk = 512
+    for s in range(0, len(nrm), chunk):
+        if not len(active):
+            break
+        nc, ntc = nrm[s : s + chunk], num_t[s : s + chunk]
+        d_act = dirs[active]
+        det = -(d_act @ nc.T)
+        nt_b = ntc[None, :]
+        ok = ((det > _RAY_DET_MIN) & (nt_b > det * _RAY_T_MIN) & (nt_b < det * _RAY_T_MAX)) | (
+            (det < -_RAY_DET_MIN) & (nt_b < det * _RAY_T_MIN) & (nt_b > det * _RAY_T_MAX)
+        )
+        ri, ti = np.nonzero(ok)
+        if not len(ri):
+            continue
+        inv_det = 1.0 / det[ri, ti]
+        t_abs = s + ti
+        d_sub = d_act[ri]
+        u = np.einsum("ij,ij->i", d_sub, e2_x_t[t_abs]) * inv_det
+        m2 = (u >= -_RAY_BARY_EPS) & (u <= 1.0 + _RAY_BARY_EPS)
+        if not np.any(m2):
+            continue
+        ri, t_abs, d_sub, inv_det, u = ri[m2], t_abs[m2], d_sub[m2], inv_det[m2], u[m2]
+        v = np.einsum("ij,ij->i", d_sub, t_x_e1[t_abs]) * inv_det
+        m3 = (v >= -_RAY_BARY_EPS) & (u + v <= 1.0 + _RAY_BARY_EPS)
+        if np.any(m3):
+            blocked[active[ri[m3]]] = True
+            active = active[~blocked[active]]
+    return blocked
+
+
+def _tile_bin_tris(tx, ty, x_lo: float, y_lo: float, inv_dx: float, inv_dy: float):
+    """Map projected in-front triangles (N, 3) to CSR over `_RAY_TILE_X x _RAY_TILE_Y` tiles."""
+    import numpy as np
+
+    pad = 1e-6
+    ix0 = np.clip(np.floor((tx.min(axis=1) - x_lo - pad) * inv_dx).astype(np.int32), 0, _RAY_TILE_X - 1)
+    ix1 = np.clip(np.floor((tx.max(axis=1) - x_lo + pad) * inv_dx).astype(np.int32), 0, _RAY_TILE_X - 1)
+    iy0 = np.clip(np.floor((ty.min(axis=1) - y_lo - pad) * inv_dy).astype(np.int32), 0, _RAY_TILE_Y - 1)
+    iy1 = np.clip(np.floor((ty.max(axis=1) - y_lo + pad) * inv_dy).astype(np.int32), 0, _RAY_TILE_Y - 1)
+    th = iy1 - iy0 + 1
+    cnt = (ix1 - ix0 + 1) * th
+    total = int(cnt.sum())
+    if total == 0:
+        return None
+    tri_rep = np.repeat(np.arange(len(tx), dtype=np.int32), cnt)
+    local = np.arange(total, dtype=np.int32) - np.repeat(np.cumsum(cnt) - cnt, cnt)
+    gx = ix0[tri_rep] + local // th[tri_rep]
+    gy = iy0[tri_rep] + local % th[tri_rep]
+    tid = gx * _RAY_TILE_Y + gy
+    order = np.argsort(tid, kind="stable")
+    n_tiles = _RAY_TILE_X * _RAY_TILE_Y
+    counts = np.bincount(tid[order], minlength=n_tiles)
+    ends = np.cumsum(counts)
+    return ends - counts, ends, tri_rep[order]
+
+
+def _ray_blocked_tiled(eye, dirs, occ_f, vx_f, vy_f, vz_f, px, py, bounds):
+    """Exact pure-NumPy tile-accelerated ray-occlusion test for single-origin frustum rays."""
+    import numpy as np
+
+    x_lo, x_hi, y_lo, y_hi = bounds
+    blocked = np.zeros(len(dirs), dtype=bool)
+    straddle = vz_f.min(axis=1) <= 1e-6
+    if np.any(straddle):
+        blocked |= _moller_trumbore_blocked(eye, dirs, occ_f[straddle])
+    front_mask = ~straddle
+    if not np.any(front_mask):
+        return blocked
+    occ_front = occ_f[front_mask]
+    inv_dx = _RAY_TILE_X / max(x_hi - x_lo, 1e-9)
+    inv_dy = _RAY_TILE_Y / max(y_hi - y_lo, 1e-9)
+    tri_csr = _tile_bin_tris(
+        vx_f[front_mask] / vz_f[front_mask],
+        vy_f[front_mask] / vz_f[front_mask],
+        x_lo,
+        y_lo,
+        inv_dx,
+        inv_dy,
+    )
+    if tri_csr is None:
+        return blocked
+    t_starts, t_ends, t_ids = tri_csr
+    n_tiles = _RAY_TILE_X * _RAY_TILE_Y
+    rx = np.clip(np.floor((px - x_lo) * inv_dx).astype(np.int32), 0, _RAY_TILE_X - 1)
+    ry = np.clip(np.floor((py - y_lo) * inv_dy).astype(np.int32), 0, _RAY_TILE_Y - 1)
+    r_tid = rx * _RAY_TILE_Y + ry
+    r_order = np.argsort(r_tid, kind="stable")
+    r_counts = np.bincount(r_tid[r_order], minlength=n_tiles)
+    r_ends = np.cumsum(r_counts)
+    r_starts = r_ends - r_counts
+    both = np.flatnonzero((r_counts > 0) & (t_ends > t_starts))
+    for tile in both.tolist():
+        r_idx = r_order[r_starts[tile] : r_ends[tile]]
+        r_idx = r_idx[~blocked[r_idx]]
+        if not len(r_idx):
+            continue
+        occ_tile = occ_front[t_ids[t_starts[tile] : t_ends[tile]]]
+        hit = _moller_trumbore_blocked(eye, dirs[r_idx], occ_tile)
+        if np.any(hit):
+            blocked[r_idx[hit]] = True
+    return blocked
+
+
+def _pane_surface_cells(pane: _Pane):
+    """Return `(s, t, valid, pts)` for every occupied cell centre of `pane`, lifted to
+    the exact 3D glass surface (undoing `pane.lift`'s `-LIFT * pane.out` shift so
+    opaque frits 0.2-5 mm inward of the glass pinch-weld sit strictly at `t < 1.0`)."""
+    import numpy as np
+
+    from dsfforza import _accel
+
+    if pane._filled_2d is not None:
+        fi, fj = np.nonzero(pane._filled_2d)
+        s = pane.s0 + (fi.astype(np.float64) + 0.5) * CELL
+        t = pane.t0 + (fj.astype(np.float64) + 0.5) * CELL
+    else:
+        cells = [pane._centre(i, j) for i, j in pane.filled]
+        if not cells:
+            return None
+        s = np.array([c[0] for c in cells], dtype=np.float64)
+        t = np.array([c[1] for c in cells], dtype=np.float64)
+    if len(s) == 0:
+        return None
+    out_shift = np.asarray(pane.out, dtype=np.float64) * LIFT
+    if pane._c_flat is not None and len(pane._c_flat) and _accel.load() is not None:
+        pane._ensure_lift_arrays()
+        cs, ce, ct = pane._c_csr_arr
+        res = _accel.glass_pane_lift_batch(
+            pane._tri_q_arr,
+            pane._tri_pts_arr,
+            pane._tri_nrm_arr,
+            pane.out,
+            pane._gw,
+            pane._gh,
+            cs,
+            ce,
+            ct,
+            pane._c_ci,
+            pane._c_cj,
+            pane._c_flat,
+            pane.s0,
+            pane.t0,
+            CELL,
+            LIFT,
+            np.column_stack((s, t)),
+        )
+        if res is not None:
+            ok, pos, _ = res
+            valid = np.flatnonzero(ok).astype(np.int64, copy=False)
+            if not len(valid):
+                return None
+            pts = pos[valid] + out_shift[None, :]
+            fin_pts = np.isfinite(pts).all(axis=1)
+            if not fin_pts.all():
+                pts, valid = pts[fin_pts], valid[fin_pts]
+            return (s, t, valid, pts) if len(pts) else None
+    lifted = pane.lift_many(list(zip(s.tolist(), t.tolist(), strict=True)))
+    valid_i = [k for k, r in enumerate(lifted) if r is not None]
+    if not valid_i:
+        return None
+    pts = np.array([lifted[k][0] for k in valid_i], dtype=np.float64) + out_shift[None, :]
+    valid = np.asarray(valid_i, dtype=np.int64)
+    fin_pts = np.isfinite(pts).all(axis=1)
+    if not fin_pts.all():
+        pts, valid = pts[fin_pts], valid[fin_pts]
+    return (s, t, valid, pts) if len(pts) else None
+
+
+def _aabb_cull_occluders(eye, pts, occ):
+    """Fast sequential 3D AABB prefilter of `occ` against `{eye} U pts`."""
+    import numpy as np
+
+    lo = np.minimum(eye, pts.min(axis=0)) - 1e-4
+    hi = np.maximum(eye, pts.max(axis=0)) + 1e-4
+    out = occ
+    for axis in (2, 0, 1):
+        c = out[:, :, axis]
+        lo_a, hi_a = float(lo[axis]), float(hi[axis])
+        m = ((c[:, 0] >= lo_a) | (c[:, 1] >= lo_a) | (c[:, 2] >= lo_a)) & (
+            (c[:, 0] <= hi_a) | (c[:, 1] <= hi_a) | (c[:, 2] <= hi_a)
+        )
+        out = out[m]
+        if not len(out):
+            return out
+    return out
+
+
+def _frustum_cull_occluders(eye, occ, fwd, right, up, bounds, z_max: float):
+    """Conservative 6-plane eye-frustum prefilter returning `(occ_f, vx_f, vy_f, vz_f)`."""
+
+    x_lo, x_hi, y_lo, y_hi = bounds
+    pad = 1e-6
+    vz = (occ @ fwd) - float(eye @ fwd)
+    k1 = (vz.max(axis=1) > pad) & (vz.min(axis=1) < z_max + pad)
+    occ, vz = occ[k1], vz[k1]
+    if not len(occ):
+        return occ, None, None, None
+    vx = (occ @ right) - float(eye @ right)
+    k2 = (vx >= x_lo * vz - pad).any(axis=1) & (vx <= x_hi * vz + pad).any(axis=1)
+    occ, vx, vz = occ[k2], vx[k2], vz[k2]
+    if not len(occ):
+        return occ, None, None, None
+    vy = (occ @ up) - float(eye @ up)
+    k3 = (vy >= y_lo * vz - pad).any(axis=1) & (vy <= y_hi * vz + pad).any(axis=1)
+    return occ[k3], vx[k3], vy[k3], vz[k3]
+
+
+def _ray_blocked_bvh(eye, dirs, occ_f):
+    """Exact two-sided BVH ray test via `_accel.ray_hits_bvh`, or `None` if unavailable."""
+    import numpy as np
+
+    from dsfforza import _accel
+
+    if _accel.load() is None:
+        return None
+    bvh = _accel.body_sky_bvh_create(np.ascontiguousarray(occ_f, dtype=np.float64))
+    if bvh is None:
+        return None
+    try:
+        origins = np.broadcast_to(eye[None, :], dirs.shape).copy()
+        return _accel.ray_hits_bvh(bvh, origins, dirs, t_min=_RAY_T_MIN, t_max=_RAY_T_MAX, two_sided=True)
+    finally:
+        bvh.close()
+
+
+def _ray_blocked_by_occluders(eye, pts, occ):
+    """Return `(len(pts),)` bool array where the ray from `eye` to `pts[k]` is strictly
+    blocked by an opaque triangle in `occ`, or `None` when no occluder meets the frustum."""
+    import numpy as np
+
+    occ_aabb = _aabb_cull_occluders(eye, pts, occ)
+    if not len(occ_aabb):
+        return None
+    fin_occ = np.isfinite(occ_aabb).all(axis=(1, 2))
+    if not fin_occ.all():
+        occ_aabb = occ_aabb[fin_occ]
+        if not len(occ_aabb):
+            return None
+    dirs = pts - eye[None, :]
+    mean_d = dirs.mean(axis=0)
+    norm_d = float(np.linalg.norm(mean_d))
+    if not math.isfinite(norm_d) or norm_d < 1e-6:
+        return None
+    fwd = mean_d / norm_d
+    ref = np.array([0.0, 1.0, 0.0]) if abs(float(fwd[1])) < 0.9 else np.array([1.0, 0.0, 0.0])
+    right = np.cross(ref, fwd)
+    right /= np.linalg.norm(right)
+    up = np.cross(fwd, right)
+    rz = dirs @ fwd
+    if float(rz.min()) > 1e-4:
+        px = (dirs @ right) / rz
+        py = (dirs @ up) / rz
+        bounds = (float(px.min()), float(px.max()), float(py.min()), float(py.max()))
+        occ_f, vx_f, vy_f, vz_f = _frustum_cull_occluders(eye, occ_aabb, fwd, right, up, bounds, float(rz.max()))
+        if not len(occ_f):
+            return None
+        fast = _ray_blocked_bvh(eye, dirs, occ_f)
+        if fast is not None:
+            return fast
+        return _ray_blocked_tiled(eye, dirs, occ_f, vx_f, vy_f, vz_f, px, py, bounds)
+    fast = _ray_blocked_bvh(eye, dirs, occ_aabb)
+    if fast is not None:
+        return fast
+    return _moller_trumbore_blocked(eye, dirs, occ_aabb)
+
+
+def _ray_trim_cells(pane: _Pane, eye_dsf, occluders):
+    """Return `(s_vis, t_vis)` of `pane` cells unoccluded from `eye_dsf` by opaque
+    `occluders` (N, 3, 3) in DSF model space, or `None` when nothing is trimmed or
+    fail-closed guards trigger (invalid input, empty occluders, or visible daylight
+    opening smaller than `MIN_WINDOW_AREA` / degenerate 1D span)."""
+    import numpy as np
+
+    eye = np.asarray(eye_dsf, dtype=np.float64)
+    if eye.shape != (3,) or not np.isfinite(eye).all():
+        return None
+    occ = np.asarray(occluders, dtype=np.float64)
+    if occ.ndim != 3 or occ.shape[1:] != (3, 3) or len(occ) == 0:
+        return None
+    cells = _pane_surface_cells(pane)
+    if cells is None:
+        return None
+    s, t, valid, pts = cells
+    blocked = _ray_blocked_by_occluders(eye, pts, occ)
+    if blocked is None or not np.any(blocked):
+        return None
+    vis = valid[~blocked]
+    if len(vis) * CELL * CELL < MIN_WINDOW_AREA:
+        return None
+    s_vis, t_vis = s[vis], t[vis]
+    if float(s_vis.max() - s_vis.min()) < CELL or float(t_vis.max() - t_vis.min()) < CELL:
+        return None
+    return s_vis, t_vis
+
+
 class _Rim:
     """A pane's rim seen from the centre of its box: in each of RIM_BINS
     directions, how far out the glass reaches, in units of the box's half
     extents (1 on the box's edges)."""
 
-    def __init__(self, pane: _Pane):
+    def __init__(self, pane: _Pane, *, coords: tuple | None = None):
         import numpy as np
 
         half = CELL / 2  # cell centres: the glass reaches half a cell further
-        if pane._filled_2d is not None:
+        if coords is not None:
+            s, t = coords
+        elif pane._filled_2d is not None:
             fi, fj = np.nonzero(pane._filled_2d)
             s = pane.s0 + (fi.astype(np.float64) + 0.5) * CELL
             t = pane.t0 + (fj.astype(np.float64) + 0.5) * CELL
@@ -1475,8 +1806,14 @@ class Donors:
         sets: list[DonorSet] | None = None,
         load=None,
         eye_z: float | None = None,
+        eye_dsf: tuple[float, float, float] | None = None,
+        occluders=None,
     ):
+        if eye_z is None and eye_dsf is not None:
+            eye_z = float(eye_dsf[2])
         self.eye_z = eye_z
+        self.eye_dsf = tuple(float(c) for c in eye_dsf) if eye_dsf is not None else None
+        self.occluders = occluders
         self.taken: set[tuple] = set()
         self._windows: dict[tuple, HostWindow] = {}
         if windows is not None:
@@ -1495,10 +1832,19 @@ class Donors:
         self.sets = sets or []
         self._load = load
 
-    def fresh(self, eye_z: float | None = None) -> Donors:
+    def fresh(
+        self,
+        eye_z: float | None = None,
+        *,
+        eye_dsf: tuple[float, float, float] | None = None,
+        occluders=None,
+    ) -> Donors:
         """The same windows, none taken, for one conversion attempt whose driver's eye
-        is at z = eye_z (DSF model space, as the converted glass)."""
-        out = Donors(sets=self.sets, load=self._load, eye_z=eye_z)
+        is at z = eye_z (DSF model space, as the converted glass), optionally with the
+        full 3D `eye_dsf` and opaque kind-1 `occluders` for windscreen rim trimming."""
+        if eye_z is None and eye_dsf is not None:
+            eye_z = float(eye_dsf[2])
+        out = Donors(sets=self.sets, load=self._load, eye_z=eye_z, eye_dsf=eye_dsf, occluders=occluders)
         out._windows = self._windows
         return out
 
@@ -1931,10 +2277,18 @@ class InteriorGlass:
     window. Every donor triangle that lands on its window is kept, seen from
     the driver's eye or not: the donor draws all its own window layers."""
 
-    def __init__(self, host: Donors | list[HostWindow] | None = None):
+    def __init__(
+        self,
+        host: Donors | list[HostWindow] | None = None,
+        *,
+        eye_dsf: tuple[float, float, float] | None = None,
+        occluders=None,
+    ):
         self.frames = SlotMapper()
         self.items: dict[str, list] = defaultdict(list)
         self.donors = host if isinstance(host, Donors) else Donors(windows=list(host or []))
+        self.eye_dsf = tuple(float(c) for c in eye_dsf) if eye_dsf is not None else self.donors.eye_dsf
+        self.occluders = occluders if occluders is not None else self.donors.occluders
         self.report: dict[str, dict] = {}
 
     def add(self, section: str, pts, normals, skies, s9: bytes, material: str | None = None) -> str:
@@ -1950,20 +2304,38 @@ class InteriorGlass:
             panes[group] = _Pane(self.items[group], a_axis, b_axis, self.frames.normal(group))
         return panes
 
+    def _rim(self, group: str, pane: _Pane) -> _Rim:
+        """Rim used to match and place crack/shard overlays on `group`: for the
+        front windscreen, ray-trimmed from `eye_dsf` against opaque kind-1
+        `occluders` so overlays hug the true visible daylight opening instead of
+        being buried behind ceramic frits, pillars, headliners, cowls, or banners."""
+        if (
+            self.eye_dsf is not None
+            and self.occluders is not None
+            and "/lamp/" not in group
+            and self.frames.slot(group) == "windscreen"
+        ):
+            coords = _ray_trim_cells(pane, self.eye_dsf, self.occluders)
+            if coords is not None:
+                return _Rim(pane, coords=coords)
+        return _Rim(pane)
+
     def triangles(self) -> list[tuple[list, str]]:
         """[(three (position, uv, normal, sky, s9) vertices, region)], region a
         key of INTERIOR_BLOCKS, or "slot:<name>" for the surface of side glass
         behind the driver's eye (on its exterior slot, _window)."""
         panes = self.panes()
-        donors = self._match(
-            {g: pane for g, pane in panes.items() if "/lamp/" not in g and pane.area >= MIN_WINDOW_AREA and pane.rim}
-        )
+        eligible = {
+            g: pane for g, pane in panes.items() if "/lamp/" not in g and pane.area >= MIN_WINDOW_AREA and pane.rim
+        }
+        rims = {g: self._rim(g, pane) for g, pane in eligible.items()}
+        donors = self._match(eligible, rims=rims)
         out = []
         for group in sorted(self.items):
-            out += self._window(group, panes[group], donors.get(group))
+            out += self._window(group, panes[group], donors.get(group), rim=rims.get(group))
         return out
 
-    def _window(self, group: str, pane: _Pane, donor: tuple | None) -> list:
+    def _window(self, group: str, pane: _Pane, donor: tuple | None, *, rim: _Rim | None = None) -> list:
         from collections import Counter
 
         items = self.items[group]
@@ -2030,7 +2402,7 @@ class InteriorGlass:
         if donor is None:
             return out
         chosen, rms = donor
-        overlay = self._overlay(pane, self.donors.window(chosen), s9)
+        overlay = self._overlay(pane, self.donors.window(chosen), s9, rim=rim)
         if not overlay:
             return out
         regions = Counter(region for _, region in overlay)
@@ -2113,7 +2485,9 @@ class InteriorGlass:
             return False
         return max(p[2] for it in self.items[group] for p in it[0]) < eye
 
-    def _match(self, panes: dict[str, _Pane]) -> dict[str, tuple[DonorSet, float]]:
+    def _match(
+        self, panes: dict[str, _Pane], *, rims: dict[str, _Rim] | None = None
+    ) -> dict[str, tuple[DonorSet, float]]:
         """Window group -> (the vanilla window whose cracks and shards it takes, the
         RMS move in metres): of the vanilla windows of its kind and side not yet
         taken (_kind, Donors) whose unit-box normalized RMS corner move does not
@@ -2126,7 +2500,7 @@ class InteriorGlass:
             kind = self._kind(group)
             if kind is None:
                 continue
-            rim = _Rim(pane)
+            rim = rims[group] if rims is not None and group in rims else self._rim(group, pane)
             for d in self.donors.candidates(*kind):
                 rms, _, nrms = _mismatch_metrics(d, rim)
                 if nrms <= 1.0:
@@ -2138,7 +2512,7 @@ class InteriorGlass:
                 self.donors.taken.add((d.car, d.s9))
         return out
 
-    def _overlay(self, pane: _Pane, host: HostWindow, s9) -> list:
+    def _overlay(self, pane: _Pane, host: HostWindow, s9, *, rim: _Rim | None = None) -> list:
         """The host window's crack and shard triangles on this window. They move
         as their host pieces (_pieces: triangles joined by shared vertices), each
         piece as one rigid body, as vanilla moves them between windows. A piece
@@ -2166,7 +2540,8 @@ class InteriorGlass:
         hrim, fin_heights, overhang = host.rim, host.fin_heights, host.overhang
         if hrim is None:
             return []
-        rim = _Rim(pane)
+        if rim is None:
+            rim = _Rim(pane)
         # Frames of opposite handedness mirror the plane coordinates, and with them
         # each triangle's facing (_turn_normal).
         flip = _dot(ha, _cross(hb, hn)) * _dot(pane.a, _cross(pane.b, pane.out)) < 0

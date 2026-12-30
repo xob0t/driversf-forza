@@ -3926,3 +3926,59 @@ racing stripes, woodgrain trim, and contrasting mirror/pillar/wing artwork.
     decimation, `0` mips shed; peak kind-1 `NONR` `0x2F0` (`<= 0x1000`), peak
     `MDXN` `0xA58800` / `VEHC` read `0xA5C000` (`10.36 MiB <= 32 MiB`, `0`
     budget overflows).
+
+## Ray-trimmed windscreen rim for DriverEye cracks and shards (confirmed-static)
+
+In-game Pass-B `-GlassLadder` tests showed zero visible DriverEye windscreen
+cracks or shatter fringe on all 4 tested FH4 cars (`ACU_RSXTypeS_02`,
+`MER_SLSAMG_11`, `FOR_SVTRaptor_12`, `FOR_14_FiestaGRC_17`) versus clear
+full-rim shards on Vanilla 227. Static raycasting from `head_camera(upvh, vo3d)`
+(`eye_dsf`) to kind-1 windscreen `shard_bright` triangles inside DriverEye FOV
+(`|az| <= 35 deg`, `|el| <= 22 deg`) against kind-1 opaque geometry showed why:
+FH4 ships opaque interior `black_glass`/`gls_limotint` ceramic frits
+(`307/759` cars) 0.2–5 mm inward of the glass pinch-weld, plus thick
+`Pillar`/`overheadconsole_a` headliners, `Dash`/`dashpad_a` cowls, and interior
+windscreen banners extending `11–21 cm` past the visible daylight opening.
+`InteriorGlass._overlay` (`convert/glass.py`) rooted donor cracks and shards on
+the full outer pinch-weld `_Rim(pane)`, burying the 3–7 cm donor shard fringe
+behind opaque `_Interior` geometry (FH4 `n = 22` windscreens: median `62.2%`
+occluded, p90 `93.8%`, `9/22` with `0` visible upper shards `el > +2 deg`).
+
+**Rule (pure ray geometry, zero fitted constants, zero per-car exceptions):**
+
+- `cockpit/interior.py` (`_cockpit_occluder_tris`) collects all opaque kind-1
+  triangles in DSF model space from the current cockpit LOD-0 and shell sections
+  (excluding `INTERIOR_GLASS` and skipped subsections; respecting `route.selected`
+  for `clip >= 0` decal/banner routes) and passes `eye_dsf` + `occluders` via
+  `Donors.fresh` into `glass.InteriorGlass`.
+- For `slot == "windscreen"` (non-lamp) only, `glass._ray_trim_cells` lifts each
+  occupied `_Pane` grid cell to the exact 3D glass surface (undoing `-LIFT *
+  pane.out` so frits `< 2 mm` inward sit strictly at `t < 1.0`), prefilters
+  occluders by 3D AABB + 6-plane eye frustum, and excludes cells hit by an
+  opaque triangle in `(1e-4, 1.0 - 1e-4)` via exact two-sided Möller–Trumbore
+  (matching `_Interior` `D3DCULL_NONE`, accelerated via `_accel.ray_hits_bvh`
+  with a pure-NumPy tile-binned fallback).
+- Only `_Rim` (used by donor matching `_match` and overlay placement `_overlay`)
+  is trimmed; the intact windscreen `surface` mesh stays full outer extent.
+- Fail-closed fallback: invalid/non-finite inputs, missing `eye_dsf`/`occluders`,
+  or `< MIN_WINDOW_AREA` (`0.02 m^2`) / 1D-degenerate visible cells fall back to
+  the unculled `_Rim(pane)`.
+
+**Verification (`ocean`, paired `--host-free` BEFORE `872a2f11` vs AFTER):**
+
+- **FH4 (`24` built, `22` windscreens + `2` open-cockpit no-windscreen cars,
+  including `4` Pass-B cars and `4` `banner_sheet` cars):** `shard_bright`
+  occlusion median `62.2% -> 12.4%` (p90 `93.8% -> 23.8%`), visible upper shards
+  (`el > +2 deg`) median `18 -> 130`, zero-upper-shard cars `9/22 -> 0/22`,
+  `24/24` `dsfcar.validate` PASS (`ACU_RSXTypeS_02` `76.4% -> 1.8%`,
+  `MER_SLSAMG_11` `88.9% -> 14.8%` / `up 0 -> 146`, `FOR_SVTRaptor_12`
+  `98.5% -> 33.8%` / `up 0 -> 35`, `FOR_14_FiestaGRC_17` `73.9% -> 35.5%` /
+  `up 0 -> 52`; `FOR_FocusRSRXG10_16` `84.1% -> 10.1%` / `up 0 -> 98`,
+  `FOR_HooniganFiestaWRC_17` `47.0% -> 11.1%` / `up 0 -> 151`).
+- **FM4 controls (`6` cars):** occlusion median `20.8% -> 10.6%`, visible upper
+  shards median `100 -> 136`, `0/6` zero, `6/6` `dsfcar.validate` PASS,
+  `render_compare diff` `0 drawn differently` (intact glass surfaces unchanged).
+- **Runtime overhead (`n = 28` full windscreens on loaded `ocean`, `nice -n 19`):**
+  `_ray_trim_cells` median `19.0 ms/car` (`min 10.4 ms`, `p90 23.0 ms`,
+  `max 30.3 ms`); total 20-car FH4 fleet wall time `2m37s -> 2m34s`.
+
