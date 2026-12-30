@@ -1594,9 +1594,6 @@ housings are restored to metallic PBR reflectance:
 | `BMW_M4GTS_16` (`rad_ch1+2`) | changed | `0.554, -0.068, 2.060` | 23,562 (161) |
 | `MAZ_RX7_97` / `AUD_RS2_95` (controls) | byte-identical | — | 0 / 0 |
 
-Still open under `#1244`: PR D (`(int_)m_ch{1,2}normglossalphaemissive`
-metallic IBL & emission masks on active `LIGHTS` draws).
-
 ## Scale-invariant emission chromaticity & RGB emission maps (#1244 PR C, confirmed-static)
 
 Disassembling `CarLightScenario.pc.pso` (and `lbk_ch1normal_ch3illuminationCarLightScenario.pc.vso`)
@@ -1609,22 +1606,29 @@ shader, ASI change, or fitted constant:
 
 | Shader family | CBMP / TXMP | Switch(es) & PS/VS lines | Emission RGB formula |
 | --- | --- | --- | --- |
-| `lighting_ch1simple`, `lighting_rainlightch1(_nofade)` | `0x68c`/`0x7f0`, `0x6d4`/`0x77c` | `[8].z` `3755275132`, `[8].w` `128760095` (L145–154 / L141–150) | `(T5[16].rgb if 3755275132 else (1,1,1))` if `128760095`, else `T5[16].r * 1149437674` (`2408123936`, `UV0 * 694459652`, `S1[1]`) |
+| `lighting_ch1simple` | `0x68c` / `0x7f0` | `[8].z` `3755275132`, `[8].w` `128760095` (L145–154) | `(T5[16].rgb if 3755275132 else (1,1,1))` if `128760095`, else `T5[16].r * 1149437674` (`2408123936`, `UV0 * 694459652`, `S1[1]`) |
+| `lighting_rainlightch1`, `lighting_rainlightch1_nofade` | `0x6d4`/`0x838`, `0x77c`/`0x8c8` | `[7].z` `3755275132`, `[7].w` `128760095` (L141–150) | `(T5[16].rgb if 3755275132 else (1,1,1))` if `128760095`, else `T5[16].r * 1149437674` (`2408123936`, `UV0 * 694459652`, `S1[1]`) |
 | `lighting_ch1simple_wrad` | `0x704` / `0x9b0` | `[15].z` `3755275132` (L148–153, L193; no `128760095`) | `(T5[16].rgb if 3755275132 else (1,1,1)) * 1149437674` (`2408123936`, `UV0 * 694459652`, `S1[1]`) |
 | `lighting_ch{1,2}normlite_ch1mask*`, `lighting_nomaps`, `lighting_flashinglights_001` | CBMP scalar | None (always scalar) | `T.r * 1149437674` |
-| `lighting_ch1normlitertint`, `(int_)m_ch1normglossalphaemissive` | `0x734`, `0x764`/`0x7c4` | `128760095` (L139–143 / L833–836 / L189–192) | `T_emit.rgb` if `128760095` else `T_emit.r * 3272132913` (`1156339763`, `UV0 * 763429556`, `S1[1]`) |
-| `lbk_ch1normal_ch{1,3}illumination` | `0x794` / `0x990` | `128760095`, `1547525043` (PS L171–180; CH3 VS L353 `v1.xy = TEXCOORD2`) | `T6[18](r1 * 763429556) + (T4[16](uv{0\|2} * 3582298242) if 1547525043 else 0)` if `128760095`, else `r5.x * 3272132913` (`T6 = 1156339763`, `T4 = 2343487776`) |
-| `glm_*`, `gls_ch1glossopacityemissive(_lego)`, `lighting_gls_*`, `gls_litch2bump_ch1masktint`, `ch3_nonmetallightbuckets` | `0x764` / `0x9e4` (`gls_ch1`) | `4285001346` (`200487307` gate on `GLASS_EMISSIVE_SHADERS`, L1184–1189; `3589082118` T8 check on `glm_*_ch1mask`) | `T_emit.rgb` if `4285001346` else `T_emit.r * 2614023278` (`1156339763`, `UV{0\|1} * 763429556`, `S1[1]`) |
+| `lighting_ch1normlitertint`, `(int_)m_ch1normglossalphaemissive` | `0x734`, `0x764`/`0x7c4` | `200487307` gate, `128760095` (L139–143 / L833–836 / L189–192) | `T_emit.rgb` if `128760095` else `T_emit.r * 3272132913` (`1156339763`, `UV0 * 763429556`, `S1[1]`) |
+| `lbk_ch1normal_ch{1,3}illumination` | `0x794` / `0x990` | `200487307` gate, `128760095`, `1547525043` (PS L171–180; CH3 VS L353 `v1.xy = TEXCOORD2`) | `T6[18](r1 * 763429556) + (T4[16](uv{0\|2} * 3582298242) if 1547525043 else 0)` if `128760095`, else `r5.x * 3272132913` (`T6 = 1156339763`, `T4 = 2343487776`) |
+| `gls_ch1glossopacityemissive(_lego)` | `0x764` / `0x9e4` | `200487307` gate, `4285001346` (L1184–1189) | `T10[22].rgb` if `4285001346` else `T10[22].r * 2614023278` (`1156339763`, `UV0 * 763429556`, `S1[1]`) |
+| `glm_*`, `lighting_gls_*`, `gls_litch2bump_ch1masktint` | CBMP / TXMP | `4285001346` (`200487307` gate on `glm_*`; `3589082118` T8 check on `glm_*_ch1mask`) | `T_emit.rgb` if `4285001346` else `T_emit.r * 2614023278` (`1156339763`, `UV{0\|1} * 763429556`, `S7[12]` with confirmed `AddressU/V = 1` wrap) |
 | `PATTERN_GLASS_SHADERS` (`gls_ch1normmaskglossch2norm`, `lighting_gls_2ch2maps_ch1lerp`) | `0x764`/`0x794` | `200487307` gate (L1284–1285 / L1195–1196) | `lerp(3519705867, 1210586378, T_mask.r)` (`3686404753`, `UV0`, `S1[1]`) |
-| `(int_)m_ch2normglossalphaemissive` | CBMP scalar | None (always scalar; IBL deferred to PR D) | `T.r * 2614023278` |
+| `(int_)m_ch2normglossalphaemissive` | CBMP scalar | `200487307` gate (always scalar; IBL deferred to PR D) | `T.r * 2614023278` |
 
 Key implementation facts derived directly from DXBC and source data:
 
 - **Scale-invariant unit chromaticity** `u = c / max(c)` (`materials.unit_chromaticity`,
   `materials.emission_mode`) decouples lamp hue from FH4's unmapped absolute
   lit-gain scaling (`1866843633 * 325377669`, blocked on `CB2[3][1141].z`),
-  failing closed (`None`) on zero, negative, non-finite, or boolean vectors
-  (preserving DSF defaults on `Offset_Null` / zeroed emitters).
+  gating `lighting_ch1normlitertint`, `lbk_ch1normal_ch{1,3}illumination`,
+  `(int_)m_ch{1,2}normglossalphaemissive`, `GLASS_EMISSIVE_SHADERS`, and
+  `PATTERN_GLASS_SHADERS` on `EMISSIVE_ENABLED` (`200487307 is True`) so
+  disabled materials (e.g. `FOR_2_GT40_66`, `AST_DBR1_58`, `FOR_RS500_87`) and
+  zero/negative/non-finite/bool vectors fail closed (`None`), preserving DSF
+  defaults. `ch3_nonmetallightbuckets` (`0` active stock draws, `UV2`) is
+  excluded so it fails closed cleanly.
 - **Hardware-linear RGB emission maps** (`sheets._decode_lens_rgb_bytes`,
   `Sheets._resolve_lamp_emission`): DXGI `UNORM` (`28, 71, 74, 77, 80, 98`) is
   decoded linearly, `UNORM_SRGB` (`29, 72, 75, 78, 99`) applies exact hardware
@@ -1632,17 +1636,24 @@ Key implementation facts derived directly from DXBC and source data:
   channels `(R, 0, 0)`, and signed/float/corrupt payloads (`81`, `95`,
   truncated) fail closed. Active `rgb_map` draws bake `max(T_lin.rgb)` (or
   `max(T_lin.rgb * u_col)` on `lighting_ch1simple_wrad`) into `Lights` alpha
-  via `S1[1]` periodic wrap on the shader's UV channel (`UV0` or `UV1`),
-  recovering blue/green luminance lost by red-only `T.r`, and compute
-  UV-footprint mean chromaticity `unit_chromaticity(mean_rgb)`. `lbk_rgb`
-  keeps uniform alpha (`1.0`) for view-reflected `T6[18]` and combines
-  `mean(T6) + uv_mean(T4)` on `UV0` (`ch1`) / `UV2` (`ch3`) when `1547525043`
-  is `True`.
-- **Non-lens active `gls_ch1glossopacityemissive`**: `_collect_lamp` admits
-  active (`200487307 == True`, non-`white_brake`) non-lens draws into
-  `plan_lamps` so their unconditional `T10[22]` (`1156339763`, L1185) emission
-  mask and chromaticity are baked while `backing_pbr() is None` keeps them on
-  `FORZA_LampBacking` (never `FORZA_FH4LampBacking`). Disabled
+  via periodic wrap (`S1[1]` / `S7[12]` `AddressU/V = 1`) on the shader's UV
+  channel (`UV0` or `UV1`), recovering blue/green luminance lost by red-only
+  `T.r`, and compute UV-footprint mean chromaticity
+  `unit_chromaticity(mean_rgb)`. `lbk_rgb` keeps uniform alpha (`1.0`) for
+  view-reflected `T6[18]` and combines `mean(T6) + uv_mean(T4)` on `UV0`
+  (`ch1`) / `UV2` (`ch3`) when `1547525043` is `True`.
+- **Non-lens active `gls_ch1glossopacityemissive` & shared-material safety**:
+  `_collect_lamp` admits active (`200487307 == True`, non-`white_brake`)
+  non-lens draws into `plan_lamps` so their unconditional `T10[22]`
+  (`1156339763`, L1185) emission mask and chromaticity are baked while
+  `backing_pbr() is None` keeps them on `FORZA_LampBacking` (never
+  `FORZA_FH4LampBacking`). `parts.py` -> `mesh_data()` -> `Sheets.uv(...,
+  lamp=...)` gates `lamp_cells` lookup on `fm.classify(tech) == (fm.TEXTURED,
+  fm.LIGHTS)` so non-`LIGHTS` (`dsf_trim_art`, e.g. `part=damage` on
+  `HUM_H1Alpha_06`, `MAZ_MX5_16`, `MCL_650S_15`, `TOY_2000GT_69`) sharing
+  `id(mat)` remain on solid swatch cells, and `plan_lamps()` aggregates
+  `lens = any(entry[3] for entry in group)` so mixed non-lens/`EMITTING_LENS`
+  groups (`BMW_M5_09` `gls_ML_CH1_Custom`) keep `lens=True`. Disabled
   `gls_ch1normmaskglossch2norm` (`200487307 == False`, 30 draws on 3 cars) and
   passive `fh4_reflector` draws are excluded.
 - **Peak-preserving plumbing** (`SceneSheets.emissions` -> `optics.fh4_emissions`
@@ -1655,17 +1666,17 @@ Key implementation facts derived directly from DXBC and source data:
 
 ### Stock replay and paired verification
 
-Full 759-car BEFORE (`15339b01`) vs AFTER replay on `ocean` (`0` errors before/
-after, `0` `Lights` atlas overlaps or OOB, `0` `backings` / `passive_lens` /
-`gauges` / `dial_alpha` / `banners` diffs, `0` role/technique diffs, `0` lost
-lamp cells):
+Full 759-car BEFORE (`2588be86`) vs AFTER replay on `ocean` (`0` errors before/
+after, `0` `Lights` atlas overlaps or OOB, `0` shared-material `dsf_trim_art`
+hijacks, `0` `backings` / `passive_lens` / `gauges` / `dial_alpha` / `banners`
+diffs, `0` role/technique diffs, `0` lost lamp cells):
 
-- **Resolved emission chromaticity**: `62,673` draws across `756` cars
-  (`16,319` `SceneSheets.emissions` entries across `22,045` `lamp_cells`, up
-  from `17,747` via `11,298` newly admitted active non-lens
+- **Resolved emission chromaticity**: `62,427` draws across `756` cars
+  (`16,263` `SceneSheets.emissions` entries across `22,045` `lamp_cells`, up
+  from `17,747` via `11,288` newly admitted active non-lens
   `gls_ch1glossopacityemissive` draws across `645` cars).
-- **Glow colour changed (`> 1e-3` linear vs FH1 default)**: `57,641` draws
-  across `756` cars (`scalar`: `55,772` / `756c`, `rgb_map`: `1,282` / `158c`,
+- **Glow colour changed (`> 1e-3` linear vs FH1 default)**: `57,406` draws
+  across `756` cars (`scalar`: `55,537` / `756c`, `rgb_map`: `1,282` / `158c`,
   `lbk_rgb`: `559` / `59c`, `pattern_lerp`: `28` / `3c`).
 - **Blue-white xenon (`B > R + 0.03`, `B > 0.8`)**: `7,998` draws across `313`
   cars (`710` draws / `78` cars via `rgb_map` + `lbk_rgb`, `285` cars scalar);

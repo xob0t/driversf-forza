@@ -445,7 +445,7 @@ class _MeshPool(carbin._VertexPool):
         super().__setstate__(pool)
 
 
-def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False, chrome=False, decoded=None):
+def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False, lamp=True, chrome=False, decoded=None):
     xyz, nrm, start, indices = decoded if decoded is not None else decode(model, mesh, shift)
     opacity = mat.params.parameters.get(OPACITY)
     heater = False
@@ -489,7 +489,9 @@ def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False, chrome=
             return xyz[:0], [], indices[:0], False
         uv = sheets.solid(colour, len(xyz))
     else:
-        uv = sheets.uv(mat, model, start, len(xyz), samples=samples, heater=heater, lamp_lens=lamp_lens, mesh=mesh)
+        uv = sheets.uv(
+            mat, model, start, len(xyz), samples=samples, heater=heater, lamp_lens=lamp_lens, lamp=lamp, mesh=mesh
+        )
     numpy_uv = bool(len(xyz)) and isinstance(uv[0][0], np.floating)
     numpy_uv1 = numpy_uv
     uv = np.asarray(uv, dtype=float).reshape(len(xyz), 2)

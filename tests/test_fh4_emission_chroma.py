@@ -17,6 +17,7 @@ from dsfforza.convert import forza_materials as fm
 from dsfforza.convert import lamp_shaders as ls
 from dsfforza.convert.dsf_materials import Texturing
 from dsfforza.convert.fh4 import materials
+from dsfforza.convert.fh4 import mesh as fh4_mesh
 from dsfforza.convert.fh4 import sheets as sh
 from dsfforza.formats import dds
 
@@ -116,6 +117,7 @@ def _lighting_mat(shader: str, fields: dict, *, name: str = "hl") -> Obj:
         1472405926: Obj(value=(0.2, 0.2, 0.2, 1.0)),
         2475239088: Obj(value=(0.5, 0.5, 0.5, 1.0)),
         fh4_lamps.LIGHT_OFFSET: Obj(type=4, value=13),
+        fh4_lamps.EMISSIVE_ENABLED: Obj(type=3, value=True),
     }
     base.update(fields)
     return Obj(name=name, params=Obj(shader_name=shader, parameters=base))
@@ -230,32 +232,55 @@ class UnitChromaticityAndEmissionModeTests(unittest.TestCase):
                 materials.emission_mode(shader, {materials.LIGHTING_EMISSION_COLOUR: Obj(value=col)}),
                 ("scalar", (1.0, 0.5, 0.0)),
             )
+        en_on = {fh4_lamps.EMISSIVE_ENABLED: Obj(value=True)}
+        en_off = {fh4_lamps.EMISSIVE_ENABLED: Obj(value=False)}
         for shader in materials.CH1_METAL_EMIT_SHADERS:
-            self.assertEqual(
+            f_sc = {**en_on, materials.EMIT_RGB_MAP: Obj(value=False), materials.METAL_EMISSION_COLOUR: Obj(value=col)}
+            f_rgb = {**en_on, materials.EMIT_RGB_MAP: Obj(value=True)}
+            self.assertEqual(materials.emission_mode(shader, f_sc), ("scalar", (1.0, 0.5, 0.0)))
+            self.assertEqual(materials.emission_mode(shader, f_rgb), ("rgb_map", 1156339763, 763429556, 0, None))
+            # Flip ONLY EMISSIVE_ENABLED to False or omit it -> fails closed (e.g. FOR_2_GT40_66, AST_DBR1_58)
+            self.assertIsNone(materials.emission_mode(shader, {**f_sc, **en_off}))
+            self.assertIsNone(materials.emission_mode(shader, {**f_rgb, **en_off}))
+            self.assertIsNone(
                 materials.emission_mode(
                     shader, {materials.EMIT_RGB_MAP: Obj(value=False), materials.METAL_EMISSION_COLOUR: Obj(value=col)}
-                ),
-                ("scalar", (1.0, 0.5, 0.0)),
-            )
-            self.assertEqual(
-                materials.emission_mode(shader, {materials.EMIT_RGB_MAP: Obj(value=True)}),
-                ("rgb_map", 1156339763, 763429556, 0, None),
+                )
             )
             self.assertIsNone(materials.emission_mode(shader, {}))
         for shader in materials.CH2_METAL_EMIT_SHADERS:
-            self.assertEqual(
-                materials.emission_mode(shader, {materials.EMISSION_COLOUR: Obj(value=col)}),
-                ("scalar", (1.0, 0.5, 0.0)),
-            )
+            f_ch2 = {**en_on, materials.EMISSION_COLOUR: Obj(value=col)}
+            self.assertEqual(materials.emission_mode(shader, f_ch2), ("scalar", (1.0, 0.5, 0.0)))
+            self.assertIsNone(materials.emission_mode(shader, {**f_ch2, **en_off}))
+            self.assertIsNone(materials.emission_mode(shader, {materials.EMISSION_COLOUR: Obj(value=col)}))
         for shader, ch in (("lbk_ch1normal_ch1illumination", 0), ("lbk_ch1normal_ch3illumination", 2)):
+            f_lbk_sc = {
+                **en_on,
+                materials.EMIT_RGB_MAP: Obj(value=False),
+                materials.METAL_EMISSION_COLOUR: Obj(value=col),
+            }
+            self.assertEqual(materials.emission_mode(shader, f_lbk_sc), ("scalar", (1.0, 0.5, 0.0)))
+            self.assertIsNone(materials.emission_mode(shader, {**f_lbk_sc, **en_off}))
             for add_t4 in (False, True):
-                f = {materials.EMIT_RGB_MAP: Obj(value=True), materials.LBK_ADD_EMIT_ENABLED: Obj(value=add_t4)}
+                f = {
+                    **en_on,
+                    materials.EMIT_RGB_MAP: Obj(value=True),
+                    materials.LBK_ADD_EMIT_ENABLED: Obj(value=add_t4),
+                }
                 self.assertEqual(
                     materials.emission_mode(shader, f),
                     ("lbk_rgb", 1156339763, add_t4, materials.LBK_ADD_EMIT_MAP, materials.LBK_ADD_EMIT_TILING, ch),
                 )
+                self.assertIsNone(materials.emission_mode(shader, {**f, **en_off}))
             # Missing 1547525043 switch fails closed
-            self.assertIsNone(materials.emission_mode(shader, {materials.EMIT_RGB_MAP: Obj(value=True)}))
+            self.assertIsNone(materials.emission_mode(shader, {**en_on, materials.EMIT_RGB_MAP: Obj(value=True)}))
+        # ch3_nonmetallightbuckets uses UV2 and has 0 active stock draws -> fails closed (None)
+        self.assertIsNone(
+            materials.emission_mode(
+                "ch3_nonmetallightbuckets",
+                {**en_on, materials.EMISSION_RGB_MAP: Obj(value=False), materials.EMISSION_COLOUR: Obj(value=col)},
+            )
+        )
 
     def test_glass_and_pattern_emission_modes_and_fail_closed_gates(self):
         # glm_ch2_illuminatingglass_ch1mask uses UV1 and rejects T8 switch != False
@@ -563,6 +588,68 @@ class PlanLampsAndChromaticityExtractionTests(unittest.TestCase):
         sheets_refl.plan_lamps({id(refl): [(model, mesh, refl, False, False)]})
         self.assertEqual(len(sheets_refl.backings), 1)
         self.assertEqual(sheets_refl.emissions, [])
+
+    def test_shared_mat_non_lights_draw_uses_swatch_not_lamp_cell(self):
+        # Shared id(mat) between an active LIGHTS draw (lamp=True) and a non-LIGHTS dsf_trim_art
+        # draw (lamp=False, e.g. part=damage on HUM_H1Alpha_06 / MAZ_MX5_16 / MCL_650S_15 / TOY_2000GT_69):
+        # LIGHTS draw must sample lamp_cells while dsf_trim_art must stay in solid swatch cells.
+        mat = _gls_mat(
+            {
+                materials.GLASS_TINT: Obj(value=(1.0, 0.013, 0.003, 1.0)),
+                fh4_lamps.GLASS_EMISSION_COLOUR: Obj(value=(0.74, 0.82, 1.0, 1.0)),
+            },
+            name="gls_shared",
+        )
+        model_l, mesh_l = _quad_model(mat=mat, part_name="headlightlbulbs")
+        model_d, mesh_d = _quad_model(mat=mat, part_name="damage")
+        sheets = fh4.Sheets(_ns())
+        sheets.plan_lamps({id(mat): [(model_l, mesh_l, mat, False, True)]})
+        self.assertIn(id(mat), sheets.lamp_cells)
+
+        # Through mesh_data (matching parts.py's lamp=fm.classify(tech) == (fm.TEXTURED, fm.LIGHTS)):
+        _, verts_l, _, _ = fh4_mesh.mesh_data(model_l, mesh_l, mat, "headlightlbulbs", 0.0, sheets, lamp=True)
+        _, verts_d, _, _ = fh4_mesh.mesh_data(model_d, mesh_d, mat, "damage", 0.0, sheets, lamp=False)
+        uv_l = np.asarray(verts_l._arrays[2])
+        uv_d = np.asarray(verts_d._arrays[2])
+
+        # Lamp cell sits at top of Lights (y < 0.5); solid swatches sit in the bottom swatch strip (y >= 0.75)
+        self.assertTrue((uv_l[:, 1] < 0.5).all(), f"LIGHTS UV expected in lamp_cells, got {uv_l}")
+        self.assertTrue((uv_d[:, 1] >= 0.75).all(), f"dsf_trim_art UV expected in swatch strip, got {uv_d}")
+        self.assertTrue(sheets.cells, "dsf_trim_art draw should allocate a solid swatch cell")
+
+    def test_plan_lamps_mixed_lens_false_then_true_aggregates_lens_true(self):
+        # Mixed [False, True] lens entries sharing id(mat) (e.g. BMW_M5_09 gls_ML_CH1_Custom L & R)
+        # must aggregate lens=True so the cell keeps its lens colour map and never registers as a backing.
+        mask_dds = _bc4_dds(200, fmt=80)
+        mat = Obj(
+            name="gls_ML_CH1_Custom",
+            params=Obj(
+                shader_name="glm_ch1_illuminatingglass_ch1mask",
+                parameters={
+                    materials.GLASS_TINT: Obj(value=(1.0, 0.0, 0.0, 1.0)),
+                    materials.LENS_MASK_ENABLED: Obj(value=True),
+                    materials.LENS_MASK: Obj(path="lmask.dds"),
+                    materials.LENS_MIN: Obj(value=0.0),
+                    materials.LENS_TILING: Obj(value=(1.0, 1.0)),
+                    1391041955: Obj(value=0.8),
+                    fh4_lamps.EMISSIVE_ENABLED: Obj(type=3, value=True),
+                    fh4_lamps.EMISSIVE_OFFSET: Obj(type=4, value=13),
+                    fh4_lamps.GLASS_EMISSION_RGB_MAP: Obj(type=3, value=False),
+                    fh4_lamps.GLASS_EMISSION_COLOUR: Obj(type=1, value=(0.74, 0.82, 1.0, 1.0)),
+                },
+            ),
+        )
+        m0, mesh0 = _quad_model(mat=mat, part_name="headlightl")
+        m1, mesh1 = _quad_model(mat=mat, part_name="glasslhl")
+        sheets = fh4.Sheets(_ns({"lmask.dds": mask_dds}))
+        sheets.plan_lamps({id(mat): [(m0, mesh0, mat, False, True), (m1, mesh1, mat, True, True)]})
+        self.assertEqual(sheets.backings, [])
+        self.assertEqual(len(sheets.emissions), 1)
+        # Lens mask (200/255 * red tint) baked into cell RGB (rather than solid full red 255)
+        pos = sheets.lamp_cells[id(mat)][1]
+        r_mean = float(np.asarray(sheets.lamp_images[pos].getchannel("R"), dtype=np.float64).mean())
+        self.assertLess(r_mean, 240.0)
+        self.assertGreater(r_mean, 200.0)
 
     def test_fail_closed_rgb_map_missing_corrupt_signed_or_bad_tiling(self):
         good_dds = _rgba8_dds(np.full((4, 4, 4), [64, 128, 255, 255], dtype=np.uint8), fmt=28)

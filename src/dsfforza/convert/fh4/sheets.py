@@ -1742,7 +1742,8 @@ class Sheets:
         mask_cache: dict[str, np.ndarray | None] = {}
         rgb_cache: dict[str, np.ndarray | None] = {}
         for i, (key, group) in enumerate(lamps.items()):
-            mat, lens = group[0][2], group[0][3]
+            mat = group[0][2]
+            lens = any(entry[3] for entry in group)
             active = any(entry[4] if len(entry) >= 5 else True for entry in group)
             x, y = (i % columns) * cw, (i // columns) * ch
             # Use the shader's constant F0 branch if T7/T8 is missing or the
@@ -2396,7 +2397,7 @@ class Sheets:
             uv[:, 1] = 1.0 - (1.0 - uv[:, 1]) * label[2][1]
         return atlas_uv(uv, x, y, w, h)
 
-    def uv(self, mat, model, start, count, *, samples=None, heater=False, lamp_lens=False, mesh=None):
+    def uv(self, mat, model, start, count, *, samples=None, heater=False, lamp_lens=False, lamp=True, mesh=None):
         if lamp_lens:
             # The native filter multiplies by the sampled RGB. Encode the
             # linear tint once for the Lights sRGB sampler.
@@ -2410,7 +2411,7 @@ class Sheets:
             tint = lens_tint(mat)
             rgb = tuple(round(paint.linear_to_srgb(c) * 255) for c in tint[:3])
             return self._solid_fallback(rgb, count)
-        if id(mat) in self.lamp_cells:
+        if lamp and id(mat) in self.lamp_cells:
             return self.lamp_uv(mat, model, start, count)
         if id(mat) in self.printed_gauges:
             window, (x, y) = self.printed_gauge_placements[id(mat)]

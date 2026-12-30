@@ -955,8 +955,8 @@ LBK_SCALES = {
 # - lbk_ch1normal_ch{1,3}illumination (@0x794, L171-180; CH3 VS L353 v1.xy = TEXCOORD2):
 #     sums T6[18](r1 * 763429556) with optional T4[16](uv{0|2} * 3582298242) gated by 1547525043,
 #     then replaces with r5.x * 3272132913 when 128760095 is zero.
-# - glm_* / gls_* / lighting_gls_* / ch3_nonmetallightbuckets:
-#     selects T_emit.rgb (1156339763) when 4285001346 else T_emit.r * 2614023278.
+# - glm_* / gls_* / lighting_gls_* / gls_litch2bump_ch1masktint:
+#     selects T_emit.rgb (1156339763) when 4285001346 else T_emit.r * 2614023278 (200487307 gate on GLASS_EMISSIVE_SHADERS).
 # - PATTERN_GLASS_SHADERS: interpolates 3519705867 -> 1210586378 by T_mask.r (L1284-1285 / L1195-1196).
 LIGHTING_EMISSION_COLOUR = 1149437674
 SIMPLE_RGB_MAP = 3755275132
@@ -977,7 +977,7 @@ SCALAR_LIGHTING_EMIT_SHADERS = frozenset(
         "lighting_flashinglights_001",
     }
 )
-GLASS_RGB_EMIT_SHADERS = fh4_lamps.GLASS_EMISSIVE_SHADERS | LIT_GLASS_SHADERS | frozenset({"ch3_nonmetallightbuckets"})
+GLASS_RGB_EMIT_SHADERS = fh4_lamps.GLASS_EMISSIVE_SHADERS | LIT_GLASS_SHADERS
 CH1_METAL_EMIT_SHADERS = frozenset(
     {"lighting_ch1normlitertint", "m_ch1normglossalphaemissive", "int_m_ch1normglossalphaemissive"}
 )
@@ -1032,6 +1032,8 @@ def _simple_emission_mode(shader: str, fields: dict) -> tuple | None:
 
 
 def _metal_emission_mode(shader: str, fields: dict) -> tuple | None:
+    if getattr(fields.get(fh4_lamps.EMISSIVE_ENABLED), "value", None) is not True:
+        return None
     use_rgb = getattr(fields.get(EMIT_RGB_MAP), "value", None)
     if use_rgb is False:
         return _scalar_mode(fields, METAL_EMISSION_COLOUR)
@@ -1097,6 +1099,8 @@ def emission_mode(shader: str | None, fields: dict | None) -> tuple | None:
     if shader in PATTERN_GLASS_SHADERS:
         return _pattern_emission_mode(fields)
     if shader in CH2_METAL_EMIT_SHADERS:
+        if getattr(fields.get(fh4_lamps.EMISSIVE_ENABLED), "value", None) is not True:
+            return None
         return _scalar_mode(fields, EMISSION_COLOUR)
     return None
 
