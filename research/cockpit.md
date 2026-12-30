@@ -3946,18 +3946,20 @@ occluded, p90 `93.8%`, `9/22` with `0` visible upper shards `el > +2 deg`).
 
 **Rule (pure ray geometry, zero fitted constants, zero per-car exceptions):**
 
-- `cockpit/interior.py` (`_cockpit_occluder_tris`) collects all opaque kind-1
-  triangles in DSF model space from the current cockpit LOD-0 and shell sections
-  (excluding `INTERIOR_GLASS` and skipped subsections; respecting `route.selected`
-  for `clip >= 0` decal/banner routes) and passes `eye_dsf` + `occluders` via
-  `Donors.fresh` into `glass.InteriorGlass`.
+- `cockpit/interior.py` (`_cockpit_occluder_tris`) collects all opaque static
+  kind-1 triangles in DSF model space from the current cockpit LOD-0 and shell
+  sections (excluding animated `steering_wheel`, `INTERIOR_GLASS`, skipped
+  subsections, unselected `clip >= 0` decal triangles, and
+  `Texturing._sub_dropped` alpha-cutout triangles) and passes `eye_dsf` +
+  `occluders` via `Donors` into `glass.InteriorGlass`.
 - For `slot == "windscreen"` (non-lamp) only, `glass._ray_trim_cells` lifts each
   occupied `_Pane` grid cell to the exact 3D glass surface (undoing `-LIFT *
   pane.out` so frits `< 2 mm` inward sit strictly at `t < 1.0`), prefilters
-  occluders by 3D AABB + 6-plane eye frustum, and excludes cells hit by an
-  opaque triangle in `(1e-4, 1.0 - 1e-4)` via exact two-sided Möller–Trumbore
-  (matching `_Interior` `D3DCULL_NONE`, accelerated via `_accel.ray_hits_bvh`
-  with a pure-NumPy tile-binned fallback).
+  occluders by 3D AABB + conservative 6-plane eye frustum (`vz.max > 0`), and
+  excludes cells hit by an opaque triangle in `(1e-4, 1.0 - 1e-4)` via exact
+  two-sided Möller–Trumbore matching `_accel.ray_hits_bvh` (`|det| >= 1e-12`,
+  `u >= 0`, `v >= 0`, `u + v <= 1`, `_Interior` `D3DCULL_NONE`, with a
+  pure-NumPy tile-binned fallback).
 - Only `_Rim` (used by donor matching `_match` and overlay placement `_overlay`)
   is trimmed; the intact windscreen `surface` mesh stays full outer extent.
 - Fail-closed fallback: invalid/non-finite inputs, missing `eye_dsf`/`occluders`,
@@ -3970,14 +3972,16 @@ occluded, p90 `93.8%`, `9/22` with `0` visible upper shards `el > +2 deg`).
   including `4` Pass-B cars and `4` `banner_sheet` cars):** `shard_bright`
   occlusion median `62.2% -> 12.4%` (p90 `93.8% -> 23.8%`), visible upper shards
   (`el > +2 deg`) median `18 -> 130`, zero-upper-shard cars `9/22 -> 0/22`,
-  `24/24` `dsfcar.validate` PASS (`ACU_RSXTypeS_02` `76.4% -> 1.8%`,
-  `MER_SLSAMG_11` `88.9% -> 14.8%` / `up 0 -> 146`, `FOR_SVTRaptor_12`
-  `98.5% -> 33.8%` / `up 0 -> 35`, `FOR_14_FiestaGRC_17` `73.9% -> 35.5%` /
-  `up 0 -> 52`; `FOR_FocusRSRXG10_16` `84.1% -> 10.1%` / `up 0 -> 98`,
-  `FOR_HooniganFiestaWRC_17` `47.0% -> 11.1%` / `up 0 -> 151`).
-- **FM4 controls (`6` cars):** occlusion median `20.8% -> 10.6%`, visible upper
-  shards median `100 -> 136`, `0/6` zero, `6/6` `dsfcar.validate` PASS,
-  `render_compare diff` `0 drawn differently` (intact glass surfaces unchanged).
+  `24/24` `dsfcar.validate` PASS. Spot-check after excluding `steering_wheel`:
+  `ACU_RSXTypeS_02` `76.4% -> 1.8%` (`up 0 -> 11`), `MER_SLSAMG_11`
+  `88.9% -> 14.8%` (`up 0 -> 146`), `FOR_SVTRaptor_12` `98.5% -> 22.4%`
+  (`14.2%` static-only, `up 0 -> 50`, `cr_vis 31 -> 60`), `FOR_14_FiestaGRC_17`
+  `73.9% -> 35.5%` (`up 0 -> 52`), `FER_FXX_05` `44.0% -> 18.4%` (`8.9%`
+  static-only, `up 110 -> 162`, `cr_vis 26 -> 59`).
+- **FM4 controls (`6` cars):** `6/6` `dsfcar.validate` PASS, `0/6` zero upper
+  shards, `render_compare diff` `0 drawn differently` (intact glass surfaces
+  unchanged); `FM4.ACU_NSX_97` spot-check after excluding `steering_wheel`:
+  `37.7% -> 36.5%`, `up 146 -> 146`, `el [-10.2,+18.3] -> [-10.2,+18.3]`.
 - **Runtime overhead (`n = 28` full windscreens on loaded `ocean`, `nice -n 19`):**
   `_ray_trim_cells` median `19.0 ms/car` (`min 10.4 ms`, `p90 23.0 ms`,
   `max 30.3 ms`); total 20-car FH4 fleet wall time `2m37s -> 2m34s`.

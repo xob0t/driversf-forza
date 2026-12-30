@@ -1661,6 +1661,30 @@ def _split_bonnet_sections(
     return regular, bonnet, copied_from
 
 
+def _sub_opaque_tris(sub, routes: dict, sub_info: dict, decal_mats: dict, sub_dropped_fn):
+    """Triangle index array for one opaque kind-1 subsection, excluding decal-unselected
+    and `Texturing`-dropped alpha-cutout triangles so occluders match emitted geometry 1:1."""
+    import numpy as np
+
+    tri_arr = carbin.sub_tri_array(sub)
+    if not len(tri_arr):
+        return None
+    route = routes.get(id(sub))
+    if route is not None:
+        info = sub_info.get(id(sub))
+        if info is not None and decal_mats[info[0]][1].clip >= 0 and not route.selected.all():
+            tri_arr = tri_arr[route.selected]
+    elif callable(sub_dropped_fn):
+        sub_drop = sub_dropped_fn(id(sub))
+        if isinstance(sub_drop, (set, frozenset, list, tuple, np.ndarray)) and len(sub_drop):
+            keep = np.ones(len(tri_arr), dtype=bool)
+            for k in sub_drop:
+                if isinstance(k, (int, np.integer)) and 0 <= int(k) < len(tri_arr):
+                    keep[int(k)] = False
+            tri_arr = tri_arr[keep]
+    return tri_arr if len(tri_arr) else None
+
+
 def _cockpit_occluder_tris(
     current_secs: list,
     current_shell: list,
@@ -1670,8 +1694,12 @@ def _cockpit_occluder_tris(
     shared: dict,
     decal_plan,
 ):
-    """Opaque kind-1 triangles in DSF model space (N, 3, 3) float64 for ray-trimming
-    the windscreen rim from `eye_dsf`, or `None` when no kind-1 glass is drawn."""
+    """Opaque static kind-1 triangles in DSF model space (N, 3, 3) float64 for ray-trimming
+    the windscreen rim from `eye_dsf`, or `None` when no kind-1 glass is drawn.
+
+    Excludes animated `steering_wheel` (moving control, matching `cockpit/displays.py`),
+    transparent glass, skipped subsections, unselected alpha-clipped decal triangles, and
+    `Texturing`-dropped alpha-cutout triangles."""
     import numpy as np
 
     from dsfforza.convert import forza2dsf
@@ -1681,6 +1709,8 @@ def _cockpit_occluder_tris(
     opaque_subs = []
     has_glass = False
     for sec, target_lod in groups:
+        if sec.name.lower() == "steering_wheel":
+            continue
         for sub in sec.subsections:
             if sub.lod != target_lod:
                 continue
@@ -1699,17 +1729,12 @@ def _cockpit_occluder_tris(
     routes = decal_plan.routes if decal_plan is not None else {}
     sub_info = decal_plan.sub_info if decal_plan is not None else {}
     decal_mats = decal_plan.materials if decal_plan is not None else {}
+    tex = getattr(binding, "texturing", None)
+    sub_dropped_fn = getattr(tex, "_sub_dropped", None) if tex is not None else None
     for sec, sub in opaque_subs:
-        tri_arr = carbin.sub_tri_array(sub)
-        if not len(tri_arr):
+        tri_arr = _sub_opaque_tris(sub, routes, sub_info, decal_mats, sub_dropped_fn)
+        if tri_arr is None:
             continue
-        route = routes.get(id(sub))
-        if route is not None:
-            info = sub_info.get(id(sub))
-            if info is not None and decal_mats[info[0]][1].clip >= 0 and not route.selected.all():
-                tri_arr = tri_arr[route.selected]
-                if not len(tri_arr):
-                    continue
         pool = sec.vertices_for(sub)
         pid = id(pool)
         pts_dsf = pool_cache.get(pid)

@@ -279,6 +279,89 @@ def test_cockpit_occluder_tris_filters_glass_and_respects_decal_selection():
     assert ci._cockpit_occluder_tris([sec_noglass], [], 1, place, binding, shared, None) is None
 
 
+def test_cockpit_occluder_tris_excludes_steering_wheel_and_texturing_dropped():
+    """Animated `steering_wheel` is never included as a static windscreen occluder,
+    `binding.texturing._sub_dropped` alpha-cutout triangle indices are masked out,
+    and a `Mock()` `binding.texturing` stays safe without dropping valid triangles."""
+    from unittest import mock
+
+    verts = [
+        carbin.Vertex((0.0, 0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0, 1.0)),
+        carbin.Vertex((1.0, 0.0, 0.0), (1.0, 0.0), (1.0, 0.0), (0.0, 0.0, 1.0)),
+        carbin.Vertex((0.0, 1.0, 0.0), (0.0, 1.0), (0.0, 1.0), (0.0, 0.0, 1.0)),
+        carbin.Vertex((1.0, 1.0, 0.0), (1.0, 1.0), (1.0, 1.0), (0.0, 0.0, 1.0)),
+    ]
+    sub_glass = carbin.SubSection("window", 0, 4, (0.0, 1.0, 0.0, 1.0), [0, 1, 2])
+    sub_wheel = carbin.SubSection("leather", 0, 4, (0.0, 1.0, 0.0, 1.0), [0, 1, 2, 1, 3, 2])
+    sub_cut = carbin.SubSection("badge", 0, 4, (0.0, 1.0, 0.0, 1.0), [0, 1, 2, 1, 3, 2])
+    sec_glass = carbin.Section(
+        "glassF", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), lod0_vertices=verts, subsections=[sub_glass]
+    )
+    sec_wheel = carbin.Section(
+        "Steering_Wheel",
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+        (1.0, 1.0, 1.0),
+        lod0_vertices=verts,
+        subsections=[sub_wheel],
+    )
+    sec_dash = carbin.Section(
+        "interior", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), lod0_vertices=verts, subsections=[sub_cut]
+    )
+    place = SimpleNamespace(point=lambda p: p)
+    shared = {"glass": glass.INTERIOR_GLASS}
+
+    def mat_fn(_s, sub, _sh):
+        return glass.INTERIOR_GLASS if sub.material == "window" else b"INTERIOR"
+
+    # 1. steering_wheel alone with glass -> None (completely excluded)
+    binding_plain = SimpleNamespace(material=mat_fn)
+    assert ci._cockpit_occluder_tris([sec_glass, sec_wheel], [], 1, place, binding_plain, shared, None) is None
+
+    # 2. Texturing._sub_dropped drops tri 1 of sub_cut; steering_wheel still excluded -> 1 tri left
+    tex = SimpleNamespace(_sub_dropped=lambda sid: {1} if sid == id(sub_cut) else None)
+    binding_drop = SimpleNamespace(material=mat_fn, texturing=tex)
+    occ = ci._cockpit_occluder_tris([sec_glass, sec_wheel, sec_dash], [], 1, place, binding_drop, shared, None)
+    assert occ is not None and occ.shape == (1, 3, 3)
+
+    # 3. Mock() texturing (returns a Mock from _sub_dropped) stays safe and keeps both tris
+    binding_mock = SimpleNamespace(material=mat_fn, texturing=mock.Mock())
+    occ_mock = ci._cockpit_occluder_tris([sec_glass, sec_wheel, sec_dash], [], 1, place, binding_mock, shared, None)
+    assert occ_mock is not None and occ_mock.shape == (2, 3, 3)
+
+
+def test_bvh_and_numpy_edge_grazing_parity():
+    """Exact edge-grazing rays (just outside by 5e-8 vs just inside by 5e-8) agree
+    between `_accel.ray_hits_bvh` and the pure-NumPy `_moller_trumbore_blocked` path."""
+    from unittest import mock
+
+    from dsfforza import _accel
+
+    eye = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+    # Right triangle in z=0.5 plane: (0,0), (1,0), (0,1)
+    tri = np.array([[[0.0, 0.0, 0.5], [1.0, 0.0, 0.5], [0.0, 1.0, 0.5]]], dtype=np.float64)
+    eps = 5e-8
+    # Endpoints at z=1.0 (so intersection at z=0.5 has t=0.5); coordinates at z=0.5 are half of (x, y)
+    pts = np.array(
+        [
+            [2 * (-eps), 2 * 0.25, 1.0],  # u = -eps (strictly outside)
+            [2 * (+eps), 2 * 0.25, 1.0],  # u = +eps (strictly inside)
+            [2 * 0.25, 2 * (-eps), 1.0],  # v = -eps (strictly outside)
+            [2 * 0.25, 2 * (+eps), 1.0],  # v = +eps (strictly inside)
+            [2 * (0.5 + eps), 2 * 0.5, 1.0],  # u + v = 1 + eps (strictly outside)
+            [2 * (0.5 - eps), 2 * 0.5, 1.0],  # u + v = 1 - eps (strictly inside)
+        ],
+        dtype=np.float64,
+    )
+    expected = np.array([False, True, False, True, False, True], dtype=bool)
+    got_bvh = glass._ray_blocked_by_occluders(eye, pts, tri)
+    with mock.patch.object(_accel, "load", return_value=None):
+        got_py = glass._ray_blocked_by_occluders(eye, pts, tri)
+    assert got_bvh is not None and got_py is not None
+    assert np.array_equal(got_bvh, expected)
+    assert np.array_equal(got_py, expected)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

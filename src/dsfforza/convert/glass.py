@@ -272,9 +272,9 @@ MIN_WINDOW_AREA = 0.02  # smaller panes (and lamp covers) get the surface only
 RIM_BINS = 180  # directions round a window's centre in which its rim is measured (2 degrees each)
 SIDE_SPLIT = 0.2  # m: a vanilla side-glass record with triangles this far out on both sides holds two panes
 # Exact two-sided Moller-Trumbore ray-trimming tolerances for windscreen daylight opening
-# from eye_dsf (pure numerical tolerances, zero fitted constants; tile grid is spatial-only).
+# from eye_dsf (matching `hit_tri_ray_exact` in tools/accel/src/body_sky_internal.h;
+# pure numerical tolerances, zero fitted constants; tile grid is spatial-only).
 _RAY_DET_MIN = 1e-12
-_RAY_BARY_EPS = 1e-7
 _RAY_T_MIN = 1e-4
 _RAY_T_MAX = 1.0 - 1e-4
 _RAY_TILE_X = 32
@@ -967,7 +967,7 @@ def _moller_trumbore_blocked(eye, dirs, occ_tris):
     t_vec = eye[None, :] - a
     nrm = np.cross(e1, e2)
     num_t = np.einsum("ij,ij->i", t_vec, nrm)
-    nz = np.abs(num_t) > 1e-16
+    nz = num_t != 0.0
     if not np.any(nz):
         return blocked
     e1, e2, t_vec, nrm, num_t = e1[nz], e2[nz], t_vec[nz], nrm[nz], num_t[nz]
@@ -982,8 +982,8 @@ def _moller_trumbore_blocked(eye, dirs, occ_tris):
         d_act = dirs[active]
         det = -(d_act @ nc.T)
         nt_b = ntc[None, :]
-        ok = ((det > _RAY_DET_MIN) & (nt_b > det * _RAY_T_MIN) & (nt_b < det * _RAY_T_MAX)) | (
-            (det < -_RAY_DET_MIN) & (nt_b < det * _RAY_T_MIN) & (nt_b > det * _RAY_T_MAX)
+        ok = ((det >= _RAY_DET_MIN) & (nt_b > det * _RAY_T_MIN) & (nt_b < det * _RAY_T_MAX)) | (
+            (det <= -_RAY_DET_MIN) & (nt_b < det * _RAY_T_MIN) & (nt_b > det * _RAY_T_MAX)
         )
         ri, ti = np.nonzero(ok)
         if not len(ri):
@@ -992,12 +992,12 @@ def _moller_trumbore_blocked(eye, dirs, occ_tris):
         t_abs = s + ti
         d_sub = d_act[ri]
         u = np.einsum("ij,ij->i", d_sub, e2_x_t[t_abs]) * inv_det
-        m2 = (u >= -_RAY_BARY_EPS) & (u <= 1.0 + _RAY_BARY_EPS)
+        m2 = (u >= 0.0) & (u <= 1.0)
         if not np.any(m2):
             continue
         ri, t_abs, d_sub, inv_det, u = ri[m2], t_abs[m2], d_sub[m2], inv_det[m2], u[m2]
         v = np.einsum("ij,ij->i", d_sub, t_x_e1[t_abs]) * inv_det
-        m3 = (v >= -_RAY_BARY_EPS) & (u + v <= 1.0 + _RAY_BARY_EPS)
+        m3 = (v >= 0.0) & (u + v <= 1.0)
         if np.any(m3):
             blocked[active[ri[m3]]] = True
             active = active[~blocked[active]]
@@ -1167,7 +1167,7 @@ def _frustum_cull_occluders(eye, occ, fwd, right, up, bounds, z_max: float):
     x_lo, x_hi, y_lo, y_hi = bounds
     pad = 1e-6
     vz = (occ @ fwd) - float(eye @ fwd)
-    k1 = (vz.max(axis=1) > pad) & (vz.min(axis=1) < z_max + pad)
+    k1 = (vz.max(axis=1) > 0.0) & (vz.min(axis=1) < z_max + pad)
     occ, vz = occ[k1], vz[k1]
     if not len(occ):
         return occ, None, None, None
