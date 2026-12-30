@@ -1,9 +1,20 @@
 """FH4 v16 scene paint bindings and solid stock wheel finishes. See research/fh4-paint.md."""
 
+import io
 import math
 import os
+import struct
 
 from dsfforza.convert import fh4_emblems
+
+CARPAINT_SHADERS = ("carpaint_standard", "carpaint_standard_interior")
+LIVERY_CARPAINT_SHADERS = ("carpaint_standard", "carpaint_standard_flakeglossmask")
+PRIMARY_PAINT_MASKS = (1, 4, 8, 16)
+# carpaint_standardCarLightScenario.pc.pso CBMP & TXMP hashes (research/fh4-paint.md).
+CARPAINT_METALLIC_F0 = 2752865311  # CB0[0][3] metallic/flake F0 (type 0 vector)
+CARPAINT_DIFFUSE_TEX_SWITCH = 1902750849  # CB0[0][14].w CH1DiffuseTextureSwitchBool
+CARPAINT_DIFFUSE_TEX = 3165326196  # T8[17] diffuse/livery texture
+_PLACEHOLDER_T17_PREFIXES = ("defaultch1_diff", "defaultshader", "ch1_normao_diffopac_diff")
 
 
 def material_flags(stream):
@@ -44,9 +55,65 @@ def bind(ns):
 
     model.deserialize = deserialize
 
+    # Retain carpaint_standard / flakeglossmask / liverylerp type-0 metallic F0
+    # vector (2752865311) skipped by carbin_importer (shared with bind_wheel_paint).
+    param_cls = ns.get("ShaderParameter") if isinstance(ns, dict) else None
+    if param_cls is not None and not getattr(param_cls, "_wheel_paint_bound", False):
+        orig_param = param_cls.deserialize
 
-CARPAINT_SHADERS = ("carpaint_standard", "carpaint_standard_interior")
-PRIMARY_PAINT_MASKS = (1, 4, 8, 16)
+        def param_deserialize(self, stream):
+            orig_param(self, stream)
+            if self.type == 0 and self.hash == CARPAINT_METALLIC_F0 and not hasattr(self, "value"):
+                end = stream.tell()
+                self.value = struct.unpack("<4f", stream[end - 16 : end])
+
+        param_cls.deserialize = param_deserialize
+        param_cls._wheel_paint_bound = True
+
+
+def is_placeholder_t17(path: str | None) -> bool:
+    """True when t17 (3165326196) is empty or a library placeholder swatchbin."""
+    if not isinstance(path, str) or not path.strip():
+        return True
+    name = path.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+    return name.startswith(_PLACEHOLDER_T17_PREFIXES)
+
+
+def parse_manufacturer_materials(mfr_data: bytes) -> dict[int, tuple[tuple[float, float, float], str]]:
+    """Parse seq=0 finish colour layers (group_mask -> ((r, g, b), materialbin_ref)) from ManufacturerColors.bin."""
+    if (
+        not isinstance(mfr_data, (bytes, bytearray, memoryview))
+        or len(mfr_data) < 44
+        or bytes(mfr_data[:6]) != b"burG\x01\x01"
+        or bytes(mfr_data[20:26]) != b"LCNM\x01\x01"
+    ):
+        return {}
+    pos, size, raw = struct.unpack_from("<III", mfr_data, 32)
+    if pos != 44 or not size or size != raw or pos + size > len(mfr_data):
+        return {}
+    s = io.BytesIO(mfr_data[pos : pos + size])
+    nseq = s.read(1)
+    if not nseq or not nseq[0]:
+        return {}
+    nlayers = s.read(1)
+    if not nlayers or not nlayers[0]:
+        return {}
+    materials: dict[int, tuple[tuple[float, float, float], str]] = {}
+    for _ in range(nlayers[0]):
+        rec = s.read(17)
+        if len(rec) != 17:
+            return {}
+        group, r, g, b, length = struct.unpack("<I3fB", rec)
+        ref_raw = s.read(length)
+        if len(ref_raw) != length:
+            return {}
+        try:
+            ref = ref_raw.decode("ascii")
+        except UnicodeDecodeError:
+            return {}
+        if all(math.isfinite(c) and 0.0 <= c <= 1.0 for c in (r, g, b)) and ref.lower().endswith(".materialbin"):
+            materials[group] = ((r, g, b), ref)
+    return materials
 
 
 def _valid_mfr_rgb(rgb):
@@ -68,6 +135,91 @@ def _mfr_finish_rgb(mask, mfr_groups):
         if isinstance(group, int) and not isinstance(group, bool) and (group & mask):
             return _valid_mfr_rgb(rgb)
     return None
+
+
+def _mfr_material_entry(mask, mfr_materials) -> tuple[tuple[int, int, int], str] | None:
+    """Exact seq=0 ManufacturerColors (sRGB, materialbin_ref) for a positive bitmask, or None."""
+    if not isinstance(mask, int) or isinstance(mask, bool) or mask <= 0 or not isinstance(mfr_materials, dict):
+        return None
+    for group, entry in mfr_materials.items():
+        if isinstance(group, int) and not isinstance(group, bool) and (group & mask):
+            if not isinstance(entry, tuple) or len(entry) != 2:
+                return None
+            rgb, ref = entry
+            srgb = _valid_mfr_rgb(rgb)
+            if srgb is None or not isinstance(ref, str) or not ref:
+                return None
+            return srgb, ref
+    return None
+
+
+def _load_mfr_ref(lib, ref_path: str):
+    """Load and cache a ManufacturerColors seq=0 .materialbin reference, failing closed on errors."""
+    ns = getattr(lib, "ns", None)
+    if not isinstance(ns, dict):
+        return None
+    cache = ns.setdefault("_mfr_ref_cache", {})
+    key = ref_path.replace("\\", "/").casefold()
+    if key in cache:
+        return cache[key]
+    read_fn = getattr(lib, "read", None)
+    mat_cls = ns.get("MaterialSystemObject")
+    stream_cls = ns.get("BinaryStream")
+    if not callable(read_fn) or mat_cls is None or stream_cls is None:
+        cache[key] = None
+        return None
+    try:
+        raw = read_fn(ref_path)
+        mobj = mat_cls()
+        mobj.deserialize(stream_cls(raw))
+    except (KeyError, OSError, EOFError, ValueError, TypeError, AttributeError, IndexError, struct.error):
+        mobj = None
+    cache[key] = mobj
+    return mobj
+
+
+def _switch_value(params, key, fallback_hash):
+    if not isinstance(params, dict):
+        return None
+    field = params.get(key)
+    if field is None and key != fallback_hash:
+        field = params.get(fallback_hash)
+    return getattr(field, "value", None)
+
+
+def _apply_mfr_ref(lib, material, mask, mfr_materials, diff_sw_key) -> bool:
+    """Apply ManufacturerColors seq=0 materialbin metadata; return True when material is nodraw."""
+    entry = _mfr_material_entry(mask, mfr_materials)
+    if entry is None:
+        return False
+    mfr_rgb, ref_path = entry
+    ref_obj = _load_mfr_ref(lib, ref_path)
+    if ref_obj is None:
+        return False
+    ref_shader = getattr(ref_obj, "shader_name", None)
+    if ref_shader == "nodraw":
+        material.mfr_nodraw = True
+        return True
+    shader = getattr(getattr(material, "params", None), "shader_name", None)
+    fields = getattr(getattr(material, "params", None), "parameters", None)
+    if shader not in LIVERY_CARPAINT_SHADERS or not isinstance(fields, dict):
+        return False
+    if _switch_value(fields, diff_sw_key, CARPAINT_DIFFUSE_TEX_SWITCH) is not True:
+        return False
+    t17_path = getattr(fields.get(CARPAINT_DIFFUSE_TEX), "path", None)
+    if not is_placeholder_t17(t17_path):
+        # Preserve real modelbin cutout decals even when the seq=0 ref is solid.
+        return False
+    ref_params = getattr(ref_obj, "parameters", None)
+    ref_ch1d = _switch_value(ref_params, diff_sw_key, CARPAINT_DIFFUSE_TEX_SWITCH)
+    if ref_ch1d is True:
+        ref_t17 = getattr(ref_params.get(CARPAINT_DIFFUSE_TEX), "path", None) if isinstance(ref_params, dict) else None
+        if not is_placeholder_t17(ref_t17):
+            material.mfr_livery_t17 = ref_t17
+    elif ref_ch1d is False or ref_shader == "carpaint_pbc":
+        material.mfr_paint = mfr_rgb
+        material.mfr_solid_override = True
+    return False
 
 
 def constant_paint(keys, material):
@@ -95,7 +247,9 @@ def apply(lib, attachment, *, wheel=False):
     if not flags:
         return model
     keys = lib.ns["ShaderParameterName"]
+    diff_sw_key = getattr(keys, "CH1DiffuseTextureSwitchBool", CARPAINT_DIFFUSE_TEX_SWITCH)
     mfr_groups = lib.ns.get("manufacturer_groups") if isinstance(lib.ns, dict) else None
+    mfr_materials = lib.ns.get("manufacturer_materials") if isinstance(lib.ns, dict) else None
     # A separate emblem can sit over the cap. Keep those finishes together
     # until their different lighting is mapped (RX-7, research/fh4-paint.md).
     layered = wheel and any(m.name.lower().startswith("wheel_emblem") for m in model.materials)
@@ -118,6 +272,10 @@ def apply(lib, attachment, *, wheel=False):
                 material.wheel_emblem = fh4_emblems.wheel_badge(lib.ns, material)
             elif name == "wheel_badge" and not layered:
                 material.wheel_emblem = fh4_emblems.badge(lib.ns, material)
+        if not wheel and mask is not None:
+            material.paint_mask = mask
+            if mask > 0 and _apply_mfr_ref(lib, material, mask, mfr_materials, diff_sw_key):
+                continue
         if mask is None or not constant_paint(keys, material):
             continue
         if wheel:
