@@ -306,6 +306,14 @@ def section_rule(name: str) -> tuple[str, tuple]:
     # lid by side_glass.bind_lid_glass (#1342).
     if n == "glasst":
         return "fixed", (38,)
+    if n == "taillight_trunk":
+        return "fixed", (5, 124, 38)
+    if n == "taillight_bumperr":
+        return "fixed", (36, 38)
+    if n == "taillight_body":
+        return "fixed", (38,)
+    if n.startswith("frontlight_body"):
+        return "fixed", (37, 38)
     if n.startswith("taillight") or n in ("glassltl", "glassrtl"):
         return "majority", (5, 38, 36)
     if n.startswith(("glass", "window")):

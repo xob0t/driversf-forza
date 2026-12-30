@@ -304,12 +304,228 @@ def _first_entries(plan: lights.LampPlan, by_key: dict, h: upvh.Hierarchy) -> tu
     return _install(plan, entries, {}), None
 
 
+def _valid_panel_for_lamp(panel, *, front: bool) -> bool:
+    opposite = REAR_PARTS if front else FRONT_PARTS
+    return (
+        panel is not None
+        and len(panel.records) == 1
+        and panel.record.uid is not None
+        and panel.part is not None
+        and panel.record.role not in opposite
+    )
+
+
+def _multi_panel_lamps(plan: lights.LampPlan, damage, chase) -> tuple[dict, dict, dict]:
+    sections = damage.car.body
+    sub_map = {id(sub): (section, sub) for section in sections for sub in section.subsections}
+    lods = {sid: sub.lod for sid, (_, sub) in sub_map.items()}
+    assignments = {lod: damage.assignment(sections, lod) for lod in sorted({lods[sid] for sid, _ in plan.tri_lamp})}
+    chase_assign = None
+    chase_subs: set[int] = set()
+    if chase is not None:
+        filtered, chase_lod = chase
+        chase_subs = {id(sub) for s in filtered for sub in s.subsections if sub.lod == chase_lod}
+        chase_assign = damage.assignment(filtered, chase_lod)
+
+    tris_by_key: dict[tuple, list[tuple[int, int, tuple | None]]] = defaultdict(list)
+    for (sid, k), key in plan.tri_lamp.items():
+        pair = assignments[lods[sid]].get((sid, k))
+        if chase_assign is not None and sid in chase_subs and chase_assign.get((sid, k)) != pair:
+            pair = None
+        tris_by_key[key].append((sid, k, pair))
+
+    to_split: dict[tuple, dict[tuple, list[tuple[int, int]]]] = {}
+    for lamp in plan.drawn_lamps():
+        by_pair: dict[tuple, list[tuple[int, int]]] = defaultdict(list)
+        if any(pair is None for _, _, pair in tris_by_key[lamp.key]):
+            continue
+        for sid, k, pair in tris_by_key[lamp.key]:
+            by_pair[pair].append((sid, k))
+        if len(by_pair) > 1 and all(_valid_panel_for_lamp(damage.panels.get(p), front=lamp.front) for p in by_pair):
+            to_split[lamp.key] = by_pair
+    return to_split, lods, sub_map
+
+
+def _sub_tri_geom(sid: int, sub_map: dict, place, cache: dict) -> tuple:
+    hit = cache.get(sid)
+    if hit is not None:
+        return hit
+    from dsfforza.formats import carbin
+
+    section, sub = sub_map[sid]
+    t_arr = carbin.sub_tri_array(sub)
+    pos_arr, nrm_arr = carbin.pool_arrays(section.vertices_for(sub))[:2]
+    p_fn = getattr(place, "points_array", None)
+    if p_fn is not None:
+        pts_np = p_fn(pos_arr)[t_arr]
+        nrm_np = (nrm_arr * (-1.0, 1.0, -1.0))[t_arr]
+    else:
+        import numpy as np
+
+        pts_np = np.array([[place.point(p) for p in tri] for tri in pos_arr[t_arr].tolist()], dtype=np.float64)
+        nrm_np = np.array([[place.normal(n) for n in tri] for tri in nrm_arr[t_arr].tolist()], dtype=np.float64)
+    areas, cents, nrms = lights._tri_geometry_arrays(pts_np, nrm_np)
+    hit = (areas.tolist(), cents.tolist(), nrms.tolist())
+    cache[sid] = hit
+    return hit
+
+
+def _build_panel_sub_lamps(plan: lights.LampPlan, to_split: dict, damage, lods: dict, sub_map: dict) -> dict:
+    used_clusters: dict[tuple, set[int]] = defaultdict(set)
+    for k in plan.lamps:
+        used_clusters[k[:3]].add(k[3])
+    geom_cache: dict[int, tuple] = {}
+    replacements: dict[tuple, list[tuple[lights.Lamp, list[tuple[int, int]]]]] = {}
+    for key, by_pair in to_split.items():
+        orig = plan.lamps[key]
+        finest = min(orig.per_lod)
+        built: list[tuple[lights.Lamp, list[tuple[int, int]]]] = []
+        for members in by_pair.values():
+            sub_lamp = lights.Lamp(
+                orig.function,
+                orig.side,
+                orig.front,
+                orig.colour,
+                cluster=orig.cluster,
+                popup=orig.popup,
+                popup_position=orig.popup_position,
+            )
+            for sid, k in members:
+                areas, cents, nrms = _sub_tri_geom(sid, sub_map, damage.place, geom_cache)
+                sub_lamp.measure(lods[sid], areas[k], cents[k], nrms[k])
+            if finest not in sub_lamp.per_lod or sub_lamp.per_lod[finest][0] <= 0.0:
+                built = []
+                break
+            built.append((sub_lamp, members))
+        if not built:
+            continue
+        built.sort(key=lambda item: -item[0].area)
+        group_key = key[:3]
+        for idx, (sub_lamp, _) in enumerate(built):
+            if idx == 0:
+                sub_lamp.cluster = orig.cluster
+                continue
+            nxt = 0
+            while nxt in used_clusters[group_key]:
+                nxt += 1
+            used_clusters[group_key].add(nxt)
+            sub_lamp.cluster = nxt
+        replacements[key] = built
+    return replacements
+
+
+_REAR_TAIL_FUNCTIONS = frozenset({lights.TAIL, lights.BRAKE})
+
+
+def _compatible_orphan_lamp(orig: lights.Lamp, cand: lights.Lamp) -> bool:
+    if cand.front != orig.front:
+        return False
+    if cand.function == orig.function:
+        return True
+    return not orig.front and orig.function in _REAR_TAIL_FUNCTIONS and cand.function in _REAR_TAIL_FUNCTIONS
+
+
+def _rebind_coarse_panel_orphans(plan: lights.LampPlan, damage, chase) -> None:
+    """Rebind coarse-LOD triangles whose panel has no finest-LOD triangles in their cluster.
+
+    At coarse LODs (LOD 3-5), decimation can shift a centre CHMSL triangle slightly off
+    x = 0 so LampPlan._cluster attaches it to a side taillight on a different panel.
+    Re-attaching such coarse-only panel orphans to the nearest drawn lamp on their own
+    damage panel (same end, compatible function) restores the LOD 1 panel ownership.
+    """
+    sections = damage.car.body
+    sub_map = {id(sub): (section, sub) for section in sections for sub in section.subsections}
+    lods = {sid: sub.lod for sid, (_, sub) in sub_map.items()}
+    assignments = {lod: damage.assignment(sections, lod) for lod in sorted({lods[sid] for sid, _ in plan.tri_lamp})}
+    chase_assign = None
+    chase_subs: set[int] = set()
+    if chase is not None:
+        filtered, chase_lod = chase
+        chase_subs = {id(sub) for s in filtered for sub in s.subsections if sub.lod == chase_lod}
+        chase_assign = damage.assignment(filtered, chase_lod)
+
+    drawn = plan.drawn_lamps()
+    finest_pairs: dict[tuple, set[tuple]] = defaultdict(set)
+    tris_by_key: dict[tuple, list[tuple[int, int, tuple | None]]] = defaultdict(list)
+    for (sid, k), key in plan.tri_lamp.items():
+        pair = assignments[lods[sid]].get((sid, k))
+        if chase_assign is not None and sid in chase_subs and chase_assign.get((sid, k)) != pair:
+            pair = None
+        tris_by_key[key].append((sid, k, pair))
+        if pair is not None and key in plan.lamps and lods[sid] == min(plan.lamps[key].per_lod):
+            finest_pairs[key].add(pair)
+
+    by_panel: dict[tuple, list[lights.Lamp]] = defaultdict(list)
+    for lamp in drawn:
+        if len(finest_pairs[lamp.key]) == 1:
+            by_panel[next(iter(finest_pairs[lamp.key]))].append(lamp)
+
+    geom_cache: dict[int, tuple] = {}
+    moved = False
+    for lamp in drawn:
+        fp = finest_pairs[lamp.key]
+        if not fp:
+            continue
+        for sid, k, pair in tris_by_key[lamp.key]:
+            if pair is None or pair in fp or lods[sid] == min(lamp.per_lod):
+                continue
+            cands = [c for c in by_panel.get(pair, ()) if c is not lamp and _compatible_orphan_lamp(lamp, c)]
+            if not cands:
+                continue
+            _, cents, _ = _sub_tri_geom(sid, sub_map, damage.place, geom_cache)
+            target = min(cands, key=lambda c: math.dist(c.position, cents[k]))
+            plan.tri_lamp[(sid, k)] = target.key
+            moved = True
+    if moved:
+        plan.__dict__.pop("_by_sub_light", None)
+        plan.__dict__.pop("_by_sub_emit_light", None)
+
+
+def _split_by_damage_panel(plan: lights.LampPlan, damage, chase=None) -> None:
+    """Split multi-panel FH4 LampPlan clusters by their exact damage panel owner.
+
+    When FH4's per-panel light routing places adjacent emitters on distinct
+    physical panels (e.g. an inner trunk-lid taillight on role 5 next to an
+    outer quarter taillight on chassis 38, or a bumper driving light on role 35
+    near a headlight on role 50/51), LampPlan._cluster can still merge them
+    into one spatial cluster when separated by less than CLUSTER_GAP (0.2 m).
+    Split such clusters only when every resulting panel group has positive area
+    on the lamp's finest LOD, valid non-opposite-end MODL ownership, fits
+    within MAX_LIGHTS, and creates no coincident flare coordinates.
+    """
+    if getattr(getattr(damage, "car", None), "scene", None) is None or not plan.tri_lamp:
+        return
+    if plan.slots or plan.optics_tri_lamp or any(l.light_id is not None for l in plan.lamps.values()):
+        return
+    _rebind_coarse_panel_orphans(plan, damage, chase)
+    to_split, lods, sub_map = _multi_panel_lamps(plan, damage, chase)
+    if not to_split:
+        return
+    replacements = _build_panel_sub_lamps(plan, to_split, damage, lods, sub_map)
+    if not replacements:
+        return
+    new_drawn = [l for l in plan.drawn_lamps() if l.key not in replacements]
+    for built in replacements.values():
+        new_drawn.extend(sub_lamp for sub_lamp, _ in built)
+    if len(new_drawn) > MAX_LIGHTS or _coincident_flares([Entry((), l) for l in new_drawn]):
+        return
+    for key, built in replacements.items():
+        del plan.lamps[key]
+        for sub_lamp, members in built:
+            plan.lamps[sub_lamp.key] = sub_lamp
+            for tri in members:
+                plan.tri_lamp[tri] = sub_lamp.key
+    plan.__dict__.pop("_by_sub_light", None)
+    plan.__dict__.pop("_by_sub_emit_light", None)
+
+
 def assign(plan: lights.LampPlan, data: bytes, damage, chase=None) -> tuple[list[Entry] | None, str | None]:
     """Select the complete plan before building s9, backing materials or cover uniforms."""
     if damage is None:
         reason = "no damage plan"
     else:
         try:
+            _split_by_damage_panel(plan, damage, chase)
             h = upvh.parse(data)
             by_key = parents(plan, damage, chase)
             if not h.counts["lights"]:
