@@ -1633,10 +1633,13 @@ missing/unreadable refs):
 
 ### 3. Swatch fail-safe, admittance guard, and mip-step atlas packing
 
-* **`_carpaint_swatch()` fail-safe (`fh4/materials.py`)**: Covers
-  `carpaint_standard`, `carpaint_standard_interior`,
-  `carpaint_standard_flakeglossmask`, and `carpaint_liverylerp` (evaluating
-  `effective_livery_params(mat)` when `mfr_livery_ref` is bound). Whenever
+* **`swatch()` & `_carpaint_swatch()` fail-safe (`fh4/materials.py`)**:
+  `swatch()` resolves `(shader, params)` via `_effective_swatch_params(mat)`
+  when `mfr_livery_ref` is attached so fallback scans never read disabled
+  placeholder modelbin parameters (even if a ref enables
+  `UniqueBaseColorSwitchBool=True` or uses another shader). `_carpaint_swatch`
+  covers `carpaint_standard`, `carpaint_standard_interior`,
+  `carpaint_standard_flakeglossmask`, and `carpaint_liverylerp`. Whenever
   `UniqueBaseColorSwitchBool` (`3789039613`) is `False`, never returns
   `(False, None)` to fall through to `swatch()`'s blind scan of unused red
   `UniqueBaseColorColorParam` `(140, 28, 4)` / `(140, 43, 14)`; textured
@@ -1677,16 +1680,18 @@ Replayed all 759 stock FH4 player scenes on `ocean` (`nice -n 19`, 0 errors):
 | Direct or `mfr_nodraw` `nodraw` draws emitted | 59 direct (17 cars) + 289 `mfr_nodraw` (10 cars) | 0 draws (0 cars) |
 | Solid-white `(255, 255, 255)` `car_windsheildbanner*` exterior draws | 279 draws (38 cars) | 0 (all 374 banner draws routed via `fh4_ext_badges`) |
 | `defaultch1_diff` checker bakes | — | 0 draws (0 cars) |
-| Admitted livery/banner draws (`fh4_ext_badges`) | 0 | **5,449** draws across **189** cars (`4,479` cutout + `970` opaque, `0` rejected) |
+| Admitted livery/banner draws (`fh4_ext_badges`) | 0 | **5,478** draws across **192** cars (`4,490` cutout + `988` opaque, `0` rejected) |
 
-Breakdown of admitted `fh4_ext_badges` draws: `carpaint_standard` 4,822 draws,
-`car_windsheildbanner_livery` 229, `carpaint_liverylerp` 159,
-`car_windsheildbanner` 145, `carpaint_standard_flakeglossmask` 94. (The 78-draw
-drop from the initial prototype reflects scene-overridden primary `carPaint`
-panels such as `FOR_FiestaSTRX43_15` and `FOR_FocusRSRXG10_16` staying on
-`body_fh4` via `raw_paint_mask`.) On `FOR_14_FiestaGRC_17`, all exterior livery
-draws, both windshield banners, and both native badges pack into 6 cells inside
-a `2048×2048` atlas with 0 rejections.
+Breakdown of admitted `fh4_ext_badges` draws (`sheets._collect_badges`):
+`carpaint_standard` 4,846 draws (186 cars), `car_windsheildbanner_livery` 229
+(35 cars), `carpaint_liverylerp` 164 (7 cars), `car_windsheildbanner` 145
+(27 cars), `carpaint_standard_flakeglossmask` 94 (3 cars). (The exact −49 draw
+delta from the initial 5,527 count is 41 scene-overridden primary body-panel
+draws on `FOR_FiestaSTRX43_15` + 8 overridden door-handle draws on
+`FOR_FocusRSRXG10_16` kept on `body_fh4` via `raw_paint_mask`.) On
+`FOR_14_FiestaGRC_17`, all exterior livery draws, both windshield banners, and
+both native badges pack into 6 cells inside a `2048×2048` atlas with 0
+rejections.
 
 Paired `--host-free` builds on `ocean` (`81e21c64` vs after) passed
 `dsfcar.validate == []` on all verified cars, with both unchanged controls

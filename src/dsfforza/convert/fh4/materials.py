@@ -2369,12 +2369,17 @@ def _carpaint_solid_param(params, keys) -> tuple[int, int, int] | None:
     return None
 
 
-def _carpaint_swatch(ns, mat, shader, params, keys) -> tuple[bool, tuple[int, int, int] | None]:
-    """Decode carpaint_standard(_interior/_flakeglossmask)/liverylerp without disabled UniqueBase red."""
+def _effective_swatch_params(mat):
+    """Return (shader_name, parameters) from mfr_livery_ref when attached, else mat.params."""
     if getattr(mat, "mfr_livery_ref", None) is not None:
         eff_shader, eff_params = fh4_paint.effective_livery_params(mat)
         if eff_shader is not None and eff_params is not None:
-            shader, params = eff_shader, eff_params
+            return eff_shader, eff_params
+    return mat.params.shader_name, mat.params.parameters
+
+
+def _carpaint_swatch(ns, mat, shader, params, keys) -> tuple[bool, tuple[int, int, int] | None]:
+    """Decode carpaint_standard(_interior/_flakeglossmask)/liverylerp without disabled UniqueBase red."""
     if shader == CARPAINT_LIVERYLERP:
         return _carpaint_liverylerp_swatch(ns, mat, params, keys)
     if shader in BANNER_SHADERS:
@@ -2416,12 +2421,11 @@ def swatch(ns, mat, *, texture_fallback=False, lamp=False):
         return tuple(round(paint.linear_to_srgb(x) * 255) for x in wp.base_reflectance)
     if (colour := getattr(mat, "wheel_paint", None)) is not None:
         return tuple(round(paint.linear_to_srgb(x) * 255) for x in colour[:3])
-    shader = mat.params.shader_name
+    shader, params = _effective_swatch_params(mat)
     # This reflection-only program has no diffuse term (fh4-glass.md).
     # Cockpit trim samples the sheet, including the black_glass technique.
     if shader == "car_limotintglass":
         return (0, 0, 0)
-    params = mat.params.parameters
     if lamp and shader in METAL_EMISSIVE_SHADERS:
         f0 = reflector_f0(shader, params)
         return srgb_tint_rgb(f0) if f0 is not None else None

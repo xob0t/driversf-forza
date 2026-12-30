@@ -672,6 +672,34 @@ class SwatchFailSafeAndGuardTests(unittest.TestCase):
         self.assertTrue(ext.is_exterior_badge("Doors", "doorlflivery", mat))
         self.assertEqual(fh4.role("Doors", "doorlflivery", mat), "dsf_trim_art")
 
+    def test_mfr_livery_ref_swatch_never_scans_placeholder_modelbin_params(self):
+        # Placeholder modelbin carries unused red (140, 28, 4) in UniqueBaseColorColorParam.
+        # Case 1: attached ref enables UniqueBaseColorSwitchBool=True with green (0, 1, 0) -> returns green, never red.
+        keys = self.ns["ShaderParameterName"]
+        mat_green = _carpaint_livery_mat(t17=DEFAULT_CH1)
+        ref_green = Obj(
+            shader_name="carpaint_standard",
+            parameters={
+                bake.PAINT_UNIQUE_COL_SWITCH: Obj(value=True),
+                bake.PAINT_DIFFUSE_TEX_SWITCH: Obj(value=True),
+                keys.UniqueBaseColorColorParam: Obj(value=(0.0, 1.0, 0.0, 1.0)),
+                bake.PAINT_DIFFUSE_TEX: Obj(path=REAL_LIVERY),
+            },
+        )
+        mat_green.mfr_livery_ref = ref_green
+        mat_green.mfr_livery_t17 = REAL_LIVERY
+        rgb_green = fh4.swatch(self.ns, mat_green)
+        self.assertEqual(rgb_green, (0, 255, 0))
+        self.assertNotEqual(rgb_green, (140, 28, 4))
+
+        # Case 2: attached ref uses an unsupported shader with no colour params -> returns None, never red.
+        mat_unsup = _carpaint_livery_mat(t17=DEFAULT_CH1)
+        mat_unsup.mfr_livery_ref = Obj(shader_name="unsupported_ref_shader", parameters={})
+        mat_unsup.mfr_livery_t17 = REAL_LIVERY
+        rgb_unsup = fh4.swatch(self.ns, mat_unsup)
+        self.assertIsNone(rgb_unsup)
+        self.assertNotEqual(rgb_unsup, (140, 28, 4))
+
 
 class MipStepPackingTests(unittest.TestCase):
     def test_2048_livery_downsamples_while_preserving_sibling_badge(self):
