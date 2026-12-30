@@ -349,6 +349,7 @@ void main() {
     float weight = lensFresnel.x*power + lensFresnel.z;
     vec3 term = clamp(environment(reflect(r,n)),0.0,1.0)*max(mix(lensStrength.y,lensStrength.x,weight),0.0);
     vec3 add = term*term*(even ? 1.0 : clamp(skyOcclusion(n)*1.6,0.0,1.0));
+    if (lensFresnel.w > 0.5 && textured) add *= t.a;
     pixel = vec4(add,min(1.0,max(add.r,max(add.g,add.b))));
   } else if (lens >= 3) {
     pixel = lampSurface(t,n,r,key,grazing);
@@ -660,7 +661,7 @@ function uploadScene({ canvas, gl, program, studio, uniforms }, model) {
       gl.uniform3fv(u.lensScale, optics.scale);
       gl.uniform3fv(u.lensBias, optics.bias);
     } else if (m.kind === "optics_refl") {
-      gl.uniform4f(u.lensFresnel, optics.fresnel_scale, optics.fresnel_power, optics.fresnel_bias_a, 0);
+      gl.uniform4f(u.lensFresnel, optics.fresnel_scale, optics.fresnel_power, optics.fresnel_bias_a, optics.inv_slot_scale < 0 ? 1 : 0);
       gl.uniform2f(u.lensStrength, optics.direct, optics.glancing);
     } else if (optics) {
       gl.uniform2f(u.coat, optics.f0, optics.fresnel_scalar);

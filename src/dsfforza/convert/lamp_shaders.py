@@ -449,7 +449,7 @@ _LENS_GLOW = (
 """
     + _GLOW
     + """
-    refl += tex2D(g_samDiffuseMap, i.uv).a * glowCol * decalA;
+    refl += cov * glowCol * decalA;
 """
 )
 
@@ -516,7 +516,7 @@ float4 mainPS(VS_OUT i) : COLOR0 {{
 {ps_env_sample}
     float3 envLdr = saturate(env);
     float3 reflTerm = envLdr * k;
-    float3 refl = (reflTerm * reflTerm) * shadowMod * decalA;
+{"    float cov = tex2D(g_samDiffuseMap, i.uv).a;\n    float3 refl = (reflTerm * reflTerm) * shadowMod * decalA * ((g_v4GlowColor.w < 0.0) ? cov : 1.0);" if emissive else "    float3 refl = (reflTerm * reflTerm) * shadowMod * decalA;"}
 
 {_LENS_GLOW if emissive else ""}    // Additive pass: attenuate by (1 - fog) instead of adding fog colour
     float3 outRgb = max(refl * (1.0 - i.viewF.w), 0.0);
@@ -1320,6 +1320,31 @@ def backing_spec(
         glass_w=round(min(1.0, max(0.0, float(fl.glass_color[3]))), 5),
         max_opacity=round(max_op, 5),
         behind_lens=behind_lens if max_op < 0.999 else False,
+    )
+
+
+def knockout_lens_spec() -> BackingSpec:
+    """Passive alpha-knockout cover routed through FORZA_EmissiveLensReflect (cov = tex.a gating).
+
+    Setting inv_slot_scale = -1.0 (g_v4GlowColor.w < 0) zeroes glowCol and gates reflection by
+    Lights atlas alpha cov = T5[16].r so cov == 0 regions produce zero reflection ghosting (#1243).
+    """
+    return BackingSpec(
+        glass_rgb_lin=(1.0, 1.0, 1.0),
+        paint_scale=1.0,
+        ambient_rgb_lin=(0.0, 0.0, 0.0),
+        cube_scale=0.0,
+        f0=0.04,
+        fresnel_scalar=1.0,
+        env_dampner=0.0,
+        is_lamp_glass=False,
+        is_fm4=False,
+        mask_mode=0,
+        inv_slot_scale=-1.0,
+        glow_rgb_lin=(0.0, 0.0, 0.0),
+        glow_run_rgb_lin=(0.0, 0.0, 0.0),
+        run_lvl=0.0,
+        emitting_lens=True,
     )
 
 

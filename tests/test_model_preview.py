@@ -364,3 +364,16 @@ def test_model_preview_emboss_tangents_and_shared_normal_map():
     assert "normalMap" not in emb_a2 and "normalMap" not in emb_b2
     assert emb_b2["emboss"] == json.loads(json.dumps(asdict(emb)))
     assert header2["materials"][0]["texture"]["offset"] == base_bytes + fibre_bytes
+
+
+def test_model_preview_preserves_knockout_optics_refl_inv_slot_scale_and_texture():
+    scene = _scene()
+    glass = scene.materials[2]
+    glass.kind = "optics_refl"
+    glass.texture = scene.materials[1].texture
+    glass.optics = cr.Optics("refl", inv_slot_scale=-1.0, glow_color=(0.0, 0.0, 0.0))
+    with mock.patch.object(model_preview, "_load", return_value=(scene, [], None)):
+        header, _ = _unpack(model_preview.pack(Path("vanilla.sp"), Path("car.sp")))
+    refl = next(m for m in header["materials"] if m["kind"] == "optics_refl")
+    assert refl["optics"]["inv_slot_scale"] == -1.0
+    assert refl["texture"] is not None

@@ -33,6 +33,7 @@ class _OpticsMixin:
         self.fh4_backings = {}
         self.fh4_emissions = {}
         self.emitting_lenses = set()
+        self.knockout_lenses = set()
         self.optics_mul_map = {}
         self.optics_cov_specs = []
         self.optics_cov_map = {}
@@ -64,6 +65,43 @@ class _OpticsMixin:
             self.emitting_lenses.add(sid)
         elif sheets is not None and (pbr := sheets.backing(material.bounds)) is not None:
             self.fh4_backings[sid] = pbr
+
+    def _has_knockout_alpha(self, material) -> bool:
+        """True when a detail_glass_fh4 cell carries fractional/zero alpha coverage (cov < 1)."""
+        if material.kind == "swatch":
+            colour = getattr(material, "colour", None)
+            return bool(isinstance(colour, tuple) and len(colour) == 4 and colour[3] < 255)
+        if material.kind != "textured" or material.bounds is None or self.atlases is None:
+            return False
+        bounds = material.bounds
+        if not isinstance(bounds, (tuple, list)) or len(bounds) != 4:
+            return False
+        if not all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in bounds):
+            return False
+        try:
+            w, h, raw = self.atlases.get(fm.LIGHTS_FH4)
+        except (FileNotFoundError, KeyError, ValueError, TypeError):
+            return False
+        if not isinstance(w, int) or not isinstance(h, int) or w <= 0 or h <= 0 or len(raw) != w * h * 4:
+            return False
+        u0, v0, u1, v1 = bounds
+        x0 = max(0, min(w - 1, int(math.floor(u0 * w))))
+        x1 = max(x0 + 1, min(w, int(math.ceil(u1 * w))))
+        y0 = max(0, min(h - 1, int(math.floor(v0 * h))))
+        y1 = max(y0 + 1, min(h, int(math.ceil(v1 * h))))
+        alpha = np.frombuffer(raw, np.uint8).reshape(h, w, 4)[y0:y1, x0:x1, 3]
+        return bool(alpha.size and (alpha < 255).any())
+
+    def _register_knockout_lens(self, section, sub, m, raw_families) -> None:
+        import dataclasses
+
+        sid = id(sub)
+        self.optics_backing_subs[sid] = "detail_glass_fh4"
+        self.emitting_lenses.add(sid)
+        self.knockout_lenses.add(sid)
+        self.optics_sub_info[sid] = (section.name, sub.material)
+        self.resolved[(id(section), sid)] = dataclasses.replace(m, family=fm.LIGHTS_FH4)
+        raw_families.add(fm.LIGHTS_FH4)
 
     def _collect_native_optics(self, body) -> None:
         """Route detail_glass_*, non-window lights_glass, lamp-cover glass, translucent
@@ -101,6 +139,9 @@ class _OpticsMixin:
                     and m.family == fm.LIGHTS
                     and m.kind in ("textured", "swatch")
                 ):
+                    if t == "detail_glass_fh4" and self._has_knockout_alpha(m):
+                        self._register_knockout_lens(section, sub, m, raw_families)
+                        continue
                     spec = lamp_shaders.lens_mul_spec(t, full_settings)
                     idx = mul_by_spec.setdefault(spec, len(self.optics_mul_specs))
                     if idx == len(self.optics_mul_specs):

@@ -399,6 +399,38 @@ class TestCarRenderOptics(unittest.TestCase):
         )
         np.testing.assert_allclose(result, [[0, 0, 0], [0, 0, 0], [1, 0, 0], [4, 0.5, 0]])
 
+    def test_emissive_reflection_alpha_knockout_gates_reflection_and_suppresses_glow(self):
+        from dsfforza.game.car_render.materials import _optics_from_info
+
+        spec = ls.knockout_lens_spec()
+        self.assertEqual(spec.inv_slot_scale, -1.0)
+        self.assertTrue(spec.emitting_lens)
+        params = {
+            "g_v4LensFresnel": (0.1, 0.4, 1, 5),
+            "g_v4GlowColor": (0, 0, 0, -1.0),
+            "g_v4GlowRunColor": (0, 0, 0, 0),
+        }
+        kind, opt = _optics_from_info({"params": params, "vec4s": params})
+        self.assertEqual(kind, "optics_refl")
+        self.assertEqual(opt.inv_slot_scale, -1.0)
+        tex = np.array([[[255, 255, 255, 0], [255, 255, 255, 128], [255, 255, 255, 255]]], dtype=np.uint8)
+        mat = cr.Material(kind, tex, np.ones(3, np.float32), optics=opt)
+        n = np.tile(np.array([0, 1, 0], np.float32), (3, 1))
+        uv = np.array([[1 / 6, 0.5], [3 / 6, 0.5], [5 / 6, 0.5]], np.float32)
+        res = cr._shade_optics_refl(
+            mat,
+            n,
+            -n,
+            np.ones(3, np.float32),
+            cr.DAY_LIT,
+            uv=uv,
+            lamp=np.array([0, 0, 0], np.int32),
+            lamp_rgb=np.array([[10, 10, 10]], np.float32),
+        )
+        np.testing.assert_array_equal(res[0], [0.0, 0.0, 0.0])
+        self.assertTrue(np.all(res[2] > 0.0))
+        np.testing.assert_allclose(res[1], res[2] * (128 / 255.0), rtol=1e-4)
+
     def test_fh4_cells_keep_pbr_independent_of_rgb_and_car(self):
         from dsfforza.convert import forza_materials as fm
 
