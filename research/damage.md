@@ -1928,3 +1928,104 @@ failures:
     AFTER (`observe-28.png`, `observe-42.png`), the front fog lights detach
     with `bumperFa` (`35`) and the rear taillights detach cleanly inside the
     rear valance (`36`), leaving both bays free of floating lamp geometry.
+
+## FH4 active-aero skeleton ancestry and exact license-plate damage-panel binding (Car-Damage P0 #2A)
+
+*December 2026, confirmed-static across all `759` stock player FH4 cars and `5`
+cached Xbox FH1/FM4 controls, plus `9`-car paired `--host-free` `.dsfcar`
+builds (`18 / 18` validated and `upvh lint == 0`).*
+
+### Cause
+
+1. **Active-aero `owner_role` inversions (`fh4_aero.py`):** `fh4_aero.groups`
+   delegated directly to `active_aero._wing_owner` -> `_mount_role`
+   (`MOUNT_TOUCH` vertex proximity), ignoring `_skeleton.gr2` bone ancestry and
+   inverting `owner_role` on **`8 / 45`** rigid FH4 active-aero cars:
+   - `5` `boneTrunk`-rigged active wings wrongly mounted on `chassis (38)`
+     (`AUD_TTS_15`, `KOE_Jesko_20`, `LAM_Urus_12`, `POR_718CaymanGTS_18`,
+     `POR_Cayenne_18`), causing wings to float when `trunk (5)` detached.
+   - `3` `root`-rigged active wings on boned/animated `boneTrunk` cars wrongly
+     mounted on `boot (5)` (`FER_LaFerrari_13`, `WM_LykanHyperSport_16`,
+     `fer_fxxk_16`), causing opening/detaching the engine cover to rip off a
+     chassis-mounted wing.
+2. **Depth-map `"body"` hits overwriting explicit plate locator bones
+   (`plates.py`):** `_locator_depth_and_surface` let a depth-map hit on `"body"`
+   (a `body`-routed bezel, mesh, or tailgate trim behind the plate) overwrite an
+   explicit non-root locator bone (`boneTrunk*` / `trunkSlaveTop` -> `"trunk"`,
+   `boneBumperR*` -> `"bumperRa"`, `boneBumperF*` -> `"bumperFa"`), misrouting
+   `9` `boneTrunk*` rear plates (`FER_F40_87`, `FOR_Bronco_75`,
+   `FOR_HooniganRS200_86`, `HOL_HSVGTSMaloo_16`, `HON_CivicGRC_H4_16`,
+   `LR_RangeRover_70`, `POR_996GT1_98`, `QUA_Regalia_23`,
+   `QUA_RegaliaTypeD_23`) onto `"body"`. Conversely, stationary root-prefixed
+   anchors (`root_boneTrunk` on `ALF_4C_14`) matched `"trunk" in low` in
+   `_bone_section`.
+3. **AABB `_box_dist2` tie-trap on `chassis (38)` (`damage/geometry.py`):**
+   `plate_panel` resolved `kind == "majority"` plates (`body_plate_rear` ->
+   `(36, 5, 38)`) by AABB `_box_dist2` against panel bounding boxes. Because
+   `chassis (38)` spans the full car AABB (`_box_dist2(38) == 0.0`) and precedes
+   `36`/`5` in UPVH order, `role 38` tied and beat `bumperRa (36)` and
+   `trunk (5)` on every rear plate inside the car box.
+
+### Derived rules (zero fitted constants, zero per-car exceptions)
+
+- **`fh4_aero.py` (`prepare`, `_skeleton_mount_role`, `_wing_owner`):**
+  Record `has_trunk_clip` (`Animations/trunk_open.gr2`) in `Fh4AeroPlan`. For
+  non-124 structural owners, inspect `plan.skeleton` ancestry before calling
+  `active_aero._mount_role`:
+  - Any drawn moving wing bone descending from `boneTrunk` (case-insensitive)
+    with a `trunk` section present -> `owner_role = 5` (if donor has role 5,
+    else `38`).
+  - Moving wing bones not descending from `boneTrunk` on a car whose trunk is
+    explicitly boned (`boneTrunk` in `plan.skeleton.bones`) or animated
+    (`has_trunk_clip`) -> `owner_role = 38`.
+  - Un-boned and un-animated trunk -> fall back to `active_aero._mount_role`
+    (`MOUNT_TOUCH`), keeping `POR_918Spyder_14` (`5`), `VW_Corrado_95` (`5`),
+    and trunkless `MCL_P1*` (`38`) unchanged.
+- **`plates.py` (`_bone_section`, `_locator_depth_and_surface`):**
+  Treat `root`-prefixed bones (`root`, `root_boneTrunk`) as `"body"` in
+  `_bone_section`. When backed within `OPENING`, if the depth-map hit is
+  `"body"` and `_bone_section(bone)` maps to a non-body panel section present in
+  the car's sections, keep that bone-proved surface while still snapping depth
+  to the body behind the plate. Specific non-body panel hits (`bumperRa` on
+  `ALF_4C_14`, `MCL_P1*`, `ROS_Q1_10`; `taillight_trunk` on `CHE_Corvette_53`)
+  and absent sections (`FOR_BroncoBJ_75`) are never overwritten.
+- **`damage/geometry.py` (`plate_panel`, `_assigned_panel_tris`,
+  `_field_panel_tris`, `_point_to_tris_d2`):**
+  Replace AABB `_box_dist2` tie-breaking with exact AABB-prefiltered Euclidean
+  point-to-triangle distance (`damage/uv._closest`) averaged over the plate's
+  centre and corners against each candidate panel's placed LOD-1 triangles from
+  `self.car.body` + `self.assignment` (covering `trunk` role 5 and bumpers
+  35/36, which host-free `HostField.tris` omits). Fall back to un-normalized
+  `HostField.tris` only when every candidate panel has triangles (never mixing
+  triangle distance against AABB `0.0`), and to `_box_dist2` when triangle
+  geometry is absent or mocked.
+
+### Verification (`759`-car FH4 + `5`-car Xbox replay and `9`-car paired builds)
+
+- **Full `759`-car FH4 BEFORE (`72acff05`) vs AFTER replay (`ocean`, `nice -n 19`):**
+  - **Rigid FH4 active aero (`45` cars):** exact `8` flips (`5` `38 -> 5`:
+    `AUD_TTS_15`, `KOE_Jesko_20`, `LAM_Urus_12`, `POR_718CaymanGTS_18`,
+    `POR_Cayenne_18`; `3` `5 -> 38`: `FER_LaFerrari_13`,
+    `WM_LykanHyperSport_16`, `fer_fxxk_16`); controls `POR_918Spyder_14` (`5`),
+    `VW_Corrado_95` (`5`), `MCL_P1_13` (`38`), `MCL_P1Owen_13` (`38`) unchanged.
+  - **FH4 plates (`759` cars, `706` with stock locators):** `9` locator-bone
+    reassignments (`body -> trunk`, `38 -> 5`) plus `30` exact triangle-distance
+    reassignments (`23` `38 -> 36`, `7` `38 -> 5`), totalling **`39`** rear
+    plates freed from `chassis (38)` (`23` -> `36`, `16` -> `5`) with **`0`**
+    front-plate regressions and **`0`** fixed-body plate regressions
+    (`AUD_2_SportQuattro_86` stays on `38`: plate `2.96 mm` from `body` vs
+    `65.53 mm` from `trunk`; `DOD_ViperGTSACR_99` stays on `38`; `ALF_4C_14`,
+    `FOR_SVTRaptor_12`, `ACU_RSXTypeS_02` stay on `36`).
+  - **Xbox controls (`5` cars: `fh1/BUG_VeyronSS_11`, `fh1/AUD_R8GT_11`,
+    `fh1/LAM_DiabloSV_97`, `fh1/NIS_370Z_10`, `fm4/POR_Panamera_10`):** **`0`**
+    active-aero or plate regressions (`5 / 5` identical).
+- **9-car paired `--host-free` `.dsfcar` builds (`AUD_TTS_15`,
+  `POR_718CaymanGTS_18`, `FER_LaFerrari_13`, `AUD_2_SportQuattro_86`,
+  `FER_F40_87`, `FOR_Bronco_75`, `ALF_4C_14`, `SHE_Cobra427_65`,
+  `LAM_LP6704SV_10`):** `18 / 18` pass `dsfcar.validate == []` and `upvh lint`
+  (`0 problem(s)`), `9 / 9` bit-identical `picture.dds`, with every active-aero
+  UPVH parent role (`AUD_TTS_15` `38 -> 5`, `POR_718CaymanGTS_18` `38 -> 5`,
+  `FER_LaFerrari_13` `5 -> 38`) and rear-plate `s9` panel role (`FER_F40_87`
+  `38 -> 5`, `FOR_Bronco_75` `38 -> 5`, `SHE_Cobra427_65` `38 -> 5`,
+  `LAM_LP6704SV_10` `38 -> 36`, `AUD_2_SportQuattro_86` `38`, `ALF_4C_14` `36`)
+  verified in the packaged `car.sp`.

@@ -23,6 +23,7 @@ _SCALE_TOL = 1e-3
 _ORIGIN_TOL = 1e-3
 _EYE3 = np.eye(3).ravel()
 _SECTION_PREFIX = "wing_fh4_"
+_UNDECIDED_OWNER = -1
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,7 @@ class Fh4AeroPlan:
     affected_bones: frozenset[str]
     bind_origins: dict[str, np.ndarray]  # bone name -> Forza-space (x, y, z)
     drawn_bones: set[str] = field(default_factory=set)
+    has_trunk_clip: bool = False
 
     def sample(self, stage: _StageClip, phase: float) -> dict[str, np.ndarray]:
         """Bind-to-pose delta matrix M_forza(b, t) = B @ W(b, t) @ I_b @ B^-1 for every affected bone."""
@@ -184,7 +186,8 @@ def prepare(archive) -> Fh4AeroPlan | None:
     if all(bind_origins[name][2] < 0.0 for name in moving):
         return None
 
-    return Fh4AeroPlan(tuple(loaded), skeleton, frozenset(affected), bind_origins)
+    has_trunk_clip = _find_member(archive, "animations/trunk_open.gr2") is not None
+    return Fh4AeroPlan(tuple(loaded), skeleton, frozenset(affected), bind_origins, has_trunk_clip=has_trunk_clip)
 
 
 def section_for_bone(plan: Fh4AeroPlan | None, model, mesh) -> str | None:
@@ -279,6 +282,68 @@ def _sample_track(
     return panel_animation.Track(stage.kind, tuple(translations), tuple(rotations), timing.tail)
 
 
+def _has_ancestor(skeleton: fh4_skeleton.Skeleton, bone: str, target_low: str) -> bool:
+    seen: set[str] = set()
+    cur = skeleton.bones[bone].parent if bone in skeleton.bones else None
+    while cur is not None and cur not in seen:
+        seen.add(cur)
+        if cur.casefold() == target_low:
+            return True
+        cur = skeleton.bones[cur].parent if cur in skeleton.bones else None
+    return False
+
+
+def _skeleton_mount_role(plan: Fh4AeroPlan, drawn: list[str], body, donor: bytes) -> int | None:
+    """Resolve structural boot (5) vs chassis (38) owner from `_skeleton.gr2` ancestry.
+
+    - Any moving/drawn wing bone descending from `boneTrunk` on a car with a `trunk`
+      section -> boot (5) if the donor has role 5, else chassis (38).
+    - Moving/drawn wing bones descending from root on a car whose trunk is explicitly
+      boned (`boneTrunk`) or animated (`trunk_open.gr2`) -> chassis (38).
+    - Un-boned and un-animated trunk -> `_UNDECIDED_OWNER` (fall back to MOUNT_TOUCH).
+    """
+    from dsfforza.convert.damage.independent import has_structural_owner
+
+    has_trunk_sec = any(s.name.casefold() == "trunk" for s in body)
+    if has_trunk_sec and any(_has_ancestor(plan.skeleton, b, "bonetrunk") for b in drawn):
+        if has_structural_owner(donor, 5):
+            return 5
+        return 38 if has_structural_owner(donor, 38) else None
+    has_bone_trunk = any(name.casefold() == "bonetrunk" for name in plan.skeleton.bones)
+    if has_bone_trunk or plan.has_trunk_clip:
+        return 38 if has_structural_owner(donor, 38) else None
+    return _UNDECIDED_OWNER
+
+
+def _wing_owner(
+    plan: Fh4AeroPlan, drawn: list[str], donor: bytes, body, wing_sections: frozenset[str]
+) -> tuple[int, dict[int, active_aero.Timing]] | None:
+    """Resolve `(owner_role, native_timings)` using `_skeleton.gr2` ancestry before MOUNT_TOUCH."""
+    from dsfforza.convert.damage.independent import native_spoiler_record
+
+    h = upvh.parse(donor)
+    anim = panel_animation.read(donor)
+    if native_spoiler_record(h, anim) is not None:
+        timings = active_aero._controller(donor)
+        return (124, timings) if timings is not None else None
+    r124 = [r for r in h.records if r.type == 1 and r.role == 124]
+    if len(r124) > 1 or (len(r124) == 1 and anim.bindings.get(r124[0].index)):
+        return None
+    if (
+        sum(
+            1
+            for r in h.records
+            if r.type == 1 and (b := anim.bindings.get(r.index)) and all(anim.tracks[i].kind in (0, 1) for i in b)
+        )
+        > 1
+    ):
+        return None
+    role = _skeleton_mount_role(plan, drawn, body, donor)
+    if role == _UNDECIDED_OWNER:
+        role = active_aero._mount_role(body, wing_sections, donor)
+    return (role, {}) if role is not None else None
+
+
 def groups(
     plan: Fh4AeroPlan | None,
     rake_pose: tuple[float, float, float] | None,
@@ -294,7 +359,7 @@ def groups(
     if not drawn:
         return ()
     wing_sections = frozenset(_SECTION_PREFIX + b for b in drawn)
-    owner_info = active_aero._wing_owner(donor, body, wing_sections)
+    owner_info = _wing_owner(plan, drawn, donor, body, wing_sections)
     if owner_info is None:
         return ()
     owner_role, native = owner_info
