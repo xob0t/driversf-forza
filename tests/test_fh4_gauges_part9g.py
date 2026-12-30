@@ -23,6 +23,7 @@ from __future__ import annotations
 import unittest
 from xml.etree import ElementTree as ET
 
+import numpy as np
 from tests import test_fh4_gauges_part9a1 as fixtures
 from tests import test_fh4_gauges_part9a2 as atlas
 from tests import test_fh4_gauges_part9e as t_9e
@@ -30,7 +31,7 @@ from tests import test_fh4_gauges_part9f as t_9f
 
 from dsfforza.convert.cockpit import CockpitFit
 from dsfforza.convert.cockpit.visibility import cull_sections
-from dsfforza.convert.fh4_gauges import geometry, resources
+from dsfforza.convert.fh4_gauges import geometry, resources, storyboards, tach
 
 _GROUP = "(UIElement.RenderTransform).(TransformGroup.Children)"
 _ROT = _GROUP + "[2].(RotateTransform.Angle)"
@@ -481,6 +482,68 @@ class Batch5CBindingsAndR8DeferTests(unittest.TestCase):
             'TextAlignment="Center" Canvas.Left="520" Canvas.Top="290" Width="80" FontSize="48"/>'
         )
         self.assertIsNone(fixtures._find(fixtures._page(body_fuel, resources=sb_fuel), sub, uv, ix, fonts=self.fonts))
+
+    def test_transformed_tach_root_canvas_partial_bg_emits_9tuple_and_renders(self):
+        # Regression: _paint_tach_root_bg must emit a 9-tuple stroked_rect matching _apply_static_op_srgb
+        # and _static_op_edram_rgba when a transformed root Canvas partially covers a tach island crop.
+        _, sub, uv, ix = t_9e._island_mesh(600.0, 280.0, 700.0, 400.0)
+        sb = f'<Storyboard x:Key="Tach">{t_9e._vis_track("Led0")}</Storyboard>'
+        xml = (
+            f"<Page {fixtures._NS}>"
+            f'<Page.Resources><local:DigitalGaugeConfig x:Key="Cfg" MaxRpm="8000" UseMPH="True"/>{sb}</Page.Resources>'
+            '<Canvas x:Name="LayoutRoot" Background="#402010" Width="1280" Height="720">'
+            '<Canvas.RenderTransform><ScaleTransform ScaleX="0.5" ScaleY="1"/></Canvas.RenderTransform>'
+            '<f:StoryboardController SeekPct="{Binding Tach}" Target="{StaticResource Tach}"/>'
+            '<Rectangle x:Name="Led0" Fill="#00FF00" Canvas.Left="1220" Canvas.Top="300" Width="40" Height="30" Visibility="Hidden"/>'
+            "</Canvas></Page>"
+        )
+        panel = fixtures._find(ET.fromstring(xml), sub, uv, ix, fonts=self.fonts)
+        self.assertIsNotNone(panel)
+        self.assertIsNotNone(panel.tach)
+        base = panel.tach.bases[0].pixels
+        self.assertEqual(tuple(base[10, 10]), (64, 32, 16))
+        self.assertEqual(tuple(base[10, -10]), (0, 0, 0))
+        atlas._assert_zero_atlas_overlap(self, panel)
+
+        # Also exercise _apply_static_op_srgb and _static_op_edram_rgba directly on the 9-tuple payload.
+        op_data = ("stroked_rect", (64, 32, 16), None, 0.0, np.eye(3, dtype=np.float64), 40.0, 40.0, 1.0, 0.0)
+        buf = np.zeros((32, 32, 3), dtype=np.uint8)
+        self.assertTrue(tach._apply_static_op_srgb(buf, op_data, (0, 0, 32, 32), (0, 0, 32, 32), 1.0))
+        self.assertEqual(tuple(buf[5, 5]), (64, 32, 16))
+        edram = tach._static_op_edram_rgba(op_data, (0, 0, 32, 32), 1.0)
+        self.assertIsNotNone(edram)
+        self.assertAlmostEqual(float(edram[1][5, 5]), 1.0, places=5)
+
+    def test_unreferenced_sb_and_rot_sat_hardening_guards(self):
+        # ResourceKey= syntax inside {StaticResource ...} must be recognized as referenced.
+        sb = f'<Storyboard x:Key="Keep">{t_9e._vis_track("X")}</Storyboard>'
+        xml_rk = (
+            '<Page xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
+            'xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" '
+            'xmlns:f="clr-namespace:Forza.UI;assembly=Forza">'
+            f"<Page.Resources>{sb}</Page.Resources>"
+            '<Canvas Width="1280" Height="720">'
+            '<f:StoryboardController SeekPct="{Binding Fuel}" Target="{StaticResource ResourceKey=Keep}"/>'
+            "</Canvas></Page>"
+        )
+        self.assertEqual(storyboards._unreferenced_storyboard_ids(ET.fromstring(xml_rk)), set())
+
+        # Element-syntax <StaticResource/> or property-element *.Storyboard must bail out fail-closed.
+        for extra in (
+            '<StaticResource ResourceKey="Keep"/>',
+            "<BeginStoryboard><BeginStoryboard.Storyboard><Storyboard/></BeginStoryboard.Storyboard></BeginStoryboard>",
+        ):
+            xml_bail = (
+                '<Page xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
+                'xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">'
+                f'<Page.Resources>{sb}<Storyboard x:Key="Orphan">{t_9e._vis_track("Y")}</Storyboard></Page.Resources>'
+                f'<Canvas Width="1280" Height="720">{extra}</Canvas></Page>'
+            )
+            self.assertEqual(storyboards._unreferenced_storyboard_ids(ET.fromstring(xml_bail)), set())
+
+        # Overflowing inverse matrix in _rot_sat_box_rel must return None (fail closed).
+        huge = np.array([[1e-10, 0.0, 1e308], [0.0, 1e-10, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        self.assertIsNone(geometry._rot_sat_box_rel((0, 0, 10, 10), 0.0, 0.0, huge))
 
 
 if __name__ == "__main__":

@@ -494,6 +494,8 @@ def _rot_sat_box_rel(
     if abs(det) <= 1e-12:
         return None
     inv = np.linalg.inv(parent_m)
+    if not np.isfinite(inv).all():
+        return None
     return [
         (
             float(inv[0, 0] * nx + inv[0, 1] * ny + inv[0, 2]) - piv_x,

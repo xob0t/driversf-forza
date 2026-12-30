@@ -313,17 +313,27 @@ def _is_inert_rect_enabled(
     return not _page_observes_is_enabled(page, target)
 
 
+def _resource_ref_key(raw: str) -> str:
+    key = raw.strip()
+    if key.startswith("ResourceKey="):
+        key = key[len("ResourceKey=") :].strip().strip("'\"")
+    return key
+
+
 def _unreferenced_storyboard_ids(page: ET.Element) -> set[int]:
     """Return `id(sb)` for keyed `<Storyboard x:Key>` resources never referenced anywhere on `page`.
 
     Strictly fail-closed: inline storyboards (outside `*.Resources` / `ResourceDictionary`),
-    unkeyed storyboards, or any page with an unrecognized `StoryboardController`/`EventFireTrigger`/
+    unkeyed storyboards, element-syntax `<StaticResource>`/`<DynamicResource>` or `*.Storyboard`
+    property elements, or any page with an unrecognized `StoryboardController`/`EventFireTrigger`/
     `BeginStoryboard` reference are never excluded.
     """
     parent_map = {id(child): parent for parent in page.iter() for child in parent}
     referenced: set[str] = set()
     for el in page.iter():
         ltag = el.tag.split("}")[-1]
+        if ltag.endswith(".Storyboard") or ltag in {"StaticResource", "DynamicResource"}:
+            return set()
         if ltag == "StoryboardController":
             raw = el.get("Target")
             if raw is None or _RESOURCE_REF.search(raw) is None:
@@ -334,10 +344,10 @@ def _unreferenced_storyboard_ids(page: ET.Element) -> set[int]:
                 return set()
         for val in el.attrib.values():
             for match in _RESOURCE_REF.finditer(val):
-                referenced.add(match.group(1).strip())
+                referenced.add(_resource_ref_key(match.group(1)))
         if el.text:
             for match in _RESOURCE_REF.finditer(el.text):
-                referenced.add(match.group(1).strip())
+                referenced.add(_resource_ref_key(match.group(1)))
     unref: set[int] = set()
     for sb in page.findall(f".//{_UI}Storyboard"):
         key = sb.get(f"{_X}Key", "").strip()

@@ -692,7 +692,7 @@ def _paint_tach_root_bg(
         clipped = (max(bounds[0], nx0), max(bounds[1], ny0), min(bounds[2], nx1), min(bounds[3], ny1))
         tst.ops.append(_TachOp("static", ("rect", col, bounds, clipped, 1.0)))
     else:
-        tst.ops.append(_TachOp("static", ("stroked_rect", col, None, 0.0, next_m, cw, ch, 1.0)))
+        tst.ops.append(_TachOp("static", ("stroked_rect", col, None, 0.0, next_m, cw, ch, 1.0, 0.0)))
     return True
 
 
