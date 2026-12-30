@@ -402,6 +402,7 @@ class CarLayout:
     windscreen_points: np.ndarray | None = None
     rear_glass_points: np.ndarray | None = None
     root_hull: RootHullSpec | None = None
+    panel_hinges: dict[int, tuple[Vec3, Vec3]] = field(default_factory=dict)
 
 
 @dataclass
@@ -1695,6 +1696,7 @@ def detect_layout(
     engine_pos = engine_marker_target(car, place, None, resolved_engine or "front", axles=(rear_z, front_z))
     if engine_pos is None:
         engine_pos = (0.0, body_box.centre[1], front_z)
+    panel_hinges = _detect_fh4_panel_hinges(car, place, panels)
     return CarLayout(
         body_box=body_box,
         body_class=body_class,
@@ -1730,7 +1732,32 @@ def detect_layout(
         if rear_glass is not None and "glassr" in sec_tris
         else None,
         root_hull=root_hull,
+        panel_hinges=panel_hinges,
     )
+
+
+def _detect_fh4_panel_hinges(car, place, panels: dict[int, Box]) -> dict[int, tuple[Vec3, Vec3]]:
+    """Convert validated FH4 3D panel hinges (doors 31/32/54/55 and lids 4/5) to DSF space."""
+    from dsfforza.convert import fh4_doors
+
+    scene = getattr(car, "scene", None)
+    raw_hinges = getattr(scene, "door_hinges", None) or {}
+    if not raw_hinges:
+        return {}
+    out: dict[int, tuple[Vec3, Vec3]] = {}
+    for role, hinge in raw_hinges.items():
+        box = panels.get(role)
+        if box is None:
+            continue
+        piv = place.point(hinge.pivot)
+        ax_raw = (-hinge.axis[0], hinge.axis[1], -hinge.axis[2])
+        ax_len = math.sqrt(ax_raw[0] ** 2 + ax_raw[1] ** 2 + ax_raw[2] ** 2)
+        if ax_len < 1e-6:
+            continue
+        ax = (ax_raw[0] / ax_len, ax_raw[1] / ax_len, ax_raw[2] / ax_len)
+        if fh4_doors.hinge_opens_outward(role, piv, ax, box):
+            out[role] = (piv, ax)
+    return out
 
 
 # --- hinge pivot derivation from Forza panel boxes ------------------------------------
@@ -1917,7 +1944,7 @@ class _TreeBuilder:
         h_axis_bits = 0
 
         if tmpl.has_hinge or (ov is not None and ov.hinge_axis is not None):
-            dpiv, dax = _panel_hinge_pose(role, box, tmpl)
+            dpiv, dax = self.layout.panel_hinges.get(role) or _panel_hinge_pose(role, box, tmpl)
             def_lim, def_par = hinge_defaults(role, record_type=tmpl.record_type)
             piv = (ov.hinge_pivot if ov and ov.hinge_pivot is not None else None) or hinge_pivot or dpiv
             ax = (ov.hinge_axis if ov and ov.hinge_axis is not None else None) or hinge_axis or dax
@@ -2871,16 +2898,22 @@ def finalize_host_free_upvh(upvh_data: bytes, dmg, gen: GeneratedHierarchy) -> b
         if r.type != 1 or r.hinge < 0 or r.role in NOT_MOVED or r.role not in ROLE_TEMPLATES_266:
             continue
         pair = (max(r.slot, 0) & 0xFF, r.model & 0xFF)
-        if pair in ind_groups or fh4_doors.active_door_hinge(dmg, r, pair) is not None:
-            continue
         pts = dmg.boxes.get(pair)
         fb = (robust_box(pts) if pts is not None and len(pts) else None) or gen.layout.panels.get(r.role)
+        if pair in ind_groups or fh4_doors.active_door_hinge(dmg, r, pair, box=fb) is not None:
+            continue
         if fb is None:
             continue
         piv, ax = _panel_hinge_pose(r.role, fb, ROLE_TEMPLATES_266[r.role])
         hat = h.offsets["hinges"] + r.hinge * 0x30
         struct.pack_into("<3f", out, hat, *piv)
         struct.pack_into("<3f", out, hat + 0x10, *ax)
+        rec_off = upvh.HEADER_SIZE + r.index * upvh.RECORD_SIZE
+        if rec_off + 0x14 <= len(out):
+            flags = struct.unpack_from("<I", out, rec_off + 0x10)[0]
+            if flags & upvh.FLAG_HINGE_AXIS_MASK:
+                flags = (flags & ~upvh.FLAG_HINGE_AXIS_MASK) | (upvh.hinge_axis_bit(ax) << 16)
+                struct.pack_into("<I", out, rec_off + 0x10, flags)
 
     # 2. Root hull PDL directly from Forza geometry (handles any 3-box <-> 4-box count cleanly).
     if dmg.opts.hull and h.records and h.records[0].collision >= 0:

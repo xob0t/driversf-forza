@@ -97,13 +97,19 @@ class _HierarchyPatchMixin:
         old = struct.unpack_from("<3f", out, at)
         # The animation pivot is already in placed vehicle coordinates.
         group = self.independent.groups.get(pair) if self.independent else None
-        fh4_hinge = fh4_doors.active_door_hinge(self, r, pair, raw=out, hierarchy=h)
+        fh4_hinge = fh4_doors.active_door_hinge(self, r, pair, raw=out, hierarchy=h, box=fb)
         if group is not None:
             new = group.pivot
         elif fh4_hinge is not None:
             new = self.place.point(fh4_hinge.pivot)
             ax = (-fh4_hinge.axis[0], fh4_hinge.axis[1], -fh4_hinge.axis[2])
             struct.pack_into("<3f", out, at + 0x10, *ax)
+            rec_off = upvh_mod.HEADER_SIZE + r.index * upvh_mod.RECORD_SIZE
+            if rec_off + 0x14 <= len(out):
+                flags = struct.unpack_from("<I", out, rec_off + 0x10)[0]
+                if flags & upvh_mod.FLAG_HINGE_AXIS_MASK:
+                    flags = (flags & ~upvh_mod.FLAG_HINGE_AXIS_MASK) | (upvh_mod.hinge_axis_bit(ax) << 16)
+                    struct.pack_into("<I", out, rec_off + 0x10, flags)
             entry["hinge_source"] = "fh4"
             entry["hinge_axis"] = [round(c, 4) for c in ax]
         elif hb is not None:

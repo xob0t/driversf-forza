@@ -1990,3 +1990,85 @@ class VanillaAndCacheValidation(unittest.TestCase):
             )
             self.assertIn(gen.role_to_pair[124], dmg.full_field.by_pair)
             self.assertIn((0, 0), dmg.full_field.by_pair)
+
+    def test_fh4_lid_and_gullwing_hinges_propagate_through_generate_and_finalize(self):
+        from types import SimpleNamespace
+
+        from dsfforza.convert import fh4_doors
+
+        layout = _synthetic_layout(doors=2, has_bonnet=True, has_boot=True)
+        # Front-hinged hood (+X at front nose), rear-hinged clamshell (-X at rear),
+        # and gullwing LF door (+Z at roof edge).
+        layout.panel_hinges = {
+            4: ((0.0, 0.45, 2.15), (1.0, 0.0, 0.0)),
+            5: ((0.0, 0.55, -2.10), (-1.0, 0.0, 0.0)),
+            31: ((0.20, 0.72, 0.20), (0.0, 0.0, 1.0)),
+        }
+        gen = hg.generate_hierarchy(layout, spool_id=311, uid_prefix=b"fh4h")
+        self.assertEqual(hg.validate_invariants(gen.upvh), [])
+        h = upvh.parse(gen.upvh)
+        hinges = h.table("hinges")
+        by_role = {r.role: r for r in h.records if r.type == 1}
+
+        # Verify generated UPVH carries exact 3D pivots, axes, vanilla limits/params, and matching +0x10 axis bits.
+        for role, want_piv, want_ax, want_bit in (
+            (4, (0.0, 0.45, 2.15), (1.0, 0.0, 0.0), upvh.HINGE_AXIS_BITS["+X"]),
+            (5, (0.0, 0.55, -2.10), (-1.0, 0.0, 0.0), upvh.HINGE_AXIS_BITS["-X"]),
+            (31, (0.20, 0.72, 0.20), (0.0, 0.0, 1.0), upvh.HINGE_AXIS_BITS["+Z"]),
+        ):
+            rec = by_role[role]
+            got_piv = struct.unpack_from("<3f", hinges[rec.hinge], 0)
+            got_ax = struct.unpack_from("<3f", hinges[rec.hinge], 0x10)
+            got_lim, got_par = struct.unpack_from("<2f", hinges[rec.hinge], 0x20)
+            np.testing.assert_allclose(got_piv, want_piv, atol=1e-5)
+            np.testing.assert_allclose(got_ax, want_ax, atol=1e-5)
+            self.assertEqual((upvh.read_record_flags(rec.raw) >> 16) & 0x3F, want_bit)
+            self.assertEqual((got_lim, got_par), tuple(float(np.float32(v)) for v in hg.hinge_defaults(role)))
+
+        # Verify finalize_host_free_upvh preserves active FH4 lid & door hinges instead of resetting to box fallback.
+        place = SimpleNamespace(point=lambda p: (-p[0], p[1], -p[2]))
+        scene = SimpleNamespace(
+            door_hinges={
+                4: fh4_doors.DoorHinge((0.0, 0.45, -2.15), (-1.0, 0.0, 0.0)),
+                5: fh4_doors.DoorHinge((0.0, 0.55, 2.10), (1.0, 0.0, 0.0)),
+                31: fh4_doors.DoorHinge((-0.20, 0.72, -0.20), (0.0, 0.0, -1.0)),
+            },
+            door_bones=frozenset({"boneDoorLF"}),
+        )
+        pairs = {r: (by_role[r].slot, by_role[r].model) for r in (4, 5, 31)}
+        panels_map = {r: SimpleNamespace(pair=pairs[r], record=by_role[r], role=r) for r in (4, 5, 31)}
+        dmg = SimpleNamespace(
+            independent=None,
+            opts=SimpleNamespace(hull=False),
+            boxes={},
+            panels={pairs[r]: panels_map[r] for r in (4, 5, 31)},
+            panels_with=lambda roles: [panels_map[r] for r in roles if r in panels_map],
+            swinging={pairs[31]},
+            upvh=gen.upvh,
+            place=place,
+            car=SimpleNamespace(scene=scene),
+            forza_hull_box=layout.body_box,
+        )
+        fin = hg.finalize_host_free_upvh(gen.upvh, dmg, gen)
+        self.assertEqual(hg.validate_invariants(fin), [])
+        hf = upvh.parse(fin)
+        f_hinges = hf.table("hinges")
+        f_by_role = {r.role: r for r in hf.records if r.type == 1}
+        np.testing.assert_allclose(
+            struct.unpack_from("<3f", f_hinges[f_by_role[4].hinge], 0), (0.0, 0.45, 2.15), atol=1e-5
+        )
+        np.testing.assert_allclose(
+            struct.unpack_from("<3f", f_hinges[f_by_role[4].hinge], 0x10), (1.0, 0.0, 0.0), atol=1e-5
+        )
+        np.testing.assert_allclose(
+            struct.unpack_from("<3f", f_hinges[f_by_role[5].hinge], 0), (0.0, 0.55, -2.10), atol=1e-5
+        )
+        np.testing.assert_allclose(
+            struct.unpack_from("<3f", f_hinges[f_by_role[5].hinge], 0x10), (-1.0, 0.0, 0.0), atol=1e-5
+        )
+        np.testing.assert_allclose(
+            struct.unpack_from("<3f", f_hinges[f_by_role[31].hinge], 0), (0.20, 0.72, 0.20), atol=1e-5
+        )
+        np.testing.assert_allclose(
+            struct.unpack_from("<3f", f_hinges[f_by_role[31].hinge], 0x10), (0.0, 0.0, 1.0), atol=1e-5
+        )

@@ -963,3 +963,143 @@ filtering unclaimed `< 0.05 m²` proved-door components out of `rem`
      16, 64`), exact `part 0` vs detached-part parity, outward/upward `+30°`
      swing on every door, and `0.0 mm` `55°` glass-to-door separation. No
      in-game VM run.
+
+### FH4 exact 3D GR2 hinges for Hood (`role 4`), Trunk (`role 5`), and multi-link exotic doors (`31`/`32`/`54`/`55`) (confirmed-static, confirmed-runtime)
+
+*December 2026, confirmed-static across all `150` vanilla DSF vehicles and
+`1,480` ports (`721` cached Xbox FH1/FM4 + `759` FH4 stock player cars);
+confirmed-runtime on `ocean` (`-Damage -DamagePanels`) across `7` changed FH4
+cars (`DOD_ViperGTSACR_99`, `for_gt_05`, `MER_SLSAMG_11`, `FOR_SVTRaptor_12`,
+`JEE_Wrangler_12`, `ACU_RSXTypeS_02`, `KOE_Agera_11`).*
+
+1. **Vanilla DSF hinge sign convention & UPVH fields (`out/vanilla/Install/dngvehicles.sp`,
+   `Driver.exe` `0089AAE0`/`0089A8E0`/`0089BC80`/`008716E0`):**
+   - Across all `150` vanilla vehicles (`140` role-4 bonnets: `111` rear `-X`,
+     `29` front `+X`; `124` role-5 boots: `107` front `+X`, `15` rear/drop-down
+     `-X`, `2` side-swinging `±Y`; plus `376` doors on roles `31`/`32`/`54`/`55`),
+     positive right-handed rotation (`+θ`) around `hinge +0x10` (`axis`) is
+     unconditionally the opening direction for every panel orientation.
+   - `hinge +0x20/+0x24` `(limit, param)` are invariant across all hinge
+     orientations: `(0.5655, 24.0)` on role `4`, `(0.5655, 15.0)` on role `5`,
+     and `(0.0, 0.0)` on doors (`31`/`32`/`54`/`55`).
+   - Record `+0x10` bits `16..21` (`FLAG_HINGE_AXIS_MASK`) match
+     `upvh.hinge_axis_bit(axis)` on `140 / 140` vanilla bonnets and `124 / 124`
+     vanilla boots (`0` mismatches).
+2. **Exact finite-screw 1-DOF hinge projection & bound-bone discovery
+   (`src/dsfforza/convert/fh4_doors.py`, `hierarchy_gen.py`, `hierarchy_patch.py`,
+   `fh4/export.py` — zero fitted constants, zero per-car exceptions):**
+   - **Full ancestor composition & finite screw:** `_world_screw_hinge()`
+     evaluates world-space pose `W_art(t) = W_parent_static @ prod(M_k(t))`
+     across all animated ancestors from `t_0` to `t_1` (handling Koenigsegg's
+     animated parent bones and McLaren/Mercedes/Lamborghini/Bugatti multi-link
+     linkages), extracts the exact finite rotation `R_rel = R_1 @ R_0^T`,
+     unit screw axis `omega = log(R_rel) / theta`, and exact 1-DOF screw axis
+     point `p_screw = p_0 + 0.5 * r + (0.5 / tan(theta / 2)) * (omega × r)`
+     (with `r = dp - (dp · omega) * omega`, reducing identically to `p_0` when
+     `dp == 0`).
+   - **Geometric validity gates (no fitted thresholds):**
+     - `MIN_SCREW_SWING_DEG = 15.0`: sits in the empty roster-wide gap
+       `[1.1°, 18.4°)` separating sliding/lift-off panels (`<= 1.1°`) from real
+       rotating hoods (`>= 18.4°`), trunks (`>= 23.2°`), and doors (`>= 37.3°`).
+     - Rejects near-pure screw translation (`|dp · omega| > 0.5 * theta * L`)
+       and degenerate pivots whose nearest point on the screw line lies more
+       than `2.0 m` from the rest bone origin.
+     - For transverse X-axis lids (`|axis[0]| >= 0.99`), slides `p_screw`
+       strictly along the rotation line `axis` onto `x = 0` (geometrically
+       identical rotation; normalizes off-center artist bone origins such as
+       `for_superdeluxewoody_46`'s `x = -1.767`).
+   - **Finest-LOD strict-majority bound-bone resolution (`_scene_panel_bones`):**
+     Reads modelbin mesh metadata at finest LOD (`LODS0`) without decoding
+     vertex buffers, selecting the unique non-root rigid skin bone carrying
+     `> 50%` of the panel's triangles:
+     - Resolves swapped lids (`LAM_LP6704SV_10`: rear engine cover `Hood`
+       bound to `boneTrunk`, front frunk `Trunk` bound to `boneHood`).
+     - Resolves multi-link rear clamshells whose canonical `boneTrunk` rotates
+       opposite to the skin (`AST_VantageGT12_16` `boneTrunkArm_002`,
+       `KOE_Agera_11` `boneTrunkSpindle`, `KOE_AgeraRS_17`/`koe_one_15`
+       `trunkSlaveTop`).
+     - Resolves descendant door bones (`KOE_CC8_02`/`koe_regera_16`
+       `boneDoorRatationLF/RF`, `KOE_CCX_06` `boneDoorLFHingeL/R`,
+       `KOE_Jesko_20` `boneDoorPartL/R`, `MCL_P1_13`/`MCL_P1Owen_13`
+       `boneStrutLowerRF`) and case-insensitive bone names (`MCL_MP412C_11`
+       `bonedoorRF`, lowercase `bonehood`/`bonetrunk`).
+     - Rejects twin-flap split bonnets (`ALF_P3_34`, `BEN_8Litre_31`,
+       `BEN_Blower_31`, `MER_SSK_29`, `MG_TA_38`, `MOR_AeroGT_19`,
+       `MOR_AeroSS_10`, `QUA_Regalia*`) whose single DSF `hooda` combines both
+       left and right halves (e.g. `MG_TA_38`: `6,676` root tris on right half
+       + `4,443` moving tris on left half), and fixed-hood cowl flaps
+       (`CHE_Chevelle_70`), preventing a 2-half bonnet from swinging one side
+       into the engine bay.
+   - **Outward opening guard (`hinge_opens_outward`):** Enforces strictly
+     outward/upward `+30°` panel motion against the panel's DSF AABB and
+     rejects centerline-bisecting longitudinal lid axes (`|ax_z| > 0.7` with
+     `lo_x < -0.1 < +0.1 < hi_x`). Both `hierarchy_gen.py` and
+     `hierarchy_patch.py` keep record `+0x10` bits `16..21` synchronized with
+     `upvh.hinge_axis_bit(ax)`.
+3. **Full 1,480-car BEFORE (`872a2f11`) vs AFTER offline replay (`0` errors,
+   `0` UPVH invariant failures, `0` inward-swinging panels):**
+   - **Xbox (`721 / 721` cached FH1+FM4 cars):** **`0 / 721` diffs**
+     (byte-identical UPVH SHA-256).
+   - **FH4 (`759 / 759` stock player cars):** `534 / 759` cars gain one or
+     more exact GR2 hinges (`0` lost pure-hinge doors; `0` regressions `> 0.5 mm`
+     or `> 0.1°` across all `1,484` pre-existing pure-hinge doors):
+     - **Hood (`role 4`):** `0 -> 476` exact GR2 hinges applied (`477`
+       extracted; `MER_SSK_29` has no role-4 UPVH record): **`95`**
+       front-hinged (`+X`, flipped `180°`, up to `2,026.9 mm` pivot shift on
+       `AST_Vulcan_HE_16`) and **`381`** rear-hinged (`-X`, same-direction
+       pivot correction median `45.2 mm`, p90 `108.6 mm`, max `265.8 mm` on
+       `AUD_TTS_15`).
+     - **Trunk (`role 5`):** `0 -> 455` exact GR2 hinges applied (`459`
+       extracted; `4` cars lack a role-5 UPVH record): **`406`** front-hinged
+       (`+X`, same-direction pivot correction median `44.7 mm`, p90 `109.9 mm`,
+       max `1,126.1 mm` on `LEX_LFA_10`, `816 mm` on `ACU_RSXTypeS_02`),
+       **`43`** `-X` (`22` rear-hinged mid-engine clamshells/covers including
+       `for_gt_05`, `FOR_GT40_64`, `PAG_ZondaCinque_09`, `PAG_Huayra_12`,
+       `POR_996GT1_98`, `WM_LykanHyperSport_16`, `LAM_LP6704SV_10` frunk +
+       `21` bottom-hinged drop-down pickup/SUV/cab tailgates including
+       `FOR_SVTRaptor_12`, `FOR_RangerRaptor_19`, `JEE_Gladiator_20`,
+       `MER_XClass_18`, `CHE_ColoradoZR2_17`, `AUS_FX4_64`), and **`6`**
+       side-swinging (`+Y`) SUV/van tailgates (`JEE_Wrangler_12`,
+       `JEE_Trailcat_17`, `LR_SeriesIII_72`, `LR_SeriesIII_HE_72`,
+       `REL_SupervanIII_72`, `TOY_LandCruiserArctic_16`).
+     - **Doors (`31`/`32`/`54`/`55`):** `1,484 -> 1,632` exact GR2 doors
+       applied (`+148` newly unlocked across `73` cars: `47` exotic
+       non-vertical doors across `26` cars including `MER_SLSAMG_11` /
+       `POR_906_66` gullwings, `BUG_EB110SS_92` / `LAM_DiabloGTR_99` /
+       `LAM_LP7504SV_16` / `LAM_Bellissima_17` scissors, all `7` Koenigsegg
+       synchro-helix dihedrals, `MCL_MP412C_11` / `MCL_600LT_19` / `MCL_650S*`
+       / `MCL_720Spider_19` / `MCL_P1*` butterflies, `JAG_CX75_10`,
+       `QDA_VTech_77`; plus `101` multi-link conventional/swan-wing doors
+       across `47` cars).
+4. **Paired `--host-free` builds & live `-Remote ocean -Damage -DamagePanels`
+   verification (confirmed-runtime):**
+   - Built `8` paired cars (`16` `.dsfcar` packages: `DOD_ViperGTSACR_99`,
+     `for_gt_05`, `MER_SLSAMG_11`, `FOR_SVTRaptor_12`, `JEE_Wrangler_12`,
+     `ACU_RSXTypeS_02`, `KOE_Agera_11`, `AUS_FX4_64`); all `16` pass
+     `dsfcar.validate == []` and `upvh lint == 0`.
+   - Live `forceOpenPanels` runs on `ocean` (`crashed=False`, `0` errors):
+     - `DOD_ViperGTSACR_99` (`311`, BEFORE `ocean-20261230-104448` `observe-67`
+       vs AFTER `ocean-20261230-104431` `observe-85`): front-hinged clamshell
+       hood opens cleanly from the front nose instead of backwards at the
+       windshield.
+     - `for_gt_05` (`312`, BEFORE `ocean-20261230-104448` `observe-120` vs
+       AFTER `ocean-20261230-110115` `observe-37`): rear mid-engine clamshell
+       hinges at the rear bumper (`-X`) and front hood hinges at the front nose
+       (`+X`).
+     - `MER_SLSAMG_11` (`313`, BEFORE `ocean-20261230-110127` `observe-39` vs
+       AFTER `ocean-20261230-110115` `observe-82`): both gullwing doors lift
+       cleanly upward from the roof hinge (`±Z`) with mirrors attached.
+     - `FOR_SVTRaptor_12` (`314`, BEFORE `ocean-20261230-110127` `observe-76`
+       vs AFTER `ocean-20261230-112020` `observe-27`): pickup tailgate hinges
+       at the bottom edge (`-X`) and drops downward flat instead of pitching up
+       from the top lip.
+     - `JEE_Wrangler_12` (`315`, BEFORE `ocean-20261230-110155` `observe-54` vs
+       AFTER `ocean-20261230-110140` `observe-41`): tailgate + spare wheel swing
+       cleanly sideways to the right on the `+Y` vertical hinge.
+     - `ACU_RSXTypeS_02` (`316`, BEFORE `ocean-20261230-110155` `observe-106`
+       vs AFTER `ocean-20261230-110140` `observe-74`): hatchback lifts cleanly
+       from the roofline (`-816 mm` pivot fix), eliminating cabin/glass clipping.
+     - `KOE_Agera_11` (`317`, BEFORE `ocean-20261230-112115` `observe-13` vs
+       AFTER `ocean-20261230-112104` `observe-22`): both synchro-helix dihedral
+       doors lift cleanly upward instead of swinging conventionally sideways,
+       and the rear clamshell (`boneTrunkSpindle`) lifts cleanly upward.

@@ -80,7 +80,7 @@ def read_car(cars, folder, spec, *, layout=None, database=None):
             forzavista=forzavista,
             aero=aero,
         )
-        door_hinges = fh4_doors.door_hinges(z, door_bones)
+        door_hinges = fh4_doors.panel_hinges(z, door_bones, lib=lib, scene=scene)
         right_spinners = fh4_spinners.read(lib, scene, spec, sections, hidden)
         locators = plate_locators(lib, scene)
         exhaust_locs = exhaust_locators(z, scene)
