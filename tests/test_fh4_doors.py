@@ -269,23 +269,50 @@ class DoorHingesAndRake(unittest.TestCase):
                 exp_u = np.asarray(expected_forza) / np.linalg.norm(expected_forza)
                 np.testing.assert_allclose(h.axis, exp_u, atol=1e-3)
 
-    def test_excludes_compound_translation_multi_axis_animated_ancestor_and_teleport(self):
+    def test_finite_screw_projects_multilink_drifting_and_animated_ancestor_and_rejects_sliding(self):
         loc = np.eye(4)
         loc[:3, 3] = (-0.75, 0.45, 0.80)
         sk = _make_skeleton("boneDoorLF", local=loc)
-        # Translating door (30.8 mm like BUG_EB110SS_92) -> excluded.
+        # Translating scissor door (30.8 mm like BUG_EB110SS_92) -> exact finite screw pivot & axis.
         t_disp = _make_track(1.0, (1.0, 0.0, 0.0), 76.0, pivot_local=loc[:3, 3], disp_vec=(0.0, 0.0308, 0.0))
-        self.assertEqual(self._extract(t_disp, sk), {})
-        # Multi-axis rotation (17.5 deg drift like MCL_600LT_19) -> excluded.
+        h_disp = self._extract(t_disp, sk)
+        self.assertIn(31, h_disp)
+        np.testing.assert_allclose(h_disp[31].axis, (-1.0, 0.0, 0.0), atol=1e-5)
+        # Rotating p0 by 76 deg around h_disp[31] reproduces p_end = p0 + (0, 0.0308, 0) exactly.
+        p0_f = np.array([-0.75, 0.45, -0.80])
+        p_end_f = p0_f + np.array([0.0, 0.0308, 0.0])
+        piv = np.asarray(h_disp[31].pivot)
+        np.testing.assert_allclose(piv + _rodrigues(h_disp[31].axis, 76.0) @ (p0_f - piv), p_end_f, atol=1e-6)
+
+        # Multi-axis butterfly rotation (17.5 deg drift like MCL_600LT_19) -> exact endpoint screw axis.
         t_drift = _make_track(1.0, (0.5, 0.5, 0.7), 70.0, pivot_local=loc[:3, 3], drift_deg=17.5)
-        self.assertEqual(self._extract(t_drift, sk), {})
+        h_drift = self._extract(t_drift, sk)
+        self.assertIn(31, h_drift)
+        self.assertAlmostEqual(float(np.linalg.norm(h_drift[31].axis)), 1.0, places=6)
+
         # Pure translation teleport (0 deg rotation like VW_94_IDR_18) -> excluded.
         t_tele = _make_track(1.0, (0.0, 1.0, 0.0), 0.0, pivot_local=loc[:3, 3], disp_vec=(0.0, 102.3, 0.0))
         self.assertEqual(self._extract(t_tele, sk), {})
-        # Animated ancestor bone (like KOE_Agera_11 hinge_doorarmLF) -> excluded.
+
+        # Sliding door with tiny rotation (1.1 deg like GMC_Vandura_83 RR) -> excluded (< MIN_SCREW_SWING_DEG).
+        t_slide = _make_track(1.0, (0.0, 1.0, 0.0), 1.1, pivot_local=loc[:3, 3], disp_vec=(0.0, 0.0, 1.23))
+        self.assertEqual(self._extract(t_slide, sk), {})
+
+        # Animated ancestor bone (like KOE_Agera_11 hinge_doorarmLF) -> composes full world chain W(t).
         sk_koen = _make_skeleton("boneDoorLF", local=loc, parent="hinge_doorarmLF")
-        t_pure = _make_track(1.0, (1.0, 0.0, 0.0), 90.0, pivot_local=loc[:3, 3])
-        self.assertEqual(self._extract(t_pure, sk_koen, clip_tracks=("boneDoorLF", "hinge_doorarmLF")), {})
+        t_arm = _make_track(1.0, (0.0, 1.0, 0.0), 20.0, pivot_local=(0.0, 0.0, 0.0), disp_vec=(-0.25, 0.0, 0.0))
+        t_door = _make_track(1.0, (1.0, 0.0, 0.0), 90.0, pivot_local=loc[:3, 3])
+        archive = FakeArchive(["scene/car_skeleton.gr2"])
+        b = np.diag([1.0, 1.0, -1.0, 1.0])
+        track_map = {"hinge_doorarmLF": t_arm, "boneDoorLF": t_door}
+        with (
+            patch.object(fh4_skeleton, "read_skeleton", return_value=sk_koen),
+            patch.object(fh4_doors, "_clip_track_names", return_value=set(track_map)),
+            patch.object(fh4, "motion", side_effect=lambda _a, _c, bn: (1.0, track_map[bn], b)),
+        ):
+            h_koen = fh4_doors.door_hinges(archive, {"boneDoorLF"})
+        self.assertIn(31, h_koen)
+        self.assertLess(h_koen[31].axis[0], -0.8)  # Forza -X -> DSF +X upward dihedral axis
 
     def test_curve_error_falls_back_cleanly(self):
         archive = FakeArchive(["scene/car_skeleton.gr2"])
@@ -643,7 +670,9 @@ class TwoWayAssignmentAndUpvh(unittest.TestCase):
         plan.swinging = {door_lf}
         plan.report = {}
         # Butterfly hinge > 350 mm from old host hinge (proving MAX_HINGE_MOVE is bypassed for derived hinges).
-        hinge = fh4_doors.DoorHinge((-0.85, 0.60, -1.10), (-0.528, -0.382, -0.758))
+        raw_ax = np.array([-0.528, -0.382, -0.758], dtype=float)
+        unit_ax = tuple(float(v) for v in raw_ax / np.linalg.norm(raw_ax))
+        hinge = fh4_doors.DoorHinge((-0.85, 0.60, -1.10), unit_ax)
         plan.car = SimpleNamespace(scene=SceneInputs([], {}, [], door_hinges={31: hinge}))
         with (
             patch.object(upvh, "parse", return_value=fake_h),
@@ -657,7 +686,7 @@ class TwoWayAssignmentAndUpvh(unittest.TestCase):
         ax = struct.unpack_from("<4f", patched, hinges_off + 0x10)
         lim = struct.unpack_from("<2f", patched, hinges_off + 0x20)
         np.testing.assert_allclose(piv, (0.85, 0.70, 1.30, 1.0), atol=1e-5)
-        np.testing.assert_allclose(ax, (0.528, -0.382, 0.758, 0.0), atol=1e-5)
+        np.testing.assert_allclose(ax, (-unit_ax[0], unit_ax[1], -unit_ax[2], 0.0), atol=1e-5)
         self.assertEqual(lim, (0.0, 0.0))
         self.assertEqual(rep["record 1"]["hinge_source"], "fh4")
 
@@ -1632,6 +1661,175 @@ class RearSideDoorGating(unittest.TestCase):
         )
         self.assertEqual(fh4_doors.swinging_doors(dmg_corrupt, {"boneDoorLR"}), {})
         self.assertIsNone(fh4_doors.active_door_hinge(dmg_corrupt, rec_54, (21, 24)))
+
+
+class LidHingesAndOutwardGuard(unittest.TestCase):
+    def test_case_insensitive_bone_binding_and_descendant_door_hinge(self):
+        # Lowercase 'bonedoorRF' (MCL_MP412C_11) proves canonical 'boneDoorRF' and tags DoorOrigin.
+        door_rf = _part("Doors", "doorrf", "carpaint_standard", bone="bonedoorRF")
+        door_rf[1].skeleton.bones[0].transform[3, 0] = 0.8
+        track_mock = Mock()
+        track_mock.orientation.sample.side_effect = lambda t: np.array([0, 1, 0, 0]) if t else np.array([0, 0, 0, 1])
+        with patch.object(fh4, "motion", return_value=(1.0, track_mock, None)):
+            bindings = fh4_doors.door_bindings([door_rf], set(), object())
+        self.assertEqual(set(bindings), {"boneDoorRF"})
+        mesh = door_rf[1].meshes[0]
+        orig = fh4_doors.door_origin(bindings, "Doors", door_rf[1], mesh, "doorrf", door_rf[1].materials[0])
+        self.assertIsNotNone(orig)
+        self.assertEqual(orig.bone, "boneDoorRF")
+
+        # Descendant door-skin bone (KOE_CC8_02 boneDoorRatationLF / MCL_P1_13 boneStrutLowerRF)
+        # evaluates the descendant's full world chain even when boneDoorRF isn't in door_bones.
+        b = np.diag([1.0, 1.0, -1.0, 1.0])
+        loc_base = np.eye(4)
+        loc_base[:3, 3] = (0.75, 0.50, 0.80)
+        loc_child = np.eye(4)
+        loc_child[:3, 3] = (0.05, 0.0, -0.10)
+        bones = {
+            "GrannyRootBone": fh4_skeleton.Bone(None, np.eye(4), np.eye(4), np.eye(4)),
+            "root": fh4_skeleton.Bone("GrannyRootBone", np.eye(4), np.eye(4), np.eye(4)),
+            "boneDoorRF": fh4_skeleton.Bone("root", np.eye(4), loc_base, np.linalg.inv(loc_base)),
+            "boneStrutLowerRF": fh4_skeleton.Bone(
+                "boneDoorRF", loc_base, loc_child, np.linalg.inv(loc_base @ loc_child)
+            ),
+        }
+        sk = fh4_skeleton.Skeleton("GrannyRootBone", b, np.eye(4), bones)
+        t_rf = _make_track(1.0, (1.0, 0.0, 0.0), 90.0, pivot_local=loc_base[:3, 3])
+        archive = FakeArchive(["scene/car_skeleton.gr2"])
+        with (
+            patch.object(fh4_skeleton, "read_skeleton", return_value=sk),
+            patch.object(fh4_doors, "_clip_track_names", return_value={"boneDoorRF"}),
+            patch.object(fh4, "motion", return_value=(1.0, t_rf, b)),
+        ):
+            hinges = fh4_doors.door_hinges(archive, set(), door_skin_bones={"RF": "boneStrutLowerRF"})
+        self.assertIn(32, hinges)
+        np.testing.assert_allclose(hinges[32].axis, (-1.0, 0.0, 0.0), atol=1e-5)
+
+    def test_lid_hinges_front_hood_rear_clamshell_tailgate_swapped_and_x_centered(self):
+        # Art-space -> Forza-space via B = diag(1, 1, -1):
+        # Forza +X = art -X (rear-hinged hood / rear clamshell / drop-down tailgate -> DSF -X).
+        # Forza -X = art +X (front-hinged hood / front-hinged boot -> DSF +X).
+        # Forza +Y = art -Y (side-swinging tailgate hinged on car right -> DSF +Y).
+        b = np.diag([1.0, 1.0, -1.0, 1.0])
+        loc_hood = np.eye(4)
+        loc_hood[:3, 3] = (1.76, 0.49, 2.02)  # off-centre artist X origin -> centered onto x=0
+        loc_trunk = np.eye(4)
+        loc_trunk[:3, 3] = (0.54, 0.55, -1.89)
+        bones = {
+            "GrannyRootBone": fh4_skeleton.Bone(None, np.eye(4), np.eye(4), np.eye(4)),
+            "root": fh4_skeleton.Bone("GrannyRootBone", np.eye(4), np.eye(4), np.eye(4)),
+            "boneHood": fh4_skeleton.Bone("root", np.eye(4), loc_hood, np.linalg.inv(loc_hood)),
+            "boneTrunk": fh4_skeleton.Bone("root", np.eye(4), loc_trunk, np.linalg.inv(loc_trunk)),
+        }
+        sk = fh4_skeleton.Skeleton("GrannyRootBone", b, np.eye(4), bones)
+        # Front-hinged hood (art +X -> Forza -X -> DSF +X) and side-swinging tailgate (art -Y -> Forza +Y -> DSF +Y).
+        t_hood = _make_track(1.0, (1.0, 0.0, 0.0), 45.0, pivot_local=loc_hood[:3, 3])
+        t_trunk = _make_track(1.0, (0.0, -1.0, 0.0), 90.0, pivot_local=loc_trunk[:3, 3])
+        archive = FakeArchive(["scene/car_skeleton.gr2"])
+
+        def clip_names(_a, clip):
+            return {"boneHood"} if clip == "hood_open" else {"boneTrunk"}
+
+        def motion(_a, clip, _bn):
+            return (1.0, t_hood if clip == "hood_open" else t_trunk, b)
+
+        with (
+            patch.object(fh4_skeleton, "read_skeleton", return_value=sk),
+            patch.object(fh4_doors, "_clip_track_names", side_effect=clip_names),
+            patch.object(fh4, "motion", side_effect=motion),
+        ):
+            lids = fh4_doors.lid_hinges(archive)
+        self.assertEqual(set(lids), {4, 5})
+        # Hood pivot centered onto x=0 while preserving y, z and Forza -X axis (DSF +X front-hinged).
+        np.testing.assert_allclose(lids[4].pivot, (0.0, 0.49, -2.02), atol=1e-6)
+        np.testing.assert_allclose(lids[4].axis, (-1.0, 0.0, 0.0), atol=1e-5)
+        # Side-swinging trunk keeps off-centre hinge pivot X (+0.54 Forza -> -0.54 DSF) and +Y axis.
+        np.testing.assert_allclose(lids[5].pivot, (0.54, 0.55, 1.89), atol=1e-6)
+        np.testing.assert_allclose(lids[5].axis, (0.0, 1.0, 0.0), atol=1e-5)
+
+        # Swapped lid bones (LAM_LP6704SV_10: Hood skin -> boneTrunk, Trunk skin -> boneHood)
+        # and rejected split bonnet (lid_bones[4] = None).
+        with (
+            patch.object(fh4_skeleton, "read_skeleton", return_value=sk),
+            patch.object(fh4_doors, "_clip_track_names", side_effect=clip_names),
+            patch.object(fh4, "motion", side_effect=motion),
+        ):
+            swapped = fh4_doors.lid_hinges(archive, lid_bones={4: "boneTrunk", 5: "boneHood"})
+            split_rej = fh4_doors.lid_hinges(archive, lid_bones={4: None, 5: "boneTrunk"})
+        np.testing.assert_allclose(swapped[4].axis, (0.0, 1.0, 0.0), atol=1e-5)
+        np.testing.assert_allclose(swapped[5].axis, (-1.0, 0.0, 0.0), atol=1e-5)
+        self.assertEqual(set(split_rej), {5})
+
+    def test_hinge_opens_outward_rejects_inward_and_bisecting_lids(self):
+        from dsfforza.convert.damage.core import Box
+
+        hood_box = Box((-0.75, 0.30, 0.90), (0.75, 0.60, 2.00))
+        # Rear-hinged hood (-X at z=0.90) and front-hinged hood (+X at z=2.00) both lift upward.
+        self.assertTrue(fh4_doors.hinge_opens_outward(4, (0.0, 0.60, 0.90), (-1.0, 0.0, 0.0), hood_box))
+        self.assertTrue(fh4_doors.hinge_opens_outward(4, (0.0, 0.45, 2.00), (1.0, 0.0, 0.0), hood_box))
+        # Inverted axis on front-hinged hood pushes it down into the engine -> rejected.
+        self.assertFalse(fh4_doors.hinge_opens_outward(4, (0.0, 0.45, 2.00), (-1.0, 0.0, 0.0), hood_box))
+        # Longitudinal +Z axis down centreline of symmetric 2-half hood -> rejected.
+        self.assertFalse(fh4_doors.hinge_opens_outward(4, (0.0, 0.60, 1.45), (0.0, 0.0, 1.0), hood_box))
+
+        trunk_box = Box((-0.70, 0.35, -2.10), (0.70, 0.70, -1.30))
+        # Front-hinged boot (+X at z=-1.30), rear clamshell (-X at z=-2.10), drop-down tailgate (-X at y=0.35),
+        # and side-swinging SUV tailgate (+Y at x=-0.70) all open upward or rearward.
+        self.assertTrue(fh4_doors.hinge_opens_outward(5, (0.0, 0.70, -1.30), (1.0, 0.0, 0.0), trunk_box))
+        self.assertTrue(fh4_doors.hinge_opens_outward(5, (0.0, 0.60, -2.10), (-1.0, 0.0, 0.0), trunk_box))
+        tailgate_box = Box((-0.80, 0.35, -2.75), (0.80, 0.95, -2.65))
+        self.assertTrue(fh4_doors.hinge_opens_outward(5, (0.0, 0.35, -2.70), (-1.0, 0.0, 0.0), tailgate_box))
+        self.assertTrue(fh4_doors.hinge_opens_outward(5, (-0.70, 0.65, -2.70), (0.0, 1.0, 0.0), tailgate_box))
+        # Inverted axis on front-hinged boot pushes down into bed -> rejected.
+        self.assertFalse(fh4_doors.hinge_opens_outward(5, (0.0, 0.70, -1.30), (-1.0, 0.0, 0.0), trunk_box))
+
+        door_lf = Box((0.75, 0.0, -0.35), (0.92, 0.65, 0.75))
+        # Outward conventional, gullwing (+Z), and scissor (+X) LF doors pass; inward (+Y) rejected.
+        self.assertTrue(fh4_doors.hinge_opens_outward(31, (0.90, 0.30, 0.75), (0.0, -1.0, 0.0), door_lf))
+        self.assertTrue(fh4_doors.hinge_opens_outward(31, (0.20, 1.10, 0.20), (0.0, 0.0, 1.0), door_lf))
+        self.assertTrue(fh4_doors.hinge_opens_outward(31, (0.85, 0.45, 0.75), (1.0, 0.0, 0.0), door_lf))
+        self.assertFalse(fh4_doors.hinge_opens_outward(31, (0.90, 0.30, 0.75), (0.0, 1.0, 0.0), door_lf))
+
+    def test_active_door_hinge_supports_lids_without_swinging_set_and_enforces_outward_guard(self):
+        from dsfforza.convert.damage.core import Box
+
+        hood_hinge = fh4_doors.DoorHinge((0.0, 0.49, -2.02), (-1.0, 0.0, 0.0))  # DSF +X front-hinged
+        bad_hood = fh4_doors.DoorHinge((0.0, 0.49, -2.02), (1.0, 0.0, 0.0))  # DSF -X pushes down
+        rec4 = SimpleNamespace(role=4, hinge=0)
+        p4 = SimpleNamespace(pair=(5, 6), part=6, record=rec4)
+        place = SimpleNamespace(point=lambda p: (-p[0], p[1], -p[2]))
+        hood_box = Box((-0.75, 0.30, 0.90), (0.75, 0.60, 2.02))
+        dmg = SimpleNamespace(
+            upvh=None,
+            place=place,
+            car=SimpleNamespace(scene=SceneInputs([], {}, [], door_hinges={4: hood_hinge})),
+            panels_with=lambda roles: [p4] if 4 in roles else [],
+            swinging=set(),  # role 4 is not in SWINGS
+        )
+        self.assertEqual(fh4_doors.active_door_hinge(dmg, rec4, (5, 6), box=hood_box), hood_hinge)
+        dmg.car.scene.door_hinges = {4: bad_hood}
+        self.assertIsNone(fh4_doors.active_door_hinge(dmg, rec4, (5, 6), box=hood_box))
+
+    def test_active_door_hinge_and_zero_norm_quat_fail_closed(self):
+        from unittest.mock import Mock
+
+        # Mock() car/scene whose attributes are truthy non-dict Mock objects -> fail closed cleanly.
+        rec4 = SimpleNamespace(role=4, hinge=0)
+        self.assertIsNone(fh4_doors.active_door_hinge(Mock(), rec4, (5, 6)))
+        dmg_mock_scene = SimpleNamespace(car=SimpleNamespace(scene=Mock()), swinging={(10, 11)})
+        self.assertIsNone(fh4_doors.active_door_hinge(dmg_mock_scene, SimpleNamespace(role=31, hinge=0), (10, 11)))
+
+        # Zero-norm quaternion in a GR2 track raises ValueError/ZeroDivisionError during matrix(t)
+        # -> _world_screw_hinge must return None instead of crashing.
+        b = np.diag([1.0, 1.0, -1.0, 1.0])
+        sk = _make_skeleton("boneDoorLF")
+        bad_track = SimpleNamespace(matrix=lambda _t: (_ for _ in ()).throw(ZeroDivisionError("zero-norm quaternion")))
+        archive = FakeArchive(["scene/car_skeleton.gr2"])
+        with (
+            patch.object(fh4_doors, "_clip_track_names", return_value={"boneDoorLF"}),
+            patch.object(fh4, "motion", return_value=(1.0, bad_track, b)),
+        ):
+            self.assertIsNone(fh4_doors._world_screw_hinge(archive, sk, "doorLF_open", "boneDoorLF"))
 
 
 if __name__ == "__main__":

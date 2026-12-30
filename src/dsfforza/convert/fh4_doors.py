@@ -9,7 +9,7 @@ import math
 import struct
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import numpy as np
 
@@ -23,6 +23,10 @@ DOOR_ROLES = (("boneDoorLF", 31), ("boneDoorRF", 32))
 # Rear doors on vanilla 266 (UPVH records 70 and 66): 54 is +x (LR), 55 is -x (RR).
 REAR_DOOR_ROLES = (("boneDoorLR", 54), ("boneDoorRR", 55))
 ALL_DOOR_ROLES = DOOR_ROLES + REAR_DOOR_ROLES
+# Lid roles on vanilla 266 (UPVH records 59 and 68): 4 is bonnet, 5 is boot/tailgate.
+LID_ROLES = (("hood", 4), ("trunk", 5))
+_LID_ROLE_SET = frozenset(role for _, role in LID_ROLES)
+_CANONICAL_DOOR_BONES = {bone.casefold(): bone for bone, _ in ALL_DOOR_ROLES}
 # Alias retained for host_select._fh4_rear_doors.
 REAR_GLASS_ROLES = dict(REAR_DOOR_ROLES)
 DOOR_PARTS = (("LF", "doorlf"), ("RF", "doorrf"), ("LR", "doorlr"), ("RR", "doorrr"))
@@ -51,18 +55,14 @@ _REAR_DSF_SIGN = {54: 1.0, 55: -1.0}
 _REAR_ROLE_BONE = {role: bone for bone, role in REAR_DOOR_ROLES}
 _INVALID_UPVH_INFO = (b"", 0, 0, None)
 
-# Pure 1-DOF hinge kinematic gates across all 759 FH4 stock cars / 1,518 sides
-# (research/fh4-doors.md, "759-car kinematics"):
-# - 1,322 non-ancestor-animated rotating sides have 0.00 mm animated origin
-#   translation, 0 sit in (0.00, 1.00) mm, and all 87 translating sides are >= 1.24 mm.
-# - 1,371 sides have <= 0.03 deg rotation-axis drift across 17 poses, 0 sit in
-#   (0.03, 0.737) deg, and all 38 multi-axis sides are >= 0.737 deg.
-# - Every rotating door opens >= 37.3 deg; pure translation (VW_94_IDR_18) is 0.0 deg.
-# - All 1,409 rotating doors have rotation orthogonality error <= 0.00351 (1,408 are 0.0).
-HINGE_SAMPLES = 17
-MIN_SWING_DEG = 1.0
-MAX_ORIGIN_DISP_M = 1e-3
-MAX_AXIS_DRIFT_DEG = 0.5
+# Kinematic gates across all 759 FH4 stock player cars (research/fh4-doors.md,
+# research/hierarchy.md):
+# - Pure-translation lift-off lids (63 hoods, 45 trunks) and sliding doors
+#   (VW_94_IDR_18 0.0 deg, GMC_Vandura_83 RR 1.1 deg) all have net rotation <= 1.1 deg,
+#   while every genuinely rotating hood (>= 18.4 deg), trunk (>= 23.2 deg), and door
+#   (>= 37.3 deg) sits above the empty [1.1 deg, 18.4 deg) chasm.
+# - All valid orthogonal rotations have max |R^T R - I| <= 0.00351 (< 1e-2).
+MIN_SCREW_SWING_DEG = 15.0
 MAX_ORTHO_ERR = 1e-2
 
 
@@ -183,13 +183,14 @@ def door_bindings(parts, panes, archive, *, known=None):
 
 
 def _rigid_bone_transforms(bone_name, rows):
+    want = bone_name.casefold()
     transforms = set()
     for model, mesh in rows:
         bones = model.skeleton.bones
         if mesh.skinning_elements_count or not 0 <= mesh.bone_index < len(bones):
             return set()
         bone = bones[mesh.bone_index]
-        if bone.name != bone_name:
+        if bone.name.casefold() != want:
             return set()
         transforms.add(tuple(map(tuple, bone.transform)))
     return transforms
@@ -220,13 +221,14 @@ def door_origin(bindings, kind, model, mesh, part, mat):
     if not 0 <= mesh.bone_index < len(bones):
         return None
     bone = bones[mesh.bone_index]
-    bone_name = bone.name
+    raw_name = bone.name
+    bone_name = _CANONICAL_DOOR_BONES.get(raw_name.casefold(), raw_name)
     transform = bindings.get(bone_name)
     if transform is not None:
         if tuple(map(tuple, bone.transform)) != transform:
             return None
     else:
-        bone_name = _coarse_root_door_bone(bindings, kind, mesh, bone_name)
+        bone_name = _coarse_root_door_bone(bindings, kind, mesh, raw_name)
         if bone_name is None:
             return None
         transform = bindings[bone_name]
@@ -249,15 +251,6 @@ def _clip_track_names(archive, clip_name):
     data = fh4.ClipData(archive.read(fh4.member(archive, "Animations/" + clip_name + ".gr2")))
     (animation,) = data.refs(120)
     return {data.name(b) for pos in data.refs(animation + 20) for b in data.array(pos + 20, 60)}
-
-
-def _ancestors(skeleton, bone_name):
-    names = set()
-    parent = skeleton.bones[bone_name].parent
-    while parent is not None:
-        names.add(parent)
-        parent = skeleton.bones[parent].parent
-    return names
 
 
 def _axis_angle(rot):
@@ -284,60 +277,256 @@ def _axis_angle(rot):
     return axis, angle, norm
 
 
-def _pure_hinge(archive, skeleton, side, bone_name):
+def _find_bone_ci(skeleton, bone_name: str) -> str | None:
+    if bone_name in skeleton.bones:
+        return bone_name
+    low = bone_name.casefold()
+    for name in skeleton.bones:
+        if name.casefold() == low:
+            return name
+    return None
+
+
+def _chain_to_root(skeleton, bone_name: str) -> list[str]:
+    """Ordered ancestor chain [GrannyRootBone, ..., bone_name]."""
+    chain: list[str] = []
+    seen: set[str] = set()
+    cur: str | None = bone_name
+    while cur is not None and cur not in seen and cur in skeleton.bones:
+        seen.add(cur)
+        chain.append(cur)
+        cur = skeleton.bones[cur].parent
+    chain.reverse()
+    return chain
+
+
+def _is_descendant_ci(skeleton, bone_name: str, ancestor_name: str) -> bool:
+    """True when ``bone_name`` equals or descends from ``ancestor_name`` (case-insensitive)."""
+    exact = _find_bone_ci(skeleton, bone_name)
+    if exact is None:
+        return False
+    want = ancestor_name.casefold()
+    return any(b.casefold() == want for b in _chain_to_root(skeleton, exact))
+
+
+def _load_chain_tracks(archive, clip_name: str, chain: list[str]):
+    """Load GR2 tracks for every animated bone in ``chain``."""
     from dsfforza.convert import fh4
 
-    clip = f"door{side}_open"
-    if bone_name not in skeleton.bones:
-        return None
     try:
-        if _ancestors(skeleton, bone_name) & _clip_track_names(archive, clip):
-            return None
-        duration, track, basis = fh4.motion(archive, clip, bone_name)
+        clip_tracks = _clip_track_names(archive, clip_name)
     except (ValueError, KeyError, IndexError, struct.error):
         return None
-    if duration <= 0:
+    track_ci = {name.casefold(): name for name in clip_tracks}
+    animated = [(i, bn, track_ci[bn.casefold()]) for i, bn in enumerate(chain) if bn.casefold() in track_ci]
+    if not animated:
         return None
-    bone = skeleton.bones[bone_name]
-    parent_world = bone.parent_world
-    inv_parent = np.linalg.inv(parent_world)
-    g0 = track.matrix(0.0)
-    inv_g0 = np.linalg.inv(g0)
-    inv_basis = np.linalg.inv(basis)
-    p0_art = (parent_world @ g0)[:3, 3]
-    axes = []
-    end_angle = 0.0
-    for i in range(HINGE_SAMPLES):
-        gt = track.matrix(duration * i / (HINGE_SAMPLES - 1))
-        pt_art = (parent_world @ gt)[:3, 3]
-        if float(np.linalg.norm(pt_art - p0_art)) >= MAX_ORIGIN_DISP_M:
+    tracks = {}
+    duration = 0.0
+    basis = None
+    for _, bn, track_name in animated:
+        try:
+            dur, trk, bmat = fh4.motion(archive, clip_name, track_name)
+        except (ValueError, KeyError, IndexError, struct.error):
             return None
-        world_delta = parent_world @ gt @ inv_g0 @ inv_parent
-        rot_forza = (basis @ world_delta @ inv_basis)[:3, :3]
-        if float(np.max(np.abs(rot_forza.T @ rot_forza - np.eye(3)))) >= MAX_ORTHO_ERR:
+        if dur <= 0.0:
             return None
-        axis, angle, skew_norm = _axis_angle(rot_forza)
-        if i == HINGE_SAMPLES - 1:
-            end_angle = angle
-        if angle >= MIN_SWING_DEG:
-            if axis is None:
-                return None
-            axes.append((skew_norm, axis))
-    if end_angle < MIN_SWING_DEG or not axes:
+        if duration <= 0.0:
+            duration = dur
+        if basis is None:
+            basis = bmat
+        tracks[bn] = trk
+    if duration <= 0.0 or basis is None:
         return None
-    _, ref_axis = max(axes, key=lambda item: item[0])
-    for _, axis in axes:
-        drift = math.degrees(math.acos(float(np.clip(np.dot(axis, ref_axis), -1.0, 1.0))))
-        if drift >= MAX_AXIS_DRIFT_DEG:
-            return None
-    pivot_forza = tuple(float(v) for v in (basis[:3, :3] @ p0_art))
-    axis_forza = tuple(float(v) for v in ref_axis)
-    return DoorHinge(pivot_forza, axis_forza)
+    return animated[0][0], duration, basis, tracks
 
 
-def door_hinges(archive, door_bones):
-    """Derive exact 3D Forza-space door hinges for proved pure-1-DOF front and rear side doors."""
-    if not door_bones or archive is None:
+def _screw_from_poses(w0: np.ndarray, wt: np.ndarray, *, center_x: bool = False) -> DoorHinge | None:
+    """Compute exact 1-DOF finite screw hinge ``(pivot, axis)`` from Forza-space start/end poses."""
+    try:
+        delta = wt @ np.linalg.inv(w0)
+    except np.linalg.LinAlgError:
+        return None
+    rot = delta[:3, :3]
+    if not np.all(np.isfinite(delta)) or float(np.max(np.abs(rot.T @ rot - np.eye(3)))) >= MAX_ORTHO_ERR:
+        return None
+    axis, angle_deg, _ = _axis_angle(rot)
+    if axis is None or angle_deg < MIN_SCREW_SWING_DEG:
+        return None
+    half_rad = math.radians(angle_deg) * 0.5
+    if math.sin(half_rad) < 1e-6:
+        return None
+    p0 = w0[:3, 3]
+    dp = wt[:3, 3] - p0
+    r_perp = dp - float(np.dot(axis, dp)) * axis
+    p_screw = p0 + 0.5 * r_perp + (0.5 / math.tan(half_rad)) * np.cross(axis, r_perp)
+    if center_x and abs(float(axis[0])) >= 0.99:
+        # Transverse X-axis lids (hoods/trunks): slide strictly along the hinge axis
+        # line L onto the x=0 symmetry plane (mathematically identical 3D rotation,
+        # eliminating off-centre artist bone origins such as for_superdeluxewoody_46).
+        p_screw = p_screw + (-float(p_screw[0]) / float(axis[0])) * axis
+    if not (np.all(np.isfinite(p_screw)) and np.all(np.isfinite(axis))):
+        return None
+    return DoorHinge(tuple(float(v) for v in p_screw), tuple(float(v) for v in axis))
+
+
+def _world_screw_hinge(
+    archive, skeleton, clip_name: str, bone_name: str, *, center_x: bool = False
+) -> DoorHinge | None:
+    """Derive exact 3D Forza-space 1-DOF hinge via finite screw motion of ``W_bone(0) -> W_bone(T)``."""
+    exact_bone = _find_bone_ci(skeleton, bone_name)
+    if exact_bone is None:
+        return None
+    chain = _chain_to_root(skeleton, exact_bone)
+    loaded = _load_chain_tracks(archive, clip_name, chain)
+    if loaded is None:
+        return None
+    first_idx, duration, basis, tracks = loaded
+    sub_chain = chain[first_idx:]
+    base_world = skeleton.bones[sub_chain[0]].parent_world
+
+    def _world_art(t: float) -> np.ndarray:
+        mat = base_world
+        for bn in sub_chain:
+            mat = mat @ (tracks[bn].matrix(t) if bn in tracks else skeleton.bones[bn].local)
+        return mat
+
+    try:
+        inv_basis = np.linalg.inv(basis)
+        w0 = basis @ _world_art(0.0) @ inv_basis
+        wt = basis @ _world_art(duration) @ inv_basis
+    except (ValueError, ZeroDivisionError, ArithmeticError, np.linalg.LinAlgError):
+        return None
+    return _screw_from_poses(w0, wt, center_x=center_x)
+
+
+def _pure_hinge(archive, skeleton, side, bone_name):
+    return _world_screw_hinge(archive, skeleton, f"door{side}_open", bone_name)
+
+
+def _rodrigues(axis: np.ndarray, rad: float) -> np.ndarray:
+    u = axis / float(np.linalg.norm(axis))
+    c, s = math.cos(rad), math.sin(rad)
+    ux, uy, uz = float(u[0]), float(u[1]), float(u[2])
+    skew = np.array([[0.0, -uz, uy], [uz, 0.0, -ux], [-uy, ux, 0.0]], dtype=float)
+    return c * np.eye(3) + s * skew + (1.0 - c) * np.outer(u, u)
+
+
+def hinge_opens_outward(
+    role: int,
+    piv_dsf: tuple[float, float, float],
+    ax_dsf: tuple[float, float, float],
+    box,
+) -> bool:
+    """Verify in DSF car space (+x left, +y up, +z front) that positive rotation about
+    ``(piv_dsf, ax_dsf)`` swings panel ``box`` strictly outward/upward, never inward."""
+    ax = np.asarray(ax_dsf, dtype=float)
+    nrm = float(np.linalg.norm(ax))
+    if not np.all(np.isfinite(ax)) or nrm < 1e-6:
+        return False
+    ax = ax / nrm
+    piv = np.asarray(piv_dsf, dtype=float)
+    if not np.all(np.isfinite(piv)):
+        return False
+    c0 = np.asarray(box.centre, dtype=float)
+    rot = _rodrigues(ax, math.radians(30.0))
+    dc = (piv + rot @ (c0 - piv)) - c0
+    if role in (31, 32, 54, 55):
+        side = 1.0 if role in (31, 54) else -1.0
+        return float(dc[0]) * side > 0.01 or float(dc[1]) > 0.01
+    if role in _LID_ROLE_SET:
+        # Reject longitudinal axes bisecting a symmetric two-half lid (twin-flap bonnets
+        # whose halves swing in opposite vertical directions around the centreline).
+        if abs(float(ax[2])) > max(abs(float(ax[0])), abs(float(ax[1]))) and box.lo[0] < piv[0] < box.hi[0]:
+            return False
+        if role == 4:
+            return float(dc[1]) > 0.01 or (float(dc[2]) > 0.01 and float(dc[1]) >= 0.0)
+        return float(dc[1]) > 0.01 or float(dc[2]) < -0.01
+    return True
+
+
+def _majority_non_root_bone(counts: Counter[str], *, default_when_empty: str | None = None) -> str | None:
+    """Return the single non-root bone owning > 50% of counted skin triangles."""
+    total = sum(counts.values())
+    non_root = [(cnt, bn) for bn, cnt in counts.items() if bn.casefold() not in ("root", "<root>")]
+    if not non_root:
+        return default_when_empty
+    non_root.sort(reverse=True)
+    top_cnt, top_bone = non_root[0]
+    return top_bone if top_cnt * 2 > total else None
+
+
+def _tally_model_skin_bones(model, folder: str, door_parts: dict[str, str], lid_counts, door_counts) -> None:
+    lods = [m.levels_of_detail for m in model.meshes if m.render_pass & 16]
+    finest_bit = 2 if any(lod & 2 for lod in lods) else (1 if any(lod & 1 for lod in lods) else 0)
+    if not finest_bit:
+        return
+    bones = model.skeleton.bones
+    for mesh in model.meshes:
+        if not (mesh.render_pass & 16 and (mesh.levels_of_detail & finest_bit)):
+            continue
+        if mesh.skinning_elements_count or not 0 <= mesh.bone_index < len(bones):
+            continue
+        part = mesh.name.split("_")[0].strip().lower()
+        tris = max(1, mesh.index_count // 3)
+        bname = bones[mesh.bone_index].name
+        if folder in ("hood", "trunk"):
+            if part in (folder, folder + "a"):
+                lid_counts[folder][bname] += tris
+        elif part in door_parts:
+            door_counts[door_parts[part]][bname] += tris
+
+
+def _scene_panel_bones(lib, scene) -> tuple[dict[int, str | None], dict[str, str]]:
+    """Inspect finest-LOD stock exterior Hood/Trunk/Doors modelbins (metadata only, zero
+    vertex-buffer decoding) to identify each panel's strict-majority rigid skin bone."""
+    from dsfforza.convert.fh4.scene import stock
+
+    lid_counts: dict[str, Counter[str]] = {"hood": Counter(), "trunk": Counter()}
+    door_counts: dict[str, Counter[str]] = defaultdict(Counter)
+    door_parts = {part: side for side, part in DOOR_PARTS}
+    for md in stock(scene):
+        if not (md.draw_groups & 1):
+            continue
+        folder = PureWindowsPath(md.path).parent.name.lower()
+        if folder not in ("hood", "trunk", "doors"):
+            continue
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                model = lib.model(lib.read(md.path))
+        except (ValueError, KeyError, IndexError, TypeError, struct.error, OSError):
+            continue
+        _tally_model_skin_bones(model, folder, door_parts, lid_counts, door_counts)
+
+    lid_bones = {
+        role: _majority_non_root_bone(lid_counts[kind], default_when_empty="bone" + kind.title())
+        for kind, role in LID_ROLES
+    }
+    door_skin_bones = {
+        side: bone for side, counts in door_counts.items() if (bone := _majority_non_root_bone(counts)) is not None
+    }
+    return lid_bones, door_skin_bones
+
+
+def _extract_door_hinge(
+    archive, skeleton, bone_name: str, skin_bone: str | None, *, in_door_bones: bool
+) -> DoorHinge | None:
+    side = bone_name[-2:]
+    candidates: list[str] = []
+    if skin_bone is not None:
+        candidates.append(skin_bone)
+    if in_door_bones and bone_name not in candidates:
+        candidates.append(bone_name)
+    for cand in candidates:
+        hinge = _world_screw_hinge(archive, skeleton, f"door{side}_open", cand)
+        if hinge is not None:
+            return hinge
+    return None
+
+
+def door_hinges(archive, door_bones, *, door_skin_bones: dict[str, str] | None = None):
+    """Derive exact 3D Forza-space door hinges for front and rear side doors."""
+    if (not door_bones and not door_skin_bones) or archive is None:
         return {}
     sk_name = _skeleton_member(archive)
     if sk_name is None:
@@ -346,20 +535,68 @@ def door_hinges(archive, door_bones):
         skeleton = fh4_skeleton.read_skeleton(archive.read(sk_name))
     except (ValueError, KeyError, struct.error):
         return {}
+    skin_map = door_skin_bones or {}
     rear_axle = _rear_axle_z(archive) if any(b in door_bones for b, _ in REAR_DOOR_ROLES) else None
     hinges = {}
     for bone_name, role in ALL_DOOR_ROLES:
-        if bone_name not in door_bones:
+        in_door_bones = bone_name in door_bones
+        skin_bone = skin_map.get(bone_name[-2:])
+        skin_descends = skin_bone is not None and _is_descendant_ci(skeleton, skin_bone, bone_name)
+        is_rear = role in _REAR_DSF_SIGN
+        if (is_rear and not in_door_bones) or (not is_rear and not in_door_bones and not skin_descends):
             continue
-        hinge = _pure_hinge(archive, skeleton, bone_name[-2:], bone_name)
+        hinge = _extract_door_hinge(
+            archive, skeleton, bone_name, skin_bone if skin_descends else None, in_door_bones=in_door_bones
+        )
         if hinge is None:
             continue
-        if role in _REAR_DSF_SIGN:
-            if hinge.pivot[0] * _REAR_FORZA_SIGN[bone_name] <= 0.0:
-                continue
-            if rear_axle is not None and hinge.pivot[2] >= rear_axle:
-                continue
+        if is_rear and (
+            hinge.pivot[0] * _REAR_FORZA_SIGN[bone_name] <= 0.0
+            or (rear_axle is not None and hinge.pivot[2] >= rear_axle)
+        ):
+            continue
         hinges[role] = hinge
+    return hinges
+
+
+def lid_hinges(archive, *, lid_bones: dict[int, str | None] | None = None):
+    """Derive exact 3D Forza-space hinges for FH4 Hood (role 4) and Trunk (role 5)."""
+    if archive is None:
+        return {}
+    sk_name = _skeleton_member(archive)
+    if sk_name is None:
+        return {}
+    try:
+        skeleton = fh4_skeleton.read_skeleton(archive.read(sk_name))
+    except (ValueError, KeyError, struct.error):
+        return {}
+    hinges = {}
+    for kind, role in LID_ROLES:
+        if lid_bones is not None and role in lid_bones:
+            bone_name = lid_bones[role]
+            if bone_name is None:
+                continue
+        else:
+            bone_name = "bone" + kind.title()
+        other = "trunk" if kind == "hood" else "hood"
+        hinge = None
+        for clip_name in (f"{kind}_open", f"{other}_open"):
+            hinge = _world_screw_hinge(archive, skeleton, clip_name, bone_name, center_x=True)
+            if hinge is not None:
+                break
+        if hinge is not None:
+            hinges[role] = hinge
+    return hinges
+
+
+def panel_hinges(archive, door_bones, *, lib=None, scene=None):
+    """Derive exact 3D Forza-space hinges for FH4 doors (31/32/54/55) and lids (4/5)."""
+    lid_bones: dict[int, str | None] | None = None
+    door_skin_bones: dict[str, str] | None = None
+    if lib is not None and scene is not None:
+        lid_bones, door_skin_bones = _scene_panel_bones(lib, scene)
+    hinges = door_hinges(archive, door_bones, door_skin_bones=door_skin_bones)
+    hinges.update(lid_hinges(archive, lid_bones=lid_bones))
     return hinges
 
 
@@ -451,12 +688,14 @@ def _rear_sections_on_side(damage, bone: str) -> bool:
     return _door_sections_on_side(getattr(getattr(damage, "car", None), "body", None), bone)
 
 
-def active_door_hinge(damage, record, pair, *, raw=None, hierarchy=None) -> DoorHinge | None:
-    """Return the FH4 3D DoorHinge for a swinging UPVH door record when donor-compatible."""
+def active_door_hinge(damage, record, pair, *, raw=None, hierarchy=None, box=None) -> DoorHinge | None:
+    """Return the FH4 3D DoorHinge for an active UPVH door (31/32/54/55) or lid (4/5) record."""
     scene = getattr(getattr(damage, "car", None), "scene", None)
-    door_hinges_map = getattr(scene, "door_hinges", None) or {}
+    door_hinges_map = getattr(scene, "door_hinges", None)
     hinge_index = getattr(record, "hinge", -1)
-    if not door_hinges_map or pair not in getattr(damage, "swinging", ()) or hinge_index < 0:
+    if not isinstance(door_hinges_map, dict) or not door_hinges_map or hinge_index < 0:
+        return None
+    if record.role not in _LID_ROLE_SET and pair not in getattr(damage, "swinging", ()):
         return None
     hinge = door_hinges_map.get(record.role)
     if hinge is None:
@@ -476,6 +715,13 @@ def active_door_hinge(damage, record, pair, *, raw=None, hierarchy=None) -> Door
             return None
         if not _donor_rear_side_hinge(upvh_info, hinge_index, record.role) or not _rear_sections_on_side(damage, bone):
             return None
+    if box is not None:
+        place = getattr(damage, "place", None)
+        if place is not None and callable(getattr(place, "point", None)):
+            piv_dsf = place.point(hinge.pivot)
+            ax_dsf = (-hinge.axis[0], hinge.axis[1], -hinge.axis[2])
+            if not hinge_opens_outward(record.role, piv_dsf, ax_dsf, box):
+                return None
     return hinge
 
 
