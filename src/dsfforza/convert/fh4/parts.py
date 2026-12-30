@@ -29,6 +29,7 @@ from .lids import LidSection, RootLidTracker, _lid_bind
 from .materials import (
     COCKPIT,
     EXTERIOR,
+    INTERIOR_BANNER,
     PANELS,
     SIZE,
     WINDSCREEN_LIVERY,
@@ -244,11 +245,10 @@ def models(lib, scene, tyres, spec, *, hidden=()):
         model.attachment = attachment, md.path
         if kind.casefold() in fh4_backing.PREFIX and md.draw_groups & EXTERIOR:
             model.backing_flags = getattr(md, "paint_flags", {})
-        if kind == "InteriorWindows":
-            # A nonzero group or a scene override can replace the material.
-            for mat in model.materials:
-                if getattr(mat, "params", None) and mat.params.shader_name == WINDSCREEN_LIVERY:
-                    mat.banner_flags = getattr(md, "paint_flags", {}).get(mat.name)
+        # A nonzero group or a scene override can replace the material.
+        for mat in model.materials:
+            if getattr(mat, "params", None) and mat.params.shader_name == WINDSCREEN_LIVERY:
+                mat.banner_flags = getattr(md, "paint_flags", {}).get(mat.name)
         yield kind, model, md.levels_of_detail, 0, False
     front, rear = tyres
     shared = _shared_rim(scene, tyres)
@@ -322,6 +322,7 @@ class _DriverMeshes:
         origin=None,
         dial=None,
         dial_alpha=None,
+        banner_sheet=None,
         lid_bind=None,
         root_ext=None,
     ):
@@ -355,6 +356,8 @@ class _DriverMeshes:
             self.cabin[section].subsections[-1].emboss = emb_data
         if dial_alpha is not None:
             self.cabin[section].subsections[-1].dial_alpha = dial_alpha
+        if banner_sheet is not None:
+            self.cabin[section].subsections[-1].banner_sheet = banner_sheet
         if restored:
             # A previously suppressed slot adds points to the hub. These
             # must not affect the rim fit shared with the exterior.
@@ -391,6 +394,8 @@ class _DriverMeshes:
                 )
                 if (dial_alpha := getattr(drv_sub, "dial_alpha", None)) is not None:
                     lid_sub.dial_alpha = dial_alpha
+                if (banner_sheet := getattr(drv_sub, "banner_sheet", None)) is not None:
+                    lid_sub.banner_sheet = banner_sheet
                 drv_sec.subsections[drv_idx] = lid_sub
 
 
@@ -466,6 +471,34 @@ def _driver_dial_alpha(model, mesh, decoded, vertices, sheets, material):
     return "z_gauge_emissive_alpha", alpha_verts, sheet
 
 
+def _banner_sheets(sheets):
+    """Return banner_sheets dict from `sheets`, failing closed on stubs/mocks."""
+    banners = getattr(sheets, "banner_sheets", None)
+    return banners if isinstance(banners, dict) else {}
+
+
+def _banner_vertices(model, decoded, vertices):
+    """Build DriverEye vertex pool with unwrapped source UV0 (undoing reader V flip)."""
+    if decoded is None:
+        return None
+    start = decoded[2]
+    xyz, nrm = carbin.pool_arrays(vertices)[:2]
+    if (
+        len(xyz) != len(decoded[0])
+        or not getattr(model, "uvs", None)
+        or start < 0
+        or start + len(xyz) > len(model.uvs[0])
+    ):
+        return None
+    raw_uv = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=float)
+    if raw_uv.ndim != 2 or raw_uv.shape != (len(xyz), 2) or not np.isfinite(raw_uv).all():
+        return None
+    uv = np.column_stack((raw_uv[:, 0], 1.0 - raw_uv[:, 1]))
+    if not np.isfinite(uv).all():
+        return None
+    return _MeshPool((xyz, nrm, uv, uv, None), np.ones((len(xyz), 2), dtype=bool))
+
+
 def _emit_driver_mesh(
     driver_meshes,
     cabin,
@@ -488,10 +521,17 @@ def _emit_driver_mesh(
     lid_bind,
     root_ext,
     digital,
+    banner_sheet=None,
 ):
     section, material = driver_binding(kind, part, mat, name, tech, render_pass=mesh.render_pass, source=(model, mesh))
-    drv_vertices, drv_dial_alpha = vertices, None
-    if dial is None:
+    drv_vertices, drv_dial_alpha, drv_banner = vertices, None, None
+    if banner_sheet is not None:
+        drv_vertices = _banner_vertices(model, decoded, vertices)
+        if drv_vertices is None:
+            return
+        drv_banner = banner_sheet
+        material = INTERIOR_BANNER
+    elif dial is None:
         material, drv_vertices, drv_dial_alpha = _driver_dial_alpha(model, mesh, decoded, vertices, sheets, material)
     driver_meshes.add(
         section,
@@ -503,6 +543,7 @@ def _emit_driver_mesh(
         origin=origin,
         dial=dial,
         dial_alpha=drv_dial_alpha,
+        banner_sheet=drv_banner,
         lid_bind=lid_bind,
         root_ext=root_ext,
     )
@@ -621,6 +662,14 @@ def _emit_exterior_lods(
     return lid_bind, None
 
 
+def _window_section_name(kind, part, mat, name, tech, panels):
+    if panels and kind in ("Windows", "InteriorWindows") and tech == "window":
+        return panels.get(pane_position(part, mat.params.shader_name), name)
+    if kind == "Windows" and pane_position(part, mat.params.shader_name) == "glassf" and tech == "frontwindow":
+        return "glassF"
+    return name
+
+
 def read_parts(
     lib,
     scene,
@@ -666,12 +715,16 @@ def read_parts(
             tech, lods, driver, deferred, route = _view_roles(
                 kind, part, mesh, mat, lods, driver, inserts, sheets, routes, model=model
             )
-            if panels and kind in ("Windows", "InteriorWindows") and tech == "window":
-                name = panels.get(pane_position(part, mat.params.shader_name), name)
+            name = _window_section_name(kind, part, mat, name, tech, panels)
             if deferred:
                 # Emit after exterior draws so exterior swatch cell indices stay byte-identical.
                 deferred_cockpit.append((kind, part, mat, name, deferred, model, mesh, shift))
             if not tech or tech.startswith("blur"):
+                continue
+            banner_sheet = (
+                _banner_sheets(sheets).get((id(model), id(mesh))) if driver and tech == INTERIOR_BANNER else None
+            )
+            if tech == INTERIOR_BANNER and banner_sheet is None:
                 continue
             # Save UV0 before the sheet maps it to a generic interior swatch.
             # Admit stock Gauges and rigid chassis-root Dash display draws (#935 Part 8A).
@@ -690,8 +743,13 @@ def read_parts(
                 and lods == [1]
             )
             alpha_cells, alpha_sheets = _dial_alpha_maps(sheets)
-            has_dial_alpha = driver and ((id(model), id(mesh)) in alpha_cells or (id(model), id(mesh)) in alpha_sheets)
-            decoded = decode(model, mesh, shift) if digital or private or has_dial_alpha else None
+            need_decode = (
+                digital
+                or private
+                or banner_sheet is not None
+                or (driver and ((id(model), id(mesh)) in alpha_cells or (id(model), id(mesh)) in alpha_sheets))
+            )
+            decoded = decode(model, mesh, shift) if need_decode else None
             # Exterior decals read UV1. Reuse chrome's unused UV0 placeholder
             # unless this draw also needs a real swatch in the driver view.
             xyz, vertices, indices, badge = mesh_data(
@@ -705,7 +763,8 @@ def read_parts(
                 chrome=(route is not None and not driver)
                 or (not lods and driver and id(mesh) in sheets.cabin_routes)
                 or tech == fm.CABIN_BADGES
-                or tech in fh4_emboss.EMBOSS_MATERIALS,
+                or tech in fh4_emboss.EMBOSS_MATERIALS
+                or tech == INTERIOR_BANNER,
                 decoded=decoded,
             )
             if not len(indices) or (kind == "Dash" and detached_dash(xyz, indices, hubs)):
@@ -771,6 +830,7 @@ def read_parts(
                     lid_bind=lid_bind,
                     root_ext=root_ext,
                     digital=digital,
+                    banner_sheet=banner_sheet,
                 )
         backing.extend(fh4_backing.collect(kind, model, mask, sections.get(backing_section), first))
     _emit_deferred_cockpit(deferred_cockpit, driver_meshes, sheets, hubs, bindings, door_bones)

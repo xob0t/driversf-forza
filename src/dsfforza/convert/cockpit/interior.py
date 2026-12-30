@@ -478,7 +478,7 @@ def _collect_flat_colours(
             if sub.lod not in want_lods or not len(carbin.sub_tri_array(sub)):
                 continue
             low = sub.material.lower()
-            if low in DIGITAL_TECHNIQUES or low.startswith("mirror"):
+            if low in DIGITAL_TECHNIQUES or low.startswith("mirror") or getattr(sub, "banner_sheet", None) is not None:
                 continue
             key = (s.name, sub.lod, sub.material, sub.uv_transform)
             if key in flat_map:
@@ -1339,13 +1339,19 @@ def _install_pass_materials(
         prefix = seed[:3] + bytes([seed[3] ^ 0x2B])
         gloss = dm.add_gloss(stream, drsp, template, t_cur.gloss_materials, prefix, {template_tex: mats.texture})
         pass_layout.update(dict.fromkeys(gloss.values(), dm.STRIDES[dm.LIGHTS_MAT]))
-    decal_mats, decal_tex_uids = {}, {}
+    decal_mats, decal_tex_uids, decal_optics_order = {}, {}, {}
     if decal_plan_cur is not None and decal_plan_cur.materials:
         decal_mats, decal_tex_uids, decal_layout = decals.install_cockpit(
-            stream, drsp, lights_template[0], decal_plan_cur, seed, tex_template=texc
+            stream,
+            drsp,
+            lights_template[0],
+            decal_plan_cur,
+            seed,
+            tex_template=texc,
+            optics_order=decal_optics_order,
         )
         pass_layout.update(decal_layout)
-    return pass_layout, gloss, decal_mats, decal_tex_uids
+    return pass_layout, gloss, decal_mats, decal_tex_uids, decal_optics_order
 
 
 def _fit_pass_decals(interior, mdxn, drsp, decal_tex_uids: dict, opts: CockpitOptions, pass_log):
@@ -2045,7 +2051,7 @@ def convert_interior(
     ):
         drsp.children = list(original_children)
         child(texc, "DXTC").payload = dds_placeholder
-        pass_layout, gloss, decal_mats, decal_tex_uids = _install_pass_materials(
+        pass_layout, gloss, decal_mats, decal_tex_uids, decal_optics_order = _install_pass_materials(
             stream, drsp, texc, lights_template, t_cur, mats, seed, layout, decal_plan_cur
         )
         binding_cur = CockpitBinding(
@@ -2127,7 +2133,7 @@ def convert_interior(
         if getattr(car, "scene", None) is not None:
             builder_cur.split_scene_draws(part_lods)
         forza2dsf.rebuild_drsp(stream, drsp, builder_cur, keep_host_materials=True, templates=d_templates)
-        modl.payload = forza2dsf.rebuild_modl(host_modl, part_lods)
+        modl.payload = forza2dsf.rebuild_modl(host_modl, part_lods, optics_order=decal_optics_order or None)
         sz, rsz, over_cur, mips_skipped, final_decal_bytes = _fit_pass_decals(
             interior, mdxn, drsp, decal_tex_uids, opts, pass_log
         )

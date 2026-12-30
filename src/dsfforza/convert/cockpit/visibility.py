@@ -765,10 +765,13 @@ def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16
     return covered, bbox
 
 
+_NON_OCCLUDING_LOD0 = frozenset({"z_gauge_emissive_alpha", "interior_banner.fh4"})
+
+
 def _non_occluding(material: str, want_lod: int) -> bool:
-    """True for glass and alpha-cutout gauge overlays that must not occlude solid surfaces behind them."""
+    """True for glass, alpha-cutout gauge overlays, and translucent banners that must not occlude solid surfaces behind them."""
     role = fm.classify_cockpit(material)[0] if want_lod == 0 else fm.classify(material)[0]
-    return role == fm.GLASS or (want_lod == 0 and fm.technique_source(material).lower() == "z_gauge_emissive_alpha")
+    return role == fm.GLASS or (want_lod == 0 and fm.technique_source(material).lower() in _NON_OCCLUDING_LOD0)
 
 
 def _visibility_blocks(sections: list[carbin.Section], lods: list[int] | tuple[int, ...] | None):

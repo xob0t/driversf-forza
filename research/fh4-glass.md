@@ -1968,4 +1968,106 @@ Two consistency fixes in `fh4_doors.py` from PR `#1396` review:
     glass-to-door separation from `923.5 / 1002.5 / 901.8 mm` to `0.0 mm`. No
     in-game VM run.
 
+## Zero-flag `int_ch1_windshieldlivery_001` banners and glazing hygiene (#937, confirmed-static)
+
+### `int_ch1_windshieldlivery_001` pixel shader and zero-flag routing
+
+Disassembly of `int_ch1_windshieldlivery_001CarLightScenario.pc.pso` (CBMP in
+`int_ch1_windshieldlivery_001.shaderbin`) confirms the exact blending maths for
+the `pass=0x3c` interior livery / sun-strip program:
+
+* CBMP/TXMP parameters (`int_ch1_windshieldlivery_001.shaderbin`,
+  `materials.py`): `BANNER_BASE` (`2561877057`), `BANNER_OPACITY` (`65870207`),
+  `BANNER_USE_MASK` (`3073366582`), `BANNER_FORCE_COVERAGE` (`1395131121`),
+  `BANNER_MASK` `t16` (`3809937978`), `BANNER_DIFFUSE` `t17` (`4238628311`),
+  plus runtime `banner_flags` (`paint_flag != 0` reads per-swatch
+  `ManufacturerColors.bin` paint registers and remains deferred on `3` cars:
+  `FOR_14_FiestaGRC_17`, `MER_24_RaceTruck_15`, `PEU_207Super2000_07`).
+* Opaque forced-coverage draws (`force_coverage=True`, `opac == 1`,
+  `use_mask=False`, currently `VW_94_IDR_18`) stay on their existing opaque
+  `interior` route.
+* Zero-flag (`banner_flags == 0`), non-opaque draws with a decoded `t17`
+  (`25` draws across `23` cars: `19` `InteriorWindows` sun strips + `6`
+  non-`InteriorWindows` draws on `FOR_HoonicornV2_65` `Pillar/pillartrim`,
+  `AH_3000_65` `Gauges/gaugecluster`, and `FOR_Phoenix_16` / `FOR_PhoenixWP_16`
+  `Doors/doorcardcustomlf/rf`) evaluate DXBC `L97–126` (`sheets.py`):
+  * `DXGI_FORMAT_BC4_UNORM (80)` expands to D3D11 `(R, 0, 0, 1.0)` (linear,
+    alpha `1.0`); `DXGI_FORMAT_BC7_UNORM (98)` decodes linear RGB/alpha (RGB
+    encoded to sRGB before DXT5 pack); `DXGI_FORMAT_BC7_UNORM_SRGB (99)` keeps
+    encoded sRGB RGB and linear alpha.
+  * When `t16` and `t17` dimensions differ, both are resampled to
+    `(max(H), max(W))` with periodic `LinearWrap`.
+  * Blending equations (linear light, encoded to sRGB RGB + linear alpha):
+    ```text
+    weight  = t16.r if use_mask else t17.a
+    albedo  = lerp(base.rgb, t17.rgb, weight) if force_coverage else t17.rgb
+    a_final = (1.0 if force_coverage else weight) * opac
+    ```
+* All `25` draws route onto the shipped kind-1 `FORZA_Trim_LOD1` shader
+  (`0xF024A051, 100`, `g_fAlphaClip = 0.0`, `rs_zwriteenable = 0`,
+  `SortMode = 1`, `lods = []`, `driver = True`, `mat_layout = (32, 7)`),
+  ordering banner submodels into the kind-1 `MODL` transparent prefix (`extra = 7`,
+  `optics_order = -3`) so `FORZA_Trim_LOD1` alpha-blends behind interior glass
+  without touching any GPCH shader or ASI module. `CockpitDecalPlan.layout_for`
+  skips `summed_128` culling for `clip == 0.0`, and `interior_banner.fh4` is
+  excluded from both cockpit visibility occluders (`cockpit/visibility.py`) and
+  sky-AO occluders (`forza2dsf/vertices.py`). Malformed textures or non-finite
+  UVs fail closed into `empty_subs`.
+
+### Four glazing-hygiene leaks (`14` cars)
+
+1. **`car_limotintglass` window-slot leak (`39` draws / `8` cars):**
+   `materials._slot_role` now checks `shader == "car_limotintglass"` with
+   `name in ("gls_window", "gls_winddow", "gls_windsheild")` -> `"black_glass"`
+   before `ROLES.get(name)` (`0` collateral diffs).
+2. **`gls_backface_totalinternalreflection` (`98` active ext + `19` active cockpit draws / `5` LEGO cars):**
+   `materials._pre_lens_role` returns `None` for this backface internal-reflection
+   helper material.
+3. **`LEG_Senna_19` `InteriorWindows/glassfint/InternalReflection` (`1` draw / `2,882` source tris):**
+   `selection.driver_draw` and `materials.inner_panes` omit
+   `kind == "InteriorWindows"` with `shader == "car_windsheild_lego"`.
+4. **`PLY_AtomicPunkBJ_59` exterior `Windows/glassc` (`5` LOD draws):**
+   `parts._window_section_name` assigns `"glassF"` only when
+   `kind == "Windows"`, `pane_position(part, shader) == "glassf"`, and
+   `tech == "frontwindow"`, leaving all `8` sunroof/rear-partition
+   `Windows/glassc` cars untouched.
+
+### Full 759-car replay and paired `--host-free` builds (`ocean`, against `3f8977e9`)
+
+* **Full 759-car BEFORE vs AFTER replay (`0` errors, `0` atlas overlaps):**
+  * Exactly **`36 / 759` cars** change (`23` banner + `14` glazing - `1` overlap
+    `FER_FXX_05`); **`723 / 759` cars** have zero diff.
+  * Exact counts matched: `19` zero-flag `InteriorWindows` banners (`19` cars),
+    `6` non-`InteriorWindows` draws (`4` cars), `25` routed / `0` empty banner
+    submodels (all `DXT5`, `srgb_cap=True`, `clip=0.0`), `39`
+    `car_limotintglass` draws (`8` cars), `98` active exterior + `19` active
+    cockpit LEGO TIR draws (`5` cars), `1` `LEG_Senna_19` `InternalReflection`
+    draw, `5` `PLY_AtomicPunkBJ_59` exterior `Windows/glassc` LOD draws.
+  * Controls (`VW_94_IDR_18`, `MER_24_RaceTruck_15`, `PEU_207Super2000_07`, all
+    `8` non-windscreen `Windows/glassc` sunroof/partition cars, `MAZ_MX5_16`)
+    had `0` diffs; `FOR_14_FiestaGRC_17` changed only its single `car_limotintglass`
+    28-tri draw (`banner_plan = None`).
+* **Paired `--host-free` builds (`12` cars: `9` changed + `3` controls):**
+  * All `24 / 24` `.dsfcar` packages pass `dsfcar.validate == []` and
+    `upvh lint: 0 problem(s)`.
+  * Controls (`VW_94_IDR_18`, `MAZ_MX5_16`, `MCL_720Spider_19`) produce
+    byte-identical `car.sp`.
+  * All `7` built banner cars (`FOR_FocusRSRXG10_16`, `FOR_HooniganRS200_86`,
+    `FOR_HooniganFiestaWRC_17`, `FOR_HoonicornV2_65`, `AH_3000_65`,
+    `FOR_Phoenix_16`, `FER_FXX_05`) place `FORZA_Decal_cabin_interior_banner_0.matxml`
+    (`FORZA_Trim_LOD1`) at kind-1 `MODL` index `0` (`extra = 7`), pass the
+    `MODL` transparent-prefix invariant (`trans_prefix_ok = True`), add only
+    `archive.trim_shaders_v1` to `manifest.requires`, and export
+    `trim_alpha = 1, trim_clips = [0.0]` in `model_preview.pack(..., cockpit=True)`
+    (`trim_alpha = 0` exterior).
+  * `LEG_Senna_19` drops `2,704` packed kind-1 interior glass tris
+    (`4,917 -> 2,213`) and `11,922` packed kind-2 exterior textured tris
+    (`123,558 -> 111,636`); `FER_FXX_05` shifts `48` exterior tris from `glass`
+    to `trim` (`2,090 -> 2,042`, `374 -> 422`); `PLY_AtomicPunkBJ_59` maps
+    kind-0/kind-2 exterior canopy glass UVs into the `glassF` windscreen band
+    (`V: [0.006, 0.244] -> [0.006, 0.122]`).
+  * Verified visually via `car_render` (`physical=True`, `DAY`) DriverEye and
+    dash close-up before/after comparisons; no in-game VM run.
+
+
 

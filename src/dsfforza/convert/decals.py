@@ -1327,18 +1327,18 @@ class CockpitDecalPlan:
     textures: dict[str, bytes] = field(default_factory=dict)
     min_bytes: dict[str, int] = field(default_factory=dict)
     layouts: dict[str, CockpitAtlasLayout] = field(default_factory=dict)
-    materials: dict[str, tuple[str, Spec | fx.EmbossSpec]] = field(default_factory=dict)
+    materials: dict[str, tuple[str, Spec | fx.EmbossSpec | trims.Surface]] = field(default_factory=dict)
     emboss_normals: dict[str, str] = field(default_factory=dict)  # emboss mat_name -> normal texture family
     triangles: dict[str, int] = field(default_factory=dict)
     multi_textures: dict[str, list[str]] = field(default_factory=dict)
     shared_textures: dict[str, list[bytes]] = field(default_factory=dict)
-    inline_images: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = field(default_factory=dict)
+    inline_images: dict[str, tuple[np.ndarray, np.ndarray | None, np.ndarray | None]] = field(default_factory=dict)
 
     def layout_for(self, info: tuple[str, str]) -> CockpitAtlasLayout:
-        """Stock paint and clipped ink can share a sheet, but only ink culls by alpha."""
+        """Stock paint and fractional blended trims skip binary alpha-128 cutout culling."""
         name, family = info
         layout = self.layouts[family]
-        if self.materials[name][1].clip < 0:
+        if self.materials[name][1].clip <= 0:
             return layout.opaque
         return layout
 
@@ -1354,7 +1354,7 @@ class CockpitDecalPlan:
 
 
 def _cockpit_source_path(folder, family: str, *, lod0: bool):
-    if family.startswith("dial_alpha_") or fm.decoded_atlas(folder) is not None:
+    if family.startswith(("dial_alpha_", "banner_")) or fm.decoded_atlas(folder) is not None:
         return None, True
     use_lod0 = lod0 and family not in fm.COCKPIT_MAIN.values()
     base_fam = fm.base_family(family)
@@ -1369,8 +1369,8 @@ def _pack_cockpit_family(
     family: str,
     image: np.ndarray,
     uvs: np.ndarray,
-    summed_128: np.ndarray,
-    alpha_128: np.ndarray,
+    summed_128: np.ndarray | None,
+    alpha_128: np.ndarray | None,
     *,
     lod0: bool,
 ) -> tuple[bytes, int, CockpitAtlasLayout]:
@@ -1461,7 +1461,7 @@ def _cockpit_family_image(atlases, images: dict, family: str, *, folder=None, ba
     cached = images.get(family)
     if cached is not None:
         return cached
-    if family.startswith("dial_alpha_"):
+    if family.startswith(("dial_alpha_", "banner_")):
         return None
     paths = _cockpit_variant_paths(folder, family, base_textures, lod0=lod0) if folder is not None else None
     if paths is not None:
@@ -1572,7 +1572,12 @@ def _iter_cockpit_decals(sections, *, classifier, outside, factory_livery):
         is_out = bool(outside(section))
         for sub in section.subsections:
             sid = id(sub)
-            if sub.lod != 0 or sid in seen or getattr(sub, "dial_alpha", None) is not None:
+            if (
+                sub.lod != 0
+                or sid in seen
+                or getattr(sub, "dial_alpha", None) is not None
+                or getattr(sub, "banner_sheet", None) is not None
+            ):
                 continue
             seen.add(sid)
             tech = sub.material.lower()
@@ -1655,6 +1660,7 @@ def plan_cockpit(
     _collect_cockpit_dial_alpha(
         result, sections, outside=outside, settings=settings, xbox_lod0=xbox_lod0, images=images, fam_uvs=fam_uvs
     )
+    _collect_cockpit_banners(result, sections, images=images, fam_uvs=fam_uvs)
     _collect_cockpit_emboss(result, sections)
     if encode:
         _encode_cockpit_plan(
@@ -1734,6 +1740,70 @@ def _collect_cockpit_dial_alpha(
             result.triangles[mat_name] = result.triangles.get(mat_name, 0) + int(keep.sum())
 
 
+# Shipped kind-1 FORZA_Trim_LOD1 surface for FH4 zero-flag int_ch1_windshieldlivery_001
+# (DXBC dual-target o0 + o1*dst == SRCALPHA/INVSRCALPHA; g_fAlphaClip=0.0, zwrite=0, SortMode=1).
+_BANNER_SURFACE = trims.Surface(
+    clip=0.0,
+    mode=(1.0, 0.0, 0.0, 0.0),
+    tint=(1.0, 1.0, 1.0, 0.0),
+    gloss=(0.03, 0.03, 0.03, 24.0),
+    thread=(0.0, 0.0, 0.0, 0.04),
+    reflection=0.0,
+    scale=1.0,
+)
+
+
+def _collect_cockpit_banners(
+    result: CockpitDecalPlan,
+    sections,
+    *,
+    images: dict,
+    fam_uvs: dict[str, list[np.ndarray]],
+) -> None:
+    """Register FH4 zero-flag int_ch1_windshieldlivery_001 subsections on kind-1 FORZA_Trim_LOD1 (#937)."""
+    seen: set[int] = set()
+    sheet_fams: dict[object, str] = {}
+    for section in sections:
+        if getattr(section, "flat", False):
+            continue
+        for sub in section.subsections:
+            sid = id(sub)
+            if sub.lod != 0 or sid in seen:
+                continue
+            sheet = getattr(sub, "banner_sheet", None)
+            if sheet is None or not len(carbin.sub_tri_array(sub)):
+                continue
+            seen.add(sid)
+            result.routed_keys.add((section.name, sub.material.lower()))
+            img = getattr(sheet, "rgba", None)
+            if (
+                not isinstance(img, np.ndarray)
+                or img.dtype != np.uint8
+                or img.ndim != 3
+                or img.shape[2] != 4
+                or img.shape[0] < 4
+                or img.shape[1] < 4
+            ):
+                result.empty_subs.add(sid)
+                continue
+            uv = source_uv(section, sub)
+            if not np.isfinite(uv).all():
+                result.empty_subs.add(sid)
+                continue
+            family = sheet_fams.setdefault(sheet.key, f"banner_{len(sheet_fams)}")
+            if family not in images:
+                images[family] = (img, None, None)
+            result.inline_images[family] = images[family]
+            mat_name = f"cabin_interior_banner_{family.removeprefix('banner_')}"
+            if mat_name not in result.materials:
+                result.materials[mat_name] = (family, _BANNER_SURFACE)
+            keep = np.ones(len(uv), dtype=bool)
+            fam_uvs.setdefault(family, []).append(uv)
+            result.routes[sid] = Route(mat_name, uv, keep, lod=0)
+            result.sub_info[sid] = (mat_name, family)
+            result.triangles[mat_name] = result.triangles.get(mat_name, 0) + len(uv)
+
+
 def _collect_cockpit_emboss(result: CockpitDecalPlan, sections) -> None:
     """Register FH4 Category 1 embossed subsections on pre-packed sRGB diffuse + DXT5_NM sheets."""
     seen: set[int] = set()
@@ -1743,7 +1813,12 @@ def _collect_cockpit_emboss(result: CockpitDecalPlan, sections) -> None:
             continue
         for sub in section.subsections:
             sid = id(sub)
-            if sub.lod != 0 or sid in seen or getattr(sub, "dial_alpha", None) is not None:
+            if (
+                sub.lod != 0
+                or sid in seen
+                or getattr(sub, "dial_alpha", None) is not None
+                or getattr(sub, "banner_sheet", None) is not None
+            ):
                 continue
             emb = getattr(sub, "emboss", None)
             if emb is None or not len(carbin.sub_tri_array(sub)):
@@ -1780,9 +1855,10 @@ def install_cockpit(
     seed: bytes,
     *,
     tex_template=None,
+    optics_order: dict[bytes, int] | None = None,
 ) -> tuple[dict[str, bytes], dict[str, bytes], dict[bytes, tuple[int, int]]]:
-    """Install kind-1 decal TEXC (`seed[3] ^ 0x74`) and `FORZA_Decal_LOD1` MACO
-    (`seed[3] ^ 0x75`, stride 32, MODL flag 5) entries into kind 1's DRSP."""
+    """Install kind-1 decal TEXC (`seed[3] ^ 0x74`) and `FORZA_Decal_LOD1` /
+    `FORZA_Trim_LOD1` MACO (`seed[3] ^ 0x75`, stride 32, MODL flag 5 or 7) into kind 1's DRSP."""
     from dsfforza.convert import dsf_materials as dm
 
     if not data.materials:
@@ -1820,7 +1896,12 @@ def install_cockpit(
                 tex_arg = tex_uids[family]
             maco = _maco(stream, template, m_uid, name, tex_arg, s, True)
         dm._upsert_drsp_entry(drsp, stream, "MACO", "MAHE", m_uid, maco)
-        mat_layout[m_uid] = (32, 5)
+        if isinstance(s, trims.Surface) and s.clip >= 0:
+            mat_layout[m_uid] = (32, 7)
+            if optics_order is not None:
+                optics_order[m_uid] = -3
+        else:
+            mat_layout[m_uid] = (32, 5)
     return mat_uids, tex_uids, mat_layout
 
 

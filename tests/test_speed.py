@@ -297,10 +297,9 @@ def _visible_reference(sections, eyes, resolution=256, near_keep=0.25, tiny_slac
         for ui, sub in enumerate(s.subsections):
             if sub.lod != 0:
                 continue
-            is_glass = (
-                fm.classify_cockpit(sub.material)[0] == fm.GLASS
-                or fm.technique_source(sub.material).lower() == "z_gauge_emissive_alpha"
-            )
+            is_glass = fm.classify_cockpit(sub.material)[0] == fm.GLASS or fm.technique_source(
+                sub.material
+            ).lower() in ("z_gauge_emissive_alpha", "interior_banner.fh4")
             pool = s.lod0_vertices
             for k, t in enumerate(sub.triangles()):
                 if is_glass:
@@ -395,6 +394,10 @@ def test_visible_triangles_match_the_pixel_loops():
         sections = _cabin(rng, triangles)
         eyes = [(0.0, 0.0, 0.0), (0.12, 0.0, 0.0), (0.0, 0.08, -0.05)]
         assert cockpit.visible_triangles(sections, eyes, resolution) == _visible_reference(sections, eyes, resolution)
+        from dsfforza.convert.cockpit.visibility import _non_occluding
+
+        assert _non_occluding("interior_banner.fh4", 0)
+        assert not _non_occluding("interior_banner.fh4", 1)
 
 
 # --- formats.xds: untile and decode_rgba -------------------------------------------------
