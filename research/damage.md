@@ -2029,3 +2029,137 @@ builds (`18 / 18` validated and `upvh lint == 0`).*
   `38 -> 5`, `FOR_Bronco_75` `38 -> 5`, `SHE_Cobra427_65` `38 -> 5`,
   `LAM_LP6704SV_10` `38 -> 36`, `AUD_2_SportQuattro_86` `38`, `ALF_4C_14` `36`)
   verified in the packaged `car.sp`.
+
+## Procedural recessed `GLOBAL_Chassis` inner core and wheel-well housings
+
+*December 2026, confirmed-static on `out/vanilla/Install/dngvehicles.sp`, across
+all `1,480` cars (`759` stock FH4 + `721` cached Xbox FH1/FM4), and across `9`
+paired BEFORE (`81e21c64`) vs AFTER builds (`6` FH4 `--host-free`, `2` Xbox
+`--host-free`, `1` Xbox `--legacy-host`) with `dsfcar.validate == []` and
+`render_compare diff`.*
+
+### Vanilla `GLOBAL_Chassis_Simple` baseline (confirmed-static)
+
+Vanilla vehicles close their engine bays, bumper cavities, boot tubs, and wheel
+wells using part 0's shared `GLOBAL_Chassis_Simple` (`TRIM = 0012833b12fe1027`
+in `kind=0`, `TRIM_LOD1 = 10122b9753b14e2a` in `kind=2`, stride 28:
+`pos + sky + uv0 + s9 + s5 + s12`) sampling SSIC `00122b73d1fa1227`
+(`1024x512` DXT5, where blue is the paint mask and `B == 0` disables body-paint
+tinting). Measured `TRIM`/`TRIM_LOD1` part-0 triangle counts across 6 reference
+vanilla hosts in `dngvehicles.sp`:
+
+| Vanilla host | `k2 m2` (exterior) | `k0 m4` (LOD1) | `k0 m8` (LOD2) | `k0 m16` (LOD3) |
+| --- | ---: | ---: | ---: | ---: |
+| 147 (`Saloon 03`) | `2,698` | `1,840` | `562` | `278` |
+| 193 | `1,986` | `1,318` | `323` | `177` |
+| 227 (`370Z`) | `1,691` | `1,085` | `394` | `162` |
+| 229 (`DriftCar 03`) | `3,672` | `2,093` | `541` | `250` |
+| 251 | `2,471` | `2,415` | `591` | `266` |
+| 266 (`ASYM Desanne`) | `3,155` | `1,740` | `496` | `216` |
+
+All 7 mechanical `UV0` rectangles used by `src/dsfforza/convert/damage/inner_core.py`
+(matching `damage/exposed.py`) have verified `B_max == 0` on `00122b73d1fa1227`
+(`tests/test_inner_core.py` checks this directly against `dngvehicles.sp`):
+
+| Region | `UV0` rect `(u0, u1, v0, v1)` | Pixel box (`1024x512`) | `B_max` | `R_mean` / `G_mean` | Facing `sky` |
+| --- | --- | --- | ---: | ---: | ---: |
+| `radiator` (`+Z` front bulkhead, `r37`) | `(0.207, 0.300, 0.005, 0.135)` | `(212..307, 3..69)` | `0` | `50.2 / 27.7` | `0.28` |
+| `firewall` (`+Z` cowl bulkhead, `r37`) | `(0.315, 0.495, 0.030, 0.330)` | `(323..506, 16..168)` | `0` | `31.0 / 11.9` | `0.30` |
+| `bay_floor` (`+Y` front bay floor, `r37`) | `(0.216, 0.312, 0.356, 0.534)` | `(222..319, 183..273)` | `0` | `37.9 / 20.0` | `0.45` |
+| `tub` (`+Y` frunk / boot / cradle floor) | `(0.420, 0.495, 0.170, 0.300)` | `(431..506, 88..153)` | `0` | `48.7 / 23.4` | `0.36` |
+| `inner_wing` (`±X` aprons / arch / quarter walls) | `(0.095, 0.172, 0.100, 0.550)` | `(98..176, 52..281)` | `0` | `73.7 / 55.3` | `0.34 / 0.28 / 0.30` |
+| `subframe` (curved arch liner / `-Y` underbody) | `(0.495, 0.598, 0.560, 0.875)` | `(507..612, 287..448)` | `0` | `38.3 / 26.8` | `0.18 / 0.04` |
+| `beam` (`-Z` rear crash bulkhead, `r38`) | `(0.310, 0.500, 0.365, 0.530)` | `(318..512, 187..271)` | `0` | `42.5 / 21.9` | `0.28` |
+
+### Derived geometry, 5-condition wheel-enclosure invariant, and `f in [0, 1]` clamping
+
+- **Hook points (`plan.py`, `geometry.py`):** `DamagePlan._inner_core_env_cache`
+  caches `CoreEnvelope` keyed by `with_vista` (`bool`), so `mask in (2, 4)`
+  shares the vista-aware envelope (lowering the front deck to
+  `y_bay_min - 0.015 m` under Forza/Forzavista engine blocks so engines sit
+  open and proud) while distance LODs (`mask in (8, 16)`) use the vista-free
+  envelope (closing the bay where Forzavista is absent). `append_inner_core`
+  runs in `DamagePlan.full_lod` (`mask in {4, 8, 16}`) and `DamagePlan.exterior`
+  (`mask = 2`) right after `append_host_free_plates` and `vista.install`, never
+  touching `kind=1` DriverEye or `mask=1` shadow entries.
+- **Conformal `0.05 m` shell grids (`exposed.BAY_CELL`):** Finest-LOD placed
+  outer-shell triangles (`roles {4, 5, 31..38, 52..55}`) rasterize `y_ceil`
+  (1-cell open-boundary eroded), `y_floor`, `y_canopy` (`outer ∪ glass` with
+  1-cell seam close), `z_front_inner` (ahead of front wheel arches, clamped
+  `0.020 m` behind front lamp buckets), `z_rear_inner` (behind rear wheel
+  arches, clamped `0.020 m` ahead of rear lamp buckets), and `x_side_pos/neg`
+  (outward `|n_x| > 0.25`), plus cabin bulkheads
+  `z_front_firewall = max(windscreen.hi.z, interior_front_z + 0.020)` and
+  `z_rear_bulkhead = min(rear_glass.lo.z, seat_rear_z - 0.040)` and exhaust
+  exclusion boxes (`roles 15, 136`, `exhaust*`, `exhaust_locators` ± `0.030 m`).
+- **5-condition physical `is_wheel_enclosed` invariant:** A wheel cylinder emits
+  a curved arch drum (`theta in [0, π]`, clamped per station to local
+  `x_side(y, z) - 0.030 m` and `y_floor(x, z) + 0.020 m`) iff all five physical
+  checks hold:
+  1. `|h_x| > hw + 0.10 m` (rejects centered 3-wheeler rear wheels).
+  2. Overhead fender crown (`>= 5` outer-shell samples with `n_y > 0.25`,
+     `|x - h_x| <= 0.6*hw`, `|z - h_z| <= 0.5*r`, `y >= h_y + r + 0.025`).
+  3. Continuous `y_canopy` from `x = 0` to `h_x` over `z in [h_z - 0.10, h_z + 0.10]`
+     with 0 open-air columns below `h_y + 0.3*r`.
+  4. Fore and aft outward fender wrap (`>= 10` samples and `>= 0.005 m²` area
+     each in `[h_z ± 1.05*r, h_z ± 2.5*r]`, `|n_x| > 0.35`).
+  5. Front axle only: `h_z > interior_front_z` (rejects Formula footwells).
+  Matches `14 / 14` benchmark cars (`False/False`: `ARI_Atom_13`, `ARI_Nomad_16`,
+  `BAC_Mono_14`, `MOR_3Wheeler_14`, `KTM_Xbow_13`; `False/True`: `CAT_R500_13`,
+  `343_Warthog_15`; `True/True`: `FER_355Berlinetta_94`, `FER_F12_13`,
+  `for_gt_05`, `ACU_RSXTypeS_02`, `FOR_SVTRaptor_12`, `fh1/ALF_8C_08`,
+  `fm4/ACU_NSX_97`).
+- **Pickup cargo-bed & mid-engine protection:** The rear boot tub floor emits
+  only in `(x, z)` cells directly covered from above by an opaque upward-facing
+  `trunk (5)` with horizontal span `dz >= 0.25 m`, `not has_bay`, and no glass
+  engine cover above it (`0` cargo-bed triangles on `FOR_SVTRaptor_12`; mid-engine
+  bays on `FER_355Berlinetta_94` and `for_gt_05` stay open from above).
+- **Double-sided full-elevation intact ray filter:** Because
+  `GLOBAL_Chassis_Simple` renders double-sided (`CULLMODE=NONE`), non-arch tub
+  triangles are tested front-and-back (plus near-vertex corner micro-triangles)
+  against 65 exterior rays (`exposed._ray_directions()` + `el = 2°, 8°` horizon
+  rings), and arch liners are tested against non-sideways rays (`|d_x| < 0.35`
+  or `d_y > 0.75`), dropping any face visible outside the intact car.
+- **Exact simultaneous `f in [0, 1]` crush & wheel-cylinder clamping:** Baseline
+  `p1` (`mesh_fields.synthesize_crush` in host-free mode or `_disp_array` in
+  legacy-host mode) is clamped inside crushed outer-shell half-spaces
+  (`MARGIN_CRUSH = 0.025 m`) and cabin bulkheads, swept against inflated rigid
+  tyre cylinders `(r + 0.015, hw + 0.015)` via
+  `mesh_fields._clamp_to_wheel_cylinders`, tightened and validated at quantized
+  `int16`/`float16` precision across `f in {0.0, 0.25, 0.5, 0.75, 1.0}` (any
+  irreconcilable vertex conflict omits its triangle), and followed by
+  `damage/normals._write_normal_deltas` for `s5` damage normal deltas.
+
+### Verification (`1,480`-car sweep and `9` paired builds)
+
+- **Full `1,480`-car roster sweep (`ocean`, `nice -n 19`):** `1,478` 4-wheel
+  cars evaluated (`757` FH4 + `721` Xbox FH1/FM4; `2` 6-wheelers
+  `HEN_Velociraptor6x6_18` and `MER_G63AMG6x6_14` skipped as non-4-wheel),
+  **`0` errors**:
+  - **FH4 (`757` cars):** `m4` median `183` tris (`p90 = 301`, `max = 401`),
+    `m8` median `88` (`max = 193`), **`0 / 757`** tyre penetration (`max = 0.00 mm`),
+    **`0 / 757`** ceiling poke-through (`max = 0.00 mm`), **`0 / 757`** front/rear Z
+    poke-through (`max = 0.00 mm`), **`0 / 757`** cabin intrusions across
+    `f in {0.0, 0.25, 0.5, 0.75, 1.0}`.
+  - **Xbox (`721` cars):** `m4` median `246` tris (`p90 = 328`, `max = 413`),
+    `m8` median `107` (`max = 190`), **`0 / 721`** tyre penetration (`max = 0.00 mm`),
+    **`0 / 721`** ceiling poke-through (`max = 0.00 mm`), **`0 / 721`** front/rear Z
+    poke-through (`max = 0.00 mm`), **`0 / 721`** cabin intrusions across
+    `f in {0.0, 0.25, 0.5, 0.75, 1.0}`.
+  - **Open-wheel / non-enclosed axles:** `92 / 1,478` cars cleanly identified as
+    non-enclosed on one or both axles, matching `14 / 14` benchmark cars and
+    `0` cargo-bed cells on `FOR_SVTRaptor_12`.
+- **9 paired BEFORE (`81e21c64`) vs AFTER builds (`6` FH4 `--host-free`, `2`
+  Xbox `--host-free`, `1` Xbox `--legacy-host`):** All `18 / 18` `.dsfcar`
+  packages pass `dsfcar.validate == []` and `upvh` lint (`0` problems), with
+  `9 / 9` byte-identical `kind=1` DriverEye entries and `0` added `mask=1`
+  shadow triangles:
+  - `fh4/ACU_RSXTypeS_02`: `dTrim(m2/m4/m8/m16) = 83/83/40/40`, `dMDXN = +10,240/+6,144 B`, intact `0` px on front/rear/3q, `0.92%` side wheel-well fill.
+  - `fh4/ARI_Atom_13`: `11/11/0/0`, `dMDXN = +0/+0 B`, intact `0.00%` (`0` px across all 10 views).
+  - `fh4/FER_355Berlinetta_94`: `106/106/60/60`, `+16,384/+6,144 B`, intact `0.71%` side wheel-well fill (`0` px rear).
+  - `fh4/FER_F12_13`: `263/263/119/119`, `+34,816/+16,384 B`, intact `0.72%` side wheel-well fill (`0` px front, aerobridge clean).
+  - `fh4/FOR_SVTRaptor_12`: `117/117/43/43`, `+14,336/+8,192 B`, `0` cargo-bed triangles, `1.13%` side wheel-well fill.
+  - `fh4/for_gt_05`: `152/152/88/88`, `+22,528/+8,192 B`, `0.44%` side wheel-well fill (`0` px front/rear/front3q).
+  - `fh1/ALF_8C_08` (`--host-free`): `204/204/105/105`, `+28,672/+12,288 B`; `render_compare diff`: `dE = 0.0` on all remaining trims, `0` changes on front/rear, wheel-well fill only (`added side day 40%`, `trims side day 28%`, `added rear3q day 3%`).
+  - `fm4/ACU_NSX_97` (`--host-free`): `319/319/123/123`, `+38,912/+18,432 B`; `render_compare diff`: `dE = 0.0` on all remaining trims, `0` changes on front/rear, wheel-well fill only (`added side day 27%`, `trims side day 22%`, `trims front3q day 4%`).
+  - `fh1/ALF_8C_08` (`--legacy-host`): `232/232/123/123`, `+32,768/+14,336 B`; `render_compare diff`: `dE = 0.0` on all remaining trims, `0` changes on front/rear (`added side day 30%`, `trims side day 18%`, `added rear3q day 4%`).
