@@ -1661,6 +1661,97 @@ def _split_bonnet_sections(
     return regular, bonnet, copied_from
 
 
+def _sub_opaque_tris(sub, routes: dict, sub_info: dict, decal_mats: dict, sub_dropped_fn):
+    """Triangle index array for one opaque kind-1 subsection, excluding decal-unselected
+    and `Texturing`-dropped alpha-cutout triangles so occluders match emitted geometry 1:1."""
+    import numpy as np
+
+    tri_arr = carbin.sub_tri_array(sub)
+    if not len(tri_arr):
+        return None
+    route = routes.get(id(sub))
+    if route is not None:
+        info = sub_info.get(id(sub))
+        if info is not None and decal_mats[info[0]][1].clip >= 0 and not route.selected.all():
+            tri_arr = tri_arr[route.selected]
+    elif callable(sub_dropped_fn):
+        sub_drop = sub_dropped_fn(id(sub))
+        if isinstance(sub_drop, (set, frozenset, list, tuple, np.ndarray)) and len(sub_drop):
+            keep = np.ones(len(tri_arr), dtype=bool)
+            for k in sub_drop:
+                if isinstance(k, (int, np.integer)) and 0 <= int(k) < len(tri_arr):
+                    keep[int(k)] = False
+            tri_arr = tri_arr[keep]
+    return tri_arr if len(tri_arr) else None
+
+
+def _cockpit_occluder_tris(
+    current_secs: list,
+    current_shell: list,
+    shell_lod: int,
+    place,
+    binding: CockpitBinding,
+    shared: dict,
+    decal_plan,
+):
+    """Opaque static kind-1 triangles in DSF model space (N, 3, 3) float64 for ray-trimming
+    the windscreen rim from `eye_dsf`, or `None` when no kind-1 glass is drawn.
+
+    Excludes animated `steering_wheel` (moving control, matching `cockpit/displays.py`),
+    transparent glass, skipped subsections, unselected alpha-clipped decal triangles, and
+    `Texturing`-dropped alpha-cutout triangles."""
+    import numpy as np
+
+    from dsfforza.convert import forza2dsf
+
+    glass_mats = {forza2dsf.GLASS} | ({shared["glass"]} if shared.get("glass") else set())
+    groups = [*(zip(current_secs, [0] * len(current_secs))), *(zip(current_shell, [shell_lod] * len(current_shell)))]
+    opaque_subs = []
+    has_glass = False
+    for sec, target_lod in groups:
+        if sec.name.lower() == "steering_wheel":
+            continue
+        for sub in sec.subsections:
+            if sub.lod != target_lod:
+                continue
+            mat = binding.material(sec, sub, shared)
+            if mat is None:
+                continue
+            if mat in glass_mats:
+                has_glass = True
+                continue
+            opaque_subs.append((sec, sub))
+    if not has_glass or not opaque_subs:
+        return None
+    p_arr_fn = getattr(place, "points_array", None)
+    pool_cache: dict[int, np.ndarray] = {}
+    chunks: list[np.ndarray] = []
+    routes = decal_plan.routes if decal_plan is not None else {}
+    sub_info = decal_plan.sub_info if decal_plan is not None else {}
+    decal_mats = decal_plan.materials if decal_plan is not None else {}
+    tex = getattr(binding, "texturing", None)
+    sub_dropped_fn = getattr(tex, "_sub_dropped", None) if tex is not None else None
+    for sec, sub in opaque_subs:
+        tri_arr = _sub_opaque_tris(sub, routes, sub_info, decal_mats, sub_dropped_fn)
+        if tri_arr is None:
+            continue
+        pool = sec.vertices_for(sub)
+        pid = id(pool)
+        pts_dsf = pool_cache.get(pid)
+        if pts_dsf is None:
+            pos = carbin.pool_arrays(pool)[0]
+            pts_dsf = (
+                np.asarray(p_arr_fn(pos), dtype=np.float64)
+                if p_arr_fn is not None
+                else np.asarray([place.point(p) for p in pos.tolist()], dtype=np.float64)
+            )
+            pool_cache[pid] = pts_dsf
+        chunks.append(pts_dsf[tri_arr])
+    if not chunks:
+        return None
+    return np.ascontiguousarray(chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0), dtype=np.float64)
+
+
 def _add_cockpit_geometry(
     builder,
     sections: list,
@@ -2065,6 +2156,10 @@ def convert_interior(
             decal_plan=decal_plan_cur,
             decal_materials=decal_mats,
         )
+        if isinstance(host_left, glass.Donors):
+            host_left.occluders = _cockpit_occluder_tris(
+                current_secs, current_shell, lod_cur, place, binding_cur, shared_cur, decal_plan_cur
+            )
         builder_cur = forza2dsf.Builder(resources.uid_prefix, counter=resources.counter, layout=pass_layout)
         cabin = _add_cockpit_geometry(
             builder_cur,
@@ -2296,7 +2391,10 @@ def convert_interior(
         while True:
             # Each pass consumes its own window donors. Rebuild from the original
             # DRSP so a merge also refits decals and remeasures aligned CHNK sizes.
-            host_left = host_glass.fresh(place.point(cf.eye)[2])
+            eye_dsf = place.point(getattr(cf, "camera", None) or cf.eye)
+            host_left = host_glass.fresh(eye_dsf[2])
+            if isinstance(host_left, glass.Donors):
+                host_left.eye_dsf = tuple(float(c) for c in eye_dsf)
             (
                 builder,
                 size,
