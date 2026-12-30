@@ -541,8 +541,8 @@ class Batch5CBindingsAndR8DeferTests(unittest.TestCase):
             )
             self.assertEqual(storyboards._unreferenced_storyboard_ids(ET.fromstring(xml_bail)), set())
 
-        # Overflowing inverse matrix in _rot_sat_box_rel must return None (fail closed).
-        huge = np.array([[1e-10, 0.0, 1e308], [0.0, 1e-10, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        # Overflowing inverse matrix (det=1e-10 > 1e-12, inv[0,2]=-inf) must hit non-finite guard and return None.
+        huge = np.array([[1e-5, 0.0, 1e308], [0.0, 1e-5, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
         self.assertIsNone(geometry._rot_sat_box_rel((0, 0, 10, 10), 0.0, 0.0, huge))
 
 
