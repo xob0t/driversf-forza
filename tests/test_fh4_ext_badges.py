@@ -375,8 +375,8 @@ class BadgeAtlas(unittest.TestCase):
 
     def test_oversized_tiled_draw_rejected_without_poisoning_sibling(self):
         mat = badge_diffuse_mat(lerp=False)
-        # One huge tiled draw (u spans 0..300 on 8px tile = 2400px > 2048) and one normal [0, 1] sibling.
-        huge = _draw(mat, [(0.0, 1.0), (300.0, 1.0), (0.0, 0.0)])
+        # One huge tiled draw (u spans 0..3000, exceeding SIZE=2048 even at 1x1) and one normal [0, 1] sibling.
+        huge = _draw(mat, [(0.0, 1.0), (3000.0, 1.0), (0.0, 0.0)])
         good = _draw(mat, [(0.0, 1.0), (1.0, 1.0), (0.0, 0.0)])
         plan = _plan(huge, good)
         self.assertEqual(list(plan.routes), [id(good.mesh)])

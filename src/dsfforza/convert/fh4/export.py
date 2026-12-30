@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import zipfile
 
-from dsfforza.convert import fh4_aero, fh4_calipers, fh4_doors, fh4_gauges, fh4_needles
+from dsfforza.convert import fh4_aero, fh4_calipers, fh4_doors, fh4_gauges, fh4_needles, fh4_paint
 from dsfforza.convert.forza2dsf.car import BodySections, ForzaCar, SceneInputs, tyre_centre
 
 from .clips import _panel_groups_fn, dial_inputs, gauges, popups
@@ -47,7 +47,11 @@ def read_car(cars, folder, spec, *, layout=None, database=None):
         if scene.ordinal != spec.ordinal:
             raise ValueError("FH4 ordinal disagrees with specifications")
         mfr_data = z.read(member(z, "ManufacturerColors.bin"))
-        colours, ns["manufacturer_groups"] = palette(mfr_data), fh4_calipers.parse_manufacturer_groups(mfr_data)
+        colours, ns["manufacturer_groups"], ns["manufacturer_materials"] = (
+            palette(mfr_data),
+            fh4_calipers.parse_manufacturer_groups(mfr_data),
+            fh4_paint.parse_manufacturer_materials(mfr_data),
+        )
         has_clips = any(
             n.lower() in ("animations/headlightl_open.gr2", "animations/headlightr_open.gr2") for n in z.namelist()
         )

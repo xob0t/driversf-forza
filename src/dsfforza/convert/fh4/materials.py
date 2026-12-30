@@ -10,7 +10,7 @@ from pathlib import PureWindowsPath
 import numpy as np
 from PIL import Image
 
-from dsfforza.convert import fh4_badge_bake, fh4_calipers, fh4_emblems, fh4_forzavista, fh4_lamps, paint
+from dsfforza.convert import fh4_badge_bake, fh4_calipers, fh4_emblems, fh4_forzavista, fh4_lamps, fh4_paint, paint
 from dsfforza.convert import forza_materials as fm
 from dsfforza.formats import dds
 
@@ -918,7 +918,7 @@ def _pre_lens_role(kind, part, name, mat, sheets=None):
     if kind == "Wheels":
         return "rim" if name == "wheel_emblem" else name
     shader = mat.params.shader_name
-    if shader == "gls_backface_totalinternalreflection":
+    if getattr(mat, "mfr_nodraw", False) is True or shader in ("nodraw", "gls_backface_totalinternalreflection"):
         return None
     if shader == WINDSCREEN_LIVERY and kind != "Windows" and blended_banner(mat):
         return INTERIOR_BANNER
@@ -1065,7 +1065,7 @@ def backing_technique(tech, params):
 def fallback_role(kind, part, mat):
     if section_name(kind, part) in ("interior", "steering_wheel"):
         return "interior"
-    if getattr(mat, "primary_paint", False):
+    if getattr(mat, "primary_paint", False) is True:
         return "body_fh4"
     # car_limotintglass writes only the opaque reflection target. Reuse the
     # named gls_limotint technique for unnamed exterior trim (fh4-glass.md).
@@ -2213,6 +2213,13 @@ TIRETREAD_F0_LERP_SWITCH = 4132851909
 TIRETREAD_WHITEWALL_DIFFUSE = 3130746511
 
 CARPAINT_SHADERS = frozenset({CARPAINT_STANDARD, "carpaint_standard_interior"})
+CARPAINT_FLAKE = "carpaint_standard_flakeglossmask"
+CARPAINT_LIVERYLERP = "carpaint_liverylerp"
+CARPAINT_SWATCH_SHADERS = CARPAINT_SHADERS | frozenset({CARPAINT_FLAKE})
+BANNER_SHADERS = frozenset({"car_windsheildbanner", "car_windsheildbanner_livery"})
+CARPAINT_ALPHA_SWITCH = 3780761211  # CB0[0][16].x CH1AlphaSwitchBool
+CARPAINT_DIFFUSE_TEX = 3165326196  # T8[17] diffuse/livery texture
+BANNER_DIFFUSE_SWITCH = 94634471  # car_windsheildbanner(_livery) diffuse texture switch
 
 
 def _spare_tire_swatch(shader, params):
@@ -2271,27 +2278,83 @@ def _derived_swatch(ns, mat, shader, params):
     return False, None
 
 
-def _carpaint_swatch(mat, shader, params, keys) -> tuple[bool, tuple[int, int, int] | None]:
-    """Decode carpaint_standard(_interior) solid swatch without falling through to disabled UniqueBase."""
-    if shader not in CARPAINT_SHADERS:
-        return False, None
-    if (mfr_rgb := _valid_srgb_swatch(getattr(mat, "mfr_paint", None))) is not None:
-        return True, mfr_rgb
-    if keys is None or not isinstance(params, dict):
-        return False, None
-    # Both shaders share identical base-colour selection (CBMP @0x674 / @0x74c,
-    # PS L117-142): with UniqueBaseColorSwitchBool and CH1DiffuseTextureSwitchBool
-    # off, ColorGroupSwitchBool selects PaintColorGroupColorParam else
-    # PaintColorColorParam, and UniqueBaseColorColorParam is never used.
-    diff_sw = getattr(keys, "CH1DiffuseTextureSwitchBool", None)
-    uniq_sw = getattr(keys, "UniqueBaseColorSwitchBool", None)
-    if (
-        diff_sw is None
-        or uniq_sw is None
-        or getattr(params.get(diff_sw), "value", None) is not False
-        or getattr(params.get(uniq_sw), "value", None) is not False
-    ):
-        return False, None
+def _t17_visible_mean(ns, path: str | None, *, cutout: bool) -> tuple[int, int, int] | None:
+    """Cached visible-texel linear mean of a non-placeholder t17 texture for swatch fallback."""
+    if not isinstance(ns, dict) or "Texture" not in ns or fh4_paint.is_placeholder_t17(path):
+        return None
+    averages = ns.setdefault("carpaint_t17_averages", {})
+    key = path.replace("\\", "/").casefold(), cutout
+    if key not in averages:
+        data = fh4_calipers._load_dds_bytes(ns, path, {})
+        decoded = fh4_calipers._decode_dds_rgba(data) if data is not None else None
+        if decoded is None or not decoded[0].size:
+            averages[key] = None
+        else:
+            rgba, fmt = decoded
+            lin = fh4_calipers._to_linear_rgb(rgba[:, :, :3], fmt)
+            if cutout:
+                mask = rgba[:, :, 3] >= 128
+                pts = lin[mask] if mask.any() else lin.reshape(-1, 3)
+            else:
+                pts = lin.reshape(-1, 3)
+            mean = pts.mean(axis=0)
+            averages[key] = tuple(round(paint.linear_to_srgb(min(max(float(c), 0.0), 1.0)) * 255) for c in mean)
+    return averages[key]
+
+
+def _carpaint_param_rgb(params, key, fallback_hash) -> tuple[int, int, int] | None:
+    field = params.get(key) if key is not None else None
+    if field is None and key != fallback_hash:
+        field = params.get(fallback_hash)
+    col = _banner_base_rgb(field)
+    return tuple(round(paint.linear_to_srgb(min(max(x, 0.0), 1.0)) * 255) for x in col) if col is not None else None
+
+
+def _mat_t17_path(mat, params) -> str | None:
+    override = getattr(mat, "mfr_livery_t17", None)
+    if isinstance(override, str) and override:
+        return override
+    path = getattr(params.get(CARPAINT_DIFFUSE_TEX), "path", None) if isinstance(params, dict) else None
+    return path if isinstance(path, str) else None
+
+
+def _carpaint_liverylerp_swatch(ns, mat, params, keys) -> tuple[bool, tuple[int, int, int] | None]:
+    """Decode carpaint_liverylerp fallback swatch without ever picking neon-green PaintColorGroup."""
+    if not isinstance(params, dict):
+        return True, _valid_srgb_swatch(getattr(mat, "mfr_paint", None))
+    diff_sw = getattr(keys, "CH1DiffuseTextureSwitchBool", CARPAINT_DIFFUSE_TEX_SWITCH)
+    diff_field = params.get(diff_sw)
+    if diff_field is None and diff_sw != CARPAINT_DIFFUSE_TEX_SWITCH:
+        diff_field = params.get(CARPAINT_DIFFUSE_TEX_SWITCH)
+    if getattr(diff_field, "value", None) is True:
+        t17_path = _mat_t17_path(mat, params)
+        cutout = getattr(params.get(CARPAINT_ALPHA_SWITCH), "value", None) is True
+        if (rgb := _t17_visible_mean(ns, t17_path, cutout=cutout)) is not None:
+            return True, rgb
+    paint_key = getattr(keys, "PaintColorColorParam", CARPAINT_BASE_COLOUR)
+    if (rgb := _carpaint_param_rgb(params, paint_key, CARPAINT_BASE_COLOUR)) is not None:
+        return True, rgb
+    return True, _valid_srgb_swatch(getattr(mat, "mfr_paint", None))
+
+
+def _carpaint_textured_fallback(ns, mat, params, keys, mfr_rgb) -> tuple[int, int, int] | None:
+    """Resolve fallback swatch for ch1d=True carpaint without ever reading disabled UniqueBase."""
+    t17_path = _mat_t17_path(mat, params)
+    cutout = getattr(params.get(CARPAINT_ALPHA_SWITCH), "value", None) is True
+    if (rgb := _t17_visible_mean(ns, t17_path, cutout=cutout)) is not None:
+        return rgb
+    if mfr_rgb is not None:
+        return mfr_rgb
+    group_sw = getattr(keys, "ColorGroupSwitchBool", None)
+    group_on = getattr(params.get(group_sw), "value", None) if group_sw is not None else None
+    if group_on is True:
+        rgb = _carpaint_param_rgb(params, getattr(keys, "PaintColorGroupColorParam", None), CARPAINT_GROUP_COLOUR)
+        if rgb is not None:
+            return rgb
+    return _carpaint_param_rgb(params, getattr(keys, "PaintColorColorParam", None), CARPAINT_BASE_COLOUR)
+
+
+def _carpaint_solid_param(params, keys) -> tuple[int, int, int] | None:
     group_sw = getattr(keys, "ColorGroupSwitchBool", None)
     group_on = getattr(params.get(group_sw), "value", None) if group_sw is not None else None
     key = (
@@ -2302,8 +2365,50 @@ def _carpaint_swatch(mat, shader, params, keys) -> tuple[bool, tuple[int, int, i
         else None
     )
     if key is not None and (col := _banner_base_rgb(params.get(key))) is not None:
-        return True, tuple(round(paint.linear_to_srgb(x) * 255) for x in col)
-    return True, None
+        return tuple(round(paint.linear_to_srgb(min(max(x, 0.0), 1.0)) * 255) for x in col)
+    return None
+
+
+def _effective_swatch_params(mat):
+    """Return (shader_name, parameters) from mfr_livery_ref when attached, else mat.params."""
+    if getattr(mat, "mfr_livery_ref", None) is not None:
+        eff_shader, eff_params = fh4_paint.effective_livery_params(mat)
+        if eff_shader is not None and eff_params is not None:
+            return eff_shader, eff_params
+    return mat.params.shader_name, mat.params.parameters
+
+
+def _carpaint_swatch(ns, mat, shader, params, keys) -> tuple[bool, tuple[int, int, int] | None]:
+    """Decode carpaint_standard(_interior/_flakeglossmask)/liverylerp without disabled UniqueBase red."""
+    if shader == CARPAINT_LIVERYLERP:
+        return _carpaint_liverylerp_swatch(ns, mat, params, keys)
+    if shader in BANNER_SHADERS:
+        if isinstance(params, dict) and getattr(params.get(BANNER_DIFFUSE_SWITCH), "value", None) is True:
+            t17_path = getattr(params.get(CARPAINT_DIFFUSE_TEX), "path", None)
+            cutout = getattr(params.get(CARPAINT_ALPHA_SWITCH), "value", None) is True
+            if (rgb := _t17_visible_mean(ns, t17_path, cutout=cutout)) is not None:
+                return True, rgb
+        return False, None
+    if shader not in CARPAINT_SWATCH_SHADERS:
+        return False, None
+    mfr_rgb = _valid_srgb_swatch(getattr(mat, "mfr_paint", None))
+    if getattr(mat, "mfr_solid_override", False) is True and mfr_rgb is not None:
+        return True, mfr_rgb
+    uniq_sw = getattr(keys, "UniqueBaseColorSwitchBool", None) if keys is not None else None
+    diff_sw = getattr(keys, "CH1DiffuseTextureSwitchBool", None) if keys is not None else None
+    if not isinstance(params, dict) or uniq_sw is None or diff_sw is None:
+        return (True, mfr_rgb) if mfr_rgb is not None else (False, None)
+    # carpaint_standard / _interior / _flakeglossmask (CBMP @0x674 / @0x74c, PS L117-168):
+    # when UniqueBaseColorSwitchBool is False, UniqueBaseColorColorParam is never read.
+    uniq_on = getattr(params.get(uniq_sw), "value", None)
+    diff_on = getattr(params.get(diff_sw), "value", None)
+    if uniq_on is not False:
+        return (True, mfr_rgb) if (mfr_rgb is not None and diff_on is False) else (False, None)
+    if diff_on is True:
+        return True, _carpaint_textured_fallback(ns, mat, params, keys, mfr_rgb)
+    if mfr_rgb is not None:
+        return True, mfr_rgb
+    return True, (_carpaint_solid_param(params, keys) if diff_on is False else None)
 
 
 def swatch(ns, mat, *, texture_fallback=False, lamp=False):
@@ -2316,12 +2421,11 @@ def swatch(ns, mat, *, texture_fallback=False, lamp=False):
         return tuple(round(paint.linear_to_srgb(x) * 255) for x in wp.base_reflectance)
     if (colour := getattr(mat, "wheel_paint", None)) is not None:
         return tuple(round(paint.linear_to_srgb(x) * 255) for x in colour[:3])
-    shader = mat.params.shader_name
+    shader, params = _effective_swatch_params(mat)
     # This reflection-only program has no diffuse term (fh4-glass.md).
     # Cockpit trim samples the sheet, including the black_glass technique.
     if shader == "car_limotintglass":
         return (0, 0, 0)
-    params = mat.params.parameters
     if lamp and shader in METAL_EMISSIVE_SHADERS:
         f0 = reflector_f0(shader, params)
         return srgb_tint_rgb(f0) if f0 is not None else None
@@ -2336,7 +2440,7 @@ def swatch(ns, mat, *, texture_fallback=False, lamp=False):
     ):
         return tuple(round(paint.linear_to_srgb(x) * 255) for x in f0[:3])
     keys = ns.get("ShaderParameterName") if isinstance(ns, dict) else None
-    handled, rgb = _carpaint_swatch(mat, shader, params, keys)
+    handled, rgb = _carpaint_swatch(ns, mat, shader, params, keys)
     if handled:
         return rgb
     if keys is None:

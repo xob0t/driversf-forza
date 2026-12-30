@@ -1586,3 +1586,128 @@ Paired `--host-free` builds on `ocean` (`72acff05` vs after):
   - `MER_SLSAMG_11`: `doorcard` `2,755` px (max Δ `168`) — body-red doorcard instead of crimson `(87, 0, 54)`;
   - `ACU_RSXTypeS_02`: exposed engine bay `2,857` px (max Δ `246`) — live blue body paint instead of crimson `(87, 0, 54)`;
   - `MAZ_MX5_16`: `rear` `44` px (max Δ `108`) — crisp Skyactiv cutout badge.
+
+## Exterior livery decals, windshield banners, and `ManufacturerColors.bin` `seq=0` material refs (confirmed-static)
+
+Disassembled `carpaint_standard`, `carpaint_standard_flakeglossmask`,
+`carpaint_liverylerp`, `car_windsheildbanner`, and `car_windsheildbanner_livery`
+`CarLightScenario.pc.{vso,pso}` from Steam `media/_library/Shaders.zip`
+(`d3dcompiler_47`) and audited all 759 stock FH4 player scenes.
+
+### 1. Confirmed-static DXBC bake equations (`fh4_badge_bake.py`)
+
+All five shaders stay outside `fh4_badge_bake.SHADERS` so cabin badges
+(`fh4/sheets.py`) and Forzavista (`fh4_forzavista.py`) keep their existing
+owners untouched. `fh4_badge_bake._decode` adds `DXGI 71` (`BC1_UNORM`, 8 B/block,
+linear) alongside `DXGI 72` (`BC1_UNORM_SRGB`). `fh4_paint.bind` retains
+type-0 metallic flake F0 (`2752865311`) in `ShaderParameter.deserialize`.
+
+| Shader | Active guard | Clean normal-incidence reflectance `R_fh4` | Coverage `a` |
+| --- | --- | --- | --- |
+| `carpaint_standard` | `1902750849=True`, `3789039613=False`, `4030612271=False`, real `t17` (`3165326196` or `mfr_livery_t17`) | `r7 = t17.rgb`, `D = clamp(r7 * 1948413061, 0, 0.75)`, `R_base = (1 - w_m)*D + w_m*(r7 * 2752865311)` (`w_m = 2263846833`, dielectric `D` if `2752865311` absent), `R_fh4 = R_base * 0.96 + 0.04` | `3780761211=False`: `1.0`; `True`: `saturate((t17.a - 0.3) * 2.5)` (PS L160–163 unconditionally overwrites `r1.w` with `T8[17].a`, ignoring `UseDiffuseAlphaBool` and `T7[16]`) |
+| `carpaint_standard_flakeglossmask` | Same as `carpaint_standard` | Same as `carpaint_standard` | `3780761211=False`: `1.0`; `True`: `saturate((t17.a - 0.2) * 7.501876)` |
+| `carpaint_liverylerp` | `1902750849=True`, real `t17` | PS L138–150, L177, L211–219: `base = 3234539552 * 1948413061`, `D = clamp(lerp(base, t17.rgb, t17.a), 0, 0.75)`, `w_eff = w_m * (1 - t17.a)`, `R_base = (1 - w_eff)*D + w_eff*(3234539552 * 2752865311)`, `R_fh4 = R_base * 0.96 + 0.04` | `3780761211=False`: `1.0`; `True`: `t17.a` (straight through, no ramp) |
+| `car_windsheildbanner` / `car_windsheildbanner_livery` | Boolean `94634471` and `3780761211`; real non-placeholder `t17` whenever either switch is `True` | `D = t17.rgb` if `94634471` else `1472405926`, `F0 = 2475239088`, `R_fh4 = D*(1 - F0) + F0` | `3780761211=False`: `1.0`; `True`: `t17.a` (straight through, no ramp) |
+
+All five use `tiling = (1, 1)` and `clamp_alpha = False` (`S7[12]` = `WRAP`),
+followed by the existing `FORZA_Decal` normal-incidence gloss bias inversion.
+
+### 2. `ManufacturerColors.bin` `seq=0` materialbin refs (`fh4_paint.py`, `fh4/export.py`)
+
+`fh4_paint.parse_manufacturer_materials(mfr_data)` retains both `(r, g, b)` and
+the `.materialbin` ref path for every `seq=0` layer into
+`ns["manufacturer_materials"]`. `fh4_paint._read_material_flags` preserves both
+the filtered `paint_flags` (excluding scene override bundles) and the unfiltered
+`raw_paint_flags` on each `CarRenderModel11` attachment. In `fh4_paint.apply`
+(non-wheel attachments), every material records `raw_paint_mask` (when present)
+and `paint_mask` (when unoverridden), and positive unoverridden masks matching a
+`seq=0` layer load the cached ref `.materialbin` (failing closed on
+missing/unreadable refs):
+
+| `seq=0` ref condition | Materialbin `t17` state | Action | 759-car count |
+| --- | --- | --- | --- |
+| `ref.shader_name == "nodraw"` (`nodraw.materialbin` / `nostripe.materialbin`) | Any | Set `mfr_nodraw = True`; `_pre_lens_role` returns `None` (suppressed in both exterior and DriverEye) | 289 draws (10 cars, e.g. `ast_vulcan_16`, `343_Warthog_15` `mask=1048576`) |
+| `ref` is solid (`CH1DiffuseTextureSwitchBool=False` or `carpaint_pbc`) | Placeholder (`defaultch1_diff`, `defaultshader*`, `ch1_normao_diffopac_diff`, or empty) on `carpaint_standard` / `_flakeglossmask` with `ch1d=True` | Set `mfr_solid_override = True` and `mfr_paint` from `ref`'s linear `PaintColorColorParam` (`3234539552`, sRGB-encoded) when `ref` is a solid `carpaint_standard` with unique/group switches off (e.g. `DOD_ViperSRT10ACR_08` Viper Red `(232, 30, 25)`, `FOR_Coupe_32` Cream `(233, 224, 181)`), falling back to `mfr_rgb` for `carpaint_pbc` (e.g. `fer_fxxk_16`) | 302 draws (15 cars, e.g. `AMC_Hornet_74`, `DOD_ViperSRT10ACR_08`, `FOR_Coupe_32`, `fer_fxxk_16`) |
+| `ref` has `CH1DiffuseTextureSwitchBool=True` with real non-placeholder `ref.t17` | Placeholder `t17` on `carpaint_standard` / `_flakeglossmask` with `ch1d=True` | Store both `mfr_livery_t17 = ref.t17` and `mfr_livery_ref = ref_obj`; `fh4_paint.effective_livery_params(mat)` binds `ref_obj`'s shader name and parameters (`CH1AlphaSwitchBool`, `DiffuseScale`, `PAINT_METALLIC_WEIGHT`, `PAINT_METALLIC_F0`, etc.) across admittance, baking, and swatch fallback (fixes opaque `DOD_ViperACR_16` wing + red driver stripe, metallic opaque `jee_cj5renegade_76`, and cutout `PON_GTOJudge_69`) | 158 draws (8 cars, e.g. `DOD_ViperACR_16`, `jee_cj5renegade_76`, `PON_GTOJudge_69`) |
+| Any non-`nodraw` ref | Real non-placeholder modelbin `t17` | Keep modelbin's real `t17` (e.g. `HOL_SandmanHQ_74`, `TG_TrackTor_18`, `KOE_Agera_11`) | Preserved |
+
+### 3. Swatch fail-safe, admittance guard, and mip-step atlas packing
+
+* **`swatch()` & `_carpaint_swatch()` fail-safe (`fh4/materials.py`)**:
+  `swatch()` resolves `(shader, params)` via `_effective_swatch_params(mat)`
+  when `mfr_livery_ref` is attached so fallback scans never read disabled
+  placeholder modelbin parameters (even if a ref enables
+  `UniqueBaseColorSwitchBool=True` or uses another shader). `_carpaint_swatch`
+  covers `carpaint_standard`, `carpaint_standard_interior`,
+  `carpaint_standard_flakeglossmask`, and `carpaint_liverylerp`. Whenever
+  `UniqueBaseColorSwitchBool` (`3789039613`) is `False`, never returns
+  `(False, None)` to fall through to `swatch()`'s blind scan of unused red
+  `UniqueBaseColorColorParam` `(140, 28, 4)` / `(140, 43, 14)`; textured
+  fallbacks (e.g. DriverEye `InteriorWindows`) resolve from visible-texel linear
+  mean of `t17`, else `mfr_paint`, else `PaintColorColorParam` /
+  `PaintColorGroupColorParam`, else `None`. `carpaint_liverylerp` never falls
+  through to neon-green `PaintColorGroupColorParam` `(0, 1, 0)`.
+* **Admittance (`fh4_ext_badges.is_exterior_badge`)**: Rejects `mfr_nodraw`,
+  `mfr_solid_override`, and primary full-body panels whose `paint_mask` OR
+  unfiltered `raw_paint_mask` is in `PRIMARY_PAINT_MASKS` (`{1, 4, 8, 16}`) AND
+  `mat.name.lower().split("|")[0] == "carpaint"`. Checking `raw_paint_mask`
+  keeps scene-overridden primary body panels (`FOR_FiestaSTRX43_15`
+  hood/bumperf/trunk/wing/skirts/doorhandles, `FOR_FocusRSRXG10_16` door
+  handles) on `body_fh4` instead of punching cutout holes, while continuing to
+  admit scene-overridden secondary overlays (`raw_paint_mask == 2` on
+  `FOR_2_GT40_66` and `EXO_ExocetOffRoad_18`) and named livery slots
+  (`POR_23_917_71` `carPaint_livery`).
+* **Mip-step downsampling (`fh4_ext_badges._pack`)**: Mirrors
+  `fh4/sheets.py:_pack_badges` on oversized cells first (e.g.
+  `2048^2`/`4096^2` liveries whose padded bounds exceed `2048`), then on the
+  largest-area group whose padded cell can still shrink, preserving smaller
+  native `badge_*` cells at full resolution. Cutout tiles (`is_cutout=True`)
+  use alpha-weighted RGB box downsampling (`sum(rgb * a) / sum(a)` where
+  `sum(a) > 0`, straight mean of `a`, unweighted RGB fallback when all 4 alpha
+  are zero) to prevent dark border fringe halos on black-background cutout
+  liveries (`HON_CivicGRC_H4_16`, `VW_Baja_70`, `MAZ_Twerkstallion_92`,
+  `NIS_232_240SXFD_96`); opaque tiles keep `dds.downsample`.
+
+### 4. 759-car audit and paired `--host-free` verification (`81e21c64` vs after)
+
+Replayed all 759 stock FH4 player scenes on `ocean` (`nice -n 19`, 0 errors):
+
+| Metric | Before (`81e21c64`) | After |
+| --- | ---: | ---: |
+| Unused red exterior draws (`carpaint_standard` / `_flakeglossmask`) | 4,912 draws (183 cars) | 0 draws (0 cars) |
+| Unused red DriverEye draws (`carpaint_standard` / `_flakeglossmask`) | 519 draws (146 cars) | 0 draws (0 cars) |
+| Neon-green `(0, 255, 0)` `carpaint_liverylerp` draws | 134 draws (7 cars) | 0 draws (0 cars) |
+| Direct or `mfr_nodraw` `nodraw` draws emitted | 59 direct (17 cars) + 289 `mfr_nodraw` (10 cars) | 0 draws (0 cars) |
+| Solid-white `(255, 255, 255)` `car_windsheildbanner*` exterior draws | 279 draws (38 cars) | 0 (all 374 banner draws routed via `fh4_ext_badges`) |
+| `defaultch1_diff` checker bakes | — | 0 draws (0 cars) |
+| Admitted livery/banner draws (`fh4_ext_badges`) | 0 | **5,478** draws across **192** cars (`4,490` cutout + `988` opaque, `0` rejected) |
+
+Breakdown of admitted `fh4_ext_badges` draws (`sheets._collect_badges`):
+`carpaint_standard` 4,846 draws (186 cars), `car_windsheildbanner_livery` 229
+(35 cars), `carpaint_liverylerp` 164 (7 cars), `car_windsheildbanner` 145
+(27 cars), `carpaint_standard_flakeglossmask` 94 (3 cars). (The exact −49 draw
+delta from the initial 5,527 count is 41 scene-overridden primary body-panel
+draws on `FOR_FiestaSTRX43_15` + 8 overridden door-handle draws on
+`FOR_FocusRSRXG10_16` kept on `body_fh4` via `raw_paint_mask`.) On
+`FOR_14_FiestaGRC_17`, all exterior livery draws, both windshield banners, and
+both native badges pack into 6 cells inside a `2048×2048` atlas with 0
+rejections.
+
+Paired `--host-free` builds on `ocean` (`81e21c64` vs after) passed
+`dsfcar.validate == []` on all verified cars, with both unchanged controls
+(`POR_914_70`, `HON_CivicTypeR_18`) 100% identical across every VEHC chunk:
+
+* Initial 9-car batch: `FOR_14_FiestaGRC_17`, `AUD_2_SportQuattro_86`,
+  `FOR_88_MustangRTRFD_18`, `POR_23_917_71`, `ast_vulcan_16`, `AMC_Hornet_74`,
+  `DOD_ViperACR_16`, plus unchanged controls `POR_914_70` and
+  `HON_CivicTypeR_18`.
+* Review follow-up 10-car batch: `DOD_ViperACR_16` (opaque black center stripe,
+  red driver-side stripe, and intact black+red ACR wing), `FOR_FiestaSTRX43_15`
+  (full Hoonigan/Monster livery + intact primary body panels with 0 cutout
+  holes), `FOR_FocusRSRXG10_16` (full livery + intact door handles),
+  `DOD_ViperSRT10ACR_08` (Viper Red `(232, 30, 25)` wing accent),
+  `FOR_Coupe_32` (Cream `(233, 224, 181)` pinstripes), `PON_GTOJudge_69`
+  (cutout Judge side decals), `jee_cj5renegade_76` (opaque metallic Renegade
+  hood/side stripes), `HON_CivicGRC_H4_16` (clean alpha-weighted cutout rally
+  decals), plus unchanged controls `POR_914_70` and `HON_CivicTypeR_18`
+  (`changed_kinds=[]`).
