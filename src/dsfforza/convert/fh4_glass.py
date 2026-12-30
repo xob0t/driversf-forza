@@ -11,7 +11,23 @@ from dsfforza.formats import carbin
 # (1 - opacity) and the angle term. Tint alpha is not the opacity.
 TINT = 421910975
 OPACITY = 3255745165
-DOORS = {"glasslf": "doorlf", "glassrf": "doorrf"}
+_FRONT_DOORS = {"glasslf": "doorlf", "glassrf": "doorrf"}
+DOORS = {
+    **_FRONT_DOORS,
+    "glasslr": "doorlr",
+    "glassrr": "doorrr",
+    "glasslm": "doorlr",
+    "glassrm": "doorrr",
+}
+_PANE_ROLES = (
+    ("glassLF", 31),
+    ("glassRF", 32),
+    ("glassLR", 54),
+    ("glassLM", 54),
+    ("glassRR", 55),
+    ("glassRM", 55),
+)
+_REAR_ROLES = frozenset({54, 55})
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,21 +62,51 @@ def door_assignments(damage, lod):
     return counts
 
 
+def _rear_door_ok(pos, rows, archive, rear_axle_state) -> bool:
+    side = DOORS[pos][-2:].upper()
+    if side not in ("LR", "RR"):
+        return True
+    from dsfforza.convert import fh4_doors
+
+    door_rows = [(model, mesh) for kind, model, mesh, *_ in rows if kind == "Doors"]
+    if not door_rows:
+        return False
+    model0, mesh0 = door_rows[0]
+    transform = model0.skeleton.bones[mesh0.bone_index].transform
+    if not rear_axle_state[0]:
+        rear_axle_state[1] = fh4_doors._rear_axle_z(archive)
+        rear_axle_state[0] = True
+    return fh4_doors._is_rear_side_door(side, transform, door_rows, rear_axle_state[1])
+
+
 def door_panes(parts, panes, archive, *, bindings=None):
     """Source evidence only. DSF still has to provide a swinging door."""
     from dsfforza.convert import fh4
 
     groups = defaultdict(list)
-    by_door = {door: pos for pos, door in DOORS.items()}
+    by_door = defaultdict(list)
+    for pos, door in DOORS.items():
+        by_door[door].append(pos)
     for kind, model, mask, *_ in parts:
         if kind not in ("Doors", "Windows", "InteriorWindows"):
             continue
         for mesh, part, mat, lods, driver in fh4.selected_meshes(kind, model, mask, panes):
             shader = mat.params.shader_name
-            pos = by_door.get(part) if kind == "Doors" else fh4.pane_position(part, shader)
-            if pos in DOORS:
-                groups[pos].append((kind, model, mesh, part, shader, lods, driver))
-    proved = {pos for pos, rows in groups.items() if _attached(pos, rows) and _opens(archive, pos[-2:].upper())}
+            if kind == "Doors":
+                for pos in by_door.get(part, ()):
+                    groups[pos].append((kind, model, mesh, part, shader, lods, driver))
+            else:
+                pos = fh4.pane_position(part, shader)
+                if pos in DOORS:
+                    groups[pos].append((kind, model, mesh, part, shader, lods, driver))
+    rear_axle_state = [False, None]
+    proved = {
+        pos
+        for pos, rows in groups.items()
+        if _attached(pos, rows)
+        and _opens(archive, DOORS[pos][-2:].upper())
+        and _rear_door_ok(pos, rows, archive, rear_axle_state)
+    }
     if bindings is not None:
         for pos in proved:
             _, model, mesh, *_ = groups[pos][0]
@@ -95,7 +141,7 @@ def _attached(pos, rows):
         if mesh.skinning_elements_count or not 0 <= mesh.bone_index < len(bones):
             return False
         bone = bones[mesh.bone_index]
-        if bone.name != "boneDoor" + pos[-2:].upper():
+        if bone.name != "boneDoor" + DOORS[pos][-2:].upper():
             return False
         transforms.add(tuple(map(tuple, bone.transform)))
         if kind == "Doors":
@@ -127,24 +173,46 @@ def _opens(archive, side):
 def swinging_panes(damage, names):
     """Resolve source-proved sections after the finest body assignment."""
     result = {}
-    # UPVH roles 31 and 32 are the +x and -x front doors. A held door
-    # can still have a damage record and detached MODL part (Peel P50).
-    for name, role in (("glassLF", 31), ("glassRF", 32)):
+    has_rear = any(name in names and role in _REAR_ROLES for name, role in _PANE_ROLES)
+    upvh_info = None
+    if has_rear:
+        from dsfforza.convert import fh4_doors
+
+        upvh_info = fh4_doors._donor_upvh_rear_info(damage)
+    # UPVH roles 31/32 are +x/-x front doors; 54/55 are +x/-x rear doors. A held
+    # door can still have a damage record and detached MODL part (Peel P50).
+    for name, role in _PANE_ROLES:
         if name not in names:
             continue
         panels = damage.panels_with((role,))
         if len(panels) != 1:
             continue
         panel = panels[0]
-        if panel.pair in damage.swinging and panel.pair[0] and panel.part and panel.record.hinge >= 0:
-            result[name] = panel.pair
+        if not (panel.pair in damage.swinging and panel.pair[0] and panel.part and panel.record.hinge >= 0):
+            continue
+        if role in _REAR_ROLES:
+            from dsfforza.convert import fh4_doors
+
+            if not fh4_doors._donor_rear_side_hinge(upvh_info, panel.record.hinge, role):
+                continue
+        result[name] = panel.pair
     return result
 
 
 def cabin_panes(damage, names):
     # Use the same s9 bytes as interior_glass_skin. At a coarse retry
     # there can be no exterior pane to vote (BMW_M5_12, level 5).
-    return {name: bytes((*pair, 0, 1)) for name, pair in swinging_panes(damage, names).items()}
+    result = {name: bytes((*pair, 0, 1)) for name, pair in swinging_panes(damage, names).items()}
+    body = getattr(getattr(damage, "car", None), "body", None)
+    first = getattr(damage, "_first", None)
+    if body and callable(first):
+        from dsfforza.convert.fh4.lids import glass_lid_role
+
+        if (role := glass_lid_role(body, "glassR")) is not None and (pair := first((role,))) is not None:
+            bound = getattr(damage, "bound", None)
+            s9_pair = bound(pair) if callable(bound) else pair
+            result["glassR"] = bytes((*s9_pair, 0, 1))
+    return result
 
 
 def transmits(mat):
@@ -164,7 +232,7 @@ def front_inserts(parts, panes):
         if kind != "Windows":
             continue
         for mesh, part, mat, lods, _ in fh4.selected_meshes(kind, model, mask, panes):
-            if part not in DOORS or not lods:
+            if part not in _FRONT_DOORS or not lods:
                 continue
             if mat.params.shader_name == "car_window":
                 main[part].update(lods)

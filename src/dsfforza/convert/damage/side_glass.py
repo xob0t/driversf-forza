@@ -209,7 +209,9 @@ def _resolve_trim_disconnected(tris, labels, trim_groups, plan, boxes, supported
     return pair
 
 
-def _bind_side_trim(plan, windows, lod, finest, pool_cache, out, per_section, boxes, supported, carried, fine_assigned):
+def _bind_side_trim(
+    plan, windows, lod, finest, pool_cache, out, per_section, boxes, supported, carried, fine_assigned, skip_subs
+):
     """Consolidate connected non-glass trim components in `_SIDE_SECTIONS` onto their glazing
     pane's panel (or resolved trim / area-centroid panel when disconnected) (#1379)."""
     cur_clear, cur_opaque, clear_edges, opaque_edges = _glazing_surfaces_and_edges(plan, windows, lod, pool_cache, out)
@@ -225,6 +227,11 @@ def _bind_side_trim(plan, windows, lod, finest, pool_cache, out, per_section, bo
         for tris, comp_edges, refs in _trim_components(plan, section, lod, pool_cache, sizes):
             if not _areas(tris).sum():
                 continue
+            if skip_subs and all(sid in skip_subs for sid, _ in refs):
+                owners = {out[ref] for ref in refs}
+                if len(owners) == 1:
+                    resolved_sec_trim.append((tris, next(iter(owners))))
+                continue
             owner = _resolve_trim_glazing(
                 tris,
                 comp_edges,
@@ -236,7 +243,7 @@ def _bind_side_trim(plan, windows, lod, finest, pool_cache, out, per_section, bo
                 boxes,
             )
             if owner is not None:
-                _bind(out, refs, sizes, owner, per_section[section.name])
+                _bind(out, refs, sizes, owner, per_section[section.name], skip_subs=skip_subs)
                 resolved_sec_trim.append((tris, owner))
             else:
                 unresolved.append((tris, refs))
@@ -245,7 +252,7 @@ def _bind_side_trim(plan, windows, lod, finest, pool_cache, out, per_section, bo
             labels = [out[ref] for ref in refs]
             owner = _resolve_trim_disconnected(tris, labels, trim_groups, plan, boxes, supported, carried)
             if owner is not None:
-                _bind(out, refs, sizes, owner, per_section[section.name])
+                _bind(out, refs, sizes, owner, per_section[section.name], skip_subs=skip_subs)
 
 
 def _projected_owner(tris, surfaces):
@@ -288,12 +295,18 @@ def _finest_surfaces(plan, windows, finest, pool_cache, assigned):
 def _opening_door(panel) -> bool:
     # UPVH +0x10 gates damage opening on bit 0 and a signed hinge axis.
     # A zero hinge *limit* is normal for doors (research/damage.md, #1329).
-    record = panel.record
-    flags = upvh.read_record_flags(record.raw)
+    records = getattr(panel, "records", None)
+    if not records:
+        return False
+    record = records[0]
+    raw = getattr(record, "raw", None)
+    if not isinstance(raw, (bytes, bytearray, memoryview)) or len(raw) < upvh.RECORD_SIZE:
+        return False
+    flags = upvh.read_record_flags(raw)
     return bool(
         record.hinge >= 0
         and record.slot > 0
-        and upvh.read_variant_mask(record.raw)
+        and upvh.read_variant_mask(raw)
         and flags & upvh.FLAG_CAN_OPEN
         and flags & upvh.FLAG_HINGE_AXIS_MASK
     )
@@ -351,7 +364,7 @@ def _has_trim(windows, lod) -> bool:
     )
 
 
-def _resolve_pending_panes(plan, pending, boxes, supported, carried, out, sizes, per_section):
+def _resolve_pending_panes(plan, pending, boxes, supported, carried, out, sizes, per_section, *, skip_subs=frozenset()):
     # A lower corner of the skin can extend under a separate quarter light.
     # If the door already carries a larger pane wholly over its skin, keep
     # a split insert crossing beyond that door and its supported glazing
@@ -363,10 +376,10 @@ def _resolve_pending_panes(plan, pending, boxes, supported, carried, out, sizes,
             pair = plan.chassis
         if pair in boxes and plan.chassis in labels and supported[pair] > area and not _inside_z(tris, *carried[pair]):
             pair = plan.chassis
-        _bind(out, refs, sizes, pair, per_section[name])
+        _bind(out, refs, sizes, pair, per_section[name], skip_subs=skip_subs)
 
 
-def bind_panes(plan, sections, lod, pool_cache, out, per_section, *, finest=None):
+def bind_panes(plan, sections, lod, pool_cache, out, per_section, *, finest=None, skip_subs=frozenset()):
     """Keep pane and side-trim ownership across LODs, preserving the original box votes."""
     independent = plan.independent.sections if getattr(plan, "independent", None) else ()
     windows = [s for s in sections if fm.glass_name(s.name) in _SIDE_SECTIONS and s.name not in independent]
@@ -398,25 +411,40 @@ def bind_panes(plan, sections, lod, pool_cache, out, per_section, *, finest=None
                         supported[door] = max(supported[door], area)
                         lo, hi = carried[door]
                         carried[door] = (min(lo, whole[:, :, 2].min()), max(hi, whole[:, :, 2].max()))
+            if skip_subs and all(sid in skip_subs for sid, _ in refs):
+                continue
             # Coarse body components can lose a shut line or shrink to
             # one triangle. Even unanimous span votes then fail (#1327).
             if assemblies and (plan._host_free_mesh or boxes):
                 owner = _projected_owner(tris, openings if has_clear else assemblies)
                 if owner == plan.chassis or owner in boxes:
-                    _bind(out, refs, sizes, owner, per_section[section.name])
+                    _bind(out, refs, sizes, owner, per_section[section.name], skip_subs=skip_subs)
                     continue
             if len({out[ref] for ref in refs}) > 1:
                 pending.append((section.name, pair, tris, labels, refs, area))
 
-    _resolve_pending_panes(plan, pending, boxes, supported, carried, out, sizes, per_section)
+    _resolve_pending_panes(plan, pending, boxes, supported, carried, out, sizes, per_section, skip_subs=skip_subs)
     if has_trim:
         _bind_side_trim(
-            plan, windows, lod, finest, pool_cache, out, per_section, boxes, supported, carried, fine_assigned
+            plan,
+            windows,
+            lod,
+            finest,
+            pool_cache,
+            out,
+            per_section,
+            boxes,
+            supported,
+            carried,
+            fine_assigned,
+            skip_subs,
         )
 
 
-def _bind(out, refs, sizes, pair, counts):
+def _bind(out, refs, sizes, pair, counts, *, skip_subs=frozenset()):
     for sid, k in refs:
+        if sid in skip_subs:
+            continue
         old = out[sid, k]
         if old == pair:
             continue
@@ -495,7 +523,7 @@ def _glass_t_components(plan, section, lod, pool_cache, sizes):
 def bind_lid_glass(plan, sections, lod, pool_cache, out, per_section):
     """Bind `glassT`/`lexanT` components sharing packed 4096-grid edges exclusively with one
     opening lid (`hood*` role 4 or `trunk*` role 5) to that lid panel instead of chassis 38 (#1342)."""
-    independent = plan.independent.sections if plan.independent else ()
+    independent = plan.independent.sections if getattr(plan, "independent", None) else ()
     targets = [s for s in sections if fm.glass_name(s.name) == "glasst" and s.name not in independent]
     if not targets:
         return

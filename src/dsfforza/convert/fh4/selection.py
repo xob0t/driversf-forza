@@ -318,6 +318,37 @@ def heater_mask(part, mat):
     return opacity
 
 
+_DEFROST_SLOT_TOKENS = ("defrost", "deforst", "deforosline", "derfrost")
+
+
+def defroster_overlay(kind, part, mesh, mat) -> bool:
+    """Non-glass FH4 defroster grid overlay on breakable window panes.
+
+    Driver.exe 1.04 non-glass shaders (GLOBAL_Chassis, FORZA_Decal_*) ignore
+    g_v4PerPanelData[s9.byte1].y when glass shatters, leaving separate defroster
+    meshes floating in midair. Vanilla DSF's GLOBAL_Glass rear slot already renders
+    native breakable defroster wires that vanish automatically on shatter.
+    """
+    if kind not in ("Windows", "InteriorWindows"):
+        return False
+    params = getattr(mat, "params", None)
+    shader = getattr(params, "shader_name", None)
+    if shader == "ch1_alphablend":
+        fields = getattr(params, "parameters", None)
+        opacity = fields.get(OPACITY) if isinstance(fields, dict) else None
+        path = getattr(opacity, "path", None)
+        if isinstance(path, str) and "defrostlines_" in path.lower():
+            return True
+        name = getattr(mat, "name", None)
+        if isinstance(name, str):
+            slot = name.lower().split("|")[0]
+            return any(tok in slot for tok in _DEFROST_SLOT_TOKENS)
+        return False
+    if shader == "int_ch1_normdiffuseopacity" and isinstance(getattr(params, "parameters", None), dict):
+        return cutout_heater(part, mesh, mat)
+    return False
+
+
 def banner_colour(sheets, fields, uv):
     """Resolve a constant UV0 with zero derivatives. Never flatten varying artwork."""
     if not np.all(uv == uv[0]):

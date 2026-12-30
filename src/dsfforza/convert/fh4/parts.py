@@ -42,7 +42,7 @@ from .materials import (
 )
 from .mesh import _MeshPool, decode, indicator_faces, mesh_data, section_for_mesh
 from .scene import stock
-from .selection import DRIVER_PANELS, driver_binding, insert_panels, selected_meshes
+from .selection import DRIVER_PANELS, defroster_overlay, driver_binding, insert_panels, selected_meshes
 from .wheels import _bind_dial_vertices, _shared_rim, _wheel_models
 
 # Stock exterior mesh tokens, including joined L/R draws and the spellings
@@ -598,6 +598,8 @@ def _exterior_draw(tech, vertices, route):
 
 
 def _view_roles(kind, part, mesh, mat, lods, driver, inserts, sheets, routes, *, model=None):
+    if defroster_overlay(kind, part, mesh, mat):
+        return None, [], False, None, None
     tech, exterior, deferred = _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets, model=model)
     # Badge routes override DCC names independently in each view.
     route = routes.get(id(mesh))
@@ -669,11 +671,16 @@ def _emit_exterior_lods(
     return lid_bind, None
 
 
+_EXTRA_WINDOW_PANELS = frozenset({"glasslr", "glassrr", "glasslm", "glassrm", "glasst"})
+
+
 def _window_section_name(kind, part, mat, name, tech, panels):
     if panels and kind in ("Windows", "InteriorWindows") and tech == "window":
         return panels.get(pane_position(part, mat.params.shader_name), name)
     if kind == "Windows" and pane_position(part, mat.params.shader_name) == "glassf" and tech == "frontwindow":
         return "glassF"
+    if kind == "Windows" and name == "body" and part in _EXTRA_WINDOW_PANELS:
+        return DRIVER_PANELS[part]
     return name
 
 

@@ -79,7 +79,7 @@ def _ancestor(bones, index, animated):
             return None
         if name in ("bonehood", "bonetrunk"):
             return index
-        index = bone.parent_index
+        index = getattr(bone, "parent_index", -1)
     return None
 
 
@@ -136,9 +136,40 @@ def _hood_tach_parent(model, mesh, aero=None):
     return None
 
 
+# Front windscreens and front windscreen banners stay on role 8 / chassis 38.
+_FIXED_WINDSCREEN_SECTIONS = frozenset({"glassF", "glassF_fh4"})
+_FIXED_WINDSCREEN_PARTS = frozenset({"glassf", "glassfint", "glassflivery", "glassfliveryint"})
+# Explicit trunk-spindle parts (e.g. KOE_Agera_11 trunk & trunkglass on boneTrunkSpindle).
+_TRUNK_SPINDLE_PARTS = frozenset({"trunk", "trunkglass", "glasstrunk", "trunkglassint"})
+
+
+def _window_lid_bind(name, tech, model, mesh, *, part="", aero=None):
+    """Rigid Windows/InteriorWindows draws whose bone descends from boneTrunk or boneHood."""
+    if name in _FIXED_WINDSCREEN_SECTIONS or part in _FIXED_WINDSCREEN_PARTS:
+        return None
+    if name != "body" and not name.startswith("glass"):
+        return None
+    if fm.classify(tech)[1] == fm.LIGHTS and tech != "detail_glass_fh4":
+        return None
+    if getattr(mesh, "skinning_elements_count", 0):
+        return None
+    bones = getattr(getattr(model, "skeleton", None), "bones", None)
+    index = getattr(mesh, "bone_index", None)
+    if not isinstance(bones, (list, tuple)) or not isinstance(index, int) or not 0 <= index < len(bones):
+        return None
+    animated = {n.casefold() for n in aero.affected_bones} if aero else set()
+    anc = _ancestor(bones, index, animated)
+    if anc is None:
+        return None
+    bone = bones[anc]
+    return "window", bone.name.casefold(), tuple(map(tuple, bone.transform))
+
+
 def _lid_bind(kind, name, tech, model, mesh, *, part="", aero=None):
-    """Rigid lids (#1161), hood tach needles (#1265, #1304) and single-lid wings (#1218)."""
+    """Rigid lids (#1161), hood tach needles (#1265, #1304), single-lid wings (#1218) and lid glass."""
     kind = kind.casefold()
+    if kind in ("windows", "interiorwindows"):
+        return _window_lid_bind(name, tech, model, mesh, part=part, aero=aero)
     if kind not in ("hood", "trunk") or name not in ("body", "hooda", "trunk"):
         return None
     # Passive covers share the lights atlas but have no emitter binding (#1265).
@@ -159,27 +190,67 @@ def _lid_bind(kind, name, tech, model, mesh, *, part="", aero=None):
             return None
     key = bone.name.casefold()
     if key not in ("bonehood", "bonetrunk"):
+        if kind == "trunk" and part in _TRUNK_SPINDLE_PARTS and key == "bonetrunkspindle":
+            animated = {n.casefold() for n in aero.affected_bones} if aero else set()
+            if key in animated:
+                return None
+            return kind, key, tuple(map(tuple, bone.transform))
         return None
     return kind, key, tuple(map(tuple, bone.transform))
 
 
-def lid_accessories(body, sections, lod):
-    """Match across emitted exterior LODs, independent of attachment order and host."""
+def _lid_owners(body) -> dict[tuple, set[int]]:
     owners = defaultdict(set)
     for section in body:
         if section.name in _LID_ROLES:
             for sub in section.subsections:
                 if isinstance(sub, LidSection):
                     owners[sub.lid_bind[1:]].add(_LID_ROLES[section.name])
+    return owners
+
+
+def glass_lid_role(body, section_name: str = "glassR") -> int | None:
+    """Unique UPVH lid role (4 or 5) owning rigid LidSection window panes in `section_name`."""
+    owners = _lid_owners(body)
+    if not owners:
+        return None
+    found: set[int] = set()
+    for section in body:
+        if section.name != section_name:
+            continue
+        for sub in section.subsections:
+            if sub.material != "window":
+                continue
+            if not isinstance(sub, LidSection):
+                return None
+            kind, bone, transform = sub.lid_bind
+            if kind != "window":
+                continue
+            roles = owners.get((bone, transform))
+            if roles and len(roles) == 1:
+                found.update(roles)
+            else:
+                return None
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def lid_accessories(body, sections, lod):
+    """Match across emitted exterior LODs, independent of attachment order and host."""
+    owners = _lid_owners(body)
     for section in sections:
-        if section.name != "body":
+        if section.name in _LID_ROLES:
             continue
         for sub in section.subsections:
             if sub.lod == lod and isinstance(sub, LidSection):
                 kind, bone, transform = sub.lid_bind
-                role = _LID_ROLES[PANELS[kind]]
-                if owners.get((bone, transform)) == {role}:
-                    yield sub, role
+                if kind == "window":
+                    roles = owners.get((bone, transform))
+                    if roles and len(roles) == 1:
+                        yield sub, next(iter(roles))
+                elif section.name == "body":
+                    role = _LID_ROLES[PANELS[kind]]
+                    if owners.get((bone, transform)) == {role}:
+                        yield sub, role
 
 
 def _animated_lids(archive) -> set[str]:
