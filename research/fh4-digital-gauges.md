@@ -3181,3 +3181,139 @@ Still open in #935: **Part 9H / Batch 5D** (static `{Binding Fuel}` fallback),
 features (animated non-DSF telemetry, `ColorAnimation`, circular rotating-arc
 `Tach`, non-linear `AnalogSpeed`, on-crop `Path`/`ImageBrush`/`GradientBrush`/
 `OpacityMask`/`ClipToBounds`/`Image.Clip`).
+
+## Rank 5 Batch 5D: static full-tank `{Binding Fuel}` evaluation at `SeekPct = 1.0` (Part 9H, #935, confirmed-static)
+
+`convert.fh4_gauges` implements Rank 5 Batch 5D from the #935 DX11 blueprint
+(`#issuecomment-8203170773`) across `storyboards.py`, `geometry.py`,
+`canvas.py`, and `tach.py` with zero fitted constants, zero new GPCH shaders,
+zero ASI changes, zero per-car exceptions, and zero BC3 4 × 4 atlas block
+overlaps. Across all 485 single-XAML FH4 player pages, live digital dash
+coverage advances from **185 -> 197** selected in `find()` (**+12** new
+3D-bound host-free cars, **+1** upgraded 3D-bound car, **`184 / 185`**
+existing panels hash-identical, **`0`** lost, **`0`** regressed, **`0`**
+errors), reaching `#935`'s zero-new-shader / zero-ASI plateau at **`197`**
+live digital panels.
+
+### Confirmed-static rule (zero fitting)
+
+- **Static full-tank `{Binding Fuel}` evaluation (`SeekPct = 1.0`, `KeyTime <= 1.0`,
+  strictly exclusive; `storyboards.py`: `_parse_fuel_static`,
+  `_parse_fuel_track`, `_fuel_sb_keys_exclusive`; `geometry.py`:
+  `_parse_affine_rt`, `_element_affine_matrix`, `_apply_tg_overrides`;
+  `canvas.py` / `tach.py`: `_fuel_vis_op`, `_is_fuel_zero_op`)**:
+  - **Derived source**: DSF has no fuel consumption (constant 100% full tank,
+    matching `cockpit.parked_gauge_param("fuel") == 1.0` and `digital_dash`
+    `METER_FUEL` at spawn `#504`). FH4 evaluates `<StoryboardController
+    SeekPct="{Binding Fuel}"/>` at `SeekPct = 1.0` in free roam and across all
+    checked `digitalGaugeCapture.swatchbin` captures.
+  - **Frozen `fuel_t1` override map in `_page_context`**: parses strictly
+    exclusive `{Binding Fuel}` storyboards into an immutable
+    `MappingProxyType[target, MappingProxyType[prop, val]]` without mutating
+    the XML tree. Standard Blend/AVUI `<EventTrigger
+    RoutedEvent="FrameworkElement.Loaded"><BeginStoryboard .../></EventTrigger>`
+    clock initializers on the Fuel storyboard are recognized; any other
+    `StoryboardController`, `EventFireTrigger`, or non-`Loaded`
+    `BeginStoryboard` referencing a Fuel storyboard fails closed.
+  - **Strict fail-closed guards**: rejects the Fuel storyboard if any target is
+    shared with (or is an ancestor/descendant of) any other active storyboard
+    target (skips `LEX_LFA_10`'s `Fill1`, shared with `Start Up Animation`),
+    if any page trigger/unkeyed `Style`/`ControlTemplate`/`VisualState` is
+    present, if any storyboard or track has non-single-play or non-default
+    timing (`RepeatBehavior`, `AutoReverse`, `BeginTime != 0`, `SpeedRatio != 1`,
+    `FillBehavior != HoldEnd`, `Duration`, `By`, `From`, `To`, `IsAdditive`,
+    `IsCumulative`, `AccelerationRatio`, `DecelerationRatio`, `KeySpline`,
+    `EasingFunction`), if any keyframe has `KeyTime > 1.0` (skips the 4 BMW
+    `KeyTime = 1.2` pages: `BMW_M5_12`, `BMW_M6_13`, `BMW_M6_HE_13`,
+    `bmw_x6m_16`) or non-strictly-increasing / unparseable `KeyTime`, or if any
+    track targets an unsupported property outside Tier 1 (`Visibility`,
+    `Opacity`) and Tier 2 (`TransformGroup` child `ScaleX`, `ScaleY`, `Angle`,
+    `TranslateX`, `TranslateY` on `Rectangle` / `Image` / `Canvas`, verified
+    against the unique child index and transform type; Tier 3 `Width` /
+    `Height` / `Canvas.Left` / `Canvas.Top` / `Color` has `0` roster yield and
+    remains blocked).
+  - **Exact `t = 1.0` evaluation**: since all validated keyframes satisfy
+    `0.0 <= KeyTime <= 1.0` with `FillBehavior="HoldEnd"`, both `t = 1.0` and
+    `t = SeekPct * natural_duration` evaluate identically to `kfs[-1]`.
+    `Visibility`, `Opacity`, and `TransformGroup` overrides (preserving any
+    static `SkewTransform` / `CenterX` / `CenterY`) are applied before culling
+    and compositing on both Volt (`canvas.py`) and `FORZA_Dashboard`
+    (`tach.py`) paths; singular `ScaleX == 0` / `ScaleY == 0` fails closed
+    on-crop.
+
+### Capture spot-checks (`digitalGaugeCapture.swatchbin`, red channel, `<= 1 byte`)
+
+| Car | Capture res | Checked Fuel / base region | Samples | Median err | `<= 1 byte` | Notes |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| `ALF_8C_08` | `1280 × 720` | `Cell_1..Cell_8` box (`[582..708, 380..407]`) | `3,402` (`3,213` bright) | `0.0` | `100.0%` (`max=1`) | `pred_mean=244.2` vs `ref_mean=244.2` |
+| `JAG_FTypeCoupe_15` | `640 × 360` | `Fuel_Fill` (`ScaleY=1.0`, `[359..367, 156..225]`) | `552` (`528` bright) | `0.0` | `100.0%` (`max=1`, bright `max=0`) | `pred_mean=255.0` vs `ref_mean=255.0` |
+| `CHE_CorvetteZR1_95` | `640 × 360` | `Cell2..Cell12` box (`[315..355, 167..249]`) | `3,280` (`880` bright) | `0.0` (`0.5` bright) | `100.0%` (`max=1`) | `pred_mean=208.0` vs `ref_mean=208.5` |
+| `FER_Enzo_02` | `640 × 360` | `speed.comp` (`Fuel_Gauge` `TranslateX=+149`) | `51,352` (`20,662` bright) | `0.0` | `98.6%` (`96.8%` bright) | `Fuel_Gauge` box (`n=140`): `p50=0.0`, `pred_mean=206.8` vs `ref_mean=211.2` |
+| `CAN_Maverick_18` | `640 × 360` | `Cell_6` (`KeyTime="0:0:1"`) | — | — | — | `Cell_6` lit (`pred_p90=143.0` vs `ref_p90=138.0`) |
+
+### 485-page replay and paired 9-car `--host-free` verification (Part 9H)
+
+Full replay across all 485 single-XAML FH4 player pages on `ocean` (`nice -n
+19`, `/srv/dsfforza/runs/part9h/{before,after}.json`, `e18184d3` before vs
+Part 9H after; `470` with display meshes, `0` errors, `0` BC3 4 × 4 block
+overlaps across all `197` live panels):
+
+- **Coverage**: **185 -> 197** selected in `find()` (**+12** new 3D-bound
+  host-free cars, **+1** upgraded 3D-bound car, **`184 / 185`** existing panels
+  hash-identical, **`0`** lost, **`0`** regressed):
+  - **+12 new 3D-bound cars (all pure Volt, `0` new GPCH shaders)**:
+    - `ALF_8C_08` & `ALF_8C_HE_08` (`512 × 512` Volt, `114` tris, `Horizon_A`
+      live gear; `Cell_1..Cell_8` `Visibility`);
+    - `CAN_Maverick_18` (`1024 × 1024` Volt, `367` tris, `DG5_QuartzMS` live
+      gear + `DG5_QuartzMS` live mph speed; `Cell_1..Cell_6` `Visibility` incl.
+      `KeyTime=1.0`);
+    - `CHE_CorvetteZR1_95` (`2048 × 2048` Volt, `93` tris, `DG2_LCD` live mph
+      speed; `Cell2..Cell12` `Visibility`);
+    - `FOR_F150Raptor_17` (`1024 × 512` Volt, `48` tris, `AnalogGear` live
+      gear; `Fuel_Color` `RotateTransform.Angle` + `Fuel_Color_2` `Visibility`);
+    - `GTA_Spano_16` (`512 × 512` Volt, `92` tris, `AnalogGear` live gear;
+      combined `Visibility` + `ScaleX` + `Angle` + `TranslateX` + `TranslateY`);
+    - `JAG_FTypeCoupe_15` (`512 × 512` Volt, `108` tris),
+      `JAG_FTypeProject7_16` (`512 × 512` Volt, `298` tris), and `jag_xes_15`
+      (`512 × 512` Volt, `256` tris) (`AnalogGear` live gear + `Moire` live mph
+      speed; `Fuel_Fill` `ScaleY`);
+    - `QUA_Regalia_23` & `QUA_RegaliaTypeD_23` (`1024 × 1024` Volt, `26` tris,
+      `AnalogGear` live gear; `Fill` `RotateTransform.Angle`);
+    - `RAM_PowerWagon_17` (`1024 × 1024` Volt, `241` tris, `AnalogGear` live
+      gear + `Horizon_A` live mph speed; `Low_Fuel` `Visibility="Hidden"` at
+      `t = 1.0`).
+  - **+1 upgraded 3D-bound car**:
+    - `FER_Enzo_02` (`1024 × 1024` Volt, `14 -> 154` tris: adds `Horizon_A`
+      live km/h speed MFD alongside existing `DG2_LCD` live gear; `Fuel_Gauge`
+      `TranslateX = +149`).
+
+Matched 9-car paired `--host-free` builds on `ocean`
+(`/srv/dsfforza/runs/part9h/{pkg_before,pkg_after}`, shared manifest
+`specifications.json`, **`18 / 18` `dsfcar.validate == []`**, **`18 / 18`
+`upvh lint` `0 problem(s)`**; offline `1280 × 720` physical `DAY` DriverEye
+renders via `car_render.load_scene` + `render_compare.cockpit_camera`):
+
+| Car | Delta | VEHC kind 1 delta | `requires` delta | Changed DriverEye px |
+| --- | --- | ---: | --- | ---: |
+| `ALF_8C_08` | NEW `Horizon_A` gear (`512 × 512` Volt, `114` tris) | `+270,336 B` | unchanged (Volt) | `2,630` |
+| `CHE_CorvetteZR1_95` | NEW `DG2_LCD` mph speed (`2048 × 2048` Volt, `93` tris) | `+4,198,400 B` | unchanged (Volt) | `3,282` |
+| `FOR_F150Raptor_17` | NEW `AnalogGear` (`1024 × 512` Volt, `48` tris) | `+528,384 B` | unchanged (Volt) | `9,833` |
+| `JAG_FTypeCoupe_15` | NEW `AnalogGear` + `Moire` mph (`512 × 512` Volt, `108` tris) | `+266,240 B` | unchanged (Volt) | `7,716` |
+| `QUA_Regalia_23` | NEW `AnalogGear` (`1024 × 1024` Volt, `26` tris) | `+1,060,864 B` | unchanged (Volt) | `1,572` |
+| `RAM_PowerWagon_17` | NEW `AnalogGear` + `Horizon_A` mph (`1024 × 1024` Volt, `241` tris) | `+1,056,768 B` | unchanged (Volt) | `6,020` |
+| `FER_Enzo_02` | UPGRADED adds `Horizon_A` km/h (`1024 × 1024` Volt, `14 -> 154` tris) | `+4,096 B` | unchanged (Volt) | `7,466` |
+| `FER_F12_13` | CONTROL (`2048 × 2048` v2) | `+0 B` (identical) | unchanged | `0` |
+| `MAZ_MX5_16` | CONTROL (`1024 × 1024` Volt) | `+0 B` (identical) | unchanged | `0` |
+
+All 7 changed cars leave VEHC kinds `0` and `2` `100%` byte-identical; both
+controls (`FER_F12_13`, `MAZ_MX5_16`) are `100%` byte-identical across all
+`.dsfcar` members and VEHC kinds `0 / 1 / 2`.
+
+With Batch 5D landed, `#935` reaches its confirmed-static **zero-new-shader /
+zero-ASI plateau at `197` live FH4 digital panels**. Remaining unselected cars
+require either new shaders/ASI support (`TextAlignment="Center"`/`"Left"`
+`{Binding Speed}`, proportional `DG4_PF_Ronda_Seven` `{Binding Speed}`,
+non-linear/multi-track `Tach`/`AnalogSpeed` needles, `ColorAnimation`,
+`VisualState(Night)`), runtime proof (`LineHeight` overrides — `NO-GO`), or
+unsupported geometry/compositing (`island:winding`, `< 4 px` BC3 overlap,
+on-crop `Path`/`ImageBrush`/`GradientBrush`/`OpacityMask`/`ClipToBounds`).

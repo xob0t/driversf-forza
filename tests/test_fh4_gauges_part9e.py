@@ -109,7 +109,7 @@ class ConstantCanvasPosTrackTests(unittest.TestCase):
             "</DoubleAnimationUsingKeyFrames>"
         )
         page = self._aston_page(top_kfs=top_track)
-        _, all_targets, _, geom_targets, anim_map, _, _ = storyboards._page_context(page)
+        _, all_targets, _, geom_targets, anim_map, _, _, _ = storyboards._page_context(page)
         self.assertIn("Shift_R", all_targets)
         self.assertIn("Shift_R", geom_targets)
         self.assertNotIn("other", anim_map["Shift_R"])
@@ -147,7 +147,7 @@ class ConstantCanvasPosTrackTests(unittest.TestCase):
         for tr in bad_tracks:
             with self.subTest(track=tr):
                 page = self._aston_page(top_kfs=tr)
-                _, _, _, _, anim_map, _, _ = storyboards._page_context(page)
+                _, _, _, _, anim_map, _, _, _ = storyboards._page_context(page)
                 self.assertIn("other", anim_map["Shift_R"])
                 self.assertIsNone(fixtures._find(page, sub, uv, ix, fonts=self.fonts, images={"shift_r": self.img}))
 
@@ -188,7 +188,7 @@ class ConstantCanvasPosTrackTests(unittest.TestCase):
             'TextAlignment="Center" Canvas.Left="1080" Canvas.Top="560" Width="60" FontSize="48"/>'
         )
         page = fixtures._page(body, resources=sb, min_gear=-1, max_gear=6)
-        _, _, _, _, anim_map, _, _ = storyboards._page_context(page)
+        _, _, _, _, anim_map, _, _, _ = storyboards._page_context(page)
         self.assertIn("other", anim_map["Shift_R"])
         self.assertIsNone(fixtures._find(page, sub, uv, ix, fonts=self.fonts, images={"shift_r": self.img}))
 

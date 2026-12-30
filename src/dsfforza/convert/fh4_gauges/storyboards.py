@@ -5,7 +5,9 @@ from __future__ import annotations
 import itertools
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from xml.etree import ElementTree as ET
 
 from dsfforza.convert.fh4_gauges import wipe
@@ -39,6 +41,16 @@ _UNSAFE_BINDING_TAGS = frozenset({"MultiBinding", "PriorityBinding", "TemplateBi
 _RECT_STYLE_TYPES = ("Rectangle", "Shape", "FrameworkElement", "UIElement", "Visual", "DependencyObject")
 _RESOURCE_REF = re.compile(r"(?:Static|Dynamic)Resource\s+([^}]+)")
 _VIS_TRIGGER_SENTINEL = "\x00vis_triggers"
+_FUEL_TG_RE = re.compile(r"\(UIElement\.RenderTransform\)\.\(TransformGroup\.Children\)\[(\d+)\]\.\(([^)]+)\)")
+_FUEL_TG_PROPS = {
+    "ScaleTransform.ScaleX": ("sx", "ScaleTransform"),
+    "ScaleTransform.ScaleY": ("sy", "ScaleTransform"),
+    "RotateTransform.Angle": ("rot", "RotateTransform"),
+    "TranslateTransform.X": ("tx", "TranslateTransform"),
+    "TranslateTransform.Y": ("ty", "TranslateTransform"),
+}
+_FUEL_TG_NODE_TAGS = frozenset({"Rectangle", "Image", "Canvas"})
+_EMPTY_FUEL_T1: Mapping[str, Mapping[str, str | float]] = MappingProxyType({})
 _VIS_VALUES = {
     "Visible": "Visible",
     "Hidden": "Hidden",
@@ -995,6 +1007,184 @@ def _startup_steady_states(
     return hidden, visible
 
 
+def _fuel_tg_prop(prop: str, node: ET.Element) -> str | None:
+    """Validate Tier-2 TransformGroup child index/type for `{Binding Fuel}` static evaluation."""
+    node_tag = node.tag.split("}")[-1]
+    if node_tag not in _FUEL_TG_NODE_TAGS:
+        return None
+    match = _FUEL_TG_RE.fullmatch(prop)
+    if match is None:
+        return None
+    spec = _FUEL_TG_PROPS.get(match.group(2))
+    if spec is None:
+        return None
+    prop_key, want_type = spec
+    idx = int(match.group(1))
+    rt = node.find(f"{_UI}{node_tag}.RenderTransform")
+    if rt is None or len(rt) != 1 or rt[0].tag != f"{_UI}TransformGroup" or rt[0].attrib:
+        return None
+    if any(e.get(_NAME) or e.get("Name") for e in rt.iter()):
+        return None
+    group = rt[0]
+    if idx >= len(group) or group[idx].tag != f"{_UI}{want_type}":
+        return None
+    child_tags = [c.tag.split("}")[-1] for c in group]
+    if len(child_tags) != len(set(child_tags)):
+        return None
+    return prop_key
+
+
+def _parse_fuel_track(
+    track: ET.Element, named_nodes: dict[str, list[ET.Element]]
+) -> tuple[str, str, str | float] | None:
+    """Validate one `{Binding Fuel}` keyframe track (`KeyTime <= 1.0`) and evaluate at `t = 1.0`."""
+    if (
+        not _is_single_play(track)
+        or not _has_default_timing(track)
+        or track.attrib.keys()
+        & {"Duration", "By", "From", "To", "EasingFunction", "KeySpline", "AccelerationRatio", "DecelerationRatio"}
+        or track.get("IsAdditive", "False") != "False"
+        or track.get("IsCumulative", "False") != "False"
+    ):
+        return None
+    target = next((v for k, v in track.items() if k.endswith("TargetName")), None)
+    prop = track.get("Storyboard.TargetProperty", "")
+    tag = track.tag.split("}")[-1]
+    if not target or not len(track):
+        return None
+    nodes = named_nodes.get(target)
+    if not nodes or len(nodes) != 1:
+        return None
+    if tag == "ObjectAnimationUsingKeyFrames" and prop in _VISIBILITY_PROPS:
+        prop_key = "vis"
+        parsed = [_parse_vis_keyframe(kf) for kf in track]
+    elif tag == "DoubleAnimationUsingKeyFrames":
+        if prop in _OPACITY_PROPS:
+            prop_key, unit_range = "op", True
+        else:
+            tg_key = _fuel_tg_prop(prop, nodes[0])
+            if tg_key is None:
+                return None
+            prop_key, unit_range = tg_key, False
+        parsed = [_parse_double_keyframe(kf, unit_range=unit_range) for kf in track]
+    else:
+        return None
+    if any(p is None for p in parsed):
+        return None
+    kfs = [p for p in parsed if p is not None]
+    if any(kfs[i + 1][0] <= kfs[i][0] for i in range(len(kfs) - 1)):
+        return None
+    # All keyframes satisfy 0 <= KeyTime <= 1.0 with FillBehavior="HoldEnd", so t = 1.0 evaluates to kfs[-1].
+    return target, prop_key, kfs[-1][1]
+
+
+def _fuel_sb_keys_exclusive(
+    page: ET.Element,
+    sbs: dict[str, ET.Element],
+    dup_keys: set[str],
+    unref_sbs: set[int],
+    parent_map: dict[int, ET.Element],
+) -> set[str] | None:
+    """Resolve strictly exclusive `{Binding Fuel}` storyboard keys, or None on any conflict/ambiguity."""
+    ctrls = [c for c in page.findall(f".//{_LOCAL}StoryboardController") if c.get("SeekPct") == "{Binding Fuel}"]
+    if not ctrls:
+        return set()
+    fuel_sb_keys: set[str] = set()
+    for ctrl in ctrls:
+        match = _TARGET_REF.search(ctrl.get("Target", ""))
+        if match is None:
+            return None
+        sk = match.group(1).strip()
+        if sk in dup_keys or sk not in sbs or id(sbs[sk]) in unref_sbs:
+            return None
+        fuel_sb_keys.add(sk)
+    # Fail closed if any non-Fuel controller or non-Loaded trigger also references a Fuel storyboard.
+    # Blend/AVUI attaches a StoryboardController's clock via <EventTrigger RoutedEvent="FrameworkElement.Loaded"><BeginStoryboard/>.
+    for ctrl in page.findall(f".//{_LOCAL}StoryboardController"):
+        if ctrl.get("SeekPct") == "{Binding Fuel}":
+            continue
+        raw = ctrl.get("Target", "")
+        if any(_resource_ref_key(m.group(1)) in fuel_sb_keys for m in _RESOURCE_REF.finditer(raw)):
+            return None
+    for el in _iter_active_elements(page, unref_sbs):
+        ltag = el.tag.split("}")[-1]
+        if ltag not in {"EventFireTrigger", "BeginStoryboard"}:
+            continue
+        raw = el.get("Storyboard", "")
+        if not any(_resource_ref_key(m.group(1)) in fuel_sb_keys for m in _RESOURCE_REF.finditer(raw)):
+            continue
+        parent = parent_map.get(id(el))
+        if (
+            ltag == "BeginStoryboard"
+            and parent is not None
+            and parent.tag == f"{_UI}EventTrigger"
+            and parent.get("RoutedEvent") == "FrameworkElement.Loaded"
+        ):
+            continue
+        return None
+    return fuel_sb_keys
+
+
+def _node_shares_hierarchy_target(node: ET.Element, other_targets: set[str], parent_map: dict[int, ET.Element]) -> bool:
+    cur = parent_map.get(id(node))
+    while cur is not None:
+        if cur.get(_NAME) in other_targets or cur.get("Name") in other_targets:
+            return True
+        cur = parent_map.get(id(cur))
+    return any(el.get(_NAME) in other_targets or el.get("Name") in other_targets for el in node.iter())
+
+
+def _parse_fuel_static(
+    page: ET.Element,
+    named_nodes: dict[str, list[ET.Element]],
+    unref_sbs: set[int],
+) -> tuple[frozenset[str], Mapping[str, Mapping[str, str | float]]]:
+    """Evaluate strictly exclusive `{Binding Fuel}` storyboards (`KeyTime <= 1.0`) statically at `SeekPct = 1.0`.
+
+    DSF has no fuel consumption (constant full tank); FH4 renders `{Binding Fuel}` at `SeekPct = 1.0`
+    in free roam and captures (#935 Part 9H / Rank 5 Batch 5D). Fails closed on any shared target,
+    non-exclusive storyboard, `KeyTime > 1.0`, non-default timing, or unsupported property.
+    """
+    if _page_has_vis_triggers(page, unref_sbs):
+        return frozenset(), _EMPTY_FUEL_T1
+    sbs: dict[str, ET.Element] = {}
+    dup_keys: set[str] = set()
+    for sb in page.findall(f".//{_UI}Storyboard"):
+        k = sb.get(f"{_X}Key", "")
+        if k in sbs:
+            dup_keys.add(k)
+        sbs[k] = sb
+    parent_map = {id(child): parent for parent in page.iter() for child in parent}
+    fuel_sb_keys = _fuel_sb_keys_exclusive(page, sbs, dup_keys, unref_sbs, parent_map)
+    if not fuel_sb_keys:
+        return frozenset(), _EMPTY_FUEL_T1
+    skip_ids = unref_sbs | {id(sbs[sk]) for sk in fuel_sb_keys}
+    other_targets = {v for e in _iter_active_elements(page, skip_ids) for k, v in e.items() if k.endswith("TargetName")}
+    fuel_map: dict[str, dict[str, str | float]] = {}
+    for sk in sorted(fuel_sb_keys):
+        sb = sbs[sk]
+        if (
+            not _is_single_play(sb)
+            or not _has_default_timing(sb)
+            or sb.attrib.keys() & {"Duration", "AccelerationRatio", "DecelerationRatio"}
+            or not len(sb)
+        ):
+            return frozenset(), _EMPTY_FUEL_T1
+        for tr in sb:
+            parsed = _parse_fuel_track(tr, named_nodes)
+            if parsed is None:
+                return frozenset(), _EMPTY_FUEL_T1
+            tn, pk, val = parsed
+            if tn in other_targets or _node_shares_hierarchy_target(named_nodes[tn][0], other_targets, parent_map):
+                return frozenset(), _EMPTY_FUEL_T1
+            entry = fuel_map.setdefault(tn, {})
+            if pk in entry:
+                return frozenset(), _EMPTY_FUEL_T1
+            entry[pk] = val
+    frozen = MappingProxyType({tn: MappingProxyType(props) for tn, props in fuel_map.items()})
+    return frozenset(fuel_sb_keys), frozen
+
+
 def _page_context(page: ET.Element):
     styles: dict[str, dict[str, str]] = {}
     for style in page.findall(f".//{_UI}Style"):
@@ -1006,15 +1196,19 @@ def _page_context(page: ET.Element):
         if match := _TARGET_REF.search(ctrl.get("Target", "")):
             controlled_sbs.add(match.group(1).strip())
     unref_sbs = _unreferenced_storyboard_ids(page)
-    all_targets = {v for e in _iter_active_elements(page, unref_sbs) for k, v in e.items() if k.endswith("TargetName")}
+    named_nodes = _named_nodes(page)
+    fuel_sb_keys, fuel_t1 = _parse_fuel_static(page, named_nodes, unref_sbs)
+    skip_sbs = unref_sbs | {
+        id(sb) for sb in page.findall(f".//{_UI}Storyboard") if sb.get(f"{_X}Key", "") in fuel_sb_keys
+    }
+    all_targets = {v for e in _iter_active_elements(page, skip_sbs) for k, v in e.items() if k.endswith("TargetName")}
     if _page_has_vis_triggers(page, unref_sbs):
         all_targets.add(_VIS_TRIGGER_SENTINEL)
-    named_nodes = _named_nodes(page)
     active_zero_targets: set[str] = set()
     geom_targets: set[str] = set()
     anim_map: dict[str, dict] = {}
     for sb in page.findall(f".//{_UI}Storyboard"):
-        if id(sb) in unref_sbs:
+        if id(sb) in skip_sbs:
             continue
         is_controlled = sb.get(f"{_X}Key", "") in controlled_sbs
         for e in sb.iter():
@@ -1031,7 +1225,7 @@ def _page_context(page: ET.Element):
             if is_controlled or not _opacity_ends_zero(e, sb):
                 active_zero_targets.add(target)
     startup_hidden, startup_visible = _startup_steady_states(page, controlled_sbs, unref_sbs)
-    return styles, all_targets, active_zero_targets, geom_targets, anim_map, startup_hidden, startup_visible
+    return styles, all_targets, active_zero_targets, geom_targets, anim_map, startup_hidden, startup_visible, fuel_t1
 
 
 # --- Live {Binding Tach} opacity/visibility LED bars & shift lights (FORZA_Dashboard) ---

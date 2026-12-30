@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import math
 import struct
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from xml.etree import ElementTree as ET
 
@@ -88,6 +89,28 @@ _ALLOWED_TRANSFORM_ATTRS = {
     "MatrixTransform": frozenset({"Matrix"}),
 }
 _MATRIX_ELEM_ATTRS = frozenset({"M11", "M12", "M21", "M22", "OffsetX", "OffsetY"})
+_TRANSFORM_OVERRIDE_KEYS = frozenset({"sx", "sy", "rot", "tx", "ty"})
+
+
+def _has_transform_overrides(overrides: Mapping[str, str | float] | None) -> bool:
+    return bool(overrides and (overrides.keys() & _TRANSFORM_OVERRIDE_KEYS))
+
+
+def _apply_tg_overrides(
+    tg: tuple[float, float, float, float, float],
+    overrides: Mapping[str, str | float] | None,
+) -> tuple[float, float, float, float, float]:
+    if not _has_transform_overrides(overrides):
+        return tg
+    assert overrides is not None
+    sx, sy, tx, ty, angle = tg
+    return (
+        float(overrides["sx"]) if "sx" in overrides else sx,
+        float(overrides["sy"]) if "sy" in overrides else sy,
+        float(overrides["tx"]) if "tx" in overrides else tx,
+        float(overrides["ty"]) if "ty" in overrides else ty,
+        float(overrides["rot"]) if "rot" in overrides else angle,
+    )
 
 
 def _trans_2d(tx: float, ty: float) -> np.ndarray:
@@ -158,7 +181,9 @@ def _parse_matrix_transform(el: ET.Element) -> np.ndarray | None:
     return np.array(((m11, m21, ox), (m12, m22, oy), (0.0, 0.0, 1.0)), dtype=float)
 
 
-def _parse_affine_leaf(el: ET.Element, tag: str) -> np.ndarray | None:
+def _parse_affine_leaf(
+    el: ET.Element, tag: str, overrides: Mapping[str, str | float] | None = None
+) -> np.ndarray | None:
     allowed = _ALLOWED_TRANSFORM_ATTRS.get(tag)
     if allowed is None or (el.attrib.keys() - allowed):
         return None
@@ -168,18 +193,20 @@ def _parse_affine_leaf(el: ET.Element, tag: str) -> np.ndarray | None:
         return None
     try:
         if tag == "TranslateTransform":
-            tx, ty = float(el.get("X", 0.0)), float(el.get("Y", 0.0))
+            tx = float(overrides["tx"]) if (overrides and "tx" in overrides) else float(el.get("X", 0.0))
+            ty = float(overrides["ty"]) if (overrides and "ty" in overrides) else float(el.get("Y", 0.0))
             return _trans_2d(tx, ty) if (math.isfinite(tx) and math.isfinite(ty)) else None
         cx, cy = float(el.get("CenterX", 0.0)), float(el.get("CenterY", 0.0))
         if not (math.isfinite(cx) and math.isfinite(cy)):
             return None
         if tag == "ScaleTransform":
-            sx, sy = float(el.get("ScaleX", 1.0)), float(el.get("ScaleY", 1.0))
+            sx = float(overrides["sx"]) if (overrides and "sx" in overrides) else float(el.get("ScaleX", 1.0))
+            sy = float(overrides["sy"]) if (overrides and "sy" in overrides) else float(el.get("ScaleY", 1.0))
             if not (math.isfinite(sx) and math.isfinite(sy)):
                 return None
             lin = np.array(((sx, 0.0, 0.0), (0.0, sy, 0.0), (0.0, 0.0, 1.0)), dtype=float)
         elif tag == "RotateTransform":
-            ang = float(el.get("Angle", 0.0))
+            ang = float(overrides["rot"]) if (overrides and "rot" in overrides) else float(el.get("Angle", 0.0))
             if not math.isfinite(ang):
                 return None
             c, s = _rot_cos_sin(ang)
@@ -215,10 +242,34 @@ def _parse_affine_item(el: ET.Element) -> np.ndarray | None:
     return _parse_affine_leaf(el, tag)
 
 
-def _parse_affine_rt(rt: ET.Element) -> np.ndarray | None:
+def _parse_affine_rt(
+    rt: ET.Element, *, transform_overrides: Mapping[str, str | float] | None = None
+) -> np.ndarray | None:
     if len(rt) != 1 or any(e.get(_NAME) or e.get("Name") for e in rt.iter()):
         return None
-    return _parse_affine_item(rt[0])
+    if not _has_transform_overrides(transform_overrides):
+        return _parse_affine_item(rt[0])
+    tg_el = rt[0]
+    if tg_el.tag.split("}")[-1] != "TransformGroup" or tg_el.attrib:
+        return None
+    tags = [c.tag.split("}")[-1] for c in tg_el]
+    if len(tags) != len(set(tags)):
+        return None
+    assert transform_overrides is not None
+    need_tags = {
+        "ScaleTransform" if k in {"sx", "sy"} else ("RotateTransform" if k == "rot" else "TranslateTransform")
+        for k in transform_overrides
+        if k in _TRANSFORM_OVERRIDE_KEYS
+    }
+    if not (need_tags <= set(tags)):
+        return None
+    acc = _IDENT_2D.copy()
+    for child, ctag in zip(tg_el, tags, strict=True):
+        cm = _parse_affine_leaf(child, ctag, overrides=transform_overrides)
+        if cm is None:
+            return None
+        acc = cm @ acc
+    return acc if np.isfinite(acc).all() else None
 
 
 def _elem_local_matrix(
@@ -249,10 +300,14 @@ def _element_affine_matrix(
     *,
     override_tx: float | None = None,
     override_ty: float | None = None,
+    transform_overrides: Mapping[str, str | float] | None = None,
 ) -> np.ndarray | None:
     """Exact local-to-parent 3x3 affine matrix for a Rectangle/Image element."""
+    has_tf_ov = _has_transform_overrides(transform_overrides)
+    if has_tf_ov and (override_tx is not None or override_ty is not None):
+        return None
     if not len(node):
-        if override_tx is not None or override_ty is not None:
+        if override_tx is not None or override_ty is not None or has_tf_ov:
             return None
         return _trans_2d(rx, ry)
     rt = node.find(f"{_UI}{tag}.RenderTransform")
@@ -267,7 +322,7 @@ def _element_affine_matrix(
         ty = override_ty if override_ty is not None else ty
         rt_m = np.array(((sx, 0.0, tx), (0.0, sy, ty), (0.0, 0.0, 1.0)), dtype=float)
     else:
-        rt_m = _parse_affine_rt(rt)
+        rt_m = _parse_affine_rt(rt, transform_overrides=transform_overrides)
         if rt_m is None:
             return None
     if abs(float(rt_m[0, 0] * rt_m[1, 1] - rt_m[0, 1] * rt_m[1, 0])) <= 1e-12:

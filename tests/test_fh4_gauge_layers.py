@@ -353,7 +353,7 @@ class LiveGearIslandTests(unittest.TestCase):
             else ""
         )
         ctrl = (
-            '<f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding Fuel}" '
+            '<f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding WaterTemp}" '
             'Target="{StaticResource Start Up Animation}"/>'
             if ctrl_startup
             else ""
@@ -366,7 +366,7 @@ class LiveGearIslandTests(unittest.TestCase):
             "</f:EventFire.FzTriggers>"
         )
         canvas_ctrl = (
-            '<f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding Fuel}" '
+            '<f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding WaterTemp}" '
             'Target="{StaticResource Canvas Fade}"/>'
             if target_canvas
             else ""
@@ -1085,7 +1085,7 @@ class LiveGearIslandTests(unittest.TestCase):
             page.find("{*}Page.Resources").extend(resources.find("{*}Page.Resources"))
             page.find("{*}Canvas").append(
                 ElementTree.fromstring(
-                    '<f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding Fuel}" '
+                    '<f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding WaterTemp}" '
                     'Target="{StaticResource Sweep}"/>'
                 )
             )

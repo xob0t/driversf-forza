@@ -80,10 +80,10 @@ class StaticHiddenLeavesTests(unittest.TestCase):
             'TextAlignment="Center" Canvas.Left="520" Canvas.Top="300" Width="80" FontSize="56"/>'
         )
         # 1. Active storyboard targeting the hidden leaf -> rejected.
-        sb = f'<Storyboard x:Key="Fuel">{t_9e._vis_track("HidRect")}</Storyboard>'
+        sb = f'<Storyboard x:Key="Temp">{t_9e._vis_track("HidRect")}</Storyboard>'
         body_sb = (
-            '<f:StoryboardController SeekPct="{Binding Fuel}" Target="{StaticResource Fuel}"/>'
-            '<Rectangle x:Name="HidRect" Fill="Red" Canvas.Left="510" Canvas.Top="290" Width="80" Height="80" Visibility="Hidden"/>'
+            '<f:StoryboardController SeekPct="{Binding WaterTemp}" Target="{StaticResource Temp}"/>'
+            '<Rectangle x:Name="HidRect" Fill="#FFFF0000" Canvas.Left="510" Canvas.Top="290" Width="80" Height="80" Visibility="Hidden"/>'
             + gear
         )
         self.assertIsNone(fixtures._find(fixtures._page(body_sb, resources=sb), sub, uv, ix, fonts=self.fonts))
@@ -143,7 +143,7 @@ class UnreferencedStoryboardTests(unittest.TestCase):
         atlas._assert_zero_atlas_overlap(self, panel)
 
         # Referencing via StoryboardController makes it active -> must fail closed!
-        ctrl = '<f:StoryboardController SeekPct="{Binding Fuel}" Target="{StaticResource Shift Lights Progress}"/>'
+        ctrl = '<f:StoryboardController SeekPct="{Binding WaterTemp}" Target="{StaticResource Shift Lights Progress}"/>'
         self.assertIsNone(
             fixtures._find(fixtures._page(body + ctrl, resources=sb_unref), sub, uv, ix, fonts=self.fonts)
         )
@@ -465,23 +465,14 @@ class Batch5CBindingsAndR8DeferTests(unittest.TestCase):
         self.assertEqual(panel.composites[0].gear.scale, 1.0)
         atlas._assert_zero_atlas_overlap(self, panel)
 
-    def test_line_height_and_static_fuel_remain_deferred(self):
-        # Verify LineHeight (NO-GO) and animated {Binding Fuel} on-crop (Part 9H / 5D) remain blocked.
+    def test_line_height_remains_deferred(self):
+        # Verify LineHeight (NO-GO) remains blocked (Batch 5D static Fuel moved to Part 9H).
         _, sub, uv, ix = t_9e._island_mesh(500.0, 280.0, 620.0, 400.0)
         lh = (
             '<f:FastTextBlock Text="{Binding Gear}" FontFamily="Horizon_A" Foreground="White" '
             'TextAlignment="Center" Canvas.Left="520" Canvas.Top="300" Width="80" FontSize="56" LineHeight="40"/>'
         )
         self.assertIsNone(fixtures._find(fixtures._page(lh), sub, uv, ix, fonts=self.fonts))
-
-        sb_fuel = f'<Storyboard x:Key="Fuel">{t_9e._vis_track("FuelBar")}</Storyboard>'
-        body_fuel = (
-            '<f:StoryboardController SeekPct="{Binding Fuel}" Target="{StaticResource Fuel}"/>'
-            '<Rectangle x:Name="FuelBar" Fill="White" Canvas.Left="510" Canvas.Top="360" Width="40" Height="20" Visibility="Hidden"/>'
-            '<f:FastTextBlock Text="{Binding Gear}" FontFamily="Horizon_A" Foreground="White" '
-            'TextAlignment="Center" Canvas.Left="520" Canvas.Top="290" Width="80" FontSize="48"/>'
-        )
-        self.assertIsNone(fixtures._find(fixtures._page(body_fuel, resources=sb_fuel), sub, uv, ix, fonts=self.fonts))
 
     def test_transformed_tach_root_canvas_partial_bg_emits_9tuple_and_renders(self):
         # Regression: _paint_tach_root_bg must emit a 9-tuple stroked_rect matching _apply_static_op_srgb
