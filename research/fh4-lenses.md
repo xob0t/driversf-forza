@@ -1502,6 +1502,102 @@ controls:
 Remaining under `#1243`: Bucket 4 PR 3 (`B4` `gls_ch1norm_alphaknockout(_updated)`)
 and `N1` (`Offset_MarkerLight`, `eo == 72`).
 
+## Radiosity lamp housings (`rad_ch1_diffnorm` & `rad_ch2_diffnorm`) (#1244 PR B, confirmed-static)
+
+Disassembling `rad_ch1_diffnormCarLightScenario.pc.pso` and
+`rad_ch2_diffnormCarLightScenario.pc.pso` from `media/_library/Shaders.zip`
+(`d3dcompiler_47`, 1,678 PS instructions each, differing only in
+`TEXCOORD0`/`WORLDTANGENT0` vs `TEXCOORD1`/`WORLDTANGENT1`) and parsing both
+`.shaderbin` CBMP (`@0x65c`, 31 entries, stride 22 B) and TXMP (`@0x908`,
+2 entries) tables confirms both shaders share the exact Karis/Lazarov IBL
+model already implemented in `FORZA_FH4LampBacking` (zero new GPCH shaders,
+zero fitted constants):
+
+### Confirmed-static DXBC bindings (`CarLightScenario.pc.pso`)
+
+| Register / Slot | Offset (`shaderbin`) | `rad_ch1_diffnorm` hash | `rad_ch2_diffnorm` hash | Role (PS lines) |
+| --- | --- | ---: | ---: | --- |
+| `CB0[0][0].xyz` | byte 0 (`@0x65e`) | `4111874494` | `4111874494` | Dielectric constant diffuse `D` (L114) |
+| `CB0[0][1].xyz` | byte 16 (`@0x674`) | `2475239088` | `2475239088` | Metallic base `F0` (type 0, L117) |
+| `CB0[0][2].xyz` | byte 32 (`@0x68a`) | `2946951298` | `3222774398` | Metallic tint multiplier (type 1, L117) |
+| `CB0[0][3].xyz` | byte 48 (`@0x6a0`) | `707099360` | `707099360` | Dielectric `F0` (`(0.04, 0.04, 0.04)` on 100% of stock draws, L120) |
+| `CB0[0][11].xy` | byte 176 (`@0x750`) | `142355561` | `822378793` | Diffuse map UV tiling (`UV0` / `UV1`, L111) |
+| `CB0[0][12].y` | byte 196 (`@0x792`) | `1391041955` | `1391041955` | Scalar gloss (L1084, L1133, L1222–1235, L1244–1265) |
+| `CB0[0][15].x` | byte 240 (`@0x858`) | `94634471` | `94634471` | Diffuse map switch (`False` on 100% of 13,167 stock draws, L108–115) |
+| `CB0[0][15].y` | byte 244 (`@0x86e`) | `2560295535` | `2560295535` | `IsMetal` selector (L108–109, L116–121) |
+| `T5[16]` | TXMP `@0x90a` | `3165326196` | `3394122313` | Diffuse map sampled with `S1[1]` when `[15].x != 0` (L112) |
+
+```text
+// PS L108-121 (rad_ch1_diffnorm / rad_ch2_diffnorm)
+if_nz [15].x (94634471):
+  r4.xyz = sample(T5[16], v0.{xy|zw} * [11].xy, S1[1])
+else:
+  r4.xyz = [0].xyz                                    // 4111874494
+if_nz [15].y (2560295535, IsMetal):
+  r5.xyz = [1].xyz * [2].xyz                          // 2475239088 * (2946951298 | 3222774398)
+  r4.xyz = (0, 0, 0)
+else:
+  r5.xyz = [3].xyz                                    // 707099360 = (0.04, 0.04, 0.04)
+```
+
+Lines 1222–1235 and 1244–1265 evaluate the identical Karis/Lazarov
+environment reflectance `Fibl = saturate(F0 * (r.w - t) + t)` from
+`gloss = CB0[0][12].y` (`1391041955`), with `r3.w = 1.0` on clean flat
+surfaces (lines 243–259, specular curvature AA) and `T6[17].a` (`[16].w`
+`4267420983`) feeding ambient/specular occlusion rather than gloss.
+
+- `backing_pbr()` returns `(True, gloss)` for validated metallic draws and
+  `(False, gloss)` for constant dielectric draws with `94634471 is False`,
+  `707099360 == (0.04, 0.04, 0.04)` (within `1e-4`), valid `4111874494`, and
+  finite gloss in `[0, 1]`; fails closed (`None`) on missing, non-finite,
+  negative, boolean, non-`0.04` dielectric `F0`, or textured-dielectric
+  bindings.
+- `reflector_f0()` returns linear `2475239088 * (2946951298 | 3222774398)` for
+  metallic draws. `_rad_diffnorm_swatch()` encodes metallic `F0` directly,
+  encodes raw diffuse `4111874494` for `0.04` dielectrics (matching
+  `FORZA_FH4LampBacking`), and decodes `T5[16]` with strict DXGI UNORM/SRGB
+  hardware-linear semantics (BC4 `(R, 0, 0)` zero-fill, rejecting signed/float/
+  corrupt payloads) if `94634471 is True`.
+
+### Stock replay and paired verification
+
+Full 759-car BEFORE (`7e13d2c0`) vs AFTER replay on `ocean` (`0` errors before/
+after, `0` `Lights` atlas overlaps or OOB, `0` non-`rad_ch{1,2}_diffnorm` draw
+diffs, `0` lost mapped lamp or passive-lens windows, `0` banner/gauge/
+unresolved diffs, `279` untouched cars byte-identical):
+
+| Shader | Metallic draws (cars / LOD-1) | Dielectric draws (cars / LOD-1) | Newly backed (`FORZA_FH4LampBacking`) | RGB changed (`> 15` sRGB) |
+| --- | ---: | ---: | ---: | ---: |
+| `rad_ch1_diffnorm` | 4,587 (290 / 1,254) | 2,562 (189 / 644) | 7,096 (`4,486` trim/chrome -> `fh4_reflector` + `48` `LIGHTS` + `2,562` diel) | 4,587 (`4,567`) |
+| `rad_ch2_diffnorm` | 3,246 (202 / 804) | 2,772 (224 / 637) | 5,978 (`3,208` trim/chrome -> `fh4_reflector` + `18` `LIGHTS` + `2,752` diel) | 3,246 (`3,246`) |
+| **Combined** | **7,833 (416 / 2,058)** | **5,334 (365 / 1,281)** | **13,074 (`7,760` met + `5,314` diel)** | **7,833 (`7,813`)** |
+
+All 93 remaining non-backing `rad_ch{1,2}_diffnorm` draws (`black_glass` 60,
+`glass` 20, `None` 10, `window` 2, `mirrorLeft` 1) keep their existing
+techniques. `Lights` cells increase from `14,418 -> 17,747 (+3,329)` with
+`0` lost windows.
+
+Eight paired `--host-free` `fh4 fleet` packages (6 affected cars + 2 untouched
+controls `MAZ_RX7_97` and `AUD_RS2_95`) pass `dsfcar.validate == []` and
+`upvh lint` `0 problem(s)` on all 16 builds; both controls have byte-identical
+ZIP members and `0` changed pixels. Zoomed ClearDay (`car_render.DAY_LIT`,
+420 × 280 front-left headlamp) before/after renders confirm pitch-black
+housings are restored to metallic PBR reflectance:
+
+| Car (Shader) | `car.sp` | Target (DSF m) | ClearDay changed px (max Δ) |
+| --- | :---: | :---: | ---: |
+| `AUD_RS5_11` (`rad_ch1`) | changed | `0.542, -0.083, 2.094` | 18,035 (162) |
+| `BMW_Z4_11` (`rad_ch1`) | changed | `0.526, -0.079, 1.940` | 20,835 (148) |
+| `JAG_XKRS_12` (`rad_ch1`) | changed | `0.542, -0.089, 2.184` | 16,485 (169) |
+| `AUD_RS3_11` (`rad_ch2`) | changed | `0.522, -0.044, 2.045` | 18,410 (162) |
+| `NIS_370Z_10` (`rad_ch1+2`) | changed | `0.552, -0.030, 1.979` | 22,472 (166) |
+| `BMW_M4GTS_16` (`rad_ch1+2`) | changed | `0.554, -0.068, 2.060` | 23,562 (161) |
+| `MAZ_RX7_97` / `AUD_RS2_95` (controls) | byte-identical | — | 0 / 0 |
+
+Still open under `#1244`: PR C (scale-invariant FH4 emission chromaticity &
+RGB emission maps) and PR D (`(int_)m_ch{1,2}normglossalphaemissive` metallic
+IBL & emission masks on active `LIGHTS` draws).
+
 ## Remaining work
 
 FH4 normal maps, other shader layers and view-dependent coefficients
