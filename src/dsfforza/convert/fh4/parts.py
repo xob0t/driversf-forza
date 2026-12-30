@@ -142,6 +142,13 @@ class FenderSection(carbin.SubSection):
     assembly: str | None = field(default=None, compare=False)
 
 
+@dataclass
+class BumperRadiatorSection(carbin.SubSection):
+    """Retain stock FH4 BumperF recessed radiator identity for legacy-host role-37 gating."""
+
+    assembly: str | None = field(default=None, compare=False)
+
+
 _FENDER_EXCLUDE_PREFIXES = ("trunkbay", "storagerbay", "enginebay", "wiper", "wingmirror", "mirrorbase")
 
 
@@ -291,6 +298,7 @@ def add(
     lid_bind=None,
     exhaust=False,
     fender=False,
+    bumper_radiator=False,
     batch=False,
 ):
     zero = (0.0, 0.0, 0.0)
@@ -310,6 +318,8 @@ def add(
         sub = ExhaustDraw(*args, assembly)
     elif fender:
         sub = FenderSection(*args, assembly)
+    elif bumper_radiator:
+        sub = BumperRadiatorSection(*args, assembly)
     elif assembly:
         sub = fh4_forzavista.DrivingSection(*args, assembly)
     else:
@@ -705,6 +715,105 @@ def _view_roles(kind, part, mesh, mat, lods, driver, inserts, sheets, routes, *,
     return tech, exterior, driver, cockpit, route
 
 
+def _emit_lod_with_inner_backing(
+    sections,
+    *,
+    kind,
+    ext_name,
+    ext_tech,
+    ext_vertices,
+    indices,
+    lods,
+    model,
+    mesh,
+    mat,
+    assembly,
+    lid_bind,
+    exhaust,
+    is_fender,
+    origin,
+    dial,
+    route,
+    inner_backing,
+):
+    """Emit exterior LODs, splitting topology-verified inner backing into `front_struct_fh4`."""
+    expected = "body" if kind == "Fenders" else ("bumperFa" if kind == "BumperF" else None)
+    can_split = (
+        inner_backing
+        and expected is not None
+        and ext_name == expected
+        and lid_bind is None
+        and origin is None
+        and dial is None
+        and not exhaust
+        and route is None
+    )
+    tri_arr = indices.reshape(-1, 3) if can_split else None
+    is_rad = kind == "BumperF"
+    added_ext = []
+    for lod in lods:
+        rmask = inner_backing.get((id(model), id(mesh), lod)) if can_split else None
+        if rmask is None or len(rmask) != len(tri_arr):
+            _add_mesh(
+                sections,
+                ext_name,
+                lod,
+                ext_tech,
+                ext_vertices,
+                indices,
+                emblem=getattr(mat, "wheel_emblem", None),
+                assembly=assembly,
+                lid_bind=lid_bind,
+                exhaust=exhaust,
+                fender=is_fender,
+                origin=origin,
+                dial=dial,
+            )
+            added_ext.append(sections[ext_name].subsections[-1])
+            continue
+        if bool(rmask.all()):
+            _add_mesh(
+                sections,
+                fh4_backing.INNER_BACKING_SECTION,
+                lod,
+                ext_tech,
+                ext_vertices,
+                indices,
+                assembly=assembly,
+                bumper_radiator=is_rad,
+            )
+            continue
+        fs_verts, fs_inv = _extract_sub_pool(ext_vertices, tri_arr[rmask])
+        _add_mesh(
+            sections,
+            fh4_backing.INNER_BACKING_SECTION,
+            lod,
+            ext_tech,
+            fs_verts,
+            fs_inv,
+            assembly=assembly,
+            bumper_radiator=is_rad,
+        )
+        rem_verts, rem_inv = _extract_sub_pool(ext_vertices, tri_arr[~rmask])
+        _add_mesh(
+            sections,
+            ext_name,
+            lod,
+            ext_tech,
+            rem_verts,
+            rem_inv,
+            emblem=getattr(mat, "wheel_emblem", None),
+            assembly=assembly,
+            lid_bind=lid_bind,
+            exhaust=exhaust,
+            fender=is_fender,
+            origin=origin,
+            dial=dial,
+        )
+        added_ext.append(sections[ext_name].subsections[-1])
+    return added_ext
+
+
 def _emit_exterior_lods(
     sections,
     root_lids,
@@ -727,6 +836,7 @@ def _emit_exterior_lods(
     origin,
     dial,
     skeleton=None,
+    inner_backing=None,
 ):
     ext_tech, ext_vertices = _exterior_draw(tech, vertices, route)
     ext_name, exhaust = _exhaust_binding(kind, ext_name, model, mesh, mat, spec)
@@ -751,26 +861,29 @@ def _emit_exterior_lods(
         if lods
         else False
     )
-    for lod in lods:
-        _add_mesh(
-            sections,
-            ext_name,
-            lod,
-            ext_tech,
-            ext_vertices,
-            indices,
-            emblem=getattr(mat, "wheel_emblem", None),
-            assembly=assembly,
-            lid_bind=lid_bind,
-            exhaust=exhaust,
-            fender=is_fender,
-            origin=origin,
-            dial=dial,
-        )
-    if lods:
+    added = _emit_lod_with_inner_backing(
+        sections,
+        kind=kind,
+        ext_name=ext_name,
+        ext_tech=ext_tech,
+        ext_vertices=ext_vertices,
+        indices=indices,
+        lods=lods,
+        model=model,
+        mesh=mesh,
+        mat=mat,
+        assembly=assembly,
+        lid_bind=lid_bind,
+        exhaust=exhaust,
+        is_fender=is_fender,
+        origin=origin,
+        dial=dial,
+        route=route,
+        inner_backing=inner_backing,
+    )
+    if added:
         subs = sections[ext_name].subsections
-        ext_idx = len(subs) - len(lods)
-        added = subs[ext_idx:]
+        ext_idx = len(subs) - len(added)
         light_panels.record(kind, ext_name, part, model, mesh, added)
         mat_name = getattr(mat, "name", "")
         root_lids.record(
@@ -1474,6 +1587,16 @@ class _LightPanelTracker:
         cls._commit_dst_chunks(sections, dst_chunks, removed_by_src)
 
 
+def _collect_model_backing(backing, sections, kind, model, mask, backing_section, first, first_fs):
+    fs_sec = sections.get(fh4_backing.INNER_BACKING_SECTION)
+    if kind == "Fenders" and fs_sec is not None and len(fs_sec.subsections) > first_fs:
+        backing.extend(
+            fh4_backing.collect(kind, model, mask, sections.get(backing_section), first, extra=((fs_sec, first_fs),))
+        )
+    else:
+        backing.extend(fh4_backing.collect(kind, model, mask, sections.get(backing_section), first))
+
+
 def read_parts(
     lib,
     scene,
@@ -1504,17 +1627,20 @@ def read_parts(
     parts = list(models(lib, scene, tyres, spec, hidden=hidden))
     fh4_forzavista.collect(lib, parts, forzavista)
     panes = inner_panes(parts)
+    inner_backing = fh4_backing.plan_stationary_inner_backing(parts, panes)
     panels, inserts, bindings = _window_panels(parts, panes, archive, door_panes, door_bones)
     pivots.update(dial_bindings(parts, inputs))
     routes = _plan_badges(lib, sheets, parts, panes)
-    driver_meshes = _DriverMeshes(cabin, sheets.cabin_routes, sheets.cabin_emboss)
-    shared = _shared_rim(scene, tyres)
+    driver_meshes, shared = _DriverMeshes(cabin, sheets.cabin_routes, sheets.cabin_emboss), _shared_rim(scene, tyres)
     parts.reverse()
     while parts:
         kind, model, mask, shift, rear = parts.pop()
         assembly = fh4_forzavista.model_assembly(model)
         backing_section = PANELS[kind.casefold()] if kind in fh4_backing.BUMPER_ROLES else "body"
-        first = len(getattr(sections.get(backing_section), "subsections", ()))
+        first, first_fs = (
+            len(getattr(sections.get(backing_section), "subsections", ())),
+            len(getattr(sections.get(fh4_backing.INNER_BACKING_SECTION), "subsections", ())),
+        )
         _fork_rear_wheel(sections, shared=shared, kind=kind)
         for mesh, part, mat, lods, driver in selected_meshes(kind, model, mask, panes):
             name = "rear_wheel" if rear else section_for_mesh(kind, part, model, mesh, pivots, articulated=has_clips)
@@ -1626,6 +1752,7 @@ def read_parts(
                 origin=origin,
                 dial=dial,
                 skeleton=skeleton,
+                inner_backing=inner_backing,
             )
             if driver and kind == "Dash" and part in inputs and part in pivots:
                 _add_mesh(cabin, part + "_min", 0, tech, vertices, indices)
@@ -1654,7 +1781,7 @@ def read_parts(
                     digital=digital,
                     banner_sheet=banner_sheet,
                 )
-        backing.extend(fh4_backing.collect(kind, model, mask, sections.get(backing_section), first))
+        _collect_model_backing(backing, sections, kind, model, mask, backing_section, first, first_fs)
     _emit_deferred_cockpit(deferred_cockpit, driver_meshes, sheets, hubs, bindings, door_bones, skeleton=skeleton)
     driver_meshes.finish()
     _finish_sections((*sections.values(), *cabin.values()))

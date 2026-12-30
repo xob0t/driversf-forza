@@ -4,6 +4,7 @@ geometry, hierarchy)."""
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from dataclasses import replace
 
 import numpy as np
 
@@ -183,12 +184,59 @@ class DamagePlan(
         self.report: dict = {"panels": {}}
         self._mirror_plan_report: dict = {}
 
+    def _host_free_layout_with_front_struct(self, layout):
+        """Restore `Fenders` `front_struct_fh4` triangles into `panel_tris[38]` for
+        `_build_host_free_field` so moving undercarriage tubs out of `body` never
+        alters `_split_front_structure_tris` or triggers a 12-tri bounding-box fallback
+        (e.g. ALF_4C_14, LAM_DiabloGTR_99)."""
+        body = getattr(self.car, "body", None)
+        if not body or not hasattr(layout, "panel_tris"):
+            return layout
+        fs_sec = next((s for s in body if s.name == "front_struct_fh4"), None)
+        if fs_sec is None:
+            return layout
+        from dsfforza.convert.fh4.parts import BumperRadiatorSection
+        from dsfforza.formats.carbin import pool_arrays
+
+        lods = [sub.lod for s in body for sub in s.subsections if sub.lod > 0]
+        if not lods:
+            return layout
+        finest = min(lods)
+        dy, dz = self.place.dy, self.place.dz
+        chunks = []
+        for sub in fs_sec.subsections:
+            if sub.lod != finest or isinstance(sub, BumperRadiatorSection):
+                continue
+            t_arr = sub.tri_array()
+            if not len(t_arr):
+                continue
+            pos = pool_arrays(fs_sec.vertices_for(sub))[0][t_arr]
+            placed = np.empty_like(pos, dtype=np.float64)
+            placed[:, :, 0] = -pos[:, :, 0]
+            placed[:, :, 1] = pos[:, :, 1] + dy
+            placed[:, :, 2] = -pos[:, :, 2] + dz
+            chunks.append(placed)
+        if not chunks:
+            return layout
+        extra = chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
+        panel_tris = dict(layout.panel_tris)
+        base_38 = panel_tris.get(38)
+        panel_tris[38] = np.concatenate((base_38, extra), axis=0) if base_38 is not None and len(base_38) else extra
+        paint_map = dict(getattr(layout, "panel_tris_paint", None) or {})
+        base_paint = paint_map.get(38)
+        if base_paint is not None and base_38 is not None and len(base_paint) == len(base_38):
+            paint_map[38] = np.concatenate((base_paint, np.zeros(len(extra), dtype=bool)))
+        elif base_38 is None or not len(base_38):
+            paint_map[38] = np.zeros(len(extra), dtype=bool)
+        return replace(layout, panel_tris=panel_tris, panel_tris_paint=paint_map)
+
     def _init_host_fields(self, stream, full, exterior, interior, nonr, host_cache, host_free_layout) -> None:
         """Initialise panel map and crush/UV1 fields from either Forza layout (host-free) or the donor."""
         if self._host_free_mesh:
             self.panels = host_panels(self.upvh, payload(stream, child(nonr, "MODL")))
+            field_layout = self._host_free_layout_with_front_struct(host_free_layout)
             self.full_field = self.ext_field = _build_host_free_field(
-                self.panels, host_free_layout, self.upvh, norm_box=self.forza_box
+                self.panels, field_layout, self.upvh, norm_box=self.forza_box
             )
             self.int_uv1 = None
             return
@@ -369,6 +417,30 @@ class DamagePlan(
         c, s = self.forza_box.centre, self.forza_box.size
         return tuple((p[a] - c[a]) / (s[a] / 2) for a in range(3))
 
+    def _assign_fixed_section(self, section, lod: int, roles, assigned, out: _AssignMap, per_section: dict) -> None:
+        pair = assigned or self._first(roles) or self.chassis
+        radiator_pair = None
+        bumper_rad_cls = None
+        if assigned is None and section.name == "front_struct_fh4" and self._first((37,)) is None:
+            # In legacy host mode without role 37, keep BumperF radiators on bumperFa (role 35)
+            # rather than rigid chassis (38) so they crush with the bumper and never poke through.
+            from dsfforza.convert.fh4.parts import BumperRadiatorSection
+
+            bumper_rad_cls = BumperRadiatorSection
+            radiator_pair = self._first((35, 38)) or self.chassis
+        counts: Counter = Counter()
+        for sub in section.subsections:
+            if sub.lod != lod:
+                continue
+            n_t = len(sub.tri_array())
+            if not n_t:
+                continue
+            sub_pair = radiator_pair if bumper_rad_cls is not None and isinstance(sub, bumper_rad_cls) else pair
+            out.set_sub_uniform(id(sub), sub_pair, n_t)
+            counts[sub_pair] += n_t
+        if counts:
+            per_section[section.name] = counts
+
     def assignment(self, sections, lod: int) -> dict:
         """{(id(sub), triangle index): panel pair} for every body triangle at `lod`."""
         from dsfforza.convert import forza_materials as fm
@@ -438,18 +510,7 @@ class DamagePlan(
             is_interior_sec = section.name.lower() == "interior"
             assigned = self.independent.sections.get(section.name) if self.independent else None
             if assigned is not None or (kind == "fixed" and not is_interior_sec):
-                pair = assigned or self._first(roles) or self.chassis
-                total_t = 0
-                for sub in section.subsections:
-                    if sub.lod != lod:
-                        continue
-                    n_t = len(sub.tri_array())
-                    if not n_t:
-                        continue
-                    out.set_sub_uniform(id(sub), pair, n_t)
-                    total_t += n_t
-                if total_t:
-                    per_section[section.name] = Counter({pair: total_t})
+                self._assign_fixed_section(section, lod, roles, assigned, out, per_section)
                 continue
             mixed = fm.glass_name(section.name) in mixed_lamps
             if not mixed and kind == "fixed" and is_interior_sec:

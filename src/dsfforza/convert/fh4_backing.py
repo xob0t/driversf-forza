@@ -15,6 +15,8 @@ BUMPER_ROLES = {"BumperF": 35, "BumperR": 36}  # UPVH part roles, see damage/cor
 FRONT_STRUCTURE = 37  # UPVH body roles, see damage/core.py
 CHASSIS = 38
 RETURN_MATERIALS = {"body_fh4", "dsf_trim_art"}
+INNER_BACKING_SECTION = "front_struct_fh4"
+RADIATOR_TOKENS = ("radiator", "innercooler", "intercooler")
 
 
 @dataclass
@@ -58,13 +60,20 @@ def _pieces(xyz, indices):
             yield np.asarray(tris), [(a, b) for a, b in edges if (b, a) not in unique]
 
 
-def _contacts(body, subs, lod, pieces):
+def _iter_section_subs(body, subs, extra=()):
+    """Yield `(lod_vertices, sub)` over `body`'s slice and any extra `(section, start)` slices."""
+    yield from ((body.lod_vertices, sub) for sub in subs)
+    for sec, start in extra:
+        if sec is not None:
+            yield from ((sec.lod_vertices, sub) for sub in sec.subsections[start:])
+
+
+def _contacts(body, subs, lod, pieces, extra=()):
     allowed = {"body_fh4", "dsf_trim_art", "chrome"}
     wanted = {(a, b) for _, edges in pieces for a, b in edges}
     wanted |= {(b, a) for a, b in wanted}
     links = defaultdict(list)
-    pool = body.lod_vertices
-    for sub in subs:
+    for pool, sub in _iter_section_subs(body, subs, extra):
         if sub.lod != lod:
             continue
         for k, tri in enumerate(sub.tri_array().tolist()):
@@ -203,7 +212,7 @@ def _attachment_unpaired(model, meshes, lod):
     return counts, out_edges, in_edges
 
 
-def _t_junction_bridges(kind, model, meshes, body, first, lod, pieces, contacts):
+def _t_junction_bridges(kind, model, meshes, body, first, lod, pieces, contacts, extra=()):
     """Resolve unpaired backing edges (a, b) with a unique 2-hop unpaired skin path
     (b -> mid -> a) where unpaired_deg(mid) == (1, 1)."""
     open_edges = {e for i, hits in contacts.items() for e, hit in zip(pieces[i][1], hits, strict=True) if hit is None}
@@ -227,8 +236,7 @@ def _t_junction_bridges(kind, model, meshes, body, first, lod, pieces, contacts)
 
     needed = {edge for (a, b), mid in raw.items() for edge in ((b, mid), (mid, a))}
     links = defaultdict(list)
-    pool = body.lod_vertices
-    for sub in body.subsections[first:]:
+    for pool, sub in _iter_section_subs(body, body.subsections[first:], extra):
         if sub.lod != lod:
             continue
         for k, tri in enumerate(sub.tri_array().tolist()):
@@ -368,12 +376,12 @@ def _group_boundary(group, pieces, contacts, source, bridges):
     return anchors, votes, has_external
 
 
-def _closed_returns(kind, model, meshes, body, first, lod, xyz, pieces, contacts, painted):
+def _closed_returns(kind, model, meshes, body, first, lod, xyz, pieces, contacts, painted, extra=()):
     """Close the whole return before adding any still missing pieces."""
     required = {"paint", "frame"}
     if kind.casefold() == "fenders":
         required.add("undercarriage")
-    bridges = _t_junction_bridges(kind, model, meshes, body, first, lod, pieces, contacts)
+    bridges = _t_junction_bridges(kind, model, meshes, body, first, lod, pieces, contacts, extra=extra)
     groups = list(_return_groups(pieces, contacts, bridges))
     if not groups:
         return
@@ -584,8 +592,175 @@ def bumper_panel(panels, role):
     return panel.pair
 
 
-def _collect_lod(kind, model, meshes, body, first, lod, xyz, normals, pieces, colour, *, platform, bumper):
-    contacts = dict(_contacts(body, body.subsections[first:], lod, pieces))
+def _mat_base(mat) -> str:
+    name = getattr(mat, "name", None)
+    return name.split("|")[0].lower() if isinstance(name, str) else ""
+
+
+def _is_root_unskinned(model, mesh) -> bool:
+    skin = getattr(mesh, "skinning_elements_count", 0)
+    if not isinstance(skin, int) or isinstance(skin, bool) or skin:
+        return False
+    bones = getattr(getattr(model, "skeleton", None), "bones", None)
+    idx = getattr(mesh, "bone_index", None)
+    return (
+        isinstance(bones, (list, tuple))
+        and isinstance(idx, int)
+        and not isinstance(idx, bool)
+        and 0 <= idx < len(bones)
+        and getattr(bones[idx], "name", None) == "root"
+    )
+
+
+def _is_inner_backing_candidate(kind: str, model, mesh, mat) -> bool:
+    rp = getattr(mesh, "render_pass", None)
+    if isinstance(rp, bool) or rp != 0x11 or not _is_root_unskinned(model, mesh):
+        return False
+    base = _mat_base(mat)
+    if kind == "Fenders":
+        return base.startswith("undercarriage")
+    if kind == "BumperF":
+        return any(tok in base for tok in RADIATOR_TOKENS)
+    return False
+
+
+def _position_components(xyz: np.ndarray, tris: np.ndarray) -> list[np.ndarray]:
+    """Partition triangles (T, 3) into exact position-welded connected components."""
+    from dsfforza.convert.damage.parts import part_components
+
+    if not len(tris):
+        return []
+    pts = list(map(tuple, xyz.tolist()))
+    keys = [[pts[a], pts[b], pts[c]] for a, b, c in tris.tolist()]
+    groups: dict[int, list[int]] = defaultdict(list)
+    for ti, group in enumerate(part_components(keys)):
+        groups[group].append(ti)
+    return [np.asarray(idxs, dtype=np.intp) for idxs in groups.values()]
+
+
+def _collect_kind_draws(kind: str, entries, panes):
+    """Gather candidate and opaque non-frame skin draws across all exterior models of `kind`."""
+    from dsfforza.convert import fh4
+
+    target_sec = "body" if kind == "Fenders" else "bumperFa"
+    raw_draws = []
+    has_candidate = False
+    for model, mask, shift in entries:
+        att = getattr(model, "attachment", None)
+        att_path = att[1] if isinstance(att, (tuple, list)) and len(att) >= 2 else None
+        for mesh, part, mat, lods, _ in fh4.selected_meshes(kind, model, mask, panes):
+            rp = getattr(mesh, "render_pass", None)
+            if not lods or isinstance(rp, bool) or rp != 0x11:
+                continue
+            if (
+                fh4.section_name(kind, part, mesh_name=getattr(mesh, "name", None), attachment_path=att_path)
+                != target_sec
+            ):
+                continue
+            mname = getattr(mat, "name", None)
+            if not isinstance(mname, str) or mname.casefold() == "backfacinggeo":
+                continue
+            if _mat_base(mat) == "frame":
+                continue
+            is_cand = _is_inner_backing_candidate(kind, model, mesh, mat)
+            has_candidate = has_candidate or is_cand
+            raw_draws.append((is_cand, model, mesh, shift, lods))
+    if not has_candidate:
+        return [], []
+    cands, skins = [], []
+    for is_cand, model, mesh, shift, lods in raw_draws:
+        xyz, _, _, indices = fh4.decode(model, mesh, shift)
+        tris = indices.reshape(-1, 3)
+        if not len(tris):
+            continue
+        item = (model, mesh, xyz, tris, frozenset(lods))
+        (cands if is_cand else skins).append(item)
+    return cands, skins
+
+
+def _eval_inner_backing_lod(kind: str, lod: int, cands: list, skins: list, plan: dict) -> None:
+    """Apply zero-fit topological invariants per position-welded component at `lod`."""
+    skin_pts: set[tuple[float, float, float]] = set()
+    skin_chunks = []
+    for _, _, s_xyz, s_tris, s_lods in skins:
+        if lod not in s_lods:
+            continue
+        skin_pts.update(map(tuple, s_xyz[np.unique(s_tris)].tolist()))
+        skin_chunks.append(s_xyz[s_tris])
+    if not skin_chunks:
+        return
+    skin_tris = np.concatenate(skin_chunks, axis=0).astype(np.float64)
+    skin_lo, skin_hi = skin_tris.min(axis=(0, 1)), skin_tris.max(axis=(0, 1))
+    skin_tlo, skin_thi = skin_tris.min(axis=1), skin_tris.max(axis=1)
+    check_recess = kind == "BumperF"
+
+    for model, mesh, xyz, tris, lods in cands:
+        if lod not in lods:
+            continue
+        routed = np.zeros(len(tris), dtype=bool)
+        for idxs in _position_components(xyz, tris):
+            ctris = tris[idxs]
+            cpts = xyz[np.unique(ctris)]
+            lo, hi = cpts.min(axis=0), cpts.max(axis=0)
+            # 1. Centreline-straddling (cannot belong to a single L/R wing 33/34).
+            if not (lo[0] < 0.0 < hi[0]):
+                continue
+            # 3. Strictly inboard in X of the opaque non-frame skin.
+            if not (lo[0] >= skin_lo[0] and hi[0] <= skin_hi[0]):
+                continue
+            # 5 (BumperF only). Strictly recessed behind the front bumper nose (Forza -Z forward).
+            if check_recess and not (lo[2] > skin_lo[2]):
+                continue
+            # 2. Zero shared-vertex contacts with opaque non-frame skin.
+            if not set(map(tuple, cpts.tolist())).isdisjoint(skin_pts):
+                continue
+            # 4. Zero strict 3D triangle intersections against opaque non-frame skin.
+            if _intersects_shell(xyz[ctris], skin_tris, skin_tlo, skin_thi):
+                continue
+            routed[idxs] = True
+        if routed.any():
+            plan[(id(model), id(mesh), lod)] = routed
+
+
+def plan_stationary_inner_backing(parts, panes) -> dict[tuple[int, int, int], np.ndarray]:
+    """Identify topology-verified stationary FH4 inner backing components for `front_struct_fh4`.
+
+    Returns `{(id(model), id(mesh), lod): bool_tri_mask}` for:
+    - Stock exterior `Fenders` `undercarriage*` inner wheel-arch tubs;
+    - Stock exterior `BumperF` recessed `*radiator*`/`*innercooler*`/`*intercooler*` cores.
+    """
+    from dsfforza.convert import fh4
+
+    by_kind: dict[str, list] = defaultdict(list)
+    for kind, model, mask, shift, rear in parts:
+        if rear:
+            continue
+        k = fh4.part_type(kind)
+        if k not in ("Fenders", "BumperF"):
+            continue
+        groups = getattr(model, "draw_groups", 0)
+        meshes = getattr(model, "meshes", None)
+        if (
+            not isinstance(groups, int)
+            or isinstance(groups, bool)
+            or not (groups & fh4.EXTERIOR)
+            or not isinstance(meshes, (list, tuple))
+        ):
+            continue
+        by_kind[k].append((model, mask, shift))
+
+    plan: dict[tuple[int, int, int], np.ndarray] = {}
+    for kind, entries in by_kind.items():
+        cands, skins = _collect_kind_draws(kind, entries, panes)
+        if not cands or not skins:
+            continue
+        for lod in sorted({lod for *_, lods in cands for lod in lods}):
+            _eval_inner_backing_lod(kind, lod, cands, skins, plan)
+    return plan
+
+
+def _collect_lod(kind, model, meshes, body, first, lod, xyz, normals, pieces, colour, *, platform, bumper, extra=()):
+    contacts = dict(_contacts(body, body.subsections[first:], lod, pieces, extra=extra))
     painted = set()
     if not bumper:
         for i, hits in contacts.items():
@@ -599,14 +774,16 @@ def _collect_lod(kind, model, meshes, body, first, lod, xyz, normals, pieces, co
             yield Backing(lod, xyz, normals, tris, colour, hits, CHASSIS)
         return
     role = BUMPER_ROLES.get(kind, FRONT_STRUCTURE)
-    for tris, hits in _closed_returns(kind, model, meshes, body, first, lod, xyz, pieces, contacts, painted):
+    for tris, hits in _closed_returns(
+        kind, model, meshes, body, first, lod, xyz, pieces, contacts, painted, extra=extra
+    ):
         yield Backing(lod, xyz, normals, tris, colour, hits, role)
     if not bumper:
         for tris in _free_fender_screens(model, meshes, lod, xyz, pieces):
             yield Backing(lod, xyz, normals, tris, colour, [], FRONT_STRUCTURE)
 
 
-def collect(kind, model, mask, body, first):
+def collect(kind, model, mask, body, first, *, extra=()):
     prefix = PREFIX.get(kind.casefold())
     if body is None or not prefix or not hasattr(model, "backing_flags"):
         return
@@ -646,7 +823,19 @@ def collect(kind, model, mask, body, first):
         pieces = list(_pieces(xyz, indices))
         for lod in lods:
             yield from _collect_lod(
-                kind, model, meshes, body, first, lod, xyz, normals, pieces, colour, platform=platform, bumper=bumper
+                kind,
+                model,
+                meshes,
+                body,
+                first,
+                lod,
+                xyz,
+                normals,
+                pieces,
+                colour,
+                platform=platform,
+                bumper=bumper,
+                extra=extra,
             )
 
 
