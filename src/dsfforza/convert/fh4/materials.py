@@ -944,6 +944,59 @@ LBK_SCALES = {
     "lbk_ch1normal_ch3illumination": LBK_CH3_F0,
 }
 
+# rad_ch1_diffnorm / rad_ch2_diffnorm CarLightScenario.pc.pso
+# (CBMP @0x65c, TXMP @0x908, PS L108-121, L1222-1235, L1244-1265; research/fh4-lenses.md, #1244):
+# - [15].x (94634471): diffuse map switch -> T5[16] (3165326196 @ UV0*142355561 | 3394122313 @ UV1*822378793)
+# - [15].y (2560295535): IsMetal -> metal D=0, F0=[1]*[2] (2475239088 * (2946951298 | 3222774398));
+#   dielectric D=[0] (4111874494) or T5[16], F0=[3] (707099360, 0.04 on 100% of stock draws); gloss [12].y (1391041955).
+RAD_DIFFNORM_DIFFUSE = 4111874494
+RAD_DIFFNORM_DIELECTRIC_F0 = 707099360
+RAD_DIFFNORM_USE_MAP = 94634471
+RAD_DIFFNORM_GLOSS = 1391041955
+RAD_DIFFNORM_TINTS = {
+    "rad_ch1_diffnorm": 2946951298,
+    "rad_ch2_diffnorm": 3222774398,
+}
+RAD_DIFFNORM_MAPS = {
+    "rad_ch1_diffnorm": (3165326196, 142355561, 0),
+    "rad_ch2_diffnorm": (3394122313, 822378793, 1),
+}
+_RAD_DIELECTRIC_F0 = 0.04
+_RAD_DIELECTRIC_F0_TOL = 1e-4
+
+
+def _rad_rgb(fields, key) -> tuple[float, float, float] | None:
+    """Validate a 3- or 4-component non-negative finite linear RGB parameter."""
+    return _banner_base_rgb(fields.get(key))
+
+
+def _is_rad_dielectric_f0(f0: tuple[float, float, float]) -> bool:
+    return all(abs(c - _RAD_DIELECTRIC_F0) <= _RAD_DIELECTRIC_F0_TOL for c in f0)
+
+
+def _rad_diffnorm_pbr(shader, fields) -> tuple[bool, float] | None:
+    """Validated (is_metal, gloss) for rad_ch{1,2}_diffnorm under FORZA_FH4LampBacking."""
+    if not isinstance(fields, dict):
+        return None
+    metal = getattr(fields.get(LIGHTING_IS_METAL), "value", None)
+    if not isinstance(metal, bool):
+        return None
+    gloss = _unit_num(fields, RAD_DIFFNORM_GLOSS)
+    if gloss is None:
+        return None
+    if metal:
+        if _rad_rgb(fields, LIGHTING_METAL_F0) is None or _rad_rgb(fields, RAD_DIFFNORM_TINTS[shader]) is None:
+            return None
+        return True, gloss
+    if getattr(fields.get(RAD_DIFFNORM_USE_MAP), "value", None) is not False:
+        return None
+    diel_f0 = _rad_rgb(fields, RAD_DIFFNORM_DIELECTRIC_F0)
+    if diel_f0 is None or not _is_rad_dielectric_f0(diel_f0):
+        return None
+    if _rad_rgb(fields, RAD_DIFFNORM_DIFFUSE) is None:
+        return None
+    return False, gloss
+
 
 def backing_pbr(params):
     """CarLightScenario material constants, independent of the lamp function."""
@@ -955,6 +1008,8 @@ def backing_pbr(params):
         getattr(fields.get(key), "value", None) == 72 for key in (fh4_lamps.LIGHT_OFFSET, fh4_lamps.EMISSIVE_OFFSET)
     ):
         return None  # Offset_MarkerLight is unresolved (#1243).
+    if shader in RAD_DIFFNORM_TINTS:
+        return _rad_diffnorm_pbr(shader, fields)
     if shader in METAL_LIGHTING:
         metal = getattr(fields.get(LIGHTING_IS_METAL), "value", None)
     elif shader in LBK_SCALES or shader in ("lighting_ch1normlitertint", "lighting_flashinglights_001"):
@@ -976,6 +1031,14 @@ def backing_pbr(params):
 
 def reflector_f0(shader, params, *, texture_fallback=False):
     """Linear normal-incidence reflectance, before the sheet's sRGB encode."""
+    if shader in RAD_DIFFNORM_TINTS:
+        if not isinstance(params, dict) or getattr(params.get(LIGHTING_IS_METAL), "value", None) is not True:
+            return None
+        base = _rad_rgb(params, LIGHTING_METAL_F0)
+        tint = _rad_rgb(params, RAD_DIFFNORM_TINTS[shader])
+        if base is None or tint is None:
+            return None
+        return tuple(b * t for b, t in zip(base, tint, strict=True))
     if shader == "lighting_flashinglights_001" or (
         shader in METAL_LIGHTING and getattr(params.get(LIGHTING_IS_METAL), "value", None) is True
     ):
@@ -1674,8 +1737,100 @@ def _clc_metal_swatch(ns, shader, params):
     return fh4_forzavista.reflectance(c0 * tint, (f_cc, f_cc, f_cc))
 
 
+def _decode_unorm_rgb_bytes(data: bytes | None) -> np.ndarray | None:
+    """Decode an UNORM/SRGB DX10 DDS payload to hardware-linear float64 RGB (H, W, 3).
+
+    Honors D3D11 sRGB decode on DXGI 29/72/75/78/99, linear UNORM on
+    28/71/74/77/80/98, and BC4 missing-channel zero fill. Fails closed on
+    float, signed, truncated, or corrupt payloads.
+    """
+    if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) < 148:
+        return None
+    if bytes(data[:4]) != b"DDS " or bytes(data[84:88]) != b"DX10":
+        return None
+    fmt = struct.unpack_from("<I", data, 128)[0]
+    if fmt not in UNORM_MASK_FORMATS:
+        return None
+    h, w = struct.unpack_from("<II", data, 12)
+    if w <= 0 or h <= 0:
+        return None
+    if fmt in (28, 29):
+        if len(data) < 148 + w * h * 4:
+            return None
+        rgb_u8 = np.frombuffer(data, np.uint8, w * h * 4, 148).reshape(h, w, 4)[:, :, :3]
+    else:
+        block_bytes = 8 if fmt in (71, 72, 80) else 16
+        if len(data) < 148 + ((w + 3) // 4) * ((h + 3) // 4) * block_bytes:
+            return None
+        decoded = fh4_calipers._decode_dds_rgba(bytes(data))
+        if decoded is None or decoded[0].shape[:2] != (h, w):
+            return None
+        rgb_u8 = decoded[0][:, :, :3]
+    if fmt == 80:
+        out = np.zeros((h, w, 3), dtype=np.float64)
+        out[:, :, 0] = rgb_u8[:, :, 0].astype(np.float64) / 255.0
+        return out
+    if fmt in SRGB_MASK_FORMATS:
+        return fh4_emblems._SRGB_TO_LINEAR[rgb_u8]
+    return rgb_u8.astype(np.float64) / 255.0
+
+
+def _unorm_map_mean(ns, field) -> tuple[float, float, float] | None:
+    """Cached per-car hardware-linear area mean of an UNORM/SRGB FH4 texture."""
+    if not isinstance(ns, dict) or "Texture" not in ns:
+        return None
+    path = getattr(field, "path", None)
+    if not isinstance(path, str) or not path:
+        return None
+    averages = ns.setdefault("rad_surface_averages", {})
+    key = path.replace("\\", "/").casefold()
+    if key not in averages:
+        data = fh4_calipers._load_dds_bytes(ns, path, {})
+        lin = _decode_unorm_rgb_bytes(data)
+        if lin is None or not lin.size:
+            averages[key] = None
+        else:
+            mean = lin.mean(axis=(0, 1))
+            averages[key] = (float(mean[0]), float(mean[1]), float(mean[2]))
+    return averages[key]
+
+
+def _rad_diffnorm_swatch(ns, shader, params):
+    """Clean Lights/surface colour for rad_ch{1,2}_diffnorm (CBMP @0x65c, PS L108-121)."""
+    if not isinstance(params, dict):
+        return None
+    metal = getattr(params.get(LIGHTING_IS_METAL), "value", None)
+    if not isinstance(metal, bool):
+        return None
+    if metal:
+        f0 = reflector_f0(shader, params)
+        return srgb_tint_rgb(f0) if f0 is not None else None
+    use_map = getattr(params.get(RAD_DIFFNORM_USE_MAP), "value", None)
+    if not isinstance(use_map, bool):
+        return None
+    diel_f0 = _rad_rgb(params, RAD_DIFFNORM_DIELECTRIC_F0)
+    if diel_f0 is None or any(c > 1.0 for c in diel_f0):
+        return None
+    if not use_map:
+        diff = _rad_rgb(params, RAD_DIFFNORM_DIFFUSE)
+        if diff is None:
+            return None
+        if _is_rad_dielectric_f0(diel_f0):
+            return srgb_tint_rgb(diff)
+        return srgb_tint_rgb(tuple(d * (1.0 - f) + f for d, f in zip(diff, diel_f0, strict=True)))
+    tex_key, tiling_key, _ = RAD_DIFFNORM_MAPS[shader]
+    if _rotor_tiling(params, tiling_key) is None:
+        return None
+    diff = _unorm_map_mean(ns, params.get(tex_key))
+    if diff is None:
+        return None
+    return srgb_tint_rgb(tuple(d * (1.0 - f) + f for d, f in zip(diff, diel_f0, strict=True)))
+
+
 def _derived_swatch(ns, mat, shader, params):
     """Confirmed-static per-shader reflectance decoders; returns (handled, rgb)."""
+    if shader in RAD_DIFFNORM_TINTS:
+        return True, _rad_diffnorm_swatch(ns, shader, params)
     if shader in METAL_CH1_SHADERS:
         if (rgb := _ch1_metal_swatch(ns, shader, params)) is not None:
             return True, rgb
