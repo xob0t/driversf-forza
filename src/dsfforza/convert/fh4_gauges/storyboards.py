@@ -37,6 +37,8 @@ _RECT_ALLOWED_CHILDREN = frozenset(
 _TRIGGER_OR_TEMPLATE_TAGS = frozenset({"Trigger", "DataTrigger", "MultiTrigger", "MultiDataTrigger", "ControlTemplate"})
 _UNSAFE_BINDING_TAGS = frozenset({"MultiBinding", "PriorityBinding", "TemplateBinding", "RelativeSource"})
 _RECT_STYLE_TYPES = ("Rectangle", "Shape", "FrameworkElement", "UIElement", "Visual", "DependencyObject")
+_RESOURCE_REF = re.compile(r"(?:Static|Dynamic)Resource\s+([^}]+)")
+_VIS_TRIGGER_SENTINEL = "\x00vis_triggers"
 _VIS_VALUES = {
     "Visible": "Visible",
     "Hidden": "Hidden",
@@ -311,15 +313,78 @@ def _is_inert_rect_enabled(
     return not _page_observes_is_enabled(page, target)
 
 
+def _unreferenced_storyboard_ids(page: ET.Element) -> set[int]:
+    """Return `id(sb)` for keyed `<Storyboard x:Key>` resources never referenced anywhere on `page`.
+
+    Strictly fail-closed: inline storyboards (outside `*.Resources` / `ResourceDictionary`),
+    unkeyed storyboards, or any page with an unrecognized `StoryboardController`/`EventFireTrigger`/
+    `BeginStoryboard` reference are never excluded.
+    """
+    parent_map = {id(child): parent for parent in page.iter() for child in parent}
+    referenced: set[str] = set()
+    for el in page.iter():
+        ltag = el.tag.split("}")[-1]
+        if ltag == "StoryboardController":
+            raw = el.get("Target")
+            if raw is None or _RESOURCE_REF.search(raw) is None:
+                return set()
+        elif ltag in {"EventFireTrigger", "BeginStoryboard"}:
+            raw = el.get("Storyboard")
+            if raw is not None and _RESOURCE_REF.search(raw) is None:
+                return set()
+        for val in el.attrib.values():
+            for match in _RESOURCE_REF.finditer(val):
+                referenced.add(match.group(1).strip())
+        if el.text:
+            for match in _RESOURCE_REF.finditer(el.text):
+                referenced.add(match.group(1).strip())
+    unref: set[int] = set()
+    for sb in page.findall(f".//{_UI}Storyboard"):
+        key = sb.get(f"{_X}Key", "").strip()
+        parent = parent_map.get(id(sb))
+        ptag = parent.tag.split("}")[-1] if parent is not None else ""
+        if key and (ptag.endswith(".Resources") or ptag == "ResourceDictionary") and key not in referenced:
+            unref.add(id(sb))
+    return unref
+
+
+def _iter_active_elements(page: ET.Element, skip_ids: set[int]):
+    """Depth-first walk of `page` skipping subtrees rooted at `skip_ids`."""
+    stack = [page]
+    while stack:
+        el = stack.pop()
+        if id(el) in skip_ids:
+            continue
+        yield el
+        stack.extend(reversed(list(el)))
+
+
+def _page_has_vis_triggers(page: ET.Element, skip_ids: set[int]) -> bool:
+    """True when `page` contains any Trigger, ControlTemplate, unkeyed Style, or non-empty VisualState."""
+    for el in _iter_active_elements(page, skip_ids):
+        ltag = el.tag.split("}")[-1]
+        if ltag in _TRIGGER_OR_TEMPLATE_TAGS:
+            return True
+        if ltag == "Style" and f"{_X}Key" not in el.attrib:
+            return True
+        if ltag == "VisualState" and (len(el) > 0 or bool(el.attrib.keys() - {_NAME, "Name"})):
+            return True
+    return False
+
+
 def _other_sbs_compatible(
     page: ET.Element,
     sb_key: str,
     tracks: dict,
     controlled_sbs: set[str],
     named_nodes: dict[str, list[ET.Element]],
+    unref_sbs: set[int] | None = None,
 ) -> bool:
     """Confirm no other storyboard conflicts with AnalogGear targets (allows overridden single-play startup)."""
+    skip = _unreferenced_storyboard_ids(page) if unref_sbs is None else unref_sbs
     for other_sb in page.findall(f".//{_UI}Storyboard"):
+        if id(other_sb) in skip:
+            continue
         okey = other_sb.get(f"{_X}Key", "")
         if okey == sb_key:
             continue
@@ -513,10 +578,14 @@ def _tach_other_sbs_compatible(
     tracks: dict,
     controlled_sbs: set[str],
     named_nodes: dict[str, list[ET.Element]],
+    unref_sbs: set[int] | None = None,
 ) -> set[str]:
     """Return subset of `managed` targets conflicted by another storyboard (allows overridden single-play startup)."""
+    skip = _unreferenced_storyboard_ids(page) if unref_sbs is None else unref_sbs
     bad: set[str] = set()
     for other_sb in page.findall(f".//{_UI}Storyboard"):
+        if id(other_sb) in skip:
+            continue
         okey = other_sb.get(f"{_X}Key", "")
         if okey in own_sbs:
             continue
@@ -862,15 +931,18 @@ def _startup_track_ok(tr: ET.Element, tn: str, non_startup_targets: set[str]) ->
     )
 
 
-def _startup_steady_states(page: ET.Element, controlled_sbs: set[str]) -> tuple[frozenset[str], frozenset[str]]:
+def _startup_steady_states(
+    page: ET.Element, controlled_sbs: set[str], unref_sbs: set[int] | None = None
+) -> tuple[frozenset[str], frozenset[str]]:
     """Return `(startup_hidden, startup_visible)` target names from triggered single-play startup storyboards."""
     sbs, dup_keys, valid_keys = _triggered_startup_sbs(page, controlled_sbs)
     if not valid_keys:
         return frozenset(), frozenset()
+    skip = _unreferenced_storyboard_ids(page) if unref_sbs is None else unref_sbs
     non_startup_targets = {
         tn
         for sb in page.findall(f".//{_UI}Storyboard")
-        if sb.get(f"{_X}Key", "") not in valid_keys or sb.get(f"{_X}Key", "") in dup_keys
+        if id(sb) not in skip and (sb.get(f"{_X}Key", "") not in valid_keys or sb.get(f"{_X}Key", "") in dup_keys)
         for e in sb.iter()
         if (tn := next((v for kk, v in e.items() if kk.endswith("TargetName")), None))
     }
@@ -923,12 +995,17 @@ def _page_context(page: ET.Element):
     for ctrl in page.findall(f".//{_LOCAL}StoryboardController"):
         if match := _TARGET_REF.search(ctrl.get("Target", "")):
             controlled_sbs.add(match.group(1).strip())
-    all_targets = {v for e in page.iter() for k, v in e.items() if k.endswith("TargetName")}
+    unref_sbs = _unreferenced_storyboard_ids(page)
+    all_targets = {v for e in _iter_active_elements(page, unref_sbs) for k, v in e.items() if k.endswith("TargetName")}
+    if _page_has_vis_triggers(page, unref_sbs):
+        all_targets.add(_VIS_TRIGGER_SENTINEL)
     named_nodes = _named_nodes(page)
     active_zero_targets: set[str] = set()
     geom_targets: set[str] = set()
     anim_map: dict[str, dict] = {}
     for sb in page.findall(f".//{_UI}Storyboard"):
+        if id(sb) in unref_sbs:
+            continue
         is_controlled = sb.get(f"{_X}Key", "") in controlled_sbs
         for e in sb.iter():
             target = next((v for k, v in e.items() if k.endswith("TargetName")), None)
@@ -943,7 +1020,7 @@ def _page_context(page: ET.Element):
                 _record_geom_anim(anim_map, target, e, prop)
             if is_controlled or not _opacity_ends_zero(e, sb):
                 active_zero_targets.add(target)
-    startup_hidden, startup_visible = _startup_steady_states(page, controlled_sbs)
+    startup_hidden, startup_visible = _startup_steady_states(page, controlled_sbs, unref_sbs)
     return styles, all_targets, active_zero_targets, geom_targets, anim_map, startup_hidden, startup_visible
 
 

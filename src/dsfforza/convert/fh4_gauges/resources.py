@@ -95,13 +95,20 @@ _DG_MAX_BOT_EM = 1.63
 _DG_MAX_OVERHANG_EM = 0.5  # max |x| - 0.5 - advance across DG1..DG5 and Horizon_A glyphs (measured <= 0.097 em)
 # Provable worst-case character counts and character sets for bounded FH4
 # DigitalGaugeViewModel readouts, derived from DigitalGaugeConfig ranges across all 485 FH4
-# XAMLs, ForzaHorizon4.exe 0x505fc28 ("{0}:{1}"), MAZ_RX7_97 captures, and the 23-glyph
-# DG1..DG5 .vfont charset (research/fh4-digital-gauges.md):
+# XAMLs, ForzaHorizon4.exe 0x505f1d8..0x505f320 (ViewModel property registry), 0x505fc28
+# ("{0}:{1}"), 0x5052a28 ("%02d:%04.1f"), MAZ_RX7_97 captures, and the 23-glyph DG1..DG5
+# .vfont charset (research/fh4-digital-gauges.md):
 #   Gear: MaxGear <= 10 across all XAMLs -> 2 chars (R/N/P/D/1..10)
 #   Speed: integer mph or km/h -> 4 chars (<= 9999)
 #   Time: ForzaHorizon4.exe 0x505fc28 "{0}:{1}" HH:MM -> 5 chars
+#   TachText: MaxRpm <= 20000 across all XAMLs -> 5 chars
+#   GAccelText: signed G-load (e.g. "-9.99") -> 5 chars
+#   CurPlace / MaxPlaces: race position / grid size (1..12) -> 2 chars
+#   LapMin / LapMax: lap counter / lap total (<= 999) -> 3 chars
 #   BoostText: MinBoost/MaxBoost in [-11, 60] across all XAMLs -> 6 chars (e.g. "-99.99")
+#   FuelText: MaxFuel <= 105.0 across all XAMLs -> 6 chars (e.g. "105.00")
 #   ExternalTemp: "-99.9°" -> 6 chars (with °/C/F/sign resolved through fontsettings.xml fallback)
+#   *LapTime: ForzaHorizon4.exe 0x5052a28 "%02d:%04.1f" -> 9 chars (up to "999:59.99")
 #   TripMeter: "000.0" (MAZ_RX7_97 capture) -> 9 chars (<= 999,999.9)
 #   Odometer: "000,663.7" (MAZ_RX7_97 capture) -> 11 chars (<= 9,999,999.9)
 _DIGIT_CHARS = frozenset(_DIGITS)
@@ -109,17 +116,25 @@ _BINDING_SPECS: dict[str, tuple[int, frozenset[str]]] = {
     "{Binding Gear}": (2, frozenset("0123456789RNPD ")),
     "{Binding Speed}": (4, frozenset("0123456789 ")),
     "{Binding Time}": (5, frozenset("0123456789: ")),
+    "{Binding TachText}": (5, frozenset("0123456789 ")),
+    "{Binding GAccelText}": (5, frozenset("0123456789.-+ ")),
+    "{Binding CurPlace}": (2, frozenset("0123456789 ")),
+    "{Binding MaxPlaces}": (2, frozenset("0123456789 ")),
+    "{Binding LapMin}": (3, frozenset("0123456789 ")),
+    "{Binding LapMax}": (3, frozenset("0123456789 ")),
     "{Binding BoostText}": (6, frozenset("0123456789.-+ ")),
+    "{Binding FuelText}": (6, frozenset("0123456789.,- ")),
     "{Binding ExternalTemp}": (6, frozenset("0123456789.-+°CF ")),
+    "{Binding CurLapTime}": (9, frozenset("0123456789:., ")),
+    "{Binding LastLapTime}": (9, frozenset("0123456789:., ")),
+    "{Binding BestLapTime}": (9, frozenset("0123456789:., ")),
     "{Binding TripMeter}": (9, frozenset("0123456789., ")),
     "{Binding Odometer}": (11, frozenset("0123456789., ")),
 }
 _BINDING_MAX_CHARS = {k: v[0] for k, v in _BINDING_SPECS.items()}
 # FH4 DigitalGaugeViewModel text bindings with no runtime channel in DSF
-# (Driver.exe 0x00891670 / mod_dash.cpp only drive Gear, Speed, and RPM).
-# Bindings absent from _BINDING_SPECS (FuelText, LapMin, *LapTime) have no horizontal
-# character-count bound and can only be skipped when provably disjoint regardless of length
-# (vertical Y separation or half-plane Left/Right separation).
+# (Driver.exe 0x00891670 / mod_dash.cpp only drive Gear, Speed, and RPM;
+# ViewModel properties verified in ForzaHorizon4.exe 0x505f1d8..0x505f320).
 _NON_DSF_TEXT_BINDINGS = frozenset(
     {
         "{Binding Odometer}",
@@ -132,8 +147,16 @@ _NON_DSF_TEXT_BINDINGS = frozenset(
         "{Binding LastLapTime}",
         "{Binding BestLapTime}",
         "{Binding LapMin}",
+        "{Binding LapMax}",
+        "{Binding TachText}",
+        "{Binding GAccelText}",
+        "{Binding CurPlace}",
+        "{Binding MaxPlaces}",
     }
 )
+# Confirmed unresolved XAML typos (0 hits in ForzaHorizon4.exe DigitalGaugeViewModel,
+# 100% blank in shipped captures e.g. BEN_ContinentalSS_17 full-res n=4813 max=1).
+_UNRESOLVED_TEXT_BINDINGS = frozenset({"{Binding Odomenter}", "{Binding Tripmeter}"})
 _STYLE_REF = re.compile(r"StaticResource\s+([^}]+)")
 _TARGET_REF = re.compile(r"StaticResource\s+([^}]+)")
 
@@ -739,19 +762,32 @@ def panel(page, resolve, capture, xy, triangles, *, atlas_w: int = _SIZE, atlas_
     return prefix.rgb, lo, prefix.images[0]
 
 
-def _xaml_colour(value: str | None) -> tuple[int, int, int] | None:
+def _xaml_colour_alpha(value: str | None) -> tuple[tuple[int, int, int], float] | None:
+    """Parse WPF SolidColorBrush literals (`Black`, `White`, `#RRGGBB`, `#AARRGGBB`) into `(rgb, alpha)`."""
     if value == "Black":
-        return (0, 0, 0)
+        return (0, 0, 0), 1.0
     if value == "White":
-        return (255, 255, 255)
-    if value and len(value) == 9 and value.startswith("#FF"):
+        return (255, 255, 255), 1.0
+    if not value or not value.startswith("#"):
+        return None
+    if len(value) == 7:
         try:
-            r, g, b = bytes.fromhex(value[3:])
+            r, g, b = bytes.fromhex(value[1:])
         except ValueError:
             return None
-        else:
-            return r, g, b
+        return (r, g, b), 1.0
+    if len(value) == 9:
+        try:
+            a, r, g, b = bytes.fromhex(value[1:])
+        except ValueError:
+            return None
+        return (r, g, b), a / 255.0
     return None
+
+
+def _xaml_colour(value: str | None) -> tuple[int, int, int] | None:
+    parsed = _xaml_colour_alpha(value)
+    return parsed[0] if parsed is not None and parsed[1] == 1.0 else None
 
 
 def _vs_aa_cov(xx: np.ndarray, yy: np.ndarray, rx: float, ry: float, rw: float, rh: float, scale: float) -> np.ndarray:
@@ -968,24 +1004,35 @@ def _composite_dx11_stroked_rect(
     crop_s: tuple[int, int, int, int],
     scale: float,
     op: float,
+    *,
+    stroke_op: float | None = None,
 ) -> np.ndarray | None:
     """Composite an inset-stroked and/or affine Rectangle; returns painted boolean mask (or None on no-op)."""
+    s_op = op if stroke_op is None else stroke_op
     grid = _affine_subcrop_grid(m, rw, rh, crop_s, scale)
-    if grid is None or op <= 0.0:
+    if grid is None or (op <= 0.0 and s_op <= 0.0):
         return None
     (sx0, sy0, sx1, sy1), lx, ly, gx, gy = grid
     fcov, scov = _stroked_rect_covs(
-        lx, ly, gx, gy, rw, rh, has_fill=fill_col is not None, has_stroke=stroke_col is not None, sw=sw
+        lx,
+        ly,
+        gx,
+        gy,
+        rw,
+        rh,
+        has_fill=fill_col is not None and op > 0.0,
+        has_stroke=stroke_col is not None and s_op > 0.0,
+        sw=sw,
     )
     ox, oy, x_end, y_end = crop_s
     sl = dst[sy0 - oy : sy1 - oy, sx0 - ox : sx1 - ox]
     painted = np.zeros((sy1 - sy0, sx1 - sx0), dtype=bool)
-    if fill_col is not None and fcov is not None and np.any(fcov > 0.0):
+    if fill_col is not None and op > 0.0 and fcov is not None and np.any(fcov > 0.0):
         p = (op * fcov)[..., None]
         sl[:] = np.rint(p * np.array(fill_col, float) + (1.0 - p) * sl).astype(np.uint8)
         painted |= fcov > 0.0
-    if stroke_col is not None and scov is not None and np.any(scov > 0.0):
-        p = (op * scov)[..., None]
+    if stroke_col is not None and s_op > 0.0 and scov is not None and np.any(scov > 0.0):
+        p = (s_op * scov)[..., None]
         sl[:] = np.rint(p * np.array(stroke_col, float) + (1.0 - p) * sl).astype(np.uint8)
         painted |= scov > 0.0
     if not np.any(painted):
@@ -1005,24 +1052,35 @@ def _sample_dx11_stroked_rect(
     crop_s: tuple[int, int, int, int],
     scale: float,
     op: float = 1.0,
+    *,
+    stroke_op: float | None = None,
 ) -> np.ndarray:
     """Sample premultiplied float RGBA [0, 1] of an inset-stroked / affine Rectangle."""
+    s_op = op if stroke_op is None else stroke_op
     ox, oy, x_end, y_end = crop_s
     out = np.zeros((y_end - oy, x_end - ox, 4), dtype=float)
     grid = _affine_subcrop_grid(m, rw, rh, crop_s, scale)
-    if grid is None or op <= 0.0:
+    if grid is None or (op <= 0.0 and s_op <= 0.0):
         return out
     (sx0, sy0, sx1, sy1), lx, ly, gx, gy = grid
     fcov, scov = _stroked_rect_covs(
-        lx, ly, gx, gy, rw, rh, has_fill=fill_col is not None, has_stroke=stroke_col is not None, sw=sw
+        lx,
+        ly,
+        gx,
+        gy,
+        rw,
+        rh,
+        has_fill=fill_col is not None and op > 0.0,
+        has_stroke=stroke_col is not None and s_op > 0.0,
+        sw=sw,
     )
     sl = out[sy0 - oy : sy1 - oy, sx0 - ox : sx1 - ox]
-    if fill_col is not None and fcov is not None and np.any(fcov > 0.0):
+    if fill_col is not None and op > 0.0 and fcov is not None and np.any(fcov > 0.0):
         pf = op * fcov
         sl[..., :3] = pf[..., None] * (np.array(fill_col, float) / 255.0)
         sl[..., 3] = pf
-    if stroke_col is not None and scov is not None and np.any(scov > 0.0):
-        ps = op * scov
+    if stroke_col is not None and s_op > 0.0 and scov is not None and np.any(scov > 0.0):
+        ps = s_op * scov
         sl[..., :3] = ps[..., None] * (np.array(stroke_col, float) / 255.0) + (1.0 - ps[..., None]) * sl[..., :3]
         sl[..., 3] = ps + (1.0 - ps) * sl[..., 3]
     return out

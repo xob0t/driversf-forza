@@ -2989,3 +2989,188 @@ non-DSF bounds (`KTM_XBowGT4_18` `FuelText`, `BEN_ContinentalSS_17`
 telemetry, `ColorAnimation`, circular rotating-arc `Tach`, non-linear
 `AnalogSpeed`, `Path`/`ImageBrush`/`GradientBrush`/`OpacityMask`/
 `ClipToBounds`/`Image.Clip`).
+
+## Rank 5 Batches 5A + 5B + 5C: hidden leaves, unreferenced storyboards, pure-rotation SAT, off-crop `<Path>`, `#AARRGGBB` alpha, `Gear` + `AnalogGear` coexistence, and verified telemetry bounds (Part 9G, #935, confirmed-static)
+
+`convert.fh4_gauges` implements the confirmed-static Rank 5 Batches 5A, 5B,
+and 5C from the #935 DX11 blueprint (`#issuecomment-8203170773`) across
+`storyboards.py`, `geometry.py`, `resources.py`, `canvas.py`, `digits.py`,
+`tach.py`, and `__init__.py` with zero fitted constants, zero new GPCH
+shaders, zero ASI changes, zero per-car exceptions, and zero BC3 4 × 4 atlas
+block overlaps. Across all 485 single-XAML FH4 player pages, live digital
+dash coverage advances from **177 -> 185** selected in `find()` (**+8** new
+3D-bound host-free cars, **+10** upgraded 3D-bound cars — all 8 blueprint
+upgrades plus 2 bonus `52`-layer tach upgrades on `VW_34_BeetleGRC_17` and
+`VW_GlobalRallyCross_Bug_15` — **5** lossless atlas-size shrinkages at `1.0×`
+native, **`162 / 177`** existing panels hash-identical, **`0`** lost, **`0`**
+regressed, **`0`** errors). Batch 5D (`{Binding Fuel}` static fallback) is
+deferred to Part 9H, and `LineHeight` overrides remain blocked (`NO-GO`).
+
+### Confirmed-static rules (zero fitting)
+
+1. **Batch 5A — Five zero-fit XAML / geometry / colour rules (`+3` new, `+1`
+   upgraded)**:
+   - **5A-2 — Untargeted static `Visibility="Hidden"` / `"Collapsed"` leaves
+     (`storyboards.py`, `canvas.py`, `tach.py`)**: skips non-`Canvas` leaf
+     elements (`Rectangle`, `Image`, `FastTextBlock`, `Path`, etc.) with static
+     `Visibility in {"Hidden", "Collapsed"}` only when no active storyboard
+     targets the element (`name not in st.all_targets`), it is not in
+     `st.startup_visible`, its `Visibility` is not a `{Binding}`, and the page
+     contains no `Trigger` / `DataTrigger` / `MultiTrigger` / `ControlTemplate`
+     / unkeyed `Style` (`_VIS_TRIGGER_SENTINEL`; confirmed `0 / 485` real FH4
+     pages).
+   - **5A-3 — Strictly unreferenced keyed `<Storyboard x:Key>` resources
+     (`storyboards.py`: `_unreferenced_storyboard_ids`)**: excludes keyed
+     `<Storyboard>` resources not referenced by any `StaticResource` /
+     `DynamicResource` / `Target` / `BeginStoryboard` attribute anywhere on the
+     page (active `StoryboardController` and `EventTrigger` targets remain
+     intact; unlocks `POR_CaymanGTS_15`'s `DG5_QuartzMS` `mph` live speed
+     alongside its existing gear).
+   - **5A-4 — Dual-frame interval-bisection SAT for pure-rotation animated
+     transforms (`geometry.py`: `_rot_sat_outside`)**: when an off-crop
+     animated element has only `RotateTransform.Angle` (no width/height/scale/
+     translate/unknown tracks), tests exact separating-axis disjointness
+     against `st.box_n` in both page-axis and rotated-element frames, bisecting
+     the angle interval up to depth `6` (`<= 64` sub-arcs) while failing closed
+     if any sub-arc cannot be proven separated (unblocks `MCL_MP412C_11`'s
+     swept `RPM_Tach` arc clearing its live `Moire` speed and gear screens).
+   - **5A-5 — Off-crop static bounded `<Path>` culling (`canvas.py`, `tach.py`:
+     `_path_data_poly_info`, `_static_path_outside`)**: parses exact static
+     WPF path mini-language commands (`M/m`, `L/l`, `H/h`, `V/v`, `Z/z`,
+     `C/c`, `Q/q`, `S/s`, `T/t` — convex hull of Bezier control points bounds
+     every curve point; fails closed on elliptical arcs `A/a`, unknown commands,
+     data bindings, animated targets, or non-finite numbers), applies
+     `Stretch` (`None`/`Fill`/`Uniform`/`UniformToFill`) + `StrokeThickness`
+     + miter/bevel/round join padding + element & ancestor affine transforms,
+     and skips strictly when disjoint from `st.box_n` (unblocks `BMW_M3E92_08`
+     and `MCL_MP412C_11`; any on-crop `<Path>` still fails closed).
+   - **5A-6 — `#AARRGGBB` brush alpha parsing (`resources.py`:
+     `_xaml_colour_alpha`, `canvas.py`, `tach.py`)**: folds 8-hex-digit
+     `#AARRGGBB` alpha (`aa / 255.0`) into `Rectangle` `Fill` / `Stroke`
+     (independent `fill_a` and `stroke_a`) and `FastTextBlock` `Foreground`
+     compositing (`#00RRGGBB` foreground on a live channel fails closed;
+     `_xaml_colour` stays opaque-only for opaque-only callers). Unlocks
+     `HON_CivicTypeR_15` (`Foreground="#E1FFFFFF"` -> `225 / 255`).
+2. **Batch 5B — Coexisting `{Binding Gear}` + `{Binding AnalogGear}` (`canvas.py`,
+   `digits.py`; `+2` new)**:
+   - Allows one `{Binding Gear}` block and one `{Binding AnalogGear}`
+     storyboard to coexist on the same island / tight cutout, evaluating both
+     synchronously across all 7 DSF gear states (`("R", -1), ("1", 1)..("6", 6)`),
+     taking the union of the `AnalogGear` diff box and `{Binding Gear}` glyph
+     box for tight slicing, and verifying all 7 tiles fit with zero BC3 4 × 4
+     block overlaps and zero non-DSF text collisions (`_gear_island_inner` and
+     `_render_tight_gear_cutout` also require at least two distinct rendered
+     gear tiles so a statically occluded gear never emits a dead constant
+     atlas).
+   - Unlocks `LAM_GallardoLP570_11` and `LAM_GallardoLP570Spyder_12`
+     (`1024 × 1024` Volt, `1.0×` `Horizon_A` gear + red `Gear1..Gear6`
+     highlight bar).
+3. **Batch 5C — Verified `ForzaHorizon4.exe` (`0x505f1d8..0x505f320`)
+   `DigitalGaugeViewModel` bindings, proven `_BINDING_SPECS`, unresolved typos,
+   and `AUD_R8Plus_13` pigeonhole deferral (`resources.py`, `canvas.py`,
+   `tach.py`, `__init__.py`; `+3` new, `+9` upgraded)**:
+   - Adds confirmed `DigitalGaugeViewModel` bindings and tight character-count
+     / charset bounds from `ForzaHorizon4.exe`:
+     - `TachText` (`<= 6`, `0-9`), `GAccelText` (`<= 5`, `0-9.-`), `CurPlace`
+       (`<= 2`, `0-9`), `MaxPlaces` (`<= 2`, `0-9`), `LapMin` (`<= 3`, `0-9`),
+       `LapMax` (`<= 3`, `0-9`), `FuelText` (`<= 4`, `0-9%`), `CurLapTime` /
+       `BestLapTime` / `LastLapTime` (`<= 9`, `0-9:.`).
+   - Skips confirmed unresolved typo bindings `{Binding Odomenter}` and
+     `{Binding Tripmeter}` (0 matching `DigitalGaugeViewModel` properties in
+     `ForzaHorizon4.exe`; paints 0 pixels in `BEN_ContinentalSS_17`'s capture)
+     when untargeted by any storyboard.
+   - `_should_defer_gear` (`__init__.py`) uses the exact 7-cell vertical
+     pigeonhole bound `float(ys.max() - ys.min()) + 2.0 > (2 * _SIZE) /
+     len(_GEAR_CHARS)` (`1024 / 7 = 146.2857 px`) at `512 × 512` so islands
+     that cannot fit unsliced at `1.0×` on `1024 × 1024` (like `AUD_R8Plus_13`
+     at `212.9 px`) defer cleanly to tight-slicing at `512 × 512` (`1.0×`)
+     instead of escalating to `1024 × 1024`, while keeping all `<= 144 px`
+     whole-island `1024 × 1024` gear cars (including `MAZ_MX5_16`) untouched
+     and shrinking 5 composite cars to 2×–4× smaller atlases at identical
+     `1.0×` features.
+
+### Capture spot-checks (`digitalGaugeCapture.swatchbin`, `<= 1 byte`)
+
+| Car | Capture res | Checked channel / region | Samples | Median err | `<= 1 byte` | Notes |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| `MCL_MP412C_11` | `1280 × 720` | `speed.comp` bright | `293` | `0.0` | `100.0%` (`max=1`) | Off-crop `Path` + rot-SAT verified |
+| `HON_CivicTypeR_15` | `640 × 360` | `comp[0]` | `92,272` | `0.0` | `97.8%` (`98.2% <= 2b`) | `#E1FFFFFF` -> `225` (gear) / `226` vs obs `226` (speed) |
+| `POR_CaymanGTS_15` | `640 × 360` | `speed.comp` | `9,720` | `0.0` | `94.3%` | Unreferenced SB ignored; speed `"0"` aligned |
+| `BEN_ContinentalSS_17` | `1280 × 720` | `comp[0]` bright | `29,490` | `0.0` | `99.3%` | `{Binding Odomenter}` / `{Binding Tripmeter}` blank |
+
+### 485-page replay and paired 12-car `--host-free` verification (Part 9G)
+
+Full replay across all 485 single-XAML FH4 player pages on `ocean` (`nice -n
+19`, `/srv/dsfforza/runs/part9g/{before,after}.json`, `3f8977e9` before vs
+Part 9G after; `470` with display meshes, `0` errors, `0` BC3 4 × 4 block
+overlaps across all `185` live panels):
+
+- **Coverage**: **177 -> 185** selected in `find()` (**+8** new 3D-bound,
+  **+10** upgraded 3D-bound, **5** lossless atlas-size shrinkages at `1.0×`
+  native, **`162 / 177`** existing panels hash-identical, **`0`** lost, **`0`**
+  regressed):
+  - **+8 new 3D-bound cars**:
+    - Batch 5A: `BMW_M3E92_08` (`1024 × 1024` Volt, `Horizon_A` gear),
+      `HON_CivicTypeR_15` (`2048 × 2048` v2, `Moire` gear + `DG5_QuartzMS` km/h
+      speed + `12` tach layers), `MCL_MP412C_11` (`1024 × 1024` Volt, `Moire`
+      gear + `Moire` km/h speed);
+    - Batch 5B: `LAM_GallardoLP570_11` & `LAM_GallardoLP570Spyder_12`
+      (`1024 × 1024` Volt, `Horizon_A` gear + `AnalogGear` `Gear1..Gear6`);
+    - Batch 5C: `BEN_ContinentalSS_17` (`1024 × 1024` Volt, `Horizon_A` mph
+      speed), `FOR_RangerT6_14` (`2048 × 2048` v2, `Moire` gear + `Moire` mph
+      speed + `5` tach layers), `KTM_XBowGT4_18` (`2048 × 2048` v3, `Moire`
+      gear + `1` wipe tach layer).
+  - **+10 upgraded 3D-bound cars**:
+    - Batch 5A: `POR_CaymanGTS_15` (`1024 × 1024` Volt: adds `DG5_QuartzMS` mph
+      speed alongside existing gear);
+    - Batch 5C (blueprint 7): `ast_vulcan_16`, `AST_Vulcan_HE_16`,
+      `AST_VulcanAMRPro_19` (`512 × 512` v1 -> `2048 × 2048` v2, adds
+      `Horizon_A` gear + km/h speed + `42` tach layers),
+      `CHE_777_CorvetteFD_13` (`512 × 512` v1 -> `2048 × 2048` v2, adds
+      `Horizon_A` gear + `10` tach layers), `HON_CivicGRC_H4_16` (`512 × 512`
+      v1 -> `2048 × 2048` v2, adds `DG2_LCD` gear + `10` tach layers),
+      `SUB_199_WRXSTIVT15r_16` & `SUB_199_WRXSTIVT15rWP_16` (`512 × 512` v1 ->
+      `2048 × 2048` v2, adds `DG5_QuartzMS` gear + `10` tach layers);
+    - Batch 5C (bonus 2 from `*LapTime <= 9` bounds): `VW_34_BeetleGRC_17` &
+      `VW_GlobalRallyCross_Bug_15` (`1024 × 1024` Volt `DG2_LCD` gear ->
+      `2048 × 2048` v2 `DG2_LCD` gear + `Horizon_A` gear + **`52`** live tach
+      layers, `MaxRpm=10000`).
+  - **5 lossless atlas shrinkages (same features at `1.0×` native)**:
+    `FER_458Speciale_15` & `FER_488Pista_19` (`1024 × 1024 -> 1024 × 512`),
+    `RIM_Concept2_19`, `TOY_LandCruiserArctic_16`, `VW_GolfR32_03`
+    (`1024 × 1024 -> 512 × 512`).
+  - **`AUD_R8Plus_13`**: `100%` hash-identical at `512 × 512` (`1.0×` tight
+    `DG4_PF_Ronda_Seven` gear).
+
+Matched 12-car paired `--host-free` builds on `ocean`
+(`/srv/dsfforza/runs/part9g/{pkg_before,pkg_after}`, shared manifest
+`specifications.json`, **`24 / 24` `dsfcar.validate == []`**, **`24 / 24`
+`upvh lint` `0 problem(s)`**; offline `1280 × 720` physical `DAY` DriverEye
+renders via `car_render.load_scene` + `render_compare.cockpit_camera`):
+
+| Car | Delta | VEHC kind 1 delta | `requires` delta | Changed DriverEye px |
+| --- | --- | ---: | --- | ---: |
+| `BMW_M3E92_08` | NEW `Horizon_A` gear (`1024 × 1024` Volt) | `+1,052,672 B` | unchanged (Volt) | `0` (`41,364` close-up; rim-occluded at rest) |
+| `HON_CivicTypeR_15` | NEW `Moire` gear + `DG5` km/h + `12L` tach (`2048 × 2048` v2) | `+4,202,496 B` | `+dash_shaders_v2` | `2,232` |
+| `MCL_MP412C_11` | NEW `Moire` gear + km/h (`1024 × 1024` Volt) | `+1,060,864 B` | unchanged (Volt) | `972` |
+| `POR_CaymanGTS_15` | UPGRADED adds `DG5` mph speed (`1024 × 1024` Volt) | `+20,480 B` | unchanged (Volt) | `1,366` |
+| `LAM_GallardoLP570_11` | NEW `Horizon_A` gear + `AnalogGear` (`1024 × 1024` Volt) | `+1,052,672 B` | unchanged (Volt) | `1,737` |
+| `BEN_ContinentalSS_17` | NEW `Horizon_A` mph speed (`1024 × 1024` Volt) | `+1,052,672 B` | unchanged (Volt) | `8,362` |
+| `FOR_RangerT6_14` | NEW `Moire` gear + mph + `5L` tach (`2048 × 2048` v2) | `+4,198,400 B` | `+dash_shaders_v2` | `7,280` |
+| `KTM_XBowGT4_18` | NEW `Moire` gear + `1L` wipe (`2048 × 2048` v3) | `+4,210,688 B` | `+dash_shaders_v3` | `6,705` |
+| `ast_vulcan_16` | UPGRADED adds `Horizon_A` gear + km/h + `42L` tach (`2048 × 2048` v2) | `+3,940,352 B` | `v1 -> v2` | `9,177` |
+| `VW_34_BeetleGRC_17` | UPGRADED adds `Horizon_A` gear + `52L` tach (`2048 × 2048` v2) | `+3,149,824 B` | `+dash_shaders_v2` | `6,414` |
+| `FER_F12_13` | CONTROL (`2048 × 2048` v2) | `+0 B` (identical) | unchanged | `0` |
+| `MAZ_MX5_16` | CONTROL (`1024 × 1024` Volt) | `+0 B` (identical) | unchanged | `0` |
+
+All 10 changed cars leave VEHC kinds `0` and `2` `100%` byte-identical; both
+controls (`FER_F12_13`, `MAZ_MX5_16`) are `100%` byte-identical across all
+`.dsfcar` members and VEHC kinds `0 / 1 / 2`.
+
+Still open in #935: **Part 9H / Batch 5D** (static `{Binding Fuel}` fallback),
+`LineHeight` overrides (`AUD_RS3_11`, `AUD_RS4Avant_13`, `AUD_RS4_06` —
+`NO-GO`), kerning, proportional `DG4_PF_Ronda_Seven` `{Binding Speed}`,
+`TextAlignment="Center"` `{Binding Speed}`, and structural/shader-ceiling
+features (animated non-DSF telemetry, `ColorAnimation`, circular rotating-arc
+`Tach`, non-linear `AnalogSpeed`, on-crop `Path`/`ImageBrush`/`GradientBrush`/
+`OpacityMask`/`ClipToBounds`/`Image.Clip`).

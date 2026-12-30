@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from xml.etree import ElementTree as ET
 
@@ -44,6 +45,7 @@ from dsfforza.convert.fh4_gauges.resources import (
     _PAGE,
     _STYLE_REF,
     _UI,
+    _UNRESOLVED_TEXT_BINDINGS,
     _composite_dx11_affine_image,
     _composite_dx11_image,
     _composite_dx11_rect,
@@ -58,8 +60,9 @@ from dsfforza.convert.fh4_gauges.resources import (
     _vfont_coverage,
     _vfont_glyph_xy,
     _xaml_colour,
+    _xaml_colour_alpha,
 )
-from dsfforza.convert.fh4_gauges.storyboards import _AnalogGearPlan
+from dsfforza.convert.fh4_gauges.storyboards import _VIS_TRIGGER_SENTINEL, _AnalogGearPlan
 
 _UNSUPPORTED_ELEM_ATTRS = frozenset(
     {"RenderTransform", "LayoutTransform", "Clip", "Margin", "Canvas.Right", "Canvas.Bottom", "Style"}
@@ -565,6 +568,167 @@ def _text_node_outside_crop(
     return _text_node_outside_box(node, px, py, st, st.box_n, parent_m=parent_m)
 
 
+_PATH_TOKEN = re.compile(r"[A-Za-z]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+_PATH_ALLOWED_STROKES = frozenset(
+    {"Stroke", "StrokeThickness", "StrokeLineJoin", "StrokeMiterLimit", "StrokeStartLineCap", "StrokeEndLineCap"}
+)
+
+
+def _is_static_hidden(node: ET.Element, st: _GearEvalState) -> bool:
+    """True when `node` has static Visibility='Hidden'/'Collapsed' and no storyboard/trigger can alter it."""
+    if node.get("Visibility", "Visible") not in {"Hidden", "Collapsed"}:
+        return False
+    if _VIS_TRIGGER_SENTINEL in st.all_targets or _subtree_has_target(node, st.all_targets):
+        return False
+    if "Style" in node.attrib:
+        return node.tag == f"{_LOCAL}FastTextBlock" and _resolve_text_style(node, st) is not None
+    return True
+
+
+def _read_path_nums(tokens: list[str], start: int) -> tuple[list[float], int] | None:
+    nums: list[float] = []
+    i = start
+    while i < len(tokens) and not tokens[i].isalpha():
+        try:
+            val = float(tokens[i])
+        except ValueError:
+            return None
+        if not math.isfinite(val):
+            return None
+        nums.append(val)
+        i += 1
+    return nums, i
+
+
+def _step_path_cmd(
+    cmd: str, count: int, segs: int, *, in_subpath: bool, has_joins: bool
+) -> tuple[bool, int, bool] | None:
+    if cmd in {"Z", "z"}:
+        return (False, 0, True) if (in_subpath and count == 0) else None
+    if cmd in {"M", "m"}:
+        if count < 2 or count % 2 != 0:
+            return None
+        new_segs = (count // 2) - 1
+        return True, new_segs, has_joins or new_segs >= 2
+    if not in_subpath or count == 0:
+        return None
+    if cmd in {"L", "l"}:
+        if count % 2 != 0:
+            return None
+        new_segs = segs + count // 2
+    elif cmd in {"H", "h", "V", "v"}:
+        new_segs = segs + count
+    else:
+        return None
+    return True, new_segs, has_joins or new_segs >= 2
+
+
+def _path_data_poly_info(data: str) -> tuple[bool, bool] | None:
+    """Validate strictly polygonal WPF Path mini-language (`M/m/L/l/H/h/V/v/Z/z`); return `(True, has_joins)` or None."""
+    if not data:
+        return None
+    tokens = _PATH_TOKEN.findall(data)
+    if not tokens or "".join(tokens) != re.sub(r"[\s,]+", "", data):
+        return None
+    i = 0
+    in_subpath = False
+    segs = 0
+    has_joins = False
+    while i < len(tokens):
+        cmd = tokens[i]
+        if not cmd.isalpha():
+            return None
+        parsed = _read_path_nums(tokens, i + 1)
+        if parsed is None:
+            return None
+        nums, i = parsed
+        stepped = _step_path_cmd(cmd, len(nums), segs, in_subpath=in_subpath, has_joins=has_joins)
+        if stepped is None:
+            return None
+        in_subpath, segs, has_joins = stepped
+    return True, has_joins
+
+
+def _path_stroke_pad(node: ET.Element, *, has_joins: bool) -> float | None:
+    if any("Stroke" in k and k not in _PATH_ALLOWED_STROKES for k in node.attrib):
+        return None
+    if "Stroke" not in node.attrib or node.get("Stroke") in {"Transparent", "#00000000"}:
+        return 0.0
+    try:
+        sw = float(node.get("StrokeThickness", 1.0))
+    except ValueError:
+        return None
+    if not math.isfinite(sw) or sw < 0.0:
+        return None
+    if sw == 0.0:
+        return 0.0
+    join = node.get("StrokeLineJoin", "Miter")
+    if not has_joins or join in {"Round", "Bevel"}:
+        return sw / 2.0
+    if join == "Miter":
+        try:
+            miter = float(node.get("StrokeMiterLimit", 10.0))
+        except ValueError:
+            return None
+        return (sw * miter / 2.0) if (math.isfinite(miter) and miter >= 1.0) else None
+    return None
+
+
+def _static_path_box_and_matrix(
+    node: ET.Element, rx: float, ry: float, st: _GearEvalState
+) -> tuple[np.ndarray, float, float, float] | None:
+    """Return `(local_m, rw, rh, pad)` for a static untargeted bounded polygonal `<Path>`, else None."""
+    if (
+        _subtree_has_target(node, st.all_targets)
+        or node.attrib.keys() & (_UNSUPPORTED_ELEM_ATTRS | {"OpacityMask", "Effect"})
+        or node.get("Stretch") not in {"Fill", "Uniform"}
+        or "Width" not in node.attrib
+        or "Height" not in node.attrib
+        or any(c.tag != f"{_UI}Path.RenderTransform" for c in node)
+    ):
+        return None
+    try:
+        rw, rh = float(node.attrib["Width"]), float(node.attrib["Height"])
+    except ValueError:
+        return None
+    if not all(math.isfinite(v) for v in (rx, ry, rw, rh)) or rw < 0.0 or rh < 0.0:
+        return None
+    poly = _path_data_poly_info(node.get("Data", ""))
+    if poly is None:
+        return None
+    pad = _path_stroke_pad(node, has_joins=poly[1])
+    if pad is None:
+        return None
+    local_m = _element_affine_matrix(node, "Path", rx, ry, rw, rh)
+    if local_m is None:
+        return None
+    return local_m, rw, rh, pad
+
+
+def _static_path_outside(
+    node: ET.Element, px: float, py: float, st: _GearEvalState, parent_m: np.ndarray | None = None
+) -> bool:
+    rx = float(node.get("Canvas.Left", 0)) if parent_m is not None else px + float(node.get("Canvas.Left", 0))
+    ry = float(node.get("Canvas.Top", 0)) if parent_m is not None else py + float(node.get("Canvas.Top", 0))
+    info = _static_path_box_and_matrix(node, rx, ry, st)
+    if info is None:
+        return False
+    local_m, rw, rh, pad = info
+    tot_m = (parent_m @ local_m) if parent_m is not None else local_m
+    x0, y0, x1, y1 = _transform_box_aabb(tot_m, -pad, -pad, rw + pad, rh + pad)
+    nx0, ny0, nx1, ny1 = st.box_n
+    return x1 <= nx0 or x0 >= nx1 or y1 <= ny0 or y0 >= ny1
+
+
+def _static_path_local_aabb(node: ET.Element, st: _GearEvalState) -> tuple[float, float, float, float] | None:
+    rx, ry = float(node.get("Canvas.Left", 0)), float(node.get("Canvas.Top", 0))
+    info = _static_path_box_and_matrix(node, rx, ry, st)
+    if info is None:
+        return None
+    local_m, rw, rh, pad = info
+    return _transform_box_aabb(local_m, -pad, -pad, rw + pad, rh + pad)
+
+
 def _is_empty_path(node: ET.Element, name: str, st: _GearEvalState) -> bool:
     """Zero-size unstroked Blend Path artefact (Stretch='Fill' or no Fill; e.g. Data='M-32,608')."""
     return (
@@ -664,7 +828,7 @@ def _rect_or_image_local_aabb(
     node: ET.Element, tag: str, name: str, st: _GearEvalState
 ) -> tuple[float, float, float, float] | None:
     """Conservative parent-space AABB of one Rectangle/Image over base + storyboard keyframes."""
-    if node.get("Visibility", "Visible") in {"Hidden", "Collapsed"} and name not in st.all_targets:
+    if _is_static_hidden(node, st):
         return _EMPTY_AABB
     if node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
         return None
@@ -776,9 +940,11 @@ def _subtree_local_aabb(node: ET.Element, st: _GearEvalState) -> tuple[float, fl
     if tag in {"StoryboardController", "VisualStateManager.VisualStateGroups"}:
         return _EMPTY_AABB
     if tag == "Path":
-        return _EMPTY_AABB if _is_empty_path(node, name, st) else None
+        if _is_empty_path(node, name, st) or _is_static_hidden(node, st):
+            return _EMPTY_AABB
+        return _static_path_local_aabb(node, st)
     if tag == "Canvas":
-        if node.get("Visibility", "Visible") in {"Hidden", "Collapsed"} and name not in st.all_targets:
+        if _is_static_hidden(node, st):
             return _EMPTY_AABB
         if name in st.geom_targets or name in st.anim_map:
             return _animated_canvas_local_aabb(node, name, st)
@@ -799,7 +965,9 @@ def _subtree_local_aabb(node: ET.Element, st: _GearEvalState) -> tuple[float, fl
     if tag in ("Rectangle", "Image"):
         return _rect_or_image_local_aabb(node, tag, name, st)
     if tag == "FastTextBlock":
-        if node.get("Visibility", "Visible") in {"Hidden", "Collapsed"} and name not in st.all_targets:
+        if _is_static_hidden(node, st) or (
+            node.get("Text", "") in _UNRESOLVED_TEXT_BINDINGS and not _subtree_has_target(node, st.all_targets)
+        ):
             return _EMPTY_AABB
         return _text_node_bounds(node, 0.0, 0.0, st)
     return None
@@ -818,9 +986,13 @@ def _subtree_outside_crop(
     if tag in {"StoryboardController", "VisualStateManager.VisualStateGroups"}:
         return True
     if tag == "Path":
-        return _is_empty_path(node, name, st)
+        return (
+            _is_empty_path(node, name, st)
+            or _is_static_hidden(node, st)
+            or _static_path_outside(node, px, py, st, parent_m)
+        )
     if tag == "Canvas":
-        if node.get("Visibility", "Visible") in {"Hidden", "Collapsed"} and name not in st.all_targets:
+        if _is_static_hidden(node, st):
             return True
         if name in st.geom_targets:
             local_box = _animated_canvas_local_aabb(node, name, st)
@@ -849,8 +1021,14 @@ def _subtree_outside_crop(
             if child.tag != f"{_UI}Canvas.RenderTransform"
         )
     if tag in ("Rectangle", "Image"):
-        return _rect_or_image_outside(node, tag, px, py, name, st, parent_m)
-    return tag == "FastTextBlock" and _text_node_outside_crop(node, px, py, st, parent_m)
+        return _is_static_hidden(node, st) or _rect_or_image_outside(node, tag, px, py, name, st, parent_m)
+    if tag == "FastTextBlock":
+        if _is_static_hidden(node, st) or (
+            node.get("Text", "") in _UNRESOLVED_TEXT_BINDINGS and not _subtree_has_target(node, st.all_targets)
+        ):
+            return True
+        return _text_node_outside_crop(node, px, py, st, parent_m)
+    return False
 
 
 def _resolve_text_style(node: ET.Element, st: _GearEvalState) -> dict[str, str] | None:
@@ -1060,29 +1238,31 @@ def _fill_rect_pixels(
 
 def _parse_rect_paint(
     node: ET.Element,
-) -> tuple[tuple[int, int, int] | None, tuple[int, int, int] | None, float] | None:
-    """Parse Rectangle Fill, Stroke and StrokeThickness (WPF default 1.0 when Stroke is declared)."""
+) -> tuple[tuple[int, int, int] | None, float, tuple[int, int, int] | None, float, float] | None:
+    """Parse Rectangle Fill, Stroke and StrokeThickness with brush alpha (WPF default thickness 1.0)."""
     if any("Stroke" in k and k not in {"Stroke", "StrokeThickness"} for k in node.attrib):
         return None
     fill_raw = node.get("Fill")
     if fill_raw is None or fill_raw in {"Transparent", "#00000000"}:
-        fill_col = None
+        fill_col, fill_a = None, 0.0
     else:
-        fill_col = _xaml_colour(fill_raw)
-        if fill_col is None:
+        parsed_fill = _xaml_colour_alpha(fill_raw)
+        if parsed_fill is None:
             return None
+        fill_col, fill_a = parsed_fill if parsed_fill[1] > 0.0 else (None, 0.0)
     if "Stroke" not in node.attrib:
-        return fill_col, None, 0.0
+        return fill_col, fill_a, None, 0.0, 0.0
     sw = float(node.get("StrokeThickness", 1.0))
     if not math.isfinite(sw) or sw < 0.0:
         return None
     stroke_raw = node.get("Stroke")
     if stroke_raw in {"Transparent", "#00000000"}:
-        return fill_col, None, 0.0
-    stroke_col = _xaml_colour(stroke_raw)
-    if stroke_col is None:
+        return fill_col, fill_a, None, 0.0, 0.0
+    parsed_stroke = _xaml_colour_alpha(stroke_raw)
+    if parsed_stroke is None:
         return None
-    return fill_col, stroke_col, sw
+    stroke_col, stroke_a = parsed_stroke if parsed_stroke[1] > 0.0 else (None, 0.0)
+    return fill_col, fill_a, stroke_col, stroke_a, sw
 
 
 def _rect_covers_box_interior(
@@ -1122,23 +1302,34 @@ def _mark_same_colour_post_needle(
     rh: float,
     bounds: tuple[float, float, float, float],
     clipped: tuple[float, float, float, float],
-    op: float,
+    fill_op: float,
     *,
+    stroke_op: float,
     has_active_stroke: bool,
     rad_x: float,
     rad_y: float,
 ) -> bool:
-    if not st.post_needle_painted or op <= 0.0:
+    if not st.post_needle_painted or (fill_op <= 0.0 and stroke_op <= 0.0):
         return True
     if rad_x != 0.0 or rad_y != 0.0:
         return False
     if _is_axis_aligned_pos(tot_m) and not has_active_stroke:
-        _mark_post_needle_rect(st, bounds, clipped, op)
+        _mark_post_needle_rect(st, bounds, clipped, fill_op)
         return True
     assert st.rgb is not None
     tmp = np.zeros_like(st.rgb)
     mask = _composite_dx11_stroked_rect(
-        tmp, fill_col, stroke_col if has_active_stroke else None, sw, tot_m, rw, rh, st.crop_s, st.scale, op
+        tmp,
+        fill_col,
+        stroke_col if has_active_stroke else None,
+        sw,
+        tot_m,
+        rw,
+        rh,
+        st.crop_s,
+        st.scale,
+        fill_op,
+        stroke_op=stroke_op,
     )
     if mask is not None:
         _mark_post_needle_mask(st, mask)
@@ -1155,12 +1346,13 @@ def _paint_rect_on_crop(
     rh: float,
     bounds: tuple[float, float, float, float],
     clipped: tuple[float, float, float, float],
-    op: float,
+    fill_op: float,
     *,
+    stroke_op: float,
     rad_x: float,
     rad_y: float,
 ) -> bool:
-    has_active_stroke = stroke_col is not None and sw > 0.0
+    has_active_stroke = stroke_col is not None and sw > 0.0 and stroke_op > 0.0
     if fill_col is None and not has_active_stroke:
         return st.rgb is not None
     # Identical colour over an already-uniform buffer is an exact no-op on backing RGB,
@@ -1182,7 +1374,8 @@ def _paint_rect_on_crop(
             rh,
             bounds,
             clipped,
-            op,
+            fill_op,
+            stroke_op=stroke_op,
             has_active_stroke=has_active_stroke,
             rad_x=rad_x,
             rad_y=rad_y,
@@ -1190,7 +1383,7 @@ def _paint_rect_on_crop(
     if rad_x != 0.0 or rad_y != 0.0:
         return False
     if (
-        op == 1.0
+        fill_op == 1.0
         and fill_col is not None
         and _rect_covers_box_interior(
             tot_m, rw, rh, sw, has_stroke=has_active_stroke and stroke_col != fill_col, box_n=st.box_n
@@ -1202,11 +1395,21 @@ def _paint_rect_on_crop(
         return True
     if not has_active_stroke and _is_axis_aligned_pos(tot_m):
         assert fill_col is not None
-        return _fill_rect_pixels(st, fill_col, bounds, clipped, op)
+        return _fill_rect_pixels(st, fill_col, bounds, clipped, fill_op)
     if st.rgb is None:
         return False
     mask = _composite_dx11_stroked_rect(
-        st.rgb, fill_col, stroke_col if has_active_stroke else None, sw, tot_m, rw, rh, st.crop_s, st.scale, op
+        st.rgb,
+        fill_col,
+        stroke_col if has_active_stroke else None,
+        sw,
+        tot_m,
+        rw,
+        rh,
+        st.crop_s,
+        st.scale,
+        fill_op,
+        stroke_op=stroke_op,
     )
     if mask is not None:
         _mark_post_needle_mask(st, mask)
@@ -1241,7 +1444,7 @@ def _eval_rect(
     paint = _parse_rect_paint(node)
     if paint is None:
         return False
-    fill_col, stroke_col, sw = paint
+    fill_col, fill_a, stroke_col, stroke_a, sw = paint
     ov_tx, ov_ty = _analog_tx_ty(name, st, node, "Rectangle")
     local_m = _element_affine_matrix(node, "Rectangle", rx, ry, rw, rh, override_tx=ov_tx, override_ty=ov_ty)
     if local_m is None:
@@ -1255,7 +1458,19 @@ def _eval_rect(
     if clipped[2] <= clipped[0] or clipped[3] <= clipped[1]:
         return is_ag
     return _paint_rect_on_crop(
-        st, fill_col, stroke_col, sw, tot_m, rw, rh, bounds, clipped, op, rad_x=rad_x, rad_y=rad_y
+        st,
+        fill_col,
+        stroke_col,
+        sw,
+        tot_m,
+        rw,
+        rh,
+        bounds,
+        clipped,
+        op * fill_a,
+        stroke_op=op * stroke_a,
+        rad_x=rad_x,
+        rad_y=rad_y,
     )
 
 
@@ -1469,6 +1684,11 @@ def _eval_image(
     return _paint_resolved_image(node, st, img, tot_m, rw, rh, bounds, op)
 
 
+def _text_fg_alpha(node: ET.Element, props: dict[str, str]) -> float:
+    parsed = _xaml_colour_alpha(node.get("Foreground") or props.get("Foreground"))
+    return parsed[1] if parsed is not None else 0.0
+
+
 def _text_layout(node, px, py, st, props, parent_m):
     """Resolve the same single-line layout for canvas, static tach ops and live cutouts."""
     if (
@@ -1483,7 +1703,8 @@ def _text_layout(node, px, py, st, props, parent_m):
         return None
     ff, align, rto, left, top, w, sz, h, sx, sy, angle = params
     font = st.fonts.get(ff or "")
-    fg = _xaml_colour(node.get("Foreground") or props.get("Foreground"))
+    fg_parsed = _xaml_colour_alpha(node.get("Foreground") or props.get("Foreground"))
+    fg = fg_parsed[0] if (fg_parsed is not None and fg_parsed[1] > 0.0) else None
     origin = _parse_rto_str(rto)
     if font is None or fg is None or w <= 0 or origin is None or align not in ("Left", "Center", "Right"):
         return None
@@ -1530,7 +1751,9 @@ def _eval_text_binding(
         step = sz * font.glyphs["0"].advance
         return True, st.speed_char, round(w - step) - st.speed_slot * step
     if text == "{Binding Gear}":
-        if st.analog_gear is not None or (st.speed_slot is not None and st.speed_slot >= 0 and not st.skip_gear):
+        if (st.speed_slot is not None and st.speed_slot >= 0 and not st.skip_gear) or (
+            not st.skip_gear and not st.gear_char
+        ):
             return False, None, None
         assert st.gear_blocks is not None
         st.gear_blocks.append((font, left, top, w, sz, align, sx, transform))
@@ -1553,9 +1776,11 @@ def _eval_text(
         or st_props.keys() & _UNSUPPORTED_TEXT_ATTRS
     ):
         return False
+    text = node.get("Text", "")
+    if text in _UNRESOLVED_TEXT_BINDINGS:
+        return not _subtree_has_target(node, st.all_targets)
     if _text_node_outside_crop(node, px, py, st, parent_m):
         return True
-    text = node.get("Text", "")
     if text in _NON_DSF_TEXT_BINDINGS:
         if _subtree_has_target(node, st.all_targets) or (st.speed_slot is not None and st.speed_slot >= 0):
             return False
@@ -1566,6 +1791,7 @@ def _eval_text(
     if layout is None or st.rgb is None:
         return False
     font, left, top, w, sz, align, sx, transform, fg = layout
+    eff_op = op * _text_fg_alpha(node, st_props)
     ok, ch, pen = _eval_text_binding(text, font, left, top, w, sz, align, sx, st, transform)
     if not ok or ch is None:
         return ok
@@ -1579,13 +1805,13 @@ def _eval_text(
         size=sz,
         align=align,
         scale_x=sx,
-        opacity=op,
+        opacity=eff_op,
         scale=st.scale,
         pen=pen,
         transform=transform,
     )
     st.rgb[:] = np.rint(st.rgb * (1.0 - cov[..., None]) + np.array(fg, float) * cov[..., None]).astype(np.uint8)
-    if st.post_needle_painted and op > 0.0:
+    if st.post_needle_painted and eff_op > 0.0:
         _mark_post_needle_mask(st, cov > 0.0)
     return True
 
@@ -1615,7 +1841,7 @@ def _eval_leaf_visibility(
                 st.record_analog_hit()
             return True, None
         return True, op
-    if name in st.startup_hidden:
+    if name in st.startup_hidden or _is_static_hidden(node, st):
         return True, None
     if vis != "Visible":
         return _subtree_outside_crop(node, px, py, st, parent_m), None
@@ -1643,7 +1869,11 @@ def _eval_node(
             if e is not node
         )
     if tag == "Path":
-        return _is_empty_path(node, name, st)
+        return (
+            _is_empty_path(node, name, st)
+            or _is_static_hidden(node, st)
+            or _static_path_outside(node, px, py, st, parent_m)
+        )
     if tag == "Canvas":
         return _eval_canvas(node, root, px, py, name, st, parent_m)
     ok, op = _eval_leaf_visibility(node, tag, px, py, name, st, parent_m)
@@ -1900,7 +2130,7 @@ def _eval_canvas(
             return True
         # In WPF, a Canvas with static Visibility="Hidden"/"Collapsed" and no storyboard targeting it
         # hides its entire subtree regardless of any descendant's Visibility.
-        if vis in {"Hidden", "Collapsed"} and name not in st.all_targets:
+        if _is_static_hidden(node, st):
             return True
         if name in st.startup_visible and op == 1.0:
             vis = "Visible"

@@ -338,12 +338,12 @@ class NonDsfTextSkipTests(unittest.TestCase):
         )
         self.assertIsNone(_run_find(_page(gear + overlap_odo), sub, uv, ix, fonts=self.fonts))
 
-        # Live DSF channel {Binding TachText} on-crop must NEVER be skipped.
-        tach_text = (
-            '<f:FastTextBlock x:Name="Tach" Text="{Binding TachText}" FontFamily="DG1_Arial" '
+        # Unrecognized / non-registered binding on-crop must NEVER be skipped.
+        unknown_text = (
+            '<f:FastTextBlock x:Name="Unk" Text="{Binding UnknownChannel}" FontFamily="DG1_Arial" '
             'Foreground="White" TextAlignment="Right" Canvas.Left="510" Canvas.Top="385" Width="100" FontSize="20"/>'
         )
-        self.assertIsNone(_run_find(_page(gear + tach_text), sub, uv, ix, fonts=self.fonts))
+        self.assertIsNone(_run_find(_page(gear + unknown_text), sub, uv, ix, fonts=self.fonts))
 
         # Storyboard-targeted non-DSF text must NEVER be skipped.
         sb = (
@@ -351,7 +351,10 @@ class NonDsfTextSkipTests(unittest.TestCase):
             '<DoubleAnimation Storyboard.TargetName="Odo" Storyboard.TargetProperty="(UIElement.Opacity)" To="1"/>'
             "</Storyboard>"
         )
-        self.assertIsNone(_run_find(_page(gear + disjoint_non_dsf, resources=sb), sub, uv, ix, fonts=self.fonts))
+        sb_ctrl = '<f:StoryboardController SeekPct="{Binding Fuel}" Target="{StaticResource Anim}"/>'
+        self.assertIsNone(
+            _run_find(_page(gear + disjoint_non_dsf + sb_ctrl, resources=sb), sub, uv, ix, fonts=self.fonts)
+        )
 
     def test_speed_island_skips_disjoint_non_dsf_and_rejects_digit_slot_overlap(self):
         # Island x=[520, 740], y=[240, 520]; Speed at x=[560..660], y=[340..380].
@@ -486,6 +489,7 @@ class NonDsfTextSkipTests(unittest.TestCase):
         ix = np.array([[0, 1, 2], [0, 2, 3]], dtype=int)
         _, sub, uv = _make_mesh(xy, ix)
         gear_xml = (
+            '<f:StoryboardController SeekPct="{Binding Fuel}" Target="{StaticResource GrowSb}"/>'
             '<f:FastTextBlock x:Name="Text_Gear" Text="{Binding Gear}" FontFamily="DG1_Arial" '
             'Foreground="White" TextAlignment="Center" Canvas.Left="560" Canvas.Top="280" Width="60" FontSize="44"/>'
         )
