@@ -358,6 +358,19 @@ class LiveGearIslandTests(unittest.TestCase):
             if ctrl_startup
             else ""
         )
+        startup_trig = (
+            ""
+            if ctrl_startup
+            else '<f:EventFire.FzTriggers xmlns:f="clr-namespace:ForzaUI">'
+            '<f:EventFireTrigger Event="StartUp" Storyboard="{StaticResource Start Up Animation}"/>'
+            "</f:EventFire.FzTriggers>"
+        )
+        canvas_ctrl = (
+            '<f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding Fuel}" '
+            'Target="{StaticResource Canvas Fade}"/>'
+            if target_canvas
+            else ""
+        )
         canvas_anim = (
             """
             <Storyboard x:Key="Canvas Fade">
@@ -398,8 +411,11 @@ class LiveGearIslandTests(unittest.TestCase):
             </Canvas>
             {startup}
             {ctrl}
+            {canvas_ctrl}
         """
         page = _page(children, resources=resources, background="#FF1C1C1C")
+        if startup_trig:
+            page.insert(1, ElementTree.fromstring(startup_trig))
         root = page.find("{*}Canvas")
         root.set("Width", "1280")
         root.set("Height", "720")
@@ -610,18 +626,25 @@ class LiveGearIslandTests(unittest.TestCase):
         # strictly axis-separated bars (MX-5 Needle_Fuel, F430/MC12 Fuel_Fill).
         def with_extra(node_xml, sb_xml=""):
             page = self._build_xaml(include_static=False)
+            root = page.find("{*}Canvas")
             if sb_xml:
                 res = page.find("{*}Page.Resources")
-                res.append(
-                    ElementTree.fromstring(
-                        sb_xml.replace(
-                            "<Storyboard",
-                            '<Storyboard xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
-                            'xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"',
-                        )
+                sb_el = ElementTree.fromstring(
+                    sb_xml.replace(
+                        "<Storyboard",
+                        '<Storyboard xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
+                        'xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"',
                     )
                 )
-            root = page.find("{*}Canvas")
+                res.append(sb_el)
+                sb_key = sb_el.get("{http://schemas.microsoft.com/winfx/2006/xaml}Key")
+                if sb_key:
+                    root.append(
+                        ElementTree.fromstring(
+                            '<f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding Fuel}" '
+                            f'Target="{{StaticResource {sb_key}}}"/>'
+                        )
+                    )
             root.append(
                 ElementTree.fromstring(
                     node_xml.replace(
@@ -832,9 +855,11 @@ class LiveGearIslandTests(unittest.TestCase):
         empty_path.set("Stretch", "None")
         self.assertIsNone(self._find(page, with_capture=False))
 
-        # Stroked Path must be rejected even with Stretch="Fill".
+        # On-crop stroked Path must be rejected even with Stretch="Fill" and 0x0 size.
         empty_path.set("Stretch", "Fill")
         empty_path.set("Stroke", "White")
+        empty_path.set("Canvas.Left", "820")
+        empty_path.set("Canvas.Top", "420")
         self.assertIsNone(self._find(page, with_capture=False))
 
     def test_animated_off_crop_bounds_and_in_crop_rejection(self):
@@ -847,6 +872,12 @@ class LiveGearIslandTests(unittest.TestCase):
             'x:Name="Fuel_Bar" Fill="White" Canvas.Left="100" Canvas.Top="400" Width="40" Height="20"/>'
         )
         root.append(bar)
+        root.append(
+            ElementTree.fromstring(
+                '<f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding Fuel}" '
+                'Target="{StaticResource Fuel Anim}"/>'
+            )
+        )
         sb = ElementTree.fromstring(
             '<Storyboard xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
             'xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" x:Key="Fuel Anim">'
@@ -878,6 +909,12 @@ class LiveGearIslandTests(unittest.TestCase):
         bar = sample.find(".//{*}Rectangle")
         sb = sample.find(".//{*}Storyboard")
         page.find("{*}Canvas").append(bar)
+        page.find("{*}Canvas").append(
+            ElementTree.fromstring(
+                '<f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding Fuel}" '
+                'Target="{StaticResource Fuel}"/>'
+            )
+        )
         page.find("{*}Page.Resources").append(sb)
         color = sb[0]
         fill = color.get("Storyboard.TargetProperty")
@@ -1000,6 +1037,12 @@ class LiveGearIslandTests(unittest.TestCase):
                     f'<Rectangle {ns} x:Name="Fuel_Bar" Fill="White" Canvas.Left="100" Canvas.Top="400" Width="40" Height="20"/>'
                 )
             )
+            page.find("{*}Canvas").append(
+                ElementTree.fromstring(
+                    '<f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding Fuel}" '
+                    'Target="{StaticResource Bad}"/>'
+                )
+            )
             page.find("{*}Page.Resources").append(
                 ElementTree.fromstring(f'<Storyboard {ns} x:Key="Bad">{track}</Storyboard>')
             )
@@ -1040,6 +1083,12 @@ class LiveGearIslandTests(unittest.TestCase):
                 track.set("Storyboard.TargetName", "Pivot")
                 track.set("Storyboard.TargetProperty", "Angle")
             page.find("{*}Page.Resources").extend(resources.find("{*}Page.Resources"))
+            page.find("{*}Canvas").append(
+                ElementTree.fromstring(
+                    '<f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding Fuel}" '
+                    'Target="{StaticResource Sweep}"/>'
+                )
+            )
             return self._find(page, with_capture=False)
 
         self.assertIsNotNone(find(90, 270, 90))
@@ -1066,6 +1115,12 @@ class LiveGearIslandTests(unittest.TestCase):
                     f"<Rectangle.RenderTransform>{group}</Rectangle.RenderTransform></Rectangle>"
                 )
             )
+            page.find("{*}Canvas").append(
+                ElementTree.fromstring(
+                    '<f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding Fuel}" '
+                    'Target="{StaticResource AnimBar}"/>'
+                )
+            )
             page.find("{*}Page.Resources").append(
                 ElementTree.fromstring(
                     f'<Storyboard {ns} x:Key="AnimBar"><DoubleAnimation Storyboard.TargetName="Bar" '
@@ -1086,6 +1141,12 @@ class LiveGearIslandTests(unittest.TestCase):
                 ElementTree.fromstring(
                     f'<Rectangle {ns} x:Name="Bar" Fill="White" Stroke="White" StrokeThickness="10" '
                     'Canvas.Left="760" Canvas.Top="400" Width="20" Height="20"/>'
+                )
+            )
+            page.find("{*}Canvas").append(
+                ElementTree.fromstring(
+                    '<f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding Fuel}" '
+                    'Target="{StaticResource Grow}"/>'
                 )
             )
             page.find("{*}Page.Resources").append(
@@ -1994,12 +2055,16 @@ class Part4Dx11AndAnalogGearTests(unittest.TestCase):
         """
         ctrl2 = '<f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding Fuel}" Target="{StaticResource Other}"/>'
         self.assertIsNone(self._find_archive(build_ag(extra_sb=conflict, extra_child=ctrl2), sub, uv, ix, {}))
-        # Mutual exclusion: FastTextBlock {Binding Gear} on the same island rejects AnalogGear.
+        # Coexisting FastTextBlock {Binding Gear} + AnalogGear on the same island renders all 7 gear
+        # states (Batch 5B), while duplicate {Binding Gear} blocks on the same island fail closed.
         gear_tb = (
             '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="{Binding Gear}" '
             'FontFamily="DG2_LCD" Foreground="White" TextAlignment="Center" Canvas.Left="110" Canvas.Top="205" Width="60" FontSize="24"/>'
         )
-        self.assertIsNone(self._find_archive(build_ag(extra_child=gear_tb), sub, uv, ix, {}))
+        coexist_panel = self._find_archive(build_ag(extra_child=gear_tb), sub, uv, ix, {})
+        self.assertIsNotNone(coexist_panel)
+        self.assertEqual(len({t.tobytes() for t in coexist_panel.gear.tiles}), 7)
+        self.assertIsNone(self._find_archive(build_ag(extra_child=gear_tb + gear_tb), sub, uv, ix, {}))
 
     def test_analytical_gear_scale_fallback_for_tall_island(self):
         # Tall island (height 145 px -> 145 * 0.5 = 72.5 > 64 -> falls back to 64 / 145 ~= 0.44138).
@@ -2112,7 +2177,7 @@ class Part5aBoundedCullFracRectAndCoarseDerivTests(unittest.TestCase):
 
         # 5. Conservative non-cull: unknown/unbounded binding, unloaded font, or auto-width (w==0) near crop.
         unknown_binding = (
-            '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="{Binding CurLapTime}" FontFamily="DG2_LCD" '
+            '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="{Binding UnknownReading}" FontFamily="DG2_LCD" '
             'TextAlignment="Right" Canvas.Left="1000" Canvas.Top="350" Width="100" FontSize="40"/>'
         )
         self.assertIsNone(self._find_gear_page(unknown_binding))
@@ -3144,6 +3209,7 @@ class Fh4AnalogSpeedNeedleTests(unittest.TestCase):
             mask_anim: str = "DoubleAnimationUsingKeyFrames",
             extra_sb: str = "",
             extra_ctrl: str = "",
+            canvas_vis: str = "Hidden",
         ) -> ElementTree.Element:
             trig_xml = ""
             if trigger_kind == "startup":
@@ -3177,7 +3243,7 @@ class Fh4AnalogSpeedNeedleTests(unittest.TestCase):
                   <Canvas Width="1280" Height="720" Background="Black">
                     <f:FastTextBlock x:Name="Text_Gear" Text="{{Binding Gear}}" FontFamily="DG2_LCD"
                         Foreground="White" TextAlignment="Center" Canvas.Left="560" Canvas.Top="320" Width="72" FontSize="72"/>
-                    <Canvas x:Name="Start_Up_Graphics" Width="1280" Height="720" Visibility="Hidden">
+                    <Canvas x:Name="Start_Up_Graphics" Width="1280" Height="720" Visibility="{canvas_vis}">
                       <Rectangle x:Name="Mask_Gear" Fill="Black" Canvas.Left="500" Canvas.Top="290" Width="200" Height="180"/>
                     </Canvas>
                     {extra_ctrl}
@@ -3210,9 +3276,9 @@ class Fh4AnalogSpeedNeedleTests(unittest.TestCase):
         self.assertIsNotNone(p_vis)
         self.assertEqual(len(p_vis.gears), 1)
 
-        # Negative controls: untriggered orphan SB, RepeatBehavior="Forever", AutoReverse="True",
+        # Negative controls: untriggered orphan SB over visible mask, RepeatBehavior="Forever", AutoReverse="True",
         # FillBehavior="Stop", non-zero final opacity (0.5), or conflicting controlled SB MUST NOT skip!
-        self.assertIsNone(self._find_archive(make_page(trigger_kind="none"), sub, uv, ix, {}))
+        self.assertIsNone(self._find_archive(make_page(trigger_kind="none", canvas_vis="Visible"), sub, uv, ix, {}))
         self.assertIsNone(self._find_archive(make_page(sb_extra='RepeatBehavior="Forever"'), sub, uv, ix, {}))
         self.assertIsNone(self._find_archive(make_page(sb_extra='AutoReverse="True"'), sub, uv, ix, {}))
         self.assertIsNone(self._find_archive(make_page(sb_extra='FillBehavior="Stop"'), sub, uv, ix, {}))

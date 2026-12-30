@@ -450,14 +450,14 @@ class CompositeWipeTests(unittest.TestCase):
             fixtures._find(fixtures._page(body_ov, resources=sb_ov, max_rpm=9000), sub, uv, ix, fonts=self.fonts)
         )
 
-        # 3. Unbounded FuelText on same row as Gear (KTM_XBowGT4_18 pattern) fails BC3 clearance.
+        # 3. Unbounded unknown binding on same row as Gear fails BC3 clearance.
         body_fuel = (
             '<f:StoryboardController SeekPct="{Binding Tach}" Target="{StaticResource Tach}"/>'
             '<Rectangle x:Name="Yellow_Fill" Fill="#FFFDFF00" Canvas.Left="378" Canvas.Top="234" Width="400" Height="20" '
             'RenderTransformOrigin="0,0.5"><Rectangle.RenderTransform><TransformGroup><ScaleTransform ScaleX="0"/></TransformGroup></Rectangle.RenderTransform></Rectangle>'
             '<f:FastTextBlock Text="{Binding Gear}" FontFamily="DG1_Arial" Foreground="White" TextAlignment="Center" '
             'Canvas.Left="430" Canvas.Top="320" Width="100" FontSize="72"/>'
-            '<f:FastTextBlock Text="{Binding FuelText}" FontFamily="DG1_Arial" Foreground="White" TextAlignment="Right" '
+            '<f:FastTextBlock Text="{Binding UnknownReading}" FontFamily="DG1_Arial" Foreground="White" TextAlignment="Right" '
             'Canvas.Left="760" Canvas.Top="340" Width="100" FontSize="32"/>'
         )
         self.assertIsNone(

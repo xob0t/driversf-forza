@@ -203,7 +203,7 @@ def _gear_island_inner(
                 tiles = []
                 break
             tiles.append(st.rgb)
-        if len(tiles) == len(_GEAR_CHARS):
+        if len(tiles) == len(_GEAR_CHARS) and any(not np.array_equal(t, tiles[0]) for t in tiles[1:]):
             return font.family, scale, (ox, oy, col_w), cells, tiles
     return None
 
@@ -239,6 +239,24 @@ def _analog_gear_island(
         return None
 
 
+def _gear_block_sig(block: tuple) -> tuple:
+    font, left, top, w, sz, align, sx, transform = block
+    t_bytes = transform.tobytes() if transform is not None else b""
+    return (font.family, left, top, w, sz, align, sx, t_bytes)
+
+
+def _merge_single_gear_block(cur: tuple | None, blocks: list | None) -> tuple[bool, tuple | None]:
+    """Track at most one consistent `{Binding Gear}` block across 7 AnalogGear states."""
+    if not blocks:
+        return True, cur
+    if len(blocks) > 1:
+        return False, None
+    blk = blocks[0]
+    if cur is not None and _gear_block_sig(cur) != _gear_block_sig(blk):
+        return False, None
+    return True, blk
+
+
 def _analog_gear_island_inner(
     page: ET.Element,
     resolve,
@@ -267,9 +285,10 @@ def _analog_gear_island_inner(
         tw, th = x_end - ox, y_end - oy
         tiles: list[np.ndarray] = []
         total_hits = 0
+        gear_block: tuple | None = None
         skipped: dict[int, tuple[ET.Element, float, float, np.ndarray | None]] = {}
         last_st = None
-        for g in _GEAR_VALUES:
+        for ch, g in zip(_GEAR_CHARS, _GEAR_VALUES, strict=True):
             st = _make_eval_state(
                 crop_s,
                 box_n,
@@ -278,10 +297,15 @@ def _analog_gear_island_inner(
                 all_fonts,
                 page_ctx,
                 resolve,
+                gear_char=ch,
                 analog_gear=analog_gear,
                 analog_t=analog_gear.seek_pct(g),
             )
-            if not _eval_node(root, root, 0.0, 0.0, st) or st.rgb is None or st.gear_blocks or st.speed_blocks:
+            if not _eval_node(root, root, 0.0, 0.0, st) or st.rgb is None or st.speed_blocks:
+                tiles = []
+                break
+            ok_gb, gear_block = _merge_single_gear_block(gear_block, st.gear_blocks)
+            if not ok_gb:
                 tiles = []
                 break
             total_hits += st.analog_hits
@@ -289,7 +313,7 @@ def _analog_gear_island_inner(
                 skipped.setdefault(id(tn), (tn, tpx, tpy, tm))
             last_st = st
             tiles.append(st.rgb)
-        if len(tiles) != len(_GEAR_VALUES) or total_hits == 0:
+        if len(tiles) != len(_GEAR_VALUES) or (total_hits == 0 and gear_block is None):
             continue
         if len({t.tobytes() for t in tiles}) < 2:
             continue
@@ -299,6 +323,10 @@ def _analog_gear_island_inner(
         live_mask = diff_mask & tri_mask
         if not np.any(live_mask):
             continue
+        if gear_block is not None:
+            font, left, top, w, sz, align, sx, transform = gear_block
+            if not _all_gear_glyphs_fit(font, tri_mask, crop_s, left, top, w, sz, align, sx, scale, transform):
+                continue
         if skipped and last_st is not None:
             ly, lx = np.nonzero(live_mask)
             diff_box = _pad_box_bc3(
@@ -315,7 +343,8 @@ def _analog_gear_island_inner(
                 for tn, tpx, tpy, tm in skipped.values()
             ):
                 continue
-        return "AnalogGear", scale, (ox, oy, col_w), cells, tiles
+        font_label = gear_block[0].family if gear_block is not None else "AnalogGear"
+        return font_label, scale, (ox, oy, col_w), cells, tiles
     return None
 
 
@@ -1089,6 +1118,7 @@ def _render_tight_gear_cutout(
     pts: np.ndarray,
     block: tuple[_Font, float, float, float, float, str, float, np.ndarray | None],
     *,
+    analog_gear: _AnalogGearPlan | None = None,
     needle_targets: frozenset[str] = frozenset(),
     speed_present: bool = False,
     atlas_w: int = _SIZE,
@@ -1120,7 +1150,7 @@ def _render_tight_gear_cutout(
         if not _all_gear_glyphs_fit(font, tri_mask, crop_s, left, top, w, sz, align, sx, scale, transform):
             continue
         tiles: list[np.ndarray] = []
-        for ch in _GEAR_CHARS:
+        for ch, g in zip(_GEAR_CHARS, _GEAR_VALUES, strict=True):
             st = _make_eval_state(
                 crop_s,
                 box_n,
@@ -1130,6 +1160,8 @@ def _render_tight_gear_cutout(
                 page_ctx,
                 resolve,
                 ch,
+                analog_gear=analog_gear,
+                analog_t=analog_gear.seek_pct(g) if analog_gear is not None else None,
                 speed_slot=-1 if speed_present else None,
                 needle_targets=needle_targets,
             )
@@ -1137,7 +1169,7 @@ def _render_tight_gear_cutout(
                 tiles = []
                 break
             tiles.append(st.rgb)
-        if len(tiles) == len(_GEAR_CHARS):
+        if len(tiles) == len(_GEAR_CHARS) and any(not np.array_equal(t, tiles[0]) for t in tiles[1:]):
             return _GearCutout(font.family, scale, ox, oy, col_w, 0, cells, tiles, cut_box)
     return None
 
@@ -1153,17 +1185,27 @@ def _render_tight_analog_gear_cutout(
     diff_box: tuple[float, float, float, float],
     comp_scale: float,
     *,
+    gear_block: tuple[_Font, float, float, float, float, str, float, np.ndarray | None] | None = None,
     needle_targets: frozenset[str] = frozenset(),
     speed_present: bool = False,
     atlas_w: int = _SIZE,
     atlas_h: int = _SIZE,
 ) -> _GearCutout | None:
+    target_box = diff_box
+    if gear_block is not None:
+        gbox = _gear_block_box(gear_block)
+        target_box = (
+            min(diff_box[0], gbox[0]),
+            min(diff_box[1], gbox[1]),
+            max(diff_box[2], gbox[2]),
+            max(diff_box[3], gbox[3]),
+        )
     pad = 1.0 / comp_scale
     cut_box = (
-        max(0.0, diff_box[0] - pad),
-        max(0.0, diff_box[1] - pad),
-        min(float(_PAGE[0]), diff_box[2] + pad),
-        min(float(_PAGE[1]), diff_box[3] + pad),
+        max(0.0, target_box[0] - pad),
+        max(0.0, target_box[1] - pad),
+        min(float(_PAGE[0]), target_box[2] + pad),
+        min(float(_PAGE[1]), target_box[3] + pad),
     )
     for scale in _gear_candidate_scales(cut_box[3] - cut_box[1], atlas_h=atlas_h):
         geom = _gear_crop_and_cells(
@@ -1178,11 +1220,17 @@ def _render_tight_analog_gear_cutout(
         crop_s, box_n, col_w, cells = geom
         ox, oy, x_end, y_end = crop_s
         tw, th = x_end - ox, y_end - oy
+        tri_mask = _mask(pts * scale - (ox, oy), tw, th)
+        if gear_block is not None:
+            font, left, top, w, sz, align, sx, transform = gear_block
+            if not _all_gear_glyphs_fit(font, tri_mask, crop_s, left, top, w, sz, align, sx, scale, transform):
+                continue
         tiles: list[np.ndarray] = []
         total_hits = 0
+        seen_gb: tuple | None = gear_block
         skipped: dict[int, tuple[ET.Element, float, float, np.ndarray | None]] = {}
         last_st = None
-        for g in _GEAR_VALUES:
+        for ch, g in zip(_GEAR_CHARS, _GEAR_VALUES, strict=True):
             st = _make_eval_state(
                 crop_s,
                 box_n,
@@ -1191,13 +1239,21 @@ def _render_tight_analog_gear_cutout(
                 all_fonts,
                 page_ctx,
                 resolve,
+                gear_char=ch if gear_block is not None else "",
                 analog_gear=analog_gear,
                 analog_t=analog_gear.seek_pct(g),
                 speed_slot=-1 if speed_present else None,
                 needle_targets=needle_targets,
                 defer_skip_check=True,
             )
-            if not _eval_node(root, root, 0.0, 0.0, st) or st.rgb is None or st.gear_blocks:
+            if not _eval_node(root, root, 0.0, 0.0, st) or st.rgb is None:
+                tiles = []
+                break
+            if gear_block is None and st.gear_blocks:
+                tiles = []
+                break
+            ok_gb, seen_gb = _merge_single_gear_block(seen_gb, st.gear_blocks)
+            if not ok_gb:
                 tiles = []
                 break
             total_hits += st.analog_hits
@@ -1208,12 +1264,11 @@ def _render_tight_analog_gear_cutout(
         if len(tiles) != len(_GEAR_VALUES) or total_hits == 0 or len({t.tobytes() for t in tiles}) < 2:
             continue
         stack = np.stack(tiles, axis=0)
-        tri_mask = _mask(pts * scale - (ox, oy), tw, th)
         live_mask = np.any(stack != stack[0], axis=(0, 3)) & tri_mask
         if not np.any(live_mask):
             continue
         if skipped and last_st is not None:
-            pbox = _pad_box_bc3(diff_box, scale)
+            pbox = _pad_box_bc3(target_box, scale)
             in_tile = [
                 (tn, tpx, tpy, tm)
                 for tn, tpx, tpy, tm in skipped.values()
@@ -1224,7 +1279,8 @@ def _render_tight_analog_gear_cutout(
                 for tn, tpx, tpy, tm in in_tile
             ):
                 continue
-        return _GearCutout("AnalogGear", scale, ox, oy, col_w, 0, cells, tiles, cut_box)
+        font_label = gear_block[0].family if gear_block is not None else "AnalogGear"
+        return _GearCutout(font_label, scale, ox, oy, col_w, 0, cells, tiles, cut_box)
     return None
 
 
@@ -1336,6 +1392,8 @@ def _eval_composite_backing_nontach(
         tiles: list[np.ndarray] = []
         skipped: dict[int, tuple[ET.Element, float, float, np.ndarray | None]] = {}
         total_hits = 0
+        gear_block: tuple | None = None
+        gear_z: int | None = None
         ref_st = None
         for g in _GEAR_VALUES:
             st = _make_eval_state(
@@ -1349,11 +1407,17 @@ def _eval_composite_backing_nontach(
                 analog_gear=analog_gear,
                 analog_t=analog_gear.seek_pct(g),
                 speed_slot=-1 if allow_speed else None,
+                skip_gear=True,
                 needle_targets=needle_targets,
                 defer_skip_check=True,
             )
             if not _eval_node(root, root, 0.0, 0.0, st) or st.rgb is None:
                 return None
+            ok_gb, gear_block = _merge_single_gear_block(gear_block, st.gear_blocks)
+            if not ok_gb:
+                return None
+            if st.gear_z is not None:
+                gear_z = st.gear_z if gear_z is None else max(gear_z, st.gear_z)
             tiles.append(st.rgb)
             total_hits += st.analog_hits
             for tn, tpx, tpy, tm in st.skipped_texts or ():
@@ -1363,6 +1427,8 @@ def _eval_composite_backing_nontach(
         if ref_st is None:
             return None
         ref_st.skipped_texts = list(skipped.values())
+        ref_st.gear_blocks = [gear_block] if gear_block is not None else []
+        ref_st.gear_z = gear_z
         diff_box = None
         if total_hits > 0 and len({t.tobytes() for t in tiles}) >= 2:
             rx0, ry0, rx1, ry1 = render_s
@@ -1398,6 +1464,29 @@ def _eval_composite_backing_nontach(
     if not _eval_node(root, root, 0.0, 0.0, st) or st.rgb is None:
         return None
     return st, st.rgb, None, None, None
+
+
+def _analog_diff_box(
+    tiles: list[np.ndarray],
+    total_hits: int,
+    tri_mask: np.ndarray,
+    rx0: int,
+    ry0: int,
+    scale: float,
+) -> tuple[float, float, float, float] | None:
+    if total_hits <= 0 or len({t.tobytes() for t in tiles}) < 2:
+        return None
+    stack = np.stack(tiles, axis=0)
+    live = np.any(stack != stack[0], axis=(0, 3)) & tri_mask
+    if not np.any(live):
+        return None
+    ly, lx = np.nonzero(live)
+    return (
+        (rx0 + int(lx.min())) / scale,
+        (ry0 + int(ly.min())) / scale,
+        (rx0 + int(lx.max()) + 1) / scale,
+        (ry0 + int(ly.max()) + 1) / scale,
+    )
 
 
 def _eval_composite_backing_tach(
@@ -1436,7 +1525,7 @@ def _eval_composite_backing_tach(
             analog_gear=analog_gear if ag_t is not None else None,
             analog_t=ag_t,
             speed_slot=-1 if allow_speed else None,
-            skip_gear=allow_gear and ag_t is None,
+            skip_gear=allow_gear,
             needle_targets=needle_targets,
             defer_skip_check=True,
         )
@@ -1444,54 +1533,50 @@ def _eval_composite_backing_tach(
         if not _eval_tach_node(root, root, 0.0, 0.0, (), tst) or not tst.has_base:
             return None
         built = _build_tach_island_layers(tst.ops, tach_plan, render_s, box_n, scale, tri_mask, allow_empty_live=True)
-        if built is None:
-            return None
-        return st, tst, built
+        return (st, tst, built) if built is not None else None
 
-    if analog_gear is not None and allow_gear:
-        tiles: list[np.ndarray] = []
-        skipped: dict[int, tuple[ET.Element, float, float, np.ndarray | None]] = {}
-        total_hits = 0
-        ref = None
-        ref_layer_sig = None
-        for g in _GEAR_VALUES:
-            out = run_one(analog_gear.seek_pct(g))
-            if out is None:
-                return None
-            st, tst, (base_rgb, layers) = out
-            sig = tuple(map(_layer_key, layers))
-            if ref_layer_sig is None:
-                ref_layer_sig = sig
-            elif sig != ref_layer_sig:
-                return None
-            tiles.append(base_rgb)
-            total_hits += st.analog_hits
-            for tn, tpx, tpy, tm in st.skipped_texts or ():
-                skipped.setdefault(id(tn), (tn, tpx, tpy, tm))
-            if g == 1:
-                ref = (st, tst, base_rgb, layers)
-        if ref is None:
+    if analog_gear is None or not allow_gear:
+        out = run_one(None)
+        if out is None:
             return None
-        ref_st, ref_tst, ref_rgb, ref_layers = ref
-        ref_st.skipped_texts = list(skipped.values())
-        diff_box = None
-        if total_hits > 0 and len({t.tobytes() for t in tiles}) >= 2:
-            stack = np.stack(tiles, axis=0)
-            live = np.any(stack != stack[0], axis=(0, 3)) & tri_mask
-            if np.any(live):
-                ly, lx = np.nonzero(live)
-                diff_box = (
-                    (rx0 + int(lx.min())) / scale,
-                    (ry0 + int(ly.min())) / scale,
-                    (rx0 + int(lx.max()) + 1) / scale,
-                    (ry0 + int(ly.max()) + 1) / scale,
-                )
-        return ref_st, ref_rgb, diff_box, ref_layers, ref_tst
-    out = run_one(None)
-    if out is None:
+        st, tst, (base_rgb, layers) = out
+        return st, base_rgb, None, layers, tst
+
+    tiles: list[np.ndarray] = []
+    skipped: dict[int, tuple[ET.Element, float, float, np.ndarray | None]] = {}
+    total_hits = 0
+    gear_block: tuple | None = None
+    gear_z: int | None = None
+    ref = None
+    ref_layer_sig = None
+    for g in _GEAR_VALUES:
+        out = run_one(analog_gear.seek_pct(g))
+        if out is None:
+            return None
+        st, tst, (base_rgb, layers) = out
+        ok_gb, gear_block = _merge_single_gear_block(gear_block, st.gear_blocks)
+        if not ok_gb:
+            return None
+        if st.gear_z is not None:
+            gear_z = st.gear_z if gear_z is None else max(gear_z, st.gear_z)
+        sig = tuple(map(_layer_key, layers))
+        if ref_layer_sig is not None and sig != ref_layer_sig:
+            return None
+        ref_layer_sig = sig
+        tiles.append(base_rgb)
+        total_hits += st.analog_hits
+        for tn, tpx, tpy, tm in st.skipped_texts or ():
+            skipped.setdefault(id(tn), (tn, tpx, tpy, tm))
+        if g == 1:
+            ref = (st, tst, base_rgb, layers)
+    if ref is None:
         return None
-    st, tst, (base_rgb, layers) = out
-    return st, base_rgb, None, layers, tst
+    ref_st, ref_tst, ref_rgb, ref_layers = ref
+    ref_st.skipped_texts = list(skipped.values())
+    ref_st.gear_blocks = [gear_block] if gear_block is not None else []
+    ref_st.gear_z = gear_z
+    diff_box = _analog_diff_box(tiles, total_hits, tri_mask, rx0, ry0, scale)
+    return ref_st, ref_rgb, diff_box, ref_layers, ref_tst
 
 
 def _tach_static_post_needle_clear(
@@ -1588,7 +1673,8 @@ def _check_needle_z_clear(
 ) -> bool:
     for name, (_, ann, z_n) in needle_hits_map.items():
         piv_x, piv_y, r_min, r_max = ann
-        gear_z = st.gear_z if st.gear_z is not None else st.analog_z_max
+        gear_zs = [z for z in (st.gear_z, st.analog_z_max) if z is not None]
+        gear_z = max(gear_zs) if gear_zs else None
         if (
             gear_cut is not None
             and gear_z is not None
@@ -1736,23 +1822,7 @@ def _build_composite_cutouts(
     atlas_h: int = _SIZE,
 ) -> tuple[_GearCutout | None, _SpeedCutout | None] | None:
     gear_cut: _GearCutout | None = None
-    if gear_blocks:
-        gear_cut = _render_tight_gear_cutout(
-            root,
-            page_ctx,
-            resolve,
-            fonts,
-            all_fonts,
-            pts,
-            gear_blocks[0],
-            needle_targets=needle_targets,
-            speed_present=bool(speed_blocks),
-            atlas_w=atlas_w,
-            atlas_h=atlas_h,
-        )
-        if gear_cut is None:
-            return None
-    elif diff_box is not None and analog_gear is not None:
+    if diff_box is not None and analog_gear is not None:
         gear_cut = _render_tight_analog_gear_cutout(
             root,
             page_ctx,
@@ -1763,6 +1833,24 @@ def _build_composite_cutouts(
             pts,
             diff_box,
             scale,
+            gear_block=gear_blocks[0] if gear_blocks else None,
+            needle_targets=needle_targets,
+            speed_present=bool(speed_blocks),
+            atlas_w=atlas_w,
+            atlas_h=atlas_h,
+        )
+        if gear_cut is None:
+            return None
+    elif gear_blocks:
+        gear_cut = _render_tight_gear_cutout(
+            root,
+            page_ctx,
+            resolve,
+            fonts,
+            all_fonts,
+            pts,
+            gear_blocks[0],
+            analog_gear=analog_gear,
             needle_targets=needle_targets,
             speed_present=bool(speed_blocks),
             atlas_w=atlas_w,
@@ -2023,7 +2111,7 @@ def _probe_composite_at_scale(
         comp_pixels = _pad_clamped_rgb(raw_rgb, crop_s, render_s)
     gear_blocks = st.gear_blocks or []
     speed_blocks = st.speed_blocks or []
-    if len(gear_blocks) > 1 or len(speed_blocks) > 1 or (gear_blocks and diff_box is not None):
+    if len(gear_blocks) > 1 or len(speed_blocks) > 1:
         return None
     if speed_blocks and use_mph is None:
         return None

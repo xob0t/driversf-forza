@@ -481,6 +481,90 @@ def _animated_box_aabb(
     return x0, y0, x1, y1
 
 
+_ROT_SAT_MAX_DEPTH = 6
+
+
+def _rot_sat_box_rel(
+    box_n: tuple[int, int, int, int], piv_x: float, piv_y: float, parent_m: np.ndarray | None
+) -> list[tuple[float, float]] | None:
+    nx0, ny0, nx1, ny1 = box_n
+    if parent_m is None:
+        return [(nx - piv_x, ny - piv_y) for nx in (nx0, nx1) for ny in (ny0, ny1)]
+    det = float(parent_m[0, 0] * parent_m[1, 1] - parent_m[0, 1] * parent_m[1, 0])
+    if abs(det) <= 1e-12:
+        return None
+    inv = np.linalg.inv(parent_m)
+    if not np.isfinite(inv).all():
+        return None
+    return [
+        (
+            float(inv[0, 0] * nx + inv[0, 1] * ny + inv[0, 2]) - piv_x,
+            float(inv[1, 0] * nx + inv[1, 1] * ny + inv[1, 2]) - piv_y,
+        )
+        for nx in (nx0, nx1)
+        for ny in (ny0, ny1)
+    ]
+
+
+def _rot_sat_outside(
+    rx: float,
+    ry: float,
+    rw: float,
+    rh: float,
+    tg: tuple[float, float, float, float, float],
+    rto: tuple[float, float],
+    angles: tuple[float, float],
+    box_n: tuple[int, int, int, int],
+    *,
+    stroke_pad: float = 0.0,
+    parent_m: np.ndarray | None = None,
+) -> bool:
+    """Dual-frame interval-bisection SAT proof that a pure-rotation element stays strictly disjoint from `box_n`.
+
+    Tests each continuous sub-interval `[lo, hi]` in both world frame (forward `_swept_bounds`)
+    and the element's local frame (inverse rotation `(-hi, -lo)` of `box_n` about the pivot).
+    Fails closed when any sub-interval remains unseparated at `_ROT_SAT_MAX_DEPTH`.
+    """
+    sx, sy, tx, ty, _ = tg
+    px, py = rto[0] * rw, rto[1] * rh
+    piv_x, piv_y = rx + px + tx, ry + py + ty
+    box_rel = _rot_sat_box_rel(box_n, piv_x, piv_y, parent_m)
+    if box_rel is None:
+        return False
+    ex0, ex1 = sorted(((-stroke_pad - px) * sx, (rw + stroke_pad - px) * sx))
+    ey0, ey1 = sorted(((-stroke_pad - py) * sy, (rh + stroke_pad - py) * sy))
+    elem_corners = [(ex0, ey0), (ex1, ey0), (ex1, ey1), (ex0, ey1)]
+    nx0, ny0, nx1, ny1 = box_n
+
+    def separated(lo: float, hi: float) -> bool:
+        wx0, wy0, wx1, wy1 = _swept_bounds(elem_corners, (lo, hi))
+        wx0, wy0, wx1, wy1 = wx0 + piv_x, wy0 + piv_y, wx1 + piv_x, wy1 + piv_y
+        if parent_m is not None:
+            wx0, wy0, wx1, wy1 = _transform_box_aabb(parent_m, wx0, wy0, wx1, wy1)
+        if wx1 <= nx0 or wx0 >= nx1 or wy1 <= ny0 or wy0 >= ny1:
+            return True
+        bx0, by0, bx1, by1 = _swept_bounds(box_rel, (-hi, -lo))
+        return bx1 <= ex0 or bx0 >= ex1 or by1 <= ey0 or by0 >= ey1
+
+    a_lo, a_hi = sorted(angles)
+    if a_hi - a_lo > 360.0:
+        a_lo, a_hi = 0.0, 360.0
+    if parent_m is None and (not separated(a_lo, a_lo) or not separated(a_hi, a_hi)):
+        return False
+
+    def bisect(lo: float, hi: float, depth: int) -> bool:
+        if separated(lo, hi):
+            return True
+        if depth >= _ROT_SAT_MAX_DEPTH or hi - lo <= 1e-9:
+            return False
+        mid = 0.5 * (lo + hi)
+        if parent_m is None and not separated(mid, mid):
+            return False
+        return bisect(lo, mid, depth + 1) and bisect(mid, hi, depth + 1)
+
+    return bisect(a_lo, a_hi, 0)
+
+
 def _animated_outside(
     rx: float,
     ry: float,
@@ -500,7 +584,23 @@ def _animated_outside(
         return False
     x0, y0, x1, y1 = _transform_box_aabb(parent_m, *aabb) if parent_m is not None else aabb
     nx0, ny0, nx1, ny1 = box_n
-    return x1 <= nx0 or x0 >= nx1 or y1 <= ny0 or y0 >= ny1
+    if x1 <= nx0 or x0 >= nx1 or y1 <= ny0 or y0 >= ny1:
+        return True
+    if (anim is None or set(anim) <= {"rot"}) and (tg[4] != 0.0 or (anim and "rot" in anim)):
+        rot_vals = (tg[4], *(anim["rot"] if anim and "rot" in anim else ()))
+        return _rot_sat_outside(
+            rx,
+            ry,
+            rw,
+            rh,
+            tg,
+            rto,
+            (min(rot_vals), max(rot_vals)),
+            box_n,
+            stroke_pad=stroke_pad,
+            parent_m=parent_m,
+        )
+    return False
 
 
 def _elem_transformed_bounds(

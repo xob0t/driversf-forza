@@ -77,6 +77,7 @@ from dsfforza.convert.fh4_gauges.needle import (
     _parse_tach_needle,
 )
 from dsfforza.convert.fh4_gauges.resources import (
+    _GEAR_CHARS,
     _GEAR_MAX_CELL_PX,
     _HD_SIZE,
     _MPH_PER_MS,
@@ -925,7 +926,7 @@ def _find_analog_gear_islands(
         )
         if gdata is None:
             other.append(item)
-        elif defer_downscaled_gears and gdata[1] < 1.0 - 1e-6:
+        elif _should_defer_gear(xy, sel_tris, gdata[1], defer_downscaled_gears=defer_downscaled_gears):
             deferred.append((item, gdata))
             other.append(item)
         else:
@@ -953,6 +954,18 @@ def _find_analog_gear_islands(
         matched = rescaled
     hits, rem = _pack_gear_islands(matched, other, min_x, atlas_w=atlas_w, atlas_h=atlas_h)
     return hits, deferred, rem
+
+
+def _should_defer_gear(xy: np.ndarray, sel_tris: np.ndarray, scale: float, *, defer_downscaled_gears: bool) -> bool:
+    if scale >= 1.0 - 1e-6:
+        return False
+    if defer_downscaled_gears:
+        return True
+    # Pigeonhole bound: an island taller than 1024 / 7 - 2 px (~144.3 px) cannot fit
+    # unsliced at 1.0x across 7 gear cells even on 1024x1024. Defer it at 512x512 so
+    # tight-slicing can claim it at 1.0x native without escalating 512x512 -> 1024x1024.
+    ys = xy[sel_tris, 1]
+    return float(ys.max() - ys.min()) + 2.0 > (2 * _SIZE) / len(_GEAR_CHARS)
 
 
 def _safe_panel(page, resolve, capture, xy, sel_tris, *, atlas_w: int = _SIZE, atlas_h: int = _SIZE):
@@ -1416,7 +1429,7 @@ def _partition_initial_islands(
             if fonts:
                 gdata = _gear_island(page, resolve, fonts, all_fonts, xy, sel_tris, atlas_w=atlas_w, atlas_h=atlas_h)
                 if gdata is not None:
-                    if defer_downscaled_gears and gdata[1] < 1.0 - 1e-6:
+                    if _should_defer_gear(xy, sel_tris, gdata[1], defer_downscaled_gears=defer_downscaled_gears):
                         deferred_gears.append((item, gdata))
                     else:
                         matched_gears.append((item, gdata))

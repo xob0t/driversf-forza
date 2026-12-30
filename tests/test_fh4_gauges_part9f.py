@@ -234,9 +234,9 @@ class AnimatedNestedCanvasTests(unittest.TestCase):
         )
         self.assertIsNone(fixtures._find(fixtures._page(body_rot, resources=sb_rot), sub, uv, ix, fonts=self.fonts))
 
-        # 3. Unbounded child inside animated nested Canvas ({Binding FuelText} or non-empty Path) -> rejected.
+        # 3. Unbounded child inside animated nested Canvas (unknown binding or unstretched Path) -> rejected.
         for bad_child in (
-            '<f:FastTextBlock Text="{Binding FuelText}" FontFamily="Horizon_A" Foreground="White" '
+            '<f:FastTextBlock Text="{Binding UnknownReading}" FontFamily="Horizon_A" Foreground="White" '
             'Canvas.Left="0" Canvas.Top="0" Width="40" FontSize="20"/>',
             '<Path Data="M0,0 L10,10" Fill="White" Width="10" Height="10"/>',
         ):
@@ -366,26 +366,26 @@ class ScaleYOffCropTextHalfPlaneTests(unittest.TestCase):
         st = self._state((1000, 100, 1200, 260))
         # Horizontally overlapping: Right-aligned bx1 = 995, pad_x = 0.5 * 32 = 16 -> 1011 > 1000 -> rejected!
         node_ov = self._text_node(
-            text="{Binding BestLapTime}", left=795.0, top=140.0, w=200.0, sz=32.0, align="Right", sy=1.1
+            text="{Binding UnknownReading}", left=795.0, top=140.0, w=200.0, sz=32.0, align="Right", sy=1.1
         )
         self.assertFalse(canvas._text_node_outside_crop(node_ov, 0.0, 0.0, st))
 
         # Center-aligned unbounded text cannot use half-plane exclusion -> rejected!
         node_c = self._text_node(
-            text="{Binding BestLapTime}", left=700.0, top=140.0, w=200.0, sz=32.0, align="Center", sy=1.1
+            text="{Binding UnknownReading}", left=700.0, top=140.0, w=200.0, sz=32.0, align="Center", sy=1.1
         )
         self.assertFalse(canvas._text_node_outside_crop(node_c, 0.0, 0.0, st))
 
         # Skewed sy=1.5 text: without skew bx1 + overhang = 950 + 16 = 966 <= 1000 (would pass),
         # but AngleX=45 adds tan(45) * 1.5 * (1.63 * 32) = 78.24 px shear -> 1044.24 > 1000 -> rejected!
         node_skew = self._text_node(
-            text="{Binding BestLapTime}", left=750.0, top=140.0, w=200.0, sz=32.0, align="Right", sy=1.5, skew_x=45.0
+            text="{Binding UnknownReading}", left=750.0, top=140.0, w=200.0, sz=32.0, align="Right", sy=1.5, skew_x=45.0
         )
         self.assertFalse(canvas._text_node_outside_crop(node_skew, 0.0, 0.0, st))
 
         # Moving the same skewed text far enough left (bx1 = 880 -> 880 + 16 + 78.24 = 974.24 <= 1000) passes!
         node_skew_far = self._text_node(
-            text="{Binding BestLapTime}", left=680.0, top=140.0, w=200.0, sz=32.0, align="Right", sy=1.5, skew_x=45.0
+            text="{Binding UnknownReading}", left=680.0, top=140.0, w=200.0, sz=32.0, align="Right", sy=1.5, skew_x=45.0
         )
         self.assertTrue(canvas._text_node_outside_crop(node_skew_far, 0.0, 0.0, st))
 
