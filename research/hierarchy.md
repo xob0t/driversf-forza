@@ -1109,3 +1109,122 @@ cars (`DOD_ViperGTSACR_99`, `for_gt_05`, `MER_SLSAMG_11`, `FOR_SVTRaptor_12`,
        AFTER `ocean-20261230-112104` `observe-22`): both synchro-helix dihedral
        doors lift cleanly upward instead of swinging conventionally sideways,
        and the rear clamshell (`boneTrunkSpindle`) lifts cleanly upward.
+
+### FH4 bone- & attachment-driven accessory ownership, multi-component fenders, and `role 124` fixed rear wings (Car-Damage P0 #2B, confirmed-static, confirmed-runtime)
+
+*December 2026, confirmed-static across `759` FH4 stock player cars (`757` 4-wheel
+host-free + `2` legacy 6x6 skipped) and `5` Xbox control cars (`fh1/BUG_VeyronSS_11`,
+`fh1/MCL_MP412C_11`, `fm4/ACU_RSXTypeS_02`, `fm4/CIT_DS4_11`,
+`fm4/DOD_ChargerSRT8_06`); confirmed-runtime on `ocean` (`-Damage -DamagePanels`)
+across `MER_SLSAMG_11` (`328`), `for_gt_05` (`329`), and `AUD_2_SportQuattro_86`
+(`330`).*
+
+1. **Unskinned `boneHood`/`boneTrunk` parent-walk, cross-`kind` lid bones, non-wing
+   skinned lid draws, and coarse-LOD carry-forward (`fh4/lids.py`, `fh4/parts.py`,
+   `damage/plan.py`):**
+   - `_ancestor_lid()` walks `bone.parent_index` (with `_skeleton.gr2` ancestor
+     fallback when a local modelbin omits an intermediate bone, excluding
+     `fh4_aero.affected_bones`) for both unskinned (`skin == 0`) and skinned
+     (`skin > 0`) draws across `_LID_EXTERIOR_KINDS` (`hood`, `trunk`, `fenders`,
+     `platform`, `doors`, `sideskirts`, `primarylights`, `secondarylights`),
+     preserving `_window_lid_bind`'s `_FIXED_WINDSCREEN_PARTS` guard and PR #1415's
+     dedicated light panel routes.
+   - Non-wing skinned draws uniquely descending from `boneHood`/`boneTrunk`
+     (`HON_CRXMugen_84` `+3,651` hood tris, `PAG_ZondaR_10` `+2,572` hood tris,
+     `LOT_Elise111S_05` `+384` trunk tris) bind cleanly; `RootLidTracker` carries
+     unambiguous LOD 1 `(attachment_path, token, material, ext_name) -> lid_bind`
+     forward to coarse LODs (`2..5`) where Forza collapses the bone to `root`
+     (`176` cars gain coarse-LOD role `4`/`5` accessories).
+   - Recovers `MER_SLSAMG_11`'s `1,922`-tri active spoiler `Trunk/wing_a.modelbin`
+     (`role 5: 7,581 -> 9,503`), `FOR_SVTRaptor_12`'s `fendersBadge` on `boneHood`
+     (`role 4: 12,535 -> 13,696`), `PAG_Huayra_12`'s front/rear flaps (`+1,652`
+     hood / `+1,628` trunk), `ACU_RSXTypeS_02`'s rear wiper + struts (`+1,902`
+     trunk), `BEN_ContinentalGTS_13` (`+1,272` trunk), `JAG_FTypeCoupe_15`
+     (`+6,815` trunk), and `FOR_FiestaSTRX43_15` `wingCustomLivery` (`+251` trunk).
+2. **`RootLidTracker` expansion (`fh4/lids.py`):**
+   - Adds `"livery"`, `"custom"`, and `wiperbase*` to root lid-accessory tokens
+     (strictly excluding `trunkbay`/`trunkframe`/`enginebay`/`storagerbay`),
+     includes already-bound `LidSection` draws (e.g. `boneTrunk`-bound `glassR`)
+     in the moving lid surface during Voronoi queries, and tests 2D paint-decal
+     `<lid>livery` overlays against non-candidate exterior geometry so flush 3D
+     `<lid>vent`/`<lid>trim` bezels intersecting the ~0.5 mm decal plane do not
+     knock out genuine lid decals (`AUD_2_SportQuattro_86` `trunklivery` `+752`
+     tris, `DOD_ViperSRT10ACR_08` `hoodlivery` `+417` tris,
+     `MRC_CougarEliminator_70` `hoodlivery` `+1,146` tris, `VW_34_BeetleGRC_17`
+     `hoodlivery` `+123` tris).
+   - Root-boned `Trunk/wing*` meshes on un-boned, un-animated trunks bind to
+     `role 5` via exact radius-bounded surface contact (`_WING_CONTACT_RADIUS =
+     0.04 m`, `_WING_CONTACT_SHARE = 0.70`), while non-aero wings that stay
+     chassis-mounted become `FixedWingSection` (`role 124`); sibling wing
+     companions (`wingLivery`, `wingCustom`, `wingEmblem`, `wingBadge`,
+     `wingTrim`, `wingCustomLivery`) inherit the resolved owner of their wing mesh.
+3. **`boneDoor*` parent-walk & mirror child-bone split (`fh4_doors.py`,
+   `fh4/parts.py`, `damage/plan.py`):**
+   - `door_origin()` walks `bone.parent_index` (+ `_skeleton.gr2` fallback) for
+     both unskinned and skinned draws up to proved `boneDoor{LF,RF,LR,RR}`. Any
+     bone/ancestor below `boneDoorLF`/`boneDoorRF` matching `boneMirrorL*` /
+     `boneMirrorR*` routes to `mirrorL (40)` / `mirrorR (41)` (`101` FH4 cars,
+     e.g. `for_gt_05` `+280` tris/side, `ACU_NSX_16` `+312` tris/side) with clean
+     fallback to `doorLF/RF (31/32)` -> `chassis (38)` when a car has no mirror
+     role `40`/`41`.
+4. **Multi-component `Fenders` wheel-arch ribbons & flares (`fh4/parts.py`,
+   `damage/hierarchy_gen.py`, `damage/plan.py`):**
+   - Non-`boneHood` draws from `kind == "Fenders"` (excluding `trunkbay`,
+     `wiper*`, `fender*lr`/`fender*rr`, and `undercarriage*` materials so wheel-well
+     tubs remain on `chassis 38`) are tagged `FenderSection`.
+   - In DSF coordinates (`+X` left, `-X` right, `+Z` front), all strictly
+     single-sided (`|x_c| >= 0.02 m`, not straddling `x = 0`) front-half
+     (`z_c >= axle_mid_z - 0.1 m`) components of `FenderSection` group into
+     `role 33` (left wing) or `role 34` (right wing) without `box_votes`
+     reversion, keeping centerline nose bridges and rear-half fenders on
+     `chassis (38)`. Across `757` 4-wheel FH4 cars: `621` cars claim `FenderSection`
+     components on `33`/`34`, `373` cars retain centerline/rear components on `38`,
+     `+37 / -0` cars gain swinging front wings, `0` door swing losses, and `0`
+     wrong-side or rear-half pulls.
+5. **Fixed chassis-mounted rear wings (`role 124`, `hierarchy_gen.py`, `plan.py`):**
+   - Non-aero `FixedWingSection` draws (suppressed whenever `wing_fh4_*` active
+     aero exists) populate `role 124` under `ROLE_TEMPLATES_266[124]`
+     (`can_detach=True, has_body=True, has_collision=True, hinge=-1, axis_bits=0`)
+     parented directly under `role 38` (chassis), matching vanilla's 5 chassis-
+     mounted spoilers. Across `757` 4-wheel FH4 cars: `role 124` moves `0 -> 136`
+     cars (`0` bad parents `!= 38`, `0` bad hinges `!= -1`, max UPVH slots
+     `22 -> 23 <= 32`; e.g. `AUD_2_SportQuattro_86` `10,370` tris,
+     `DOD_ViperSRT10ACR_08` `8,560`, `CHE_CorvetteZR1_19` `6,024`,
+     `LAM_LP7504SV_16` `4,886`, `CHE_CorvetteZ06_15` `4,612`,
+     `DOD_ChargerDaytona_69` `4,140`).
+6. **Full 759-car audit, paired `--host-free` builds & live `-Remote ocean`
+   verification (confirmed-runtime):**
+   - **759-car FH4 replay (`631ba9ba` vs after):** `667 / 757` 4-wheel cars
+     updated (`2` 6x6 skipped), `0` errors, `0` UPVH invariant failures, `0` bad
+     fender pulls, role-4 accessories `+51 / -0` cars, role-5 accessories
+     `+166 / -0` cars, `0` PR #1415 `taillight_*` regressions, `0` PR #1418
+     `glassR` regressions (`AST_VantageGT12_16` gains `glassR -> 5`), and
+     `JEE_Wrangler_12` spare tire (`role 5 = 11,290` tris) untouched.
+   - **Xbox controls (`5 / 5`):** `0 / 5` diffs (100% byte-identical UPVH and
+     LOD role assignments).
+   - **Paired `--host-free` builds (`9` cars / `18` `.dsfcar` packages:**
+     `MER_SLSAMG_11`, `for_gt_05`, `AUD_2_SportQuattro_86`, `FOR_SVTRaptor_12`,
+     `JEE_Wrangler_12`, `ACU_RSXTypeS_02`, `FOR_14_FiestaGRC_17`,
+     `CHE_CorvetteZR1_19`, `DOD_ViperSRT10ACR_08`): all `18` pass
+     `dsfcar.validate == []` and `upvh.lint_vehicle` (`0` UPVH/MODL/damage/
+     hierarchy/hinge/UID/panel/glass issues); intact `picture.dds` is bit-identical
+     on `8 / 9` cars (`JEE_Wrangler_12` differs by `13` bytes / `3` DXT5 edge
+     blocks along a `6x27` px fender shut-line sliver from `FenderSection` draw
+     order).
+   - **Live `-Remote ocean -Damage -DamagePanels` runs (`crashed=False`, `0`
+     errors):**
+     - Chase series: BEFORE `ocean-20261230-154205` vs AFTER
+       `ocean-20261230-154223` (`328=MER_SLSAMG_11`, `329=for_gt_05`,
+       `330=AUD_2_SportQuattro_86`). `MER_SLSAMG_11` (`observe-18`) removes the
+       floating `1,922`-tri silver active spoiler from the empty trunk cavity;
+       `AUD_2_SportQuattro_86` (`observe-97` vs `observe-99`) detaches
+       `trunklivery` cleanly with `trunk (5)` and detaches the Group B rear wing
+       on `role 124`.
+     - Front/left series (`-Views front,left -Palette 0`): BEFORE
+       `ocean-20261230-155826` vs AFTER `ocean-20261230-155838` (`329=for_gt_05`,
+       `330=AUD_2_SportQuattro_86`). `for_gt_05` (`observe-48` vs `observe-35`,
+       `observe-38` vs `observe-25`) detaches the entire front fender + wheel-arch
+       ribbons cleanly with `role 33`/`34`; `AUD_2_SportQuattro_86` (`observe-96`
+       vs `observe-85`, `observe-95`) detaches both the Group B front fender
+       flares (`role 33`/`34`) and fixed rear wing (`role 124`) while leaving
+       wheel-well liners intact on chassis `38`.

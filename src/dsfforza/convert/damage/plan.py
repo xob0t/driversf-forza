@@ -33,6 +33,7 @@ from dsfforza.convert.damage.parts import (
     PART_SHARE,
     SWINGS,
     part_components,
+    part_components_arrays,
     part_relabel,
     part_spans,
     part_stats,
@@ -111,6 +112,16 @@ class DamagePlan(
         self.engine = engine or self.opts.engine
         self.log = log
         self._host_free_mesh = host_free_layout is not None
+        self._hf_mid_z: float | None = (
+            getattr(host_free_layout, "axle_mid_z", None) if host_free_layout is not None else None
+        )
+        if (
+            self._hf_mid_z is None
+            and host_free_layout is not None
+            and 27 in host_free_layout.wheel_hubs
+            and 29 in host_free_layout.wheel_hubs
+        ):
+            self._hf_mid_z = 0.5 * (host_free_layout.wheel_hubs[27][2] + host_free_layout.wheel_hubs[29][2])
         self._hf_panel_boxes: dict[int, Box] = dict(host_free_layout.panels) if host_free_layout is not None else {}
         if host_free_layout is not None and host_free_layout.windscreen is not None:
             # Expose front windscreen box (role 8) so host-free crush bounds front crumple
@@ -739,17 +750,10 @@ class DamagePlan(
         )
         side_glass.bind_lid_glass(self, sections, lod, pool_cache, out, per_section)
         # Keep the original body votes for shut lines, door spans and majorities.
-        # Only an existing lid can take its rigid accessories (#1161). Never use
-        # the skin's fallback role or change the sections that define the hinges.
+        # Apply FH4 FenderSection wings, FixedWingSection (role 124), mirror child-bone
+        # splits (40/41), and rigid lid accessories (#1161, #1272, P0 #2B).
         if getattr(self.car, "scene", None) is not None:
-            from dsfforza.convert import fh4
-
-            sub_sec = {id(sub): s.name for s in sections for sub in s.subsections if sub.lod == lod}
-            for sub, role in fh4.lid_accessories(self.car.body, sections, lod):
-                if (pair := self._first((role,))) is not None:
-                    sec_name = sub_sec.get(id(sub), "body")
-                    if sec_name in per_section:
-                        out.reassign_sub(sub, pair, per_section[sec_name])
+            self._apply_fh4_accessories(sections, lod, dy, dz, pool_cache, active_doors, out, per_section)
         self._assign[key] = out
         sub_owner = {id(sub): id(section) for section in sections for sub in section.subsections}
         members = out.members_by_owner(sub_owner)
@@ -758,6 +762,164 @@ class DamagePlan(
         self.report.setdefault("sections", {})[str(lod)] = sec_rep
         self._assign_cache_put(sections, lod, out, members, sec_rep)
         return out
+
+    @staticmethod
+    def _reassign_sub_direct(out: _AssignMap, sub, pair, counts: Counter) -> None:
+        """Reassign every triangle of `sub` to `pair` without recording `box_votes`."""
+        sid, n = id(sub), len(sub.tri_array())
+        if not n:
+            return
+        previous = out.sub_pairs_ks(sid, n)
+        for old, indices in previous.items():
+            counts[old] -= len(indices)
+            if not counts[old]:
+                del counts[old]
+        if sid not in out._uniform and sid not in out._arrays:
+            for k in range(n):
+                out._extra.pop((sid, k), None)
+        out.set_sub_uniform(sid, pair, n)
+        counts[pair] += n
+
+    @staticmethod
+    def _reassign_sub_by_ids(
+        out: _AssignMap, sub, pair_ids: np.ndarray, pair_table: list[tuple], counts: Counter
+    ) -> None:
+        """Reassign per-triangle pairs on `sub` without recording `box_votes`."""
+        sid, n = id(sub), len(pair_ids)
+        if not n:
+            return
+        previous = out.sub_pairs_ks(sid, n)
+        for old, indices in previous.items():
+            counts[old] -= len(indices)
+            if not counts[old]:
+                del counts[old]
+        if sid not in out._uniform and sid not in out._arrays:
+            for k in range(n):
+                out._extra.pop((sid, k), None)
+        first = int(pair_ids[0])
+        if (pair_ids == first).all():
+            out.set_sub_uniform(sid, pair_table[first], n)
+            counts[pair_table[first]] += n
+        else:
+            out.set_sub_array(sid, pair_ids, pair_table)
+            for pid, pr in enumerate(pair_table):
+                cnt = int((pair_ids == pid).sum())
+                if cnt:
+                    counts[pr] += cnt
+
+    def _assign_fh4_fender_sub(
+        self,
+        section,
+        sub,
+        dy: float,
+        dz: float,
+        pool_cache: dict,
+        wing_l,
+        wing_r,
+        mid_z: float,
+        out: _AssignMap,
+        counts: Counter,
+    ) -> None:
+        t_arr = sub.tri_array()
+        n_t = len(t_arr)
+        if not n_t:
+            return
+        _, cached = self._get_placed_pool(section, sub, pool_cache, dy, dz)
+        placed_arr = cached[1]
+        comps = part_components_arrays(t_arr, len(placed_arr))
+        by_comp: dict[int, list[int]] = defaultdict(list)
+        for ti, cid in enumerate(comps):
+            by_comp[cid].append(ti)
+        cur_ks = out.sub_pairs_ks(id(sub), n_t)
+        pair_table: list[tuple] = []
+        pmap: dict[tuple, int] = {}
+
+        def _pid(pr: tuple) -> int:
+            pid = pmap.get(pr)
+            if pid is None:
+                pid = len(pair_table)
+                pmap[pr] = pid
+                pair_table.append(pr)
+            return pid
+
+        pair_ids = np.zeros(n_t, dtype=np.int16)
+        for pr, ks in cur_ks.items():
+            pair_ids[ks] = _pid(pr)
+        changed = False
+        for idxs in by_comp.values():
+            c_pts = placed_arr[t_arr[idxs]].reshape(-1, 3)
+            lo_x, hi_x = float(c_pts[:, 0].min()), float(c_pts[:, 0].max())
+            cx = 0.5 * (lo_x + hi_x)
+            cz = 0.5 * float(c_pts[:, 2].min() + c_pts[:, 2].max())
+            if not (lo_x < 0.0 < hi_x) and abs(cx) >= 0.02 and cz >= mid_z - 0.1:
+                target = wing_l if cx > 0.0 else wing_r
+            else:
+                target = self.chassis
+            if target is not None:
+                tid = _pid(target)
+                idx_arr = np.asarray(idxs, dtype=np.intp)
+                if not (pair_ids[idx_arr] == tid).all():
+                    pair_ids[idx_arr] = tid
+                    changed = True
+        if changed:
+            self._reassign_sub_by_ids(out, sub, pair_ids, pair_table, counts)
+
+    def _apply_fh4_accessories(
+        self,
+        sections,
+        lod: int,
+        dy: float,
+        dz: float,
+        pool_cache: dict,
+        active_doors: dict,
+        out: _AssignMap,
+        per_section: dict,
+    ) -> None:
+        from dsfforza.convert import fh4, fh4_doors, fh4_glass
+        from dsfforza.convert.fh4.lids import FixedWingSection
+        from dsfforza.convert.fh4.parts import FenderSection
+
+        wing_l = p if (p := self._first((33,))) in self.swinging else None
+        wing_r = p if (p := self._first((34,))) in self.swinging else None
+        hf_mid = getattr(self, "_hf_mid_z", None)
+        mid_z = (
+            hf_mid
+            if isinstance(hf_mid, (int, float))
+            else (self.forza_box.centre[2] if getattr(self, "forza_box", None) is not None else 0.0)
+        )
+        pair_124 = self._first((124,))
+        door_map = active_doors
+        if not door_map and (db := getattr(getattr(self.car, "scene", None), "door_bones", ())):
+            door_map = fh4_doors.swinging_doors(self, db)
+        mirror_pairs = {
+            "boneMirrorL": self._first((40,)) or door_map.get("boneDoorLF"),
+            "boneMirrorR": self._first((41,)) or door_map.get("boneDoorRF"),
+        }
+        sub_sec: dict[int, str] = {}
+        for section in sections:
+            sname = section.name
+            counts = per_section.get(sname)
+            for sub in section.subsections:
+                if sub.lod != lod:
+                    continue
+                sub_sec[id(sub)] = sname
+                if counts is None:
+                    continue
+                if isinstance(sub, FenderSection):
+                    self._assign_fh4_fender_sub(section, sub, dy, dz, pool_cache, wing_l, wing_r, mid_z, out, counts)
+                elif isinstance(sub, FixedWingSection) and pair_124 is not None:
+                    self._reassign_sub_direct(out, sub, pair_124, counts)
+                elif (
+                    isinstance(sub, fh4_glass.DoorSection)
+                    and sname not in ("mirrorL", "mirrorR")
+                    and (mpair := mirror_pairs.get(sub.origin.bone)) is not None
+                ):
+                    out.reassign_sub(sub, mpair, counts)
+        for sub, role in fh4.lid_accessories(self.car.body, sections, lod):
+            if (pair := self._first((role,))) is not None:
+                sec_name = sub_sec.get(id(sub), "body")
+                if sec_name in per_section:
+                    out.reassign_sub(sub, pair, per_section[sec_name])
 
     def _span_key(self, sections) -> tuple:
         return (_field_token(self.full_field), tuple(id(s) for s in sections))

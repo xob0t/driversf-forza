@@ -102,7 +102,7 @@ class SourceLids(unittest.TestCase):
         self.assertIsNone(bind())
 
     def test_special_draws_keep_their_own_routes(self):
-        for kind in ("PrimaryLights", "SecondaryLights", "Plate", "Doors", "BumperF", "Platform"):
+        for kind in ("Plate", "BumperF", "BumperR", "Chassis", "Engine", "Roof", "Seats"):
             self.assertIsNone(_bind(kind))
         for name in ("wing_fh4_boneTrunk", "glassR", "mirrorL", "mirrorR", "headlightL", "interior"):
             self.assertIsNone(_bind(section=name))
@@ -177,9 +177,10 @@ class SkinnedLids(unittest.TestCase):
         for name in ("boneWingRF", "boneWing", "boneTrunk"):
             self.assertIsNone(self.bind(aero=SimpleNamespace(affected_bones={name})))
         self.assertIsNotNone(self.bind(aero=SimpleNamespace(affected_bones={"other"})))
-        self.assertIsNone(self.bind(part="vent"))
+        # Non-wing skinned draws uniquely descending from a lid bone now bind cleanly (P0 #2B).
+        self.assertEqual(self.bind(part="vent"), _bind(transform=self.transform))
         self.assertIsNone(self.bind(tech="lights_body"))
-        self.assertIsNone(self.bind(kind="Doors"))
+        self.assertIsNone(self.bind(kind="BumperF"))
 
     def test_invalid_weights_and_bones_in_last_referenced_vertex(self):
         for w in (0, -1, float("nan"), float("inf")):
@@ -344,6 +345,9 @@ class RootVoronoiLids(unittest.TestCase):
             ("trunk", "trunkHandle_a_LODS0"),
             ("hood", "hoodHoneycomb_a_LODS0"),
             ("trunk", "trunkDiamond_a_LODS0"),
+            ("trunk", "trunkCustom_a_LODS0|trunk_a_LODS0"),
+            ("hood", "hoodLivery_a_LODS0"),
+            ("trunk", "wiperBaseB_a_LODS0"),
         ):
             self.assertTrue(_root_accessory_tokens(name, kind), (kind, name))
         for kind, name in (
@@ -354,8 +358,8 @@ class RootVoronoiLids(unittest.TestCase):
             ("hood", "grille_a_LODS0|hoodHoneycomb_a_LODS0"),
             ("hood", "hoodLatchLowerLF_LODS0|hoodLatchLowerRF_LODS0"),
             ("trunk", "wing_a_LODS0"),
-            ("trunk", "trunkCustom_a_LODS0|trunk_a_LODS0"),
-            ("hood", "hoodLivery_a_LODS0"),
+            ("trunk", "trunkBay_a_LODS0"),
+            ("trunk", "trunkFrame_a_LODS0"),
         ):
             self.assertFalse(_root_accessory_tokens(name, kind), (kind, name))
 
@@ -609,7 +613,8 @@ class RootVoronoiLids(unittest.TestCase):
         body = list(sections.values())
         self.assertEqual([role for _, role in fh4.lid_accessories(body, body, 1)], [5])
 
-        # Boned trunk skin (even with a root liner) -> trunk excluded.
+        # Boned trunk skin: strict-Voronoi non-wing root badge adopts the boned lid's key,
+        # while a root wing on a boned trunk stays off role 5 (becoming FixedWingSection).
         sections = {}
         tracker = RootLidTracker()
         boned = _bind("Trunk", "trunk", "boneTrunk")
@@ -637,9 +642,24 @@ class RootVoronoiLids(unittest.TestCase):
             pts=tbadge_pts,
             idx=tbadge_idx,
         )
+        wing_pts, wing_idx = _quad(-0.4, 0.4, 0.01, 1.75, 1.95)
+        self._record_quad(
+            tracker,
+            sections,
+            kind="Trunk",
+            ext_name="body",
+            mesh_name="wing_a_LODS0",
+            part="wing",
+            lods=(1,),
+            pts=wing_pts,
+            idx=wing_idx,
+        )
         tracker.bind(sections)
         body = list(sections.values())
-        self.assertEqual(list(fh4.lid_accessories(body, body, 1)), [])
+        self.assertEqual([role for _, role in fh4.lid_accessories(body, body, 1)], [5])
+        from dsfforza.convert.fh4.lids import FixedWingSection
+
+        self.assertEqual(sum(isinstance(s, FixedWingSection) for s in sections["body"].subsections), 1)
 
     def test_multi_lod_consistency_rejects_all_lods_when_one_lod_fails_or_lacks_lid(self):
         # LOD1 stationary on body, LOD2 accidentally closer to trunk -> both LODs rejected.

@@ -403,6 +403,8 @@ class CarLayout:
     rear_glass_points: np.ndarray | None = None
     root_hull: RootHullSpec | None = None
     panel_hinges: dict[int, tuple[Vec3, Vec3]] = field(default_factory=dict)
+    spoiler_on_chassis: bool = False
+    axle_mid_z: float | None = None
 
 
 @dataclass
@@ -678,6 +680,7 @@ class _BodyComponent:
     yz_pos_area: float = 0.0
     yz_neg_area: float = 0.0
     xz_area: float = 0.0
+    is_fender: bool = False
 
     def is_side_facing(self, side_sign: float) -> bool:
         """True when outward lateral (YZ-projected) area exceeds horizontal (XZ-projected)
@@ -687,11 +690,15 @@ class _BodyComponent:
         return yz > self.xz_area
 
 
-def _collect_body_mesh(car, place) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+def _collect_body_mesh(
+    car, place
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
     """Collect finest-LOD placed vertices, triangle indices, per-triangle paint flags,
-    proved FH4 ``DoorSection`` roles, and internal-structural material flags across
-    all ``body`` sections."""
+    proved FH4 ``DoorSection`` roles, internal-structural material flags, and ``FenderSection``
+    flags across all ``body`` sections (excluding ``FixedWingSection`` draws)."""
     from dsfforza.convert import fh4_doors, fh4_glass
+    from dsfforza.convert.fh4.lids import FixedWingSection
+    from dsfforza.convert.fh4.parts import FenderSection
 
     door_bone_role = dict(fh4_doors.ALL_DOOR_ROLES)
     dy, dz = place.dy, place.dz
@@ -701,6 +708,7 @@ def _collect_body_mesh(car, place) -> tuple[np.ndarray, np.ndarray, np.ndarray, 
     paint_chunks: list[np.ndarray] = []
     door_chunks: list[np.ndarray] = []
     internal_chunks: list[np.ndarray] = []
+    fender_chunks: list[np.ndarray] = []
     nv = 0
     for s in car.body:
         if s.name.lower() != "body":
@@ -710,7 +718,7 @@ def _collect_body_mesh(car, place) -> tuple[np.ndarray, np.ndarray, np.ndarray, 
             continue
         finest = min(lods)
         for sub in s.subsections:
-            if sub.lod != finest or fm.classify(sub.material)[0] == fm.SKIP:
+            if sub.lod != finest or fm.classify(sub.material)[0] == fm.SKIP or isinstance(sub, FixedWingSection):
                 continue
             t_arr = sub.tri_array()
             if not len(t_arr):
@@ -728,13 +736,16 @@ def _collect_body_mesh(car, place) -> tuple[np.ndarray, np.ndarray, np.ndarray, 
             d_role = door_bone_role.get(sub.origin.bone, 0) if isinstance(sub, fh4_glass.DoorSection) else 0
             door_chunks.append(np.full(len(t_arr), d_role, dtype=np.int16))
             internal_chunks.append(np.full(len(t_arr), sub.material.lower() in _INTERNAL_STRUCTURAL_MATS, dtype=bool))
+            fender_chunks.append(np.full(len(t_arr), isinstance(sub, FenderSection), dtype=bool))
     if not tri_chunks:
+        empty_b = np.empty(0, dtype=bool)
         return (
             np.empty((0, 3), dtype=np.float64),
             np.empty((0, 3), dtype=np.int64),
-            np.empty(0, dtype=bool),
+            empty_b,
             np.empty(0, dtype=np.int16),
-            np.empty(0, dtype=bool),
+            empty_b,
+            empty_b,
             0,
         )
     all_pts = pts_chunks[0] if len(pts_chunks) == 1 else np.concatenate(pts_chunks, axis=0)
@@ -742,7 +753,8 @@ def _collect_body_mesh(car, place) -> tuple[np.ndarray, np.ndarray, np.ndarray, 
     all_paint = paint_chunks[0] if len(paint_chunks) == 1 else np.concatenate(paint_chunks, axis=0)
     all_door = door_chunks[0] if len(door_chunks) == 1 else np.concatenate(door_chunks, axis=0)
     all_internal = internal_chunks[0] if len(internal_chunks) == 1 else np.concatenate(internal_chunks, axis=0)
-    return all_pts, all_tris, all_paint, all_door, all_internal, nv
+    all_fender = fender_chunks[0] if len(fender_chunks) == 1 else np.concatenate(fender_chunks, axis=0)
+    return all_pts, all_tris, all_paint, all_door, all_internal, all_fender, nv
 
 
 def _body_shutline_components(car, place) -> tuple[list[_BodyComponent], list[int]]:
@@ -750,9 +762,10 @@ def _body_shutline_components(car, place) -> tuple[list[_BodyComponent], list[in
     (shared vertex indices within each vertex pool, matching ``damage/parts.py``).
 
     Returns ``(components, all_tri_comp_ids)`` with per-triangle paint flags, painted area,
-    proved FH4 ``fh4_glass.DoorSection`` roles (``31``/``32``/``54``/``55``), and internal-material flags.
+    proved FH4 ``fh4_glass.DoorSection`` roles (``31``/``32``/``54``/``55``), internal-material
+    flags, and FH4 ``FenderSection`` flags.
     """
-    all_pts, all_tris, all_paint, all_door, all_internal, nv = _collect_body_mesh(car, place)
+    all_pts, all_tris, all_paint, all_door, all_internal, all_fender, nv = _collect_body_mesh(car, place)
     if not len(all_tris):
         return [], []
     comps = part_components_arrays(all_tris, nv)
@@ -772,7 +785,8 @@ def _body_shutline_components(car, place) -> tuple[list[_BodyComponent], list[in
         c_door = all_door[idxs]
         d0 = int(c_door[0])
         door_role = d0 if (d0 and bool((c_door == d0).all())) else None
-        if area < 0.05 and door_role is None:
+        is_fender = bool(all_fender[idxs].all())
+        if area < 0.05 and door_role is None and not is_fender:
             continue
         c_paint = all_paint[idxs]
         paint_area = float(c_areas[c_paint].sum()) if c_paint.any() else 0.0
@@ -795,6 +809,7 @@ def _body_shutline_components(car, place) -> tuple[list[_BodyComponent], list[in
                 yz_pos_area,
                 yz_neg_area,
                 xz_area,
+                is_fender,
             )
         )
     return out, comps
@@ -1137,6 +1152,52 @@ def _assign_side_pair(
         _store_side_hit(role, sign, hit, used, panels, panel_pts, panel_tris_paint, half_w, fallback)
 
 
+def _fender_wing_role(box: Box, mid_z: float) -> int | None:
+    """Return DSF wing role 33 (+x left) or 34 (-x right) for a strictly single-sided
+    front-half FH4 FenderSection component (DSF +Z forward), else None (chassis 38)."""
+    if box.lo[0] < 0.0 < box.hi[0]:
+        return None
+    cx, _, cz = box.centre
+    if abs(cx) < 0.02 or cz < mid_z - 0.1:
+        return None
+    return 33 if cx > 0.0 else 34
+
+
+def _claim_fender_wings(
+    comps: list[_BodyComponent],
+    mid_z: float,
+    used: set[int],
+    panels: dict[int, Box],
+    panel_pts: dict[int, np.ndarray],
+    panel_tris_paint: dict[int, np.ndarray] | None,
+) -> set[int]:
+    """Claim all single-sided front-half FH4 FenderSection components into roles 33/34,
+    leaving centerline nose bridges and rear-half fenders on chassis 38."""
+    by_role: dict[int, list[tuple[int, _BodyComponent]]] = {33: [], 34: []}
+    for idx, comp in enumerate(comps):
+        if idx in used or not comp.is_fender:
+            continue
+        f_role = _fender_wing_role(comp.box, mid_z)
+        if f_role is not None:
+            by_role[f_role].append((idx, comp))
+    claimed: set[int] = set()
+    for role, hits in by_role.items():
+        if sum(c.area for _, c in hits) < 0.05:
+            continue
+        for idx, _ in hits:
+            used.add(idx)
+        panel_pts[role] = hits[0][1].pts if len(hits) == 1 else np.concatenate([c.pts for _, c in hits], axis=0)
+        box = _merge_boxes([c.box for _, c in hits])
+        assert box is not None
+        panels[role] = box
+        if panel_tris_paint is not None:
+            panel_tris_paint[role] = (
+                hits[0][1].tri_paint if len(hits) == 1 else np.concatenate([c.tri_paint for _, c in hits], axis=0)
+            )
+        claimed.add(role)
+    return claimed
+
+
 def _detect_doors_and_wings(
     car,
     place,
@@ -1262,19 +1323,21 @@ def _detect_doors_and_wings(
         )
 
     hub = front_hub if front_hub is not None else (0.75 * half_w, body_box.lo[1] + front_rad, front_z)
-    _assign_side_pair(
-        comps,
-        ((33, 1.0), (34, -1.0)),
-        (fw_z_lo, fw_z_hi),
-        body_box,
-        used,
-        panels,
-        panel_pts,
-        panel_tris_paint,
-        fallback=(0.78, y_lo, y_mid_hi, fw_z_lo, fw_z_hi),
-        cand_ok=lambda comp, sign: _valid_wing_component(comp, sign, hub, hood_box),
-        rank_by_area=True,
-    )
+    claimed_wings = _claim_fender_wings(comps, mid_z, used, panels, panel_pts, panel_tris_paint)
+    rem_wing_roles = tuple((r, s) for r, s in ((33, 1.0), (34, -1.0)) if r not in claimed_wings)
+    if rem_wing_roles:
+        wing_fb = (0.78, y_lo, y_mid_hi, fw_z_lo, fw_z_hi)
+        for role, sign in rem_wing_roles:
+            hit = _pick_side_component(
+                comps,
+                sign,
+                (fw_z_lo, fw_z_hi),
+                body_box,
+                used,
+                cand_ok=lambda comp, s: _valid_wing_component(comp, s, hub, hood_box),
+                rank_by_area=True,
+            )
+            _store_side_hit(role, sign, hit, used, panels, panel_pts, panel_tris_paint, half_w, wing_fb)
 
     # Drop unclaimed <0.05 m^2 proved-door pieces (e.g. front-door bones on doors<2 cars)
     # that were only retained in `comps` for `_claim_proved_door`.
@@ -1470,6 +1533,39 @@ def _collect_headlights(
         role_chunks[role].append(sub)
 
 
+def _detect_fixed_wing(car, place) -> tuple[Box, np.ndarray] | None:
+    """Collect finest-LOD placed triangles for FH4 chassis-mounted fixed rear wings (role 124)."""
+    from dsfforza.convert.fh4.lids import FixedWingSection
+
+    if any(s.name.startswith("wing_fh4_") for s in car.body):
+        return None
+    dy, dz = place.dy, place.dz
+    chunks: list[np.ndarray] = []
+    for section in car.body:
+        lods = [
+            sub.lod
+            for sub in section.subsections
+            if sub.lod > 0 and isinstance(sub, FixedWingSection) and fm.classify(sub.material)[0] != fm.SKIP
+        ]
+        if not lods:
+            continue
+        finest = min(lods)
+        for sub in section.subsections:
+            if sub.lod != finest or not isinstance(sub, FixedWingSection) or fm.classify(sub.material)[0] == fm.SKIP:
+                continue
+            t_arr = sub.tri_array()
+            if not len(t_arr):
+                continue
+            pos = pool_arrays(section.vertices_for(sub))[0]
+            placed = np.column_stack((-pos[:, 0], pos[:, 1] + dy, -pos[:, 2] + dz))
+            chunks.append(placed[t_arr])
+    if not chunks:
+        return None
+    arr = chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
+    box = _box_from_tris(arr)
+    return (box, arr.reshape(-1, 3)) if box is not None else None
+
+
 def _detect_exterior_panels(
     sec_tris: dict[str, np.ndarray],
     car_folder: Path,
@@ -1636,6 +1732,12 @@ def detect_layout(
     cabin_z = (min(drv_seat[2], steer_piv[2]), max(drv_seat[2], steer_piv[2]))
 
     panels, panel_pts = _detect_exterior_panels(sec_tris, car.folder, body_box)
+    spoiler_on_chassis = False
+    if 124 not in panels:
+        fixed_wing = _detect_fixed_wing(car, place)
+        if fixed_wing is not None:
+            panels[124], panel_pts[124] = fixed_wing
+            spoiler_on_chassis = True
     dw_paint: dict[int, np.ndarray] = {}
     dw_panels, dw_pts, chassis_pts = _detect_doors_and_wings(
         car,
@@ -1733,6 +1835,8 @@ def detect_layout(
         else None,
         root_hull=root_hull,
         panel_hinges=panel_hinges,
+        spoiler_on_chassis=spoiler_on_chassis,
+        axle_mid_z=0.5 * (front_z + rear_z),
     )
 
 
@@ -2205,11 +2309,11 @@ def _append_rear_assembly(b: _TreeBuilder, layout: CarLayout, body_node: Node, r
     if 5 in panels:
         boot_node = b.make_panel_node(5, panels[5], points=pts.get(5))
         role_nodes[5] = boot_node
-        if 124 in panels:
+        if 124 in panels and not layout.spoiler_on_chassis:
             role_nodes[124] = b.make_panel_node(124, panels[124], points=pts.get(124))
             boot_node.children.append(role_nodes[124])
         body_node.children.append(boot_node)
-    elif 124 in panels:
+    if 124 in panels and (5 not in panels or layout.spoiler_on_chassis):
         role_nodes[124] = b.make_panel_node(124, panels[124], points=pts.get(124))
         body_node.children.append(role_nodes[124])
     for r_role in (54, 52, 36):
