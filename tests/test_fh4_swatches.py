@@ -85,11 +85,20 @@ def test_group_paint_requires_the_active_constant_branch():
     ns = {"ShaderParameterName": keys}
     mat = _material("carpaint_standard", {1: False, 2: True, 3: False, 4: (1, 0, 0), 5: (0, 1, 0)})
     assert fh4.swatch(ns, mat) == (0, 255, 0)
-    for key in (1, 2, 3):
+    # With UniqueBaseColorSwitchBool=True or CH1DiffuseTextureSwitchBool=True,
+    # the solid group branch is inactive and falls through to UniqueBaseColorColorParam.
+    for key in (1, 3):
         field = mat.params.parameters[key]
         field.value = not field.value
         assert fh4.swatch(ns, mat) == (255, 0, 0)
         field.value = not field.value
+    # With ColorGroupSwitchBool=False and UniqueBaseColorSwitchBool=False,
+    # PaintColorColorParam is selected and disabled UniqueBaseColorColorParam is never used.
+    mat.params.parameters[2].value = False
+    assert fh4.swatch(ns, mat) is None
+    mat.params.parameters[6] = Obj(value=(0, 0, 1))
+    assert fh4.swatch(ns, mat) == (0, 0, 255)
+    mat.params.parameters[2].value = True
     mat.wheel_paint = (0, 0, 1)
     assert fh4.swatch(ns, mat) == (0, 0, 255)
 

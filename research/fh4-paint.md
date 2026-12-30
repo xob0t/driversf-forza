@@ -1483,3 +1483,106 @@ Replayed all 759 stock FH4 player scenes (`0280f8c6` vs after, `nice -n 19` on
   (`19,404` px, max Δ `10`), and `0.75`-clamped Championship White on
   `HON_NSXR_92` (`34,657` px, max Δ `17`), with calipers, rotors, tyres, and
   badges untouched.
+
+## Spare-tire reflectance, `carpaint_standard_interior` live paint, and `ch1diffnormglossalphaemissive` cutout liveries (Wave 2 M1, confirmed-static)
+
+Disassembled the `CarLightScenario.pc.pso` programs in Steam `media/_library/Shaders.zip`
+(`d3dcompiler_47`) and verified their `CBMP`/`TXMP` tables:
+
+### 1. Spare tires (`sparetire`, `sparetirech1`, `tiretread`, `tiretread_whitewall`)
+
+| Shader | CBMP | Key CB0[0] bindings | Clean normal-incidence reflectance `R` | PS lines |
+| --- | --- | --- | --- | --- |
+| `sparetire` / `sparetirech1` | `@0x5b4` / `@0x5fc` | `F0 = CB0[0][0].xyz` (`530277512`) | `D = (0.006049, 0.006049, 0.006512)`, `R = D*(1 - F0) + F0` -> sRGB `(60, 60, 61)` at `F0 = 0.04` | L685, 769-770, 789, 1695-1706, 2263 |
+| `tiretread` | `@0x5b4` | Sidewall letters (`1925863744`), F0 lerp (`4132851909`) both `False` | `D = (0.001821, 0.001214, 0.002125)`, `F0 = 0.04` -> sRGB `(58, 57, 58)` (fails closed otherwise) | L137-156, L887-893 |
+| `tiretread_whitewall` | `@0x6a4` | `D = 3130746511`, `F0 = 530277512` | `R = D*(1 - F0) + F0` -> sRGB `(215, 215, 215)` on `CHE_BelAir_57` SLOD whitewall | L661-700, 766-767, 788, 1695, 1706 |
+
+Keeping spare tires on `dsf_trim_art` and decoding them inside
+`fh4/materials.py:_spare_tire_swatch` covers both driving exterior and Forzavista
+SLOD palettes (`fh4_forzavista.swatch` delegates to `fh4.swatch`), without routing
+mounted spare tires to wheel-only `GLOBAL_Tyre`.
+
+### 2. `carpaint_standard_interior` live paint, `UniqueBaseColorSwitchBool` guard, and `ManufacturerColors` swatches
+
+`carpaint_standard_interiorCarLightScenario.pc.pso` (CBMP `@0x74c`) shares the
+exact parameter hashes and base-colour selection branches of
+`carpaint_standardCarLightScenario.pc.pso` (CBMP `@0x674`, PS L117-142): when
+`UniqueBaseColorSwitchBool` (`3789039613`) and `CH1DiffuseTextureSwitchBool`
+(`1902750849`) are `False`, `UniqueBaseColorColorParam` (`3933310910`, library
+placeholder crimson `(87, 0, 54)` on `carpaint_standard_interior` and
+orange-red `(140, 43, 14)` / `(140, 28, 4)` on `carpaint_standard`) is discarded
+and `r7` selects `PaintColorGroupColorParam` (`1352962`) if `ColorGroupSwitchBool`
+(`2013285020`) else `PaintColorColorParam` (`3234539552`).
+
+* `fh4_paint.constant_paint` now admits both `carpaint_standard` and
+  `carpaint_standard_interior` for non-wheel attachments, promoting unoverridden
+  primary masks `(1, 4, 8, 16)` to `primary_paint = True` (never secondary masks,
+  `mask == 0`, or override bundles, and keeping wheel paint strictly on
+  `carpaint_standard`).
+* `fh4/export.py` parses `ManufacturerColors.bin` seq=0 finish groups
+  (`fh4_calipers.parse_manufacturer_groups`) into `ns["manufacturer_groups"]`, and
+  `fh4_paint.apply` stamps `material.mfr_paint` on `constant_paint` non-wheel
+  materials with positive paint-group masks matching seq=0 groups. Exterior and
+  Forzavista primary slots still route to live selectable `body_fh4` paint; cabin
+  primary slots whose `fallback_role` returns `"interior"` (e.g. `MER_SLSAMG_11`
+  `doorcardlf_a:carPaint_interior`) and secondary-mask slots (e.g. `DOD_Demon_18`
+  mask `256`/`512`, `DOD_Dart_68` mask `4096`, `QDA_VTech_77` mask `2`/`256`/`1024`)
+  receive their exact stock `ManufacturerColors` swatch.
+* `fh4/materials.py:_carpaint_swatch` extends the `UniqueBaseColorSwitchBool == False`
+  and `CH1DiffuseTextureSwitchBool == False` guard to both shaders and never falls
+  through to a disabled `UniqueBaseColorColorParam`, recovering authored `mask == 0`
+  colours (e.g. silver `(240, 240, 240)` spare rim on `JEE_Wrangler_12` and matte
+  black `(25, 25, 27)` hood vent on `FOR_SVTRaptor_12`).
+
+### 3. `ch1diffnormglossalphaemissive` exterior cutout liveries and badges
+
+`ch1diffnormglossalphaemissiveCarLightScenario.pc.pso` (CBMP `@0x794`, TXMP `@0xa6c`,
+PS L166-214, L795, L855-882, L2356) drives exterior coplanar livery/badge cutouts
+such as `FOR_SVTRaptor_12`'s rear half-door and bedside graphics (`for_livery_053_opac`),
+`QDA_VTech_77` (`VTech_TurboR`), and `LAM_DiabloGTR_99` (`doorTag`).
+
+* `fh4_badge_bake` adds confirmed-static baking for `ch1diffnormglossalphaemissive`
+  (kept outside `SHADERS` so cabin badges in `fh4/sheets.py` and Forzavista keep
+  their existing owners) requiring `USE_OPACITY (2797540840) is True`,
+  `OVERLAY (4285728127) is False`, `DIFFUSE_MAP (259058124) is False`,
+  `EMISSION_MAP (2582529718)` matching `flatcolor_maskonechnblack_*.swatchbin`, and
+  matching positive finite tilings across all active maps:
+  - `D = clamp(t17, 0.02, 0.75) * CB0[0][0] (524203945)` if `BASE_MAP (83425786)` else `CB0[0][1] (4111874494)`
+  - `F0 = lerp(CB0[0][2] (2434032491), CB0[0][3] (237580586) * CB0[0][4] (530277512), t18.r)` if `LERP (1898331831)` else `CB0[0][3] * CB0[0][4]`
+  - `A = t16.r (1770825295)`, `clamp_alpha = False` (`S1[1]` is `g_samplerLinearWrap`), encoded with `FORZA_Decal`'s normal-incidence gloss bias inversion.
+* `fh4_ext_badges.is_exterior_badge` admits exterior non-primary
+  `ch1diffnormglossalphaemissive` draws whose `USE_OPACITY` is `True` and `OPACITY`
+  path matches `fh4_forzavista._art_path`. Multi-island wrapped UVs (e.g.
+  `FOR_SVTRaptor_12` `bodyLivery_a_LOD3/4` with UVs shifted by `(-28, -8)`) shift
+  cleanly under `_shift_wrap_islands`.
+
+### 759-car stock replay and paired fleet builds
+
+Replayed all 759 stock FH4 player scenes (`72acff05` vs after, `nice -n 19` on
+`ocean`; 0 errors, peak `Sheets.cells` `74 -> 76` against the `128` budget,
+unresolved car/slot pairs `5,366 -> 3,727`, 701 cars affected across the union,
+58 genuinely untouched):
+
+| Target | Changed cars | Key verification |
+| --- | ---: | --- |
+| Spare tires (`sparetire`/`sparetirech1`/`tiretread`/`tiretread_whitewall`) | 72 (39 driving-ext + 33 SLOD-only) | `0` remaining unhandled `*tire*` draws; `JEE_Wrangler_12` `(60, 60, 61)`, `CHE_BelAir_57` SLOD whitewall `(215, 215, 215)` |
+| `carpaint_standard_interior` primary paint | 563 | Primary-slot crimson `(87, 0, 54)` `563 -> 0`; Forzavista crimson cars `331 -> 0`; live-paint Forzavista tris `1,592,963 -> 2,975,674` |
+| `ManufacturerColors` seq=0 swatches & `mask == 0` guard | 128 cabin / 200 secondary / 321 `cp` + 152 `cpi` `mask == 0` | `MER_SLSAMG_11` doorcard `(210, 14, 26)`, `DOD_Demon_18` secondary `(38, 38, 41)`, `JEE_Wrangler_12` spare rim `(240, 240, 240)` |
+| `ch1diffnormglossalphaemissive` `_art_path` cutouts | 149 (737 draws) | `0` atlas overflows; only `4` draws rejected across all 759 cars (`ALF_P3_34` `OVERLAY=True`, failing closed) |
+
+Paired `--host-free` builds on `ocean` (`72acff05` vs after):
+* **3 Xbox controls** (`ACU_IntegraR_01@fm4`, `ACU_NSX_05@fm4`, `ALF_8C_08@fh1`):
+  100% byte-identical (`dngvehicles.sp` SHA-256 `ef2654f8f5b3a3cc...`).
+* **9 FH4 cars** (`JEE_Wrangler_12`, `FOR_SVTRaptor_12`, `ACU_RSXTypeS_02`,
+  `MER_SLSAMG_11`, `DOD_Demon_18`, `QDA_VTech_77`, `MAZ_MX5_16`, plus controls
+  `BMW_M4_14` and `BMW_i8_15`): all 18 packages pass `dsfcar.validate == []` and
+  `upvh.lint_vehicle == 0`. `BMW_M4_14` is 100% byte-identical across all package
+  members and all 3 VEHC kinds; both `BMW_M4_14` and `BMW_i8_15` have `0` changed
+  pixels across all 7 ClearDay physical views. ClearDay physical renders confirm:
+  - `JEE_Wrangler_12`: `rear` `15,823` px (max Δ `252`), `rear3q` `11,297` px (max Δ `255`) — dark rubber spare tire and silver alloy spare rim;
+  - `FOR_SVTRaptor_12`: `side` `11,883` px (max Δ `214`), `rear3q` `8,608` px (max Δ `180`) — cutout side/half-door/hood livery graphics over live red paint;
+  - `QDA_VTech_77`: `front3q` `8,157` px (max Δ `174`), `side` `5,149` px (max Δ `251`), `rear3q` `4,311` px (max Δ `171`) — `VTech_TurboR` cutout + gold secondary paint;
+  - `DOD_Demon_18`: `rear3q` `5,195` px (max Δ `109`) — satin-black secondary trunk instead of orange-red placeholder;
+  - `MER_SLSAMG_11`: `doorcard` `2,755` px (max Δ `168`) — body-red doorcard instead of crimson `(87, 0, 54)`;
+  - `ACU_RSXTypeS_02`: exposed engine bay `2,857` px (max Δ `246`) — live blue body paint instead of crimson `(87, 0, 54)`;
+  - `MAZ_MX5_16`: `rear` `44` px (max Δ `108`) — crisp Skyactiv cutout badge.

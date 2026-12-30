@@ -2195,8 +2195,61 @@ def _rad_diffnorm_swatch(ns, shader, params):
     return srgb_tint_rgb(tuple(d * (1.0 - f) + f for d, f in zip(diff, diel_f0, strict=True)))
 
 
+# Confirmed-static FH4 spare-tire / tire-tread CarLightScenario.pc.pso
+# reflectance inputs (research/fh4-paint.md):
+# - sparetire (CBMP @0x5b4, PS L685/769-770/789/1695-1706/2263) &
+#   sparetirech1 (CBMP @0x5fc, identical clean BRDF):
+#     clean D = (0.006049, 0.006049, 0.006512), F0 = CB0[0][0].xyz (530277512).
+# - tiretread (CBMP @0x5b4, PS L137-156, L887-893):
+#     sidewall letters switch (1925863744) and F0-lerp switch (4132851909) both
+#     False -> D = (0.001821, 0.001214, 0.002125), F0 = (0.04, 0.04, 0.04).
+# - tiretread_whitewall (CBMP @0x6a4, PS L661-700/766-767/788/1695/1706):
+#     D = 3130746511, F0 = 530277512.
+SPARE_TIRE_SHADERS = frozenset({"sparetire", "sparetirech1", "tiretread", "tiretread_whitewall"})
+SPARETIRE_DIFFUSE = (0.006049, 0.006049, 0.006512)
+TIRETREAD_DIFFUSE = (0.001821, 0.001214, 0.002125)
+TIRETREAD_LETTERS_SWITCH = 1925863744
+TIRETREAD_F0_LERP_SWITCH = 4132851909
+TIRETREAD_WHITEWALL_DIFFUSE = 3130746511
+
+CARPAINT_SHADERS = frozenset({CARPAINT_STANDARD, "carpaint_standard_interior"})
+
+
+def _spare_tire_swatch(shader, params):
+    """Clean normal-incidence reflectance for sparetire/tiretread shaders."""
+    if not isinstance(params, dict):
+        return None
+    if shader in ("sparetire", "sparetirech1"):
+        f0 = _rotor_vec(params, fh4_emblems.MULTIPLIER)
+        return fh4_forzavista.reflectance(SPARETIRE_DIFFUSE, f0) if f0 is not None else None
+    if shader == "tiretread":
+        if (
+            getattr(params.get(TIRETREAD_LETTERS_SWITCH), "value", None) is not False
+            or getattr(params.get(TIRETREAD_F0_LERP_SWITCH), "value", None) is not False
+        ):
+            return None
+        return fh4_forzavista.reflectance(TIRETREAD_DIFFUSE, (0.04, 0.04, 0.04))
+    if shader == "tiretread_whitewall":
+        diff = _rotor_vec(params, TIRETREAD_WHITEWALL_DIFFUSE)
+        f0 = _rotor_vec(params, fh4_emblems.MULTIPLIER)
+        return fh4_forzavista.reflectance(diff, f0) if diff is not None and f0 is not None else None
+    return None
+
+
+def _valid_srgb_swatch(colour) -> tuple[int, int, int] | None:
+    if (
+        isinstance(colour, tuple)
+        and len(colour) == 3
+        and all(isinstance(c, int) and not isinstance(c, bool) and 0 <= c <= 255 for c in colour)
+    ):
+        return colour
+    return None
+
+
 def _derived_swatch(ns, mat, shader, params):
     """Confirmed-static per-shader reflectance decoders; returns (handled, rgb)."""
+    if shader in SPARE_TIRE_SHADERS:
+        return True, _spare_tire_swatch(shader, params)
     if shader in RAD_DIFFNORM_TINTS:
         return True, _rad_diffnorm_swatch(ns, shader, params)
     if shader in METAL_CH1_SHADERS:
@@ -2216,6 +2269,41 @@ def _derived_swatch(ns, mat, shader, params):
     if shader in CLC_METAL_SHADERS:
         return True, _clc_metal_swatch(ns, shader, params)
     return False, None
+
+
+def _carpaint_swatch(mat, shader, params, keys) -> tuple[bool, tuple[int, int, int] | None]:
+    """Decode carpaint_standard(_interior) solid swatch without falling through to disabled UniqueBase."""
+    if shader not in CARPAINT_SHADERS:
+        return False, None
+    if (mfr_rgb := _valid_srgb_swatch(getattr(mat, "mfr_paint", None))) is not None:
+        return True, mfr_rgb
+    if keys is None or not isinstance(params, dict):
+        return False, None
+    # Both shaders share identical base-colour selection (CBMP @0x674 / @0x74c,
+    # PS L117-142): with UniqueBaseColorSwitchBool and CH1DiffuseTextureSwitchBool
+    # off, ColorGroupSwitchBool selects PaintColorGroupColorParam else
+    # PaintColorColorParam, and UniqueBaseColorColorParam is never used.
+    diff_sw = getattr(keys, "CH1DiffuseTextureSwitchBool", None)
+    uniq_sw = getattr(keys, "UniqueBaseColorSwitchBool", None)
+    if (
+        diff_sw is None
+        or uniq_sw is None
+        or getattr(params.get(diff_sw), "value", None) is not False
+        or getattr(params.get(uniq_sw), "value", None) is not False
+    ):
+        return False, None
+    group_sw = getattr(keys, "ColorGroupSwitchBool", None)
+    group_on = getattr(params.get(group_sw), "value", None) if group_sw is not None else None
+    key = (
+        getattr(keys, "PaintColorGroupColorParam", None)
+        if group_on is True
+        else getattr(keys, "PaintColorColorParam", None)
+        if group_on is False
+        else None
+    )
+    if key is not None and (col := _banner_base_rgb(params.get(key))) is not None:
+        return True, tuple(round(paint.linear_to_srgb(x) * 255) for x in col)
+    return True, None
 
 
 def swatch(ns, mat, *, texture_fallback=False, lamp=False):
@@ -2248,18 +2336,11 @@ def swatch(ns, mat, *, texture_fallback=False, lamp=False):
     ):
         return tuple(round(paint.linear_to_srgb(x) * 255) for x in f0[:3])
     keys = ns.get("ShaderParameterName") if isinstance(ns, dict) else None
+    handled, rgb = _carpaint_swatch(mat, shader, params, keys)
+    if handled:
+        return rgb
     if keys is None:
         return None
-    # carpaint_standard [14].y selects [1]. [14].w replaces it with
-    # CH1, [15].x keeps the unique base. See fh4-paint.md, Wheel paint source.
-    if (
-        shader == "carpaint_standard"
-        and keys.PaintColorGroupColorParam in params
-        and getattr(params.get(keys.ColorGroupSwitchBool), "value", None) is True
-        and getattr(params.get(keys.CH1DiffuseTextureSwitchBool), "value", None) is False
-        and getattr(params.get(keys.UniqueBaseColorSwitchBool), "value", None) is False
-    ):
-        return tuple(round(paint.linear_to_srgb(x) * 255) for x in params[keys.PaintColorGroupColorParam].value[:3])
     # Named diffuse constants from the reference reader, then the glass tint.
     skip_emission = (
         shader in METAL_EMISSION_GATED_SHADERS and getattr(params.get(fh4_emblems.EMISSION), "value", None) is False

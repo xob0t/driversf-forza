@@ -7,7 +7,7 @@ from typing import Any, NamedTuple
 
 import numpy as np
 
-from dsfforza.convert import decals, fh4_emblems
+from dsfforza.convert import decals, fh4_emblems, fh4_forzavista
 from dsfforza.convert import dsf_materials as dm
 from dsfforza.convert import fh4_badge_bake as bake
 from dsfforza.convert import forza_materials as fm
@@ -99,15 +99,29 @@ def bind(artwork: decals.Plan, sections, lods, sheets: fm.SceneSheets | None) ->
             artwork.materials[sub.material] = FAMILY, spec if sub.material == CUTOUT else replace(spec, clip=-1.0)
 
 
+def _is_ch1_art_cutout(mat: Any) -> bool:
+    fields = getattr(getattr(mat, "params", None), "parameters", None)
+    if not isinstance(fields, dict):
+        return False
+    if getattr(fields.get(fh4_emblems.USE_OPACITY), "value", None) is not True:
+        return False
+    opac_path = getattr(fields.get(fh4_emblems.OPACITY), "path", None)
+    return isinstance(opac_path, str) and fh4_forzavista._art_path(opac_path)
+
+
 def is_exterior_badge(kind: str, part: str, mat: Any) -> bool:
     """Filter exterior draws only. Wheels and driver art have separate owners."""
-    return (
-        not getattr(mat, "primary_paint", False)
-        and part_type(kind) not in CABIN
-        and part_type(kind) not in ("Wheels", "Brakes", "TireCompound", "InteriorWindows", "ControlArm", "Plate")
-        and not part.casefold().startswith(("doorcard", "steeringwheel"))
-        and getattr(getattr(mat, "params", None), "shader_name", None) in bake.SHADERS
-    )
+    if (
+        getattr(mat, "primary_paint", False)
+        or part_type(kind) in CABIN
+        or part_type(kind) in ("Wheels", "Brakes", "TireCompound", "InteriorWindows", "ControlArm", "Plate")
+        or part.casefold().startswith(("doorcard", "steeringwheel"))
+    ):
+        return False
+    shader = getattr(getattr(mat, "params", None), "shader_name", None)
+    if shader in bake.SHADERS:
+        return True
+    return shader == bake.DIFF_CH1_EMISSIVE and _is_ch1_art_cutout(mat)
 
 
 def _bounds(lo_px: np.ndarray, hi_px: np.ndarray) -> tuple[np.ndarray, tuple[int, int]]:

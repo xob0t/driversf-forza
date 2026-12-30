@@ -3,6 +3,7 @@
 import struct
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any
 
 import numpy as np
@@ -20,6 +21,12 @@ LOCAL = "badge_metal_ch1normalglossopacitylocalao"
 SIMPLE = "badge_simplemetal"
 TWO = "badge_clc_2metaldiffuselerpch1"
 SHADERS = frozenset((GLOSS, NORMAL, DNU, RTINT, LOCAL, SIMPLE, TWO, em.CLC))
+# Confirmed-static exterior cutout livery/badge shader (CBMP @0x794, TXMP @0xa6c).
+# Kept outside SHADERS so cabin badges (fh4/sheets.py) and Forzavista keep their
+# existing owners unchanged.
+DIFF_CH1_EMISSIVE = "ch1diffnormglossalphaemissive"
+DIFF_CH1_MULT = 524203945  # CB0[0][0] diffuse map multiplier (PS L171-173)
+_BAKE_SHADERS = SHADERS | frozenset((DIFF_CH1_EMISSIVE,))
 
 # CBMP and TXMP in the corresponding .shaderbin files. em.DIFFUSE_MAP
 # selects reflection tint, distinct from the base diffuse switch em.BASE_MAP.
@@ -119,8 +126,35 @@ def _flag(fields: dict[int, Any], key: int) -> bool:
     return value
 
 
+def _is_black_emission(fields: dict[int, Any]) -> bool:
+    path = getattr(fields.get(em.EMISSION_MAP), "path", None)
+    if not isinstance(path, str) or not path:
+        return False
+    norm = path.replace("\\", "/").casefold()
+    return PurePosixPath(norm).match("globaltextures/swatches/flatcolor_maskonechnblack_*.swatchbin")
+
+
+def _diff_ch1_slots(fields: dict[int, Any]) -> Iterator[tuple[int, int | None]]:
+    if not _flag(fields, em.USE_OPACITY):
+        raise UnsupportedBadgeError("opacity disabled")
+    if _flag(fields, em.OVERLAY):
+        raise UnsupportedBadgeError("unsupported overlay")
+    if _flag(fields, em.DIFFUSE_MAP):
+        raise UnsupportedBadgeError("unsupported diffuse reflection tint map")
+    if not _is_black_emission(fields):
+        raise UnsupportedBadgeError("emissive ch1 material")
+    if _flag(fields, em.BASE_MAP):
+        yield em.BADGE_DIFFUSE_MAP, em.BADGE_DIFFUSE_TILING
+    if _flag(fields, em.LERP):
+        yield em.GLOSS, em.BADGE_GLOSS_TILING
+    yield em.OPACITY, em.TILING
+
+
 def _active_slots(shader: str, fields: dict[int, Any]) -> Iterator[tuple[int, int | None]]:
     """Only bind samples contributing to D, F0 or coverage."""
+    if shader == DIFF_CH1_EMISSIVE:
+        yield from _diff_ch1_slots(fields)
+        return
     if shader in (em.CLC, TWO):
         mapped = _flag(fields, em.CLC_DIFFUSE_MAP)
         if mapped:
@@ -145,7 +179,7 @@ def _active_slots(shader: str, fields: dict[int, Any]) -> Iterator[tuple[int, in
 def active_paths(mat: Any) -> tuple[str, ...]:
     """Paths bound to the active texture slots of a badge shader, or () if invalid."""
     shader = getattr(getattr(mat, "params", None), "shader_name", None)
-    if shader not in SHADERS:
+    if shader not in _BAKE_SHADERS:
         return ()
     fields = mat.params.parameters
     try:
@@ -160,7 +194,7 @@ class _Inputs:
     def __init__(self, mat: Any, load: Loader):
         self.shader = mat.params.shader_name
         self.fields = mat.params.parameters
-        if self.shader not in SHADERS:
+        if self.shader not in _BAKE_SHADERS:
             raise UnsupportedBadgeError("unknown badge shader")
         self.textures = {}
         self.shape = (1, 1)
@@ -265,7 +299,25 @@ def _ch1(p: _Inputs) -> tuple[np.ndarray, np.ndarray]:
     return d, low + w * (high - low)
 
 
+def _diff_ch1_emissive(p: _Inputs) -> tuple[np.ndarray, np.ndarray]:
+    # ch1diffnormglossalphaemissiveCarLightScenario.pc.pso (CBMP @0x794,
+    # TXMP @0xa6c, PS L166-214, L795, L855-882, L2356).
+    if em.BADGE_DIFFUSE_MAP in p.textures:
+        d = np.clip(p.sample(em.BADGE_DIFFUSE_MAP), 0.02, 0.75) * p.rgb(DIFF_CH1_MULT)
+    else:
+        d = p.rgb(em.BASE_COLOUR)
+    high = p.rgb(em.COLOUR) * p.rgb(em.MULTIPLIER)
+    if em.GLOSS in p.textures:
+        low = p.rgb(em.FIRST)
+        f0 = low + p.sample(em.GLOSS, "r") * (high - low)
+    else:
+        f0 = high
+    return d, f0
+
+
 def _surface(p: _Inputs) -> tuple[np.ndarray, np.ndarray]:
+    if p.shader == DIFF_CH1_EMISSIVE:
+        return _diff_ch1_emissive(p)
     if p.shader in (em.CLC, TWO):
         return _layered(p)
     if p.shader == SIMPLE:
