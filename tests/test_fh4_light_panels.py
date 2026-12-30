@@ -5,13 +5,14 @@ from __future__ import annotations
 import struct
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 
 from dsfforza.convert import fh4, lights
 from dsfforza.convert import generated_lights as gen
 from dsfforza.convert.damage.host import section_rule
-from dsfforza.convert.fh4.parts import _LightPanelTracker, _MeshPool
+from dsfforza.convert.fh4.parts import _LightPanelTracker, _mesh_bone_name, _MeshPool, _secondary_family
 from dsfforza.convert.forza2dsf import Placement
 from dsfforza.formats import carbin, upvh
 
@@ -261,6 +262,69 @@ class LightPanelTrackerTests(unittest.TestCase):
         self.assertNotIn("taillight_trunk", sections)
         self.assertEqual(len(sections["taillight_bumperR"].subsections), 1)
 
+    def test_secondary_family_checks_multi_char_suffixes_before_bare_l(self):
+        cases = (
+            ("glassrtl", "r"),
+            ("lensrtl", "r"),
+            ("glassctl", "c"),
+            ("lensctl", "c"),
+            ("glasscfl", "c"),
+            ("glasscrl", "c"),
+            ("glassbctl", "c"),
+            ("glassltl", "l"),
+            ("lensltl", "l"),
+            ("taillightrbulbs", "r"),
+            ("taillightlbulbs", "l"),
+            ("taillightcbulbs", "c"),
+            ("taillightl", "l"),
+            ("taillightr", "r"),
+            ("taillightc", "c"),
+        )
+        for part, expected in cases:
+            with self.subTest(part=part):
+                self.assertEqual(_secondary_family(part), expected)
+
+    def test_secondary_overlapping_l_and_r_merge_into_same_assembly(self):
+        # AUD_RS7_13 pattern: taillightRBulbs_a authored unmirrored inside the left
+        # upper taillight must merge with overlapping taillightL instead of voting
+        # independently onto taillight_bumperR.
+        sections: dict[str, carbin.Section] = {}
+        tracker = _LightPanelTracker(has_clips=False)
+        _add_quad(sections, "body", -0.80, -0.50, 0.72, 0.90, 2.12)
+        _add_quad(sections, "bumperRa", -0.80, -0.50, 0.30, 0.68, 2.15)
+        tl_l = _add_quad(sections, "taillight", -0.75, -0.55, 0.69, 0.85, 2.13, lod=1, tech="drlred")
+        # Small unmirrored R bulb overlaps tl_l's 3D AABB at its bottom edge (nearer bumperRa if voted alone).
+        tl_r_bulb = _add_quad(sections, "taillight", -0.70, -0.60, 0.685, 0.70, 2.13, lod=1, tech="drlred")
+        m_root, mesh_root = _model_mesh("root")
+        tracker.record("SecondaryLights", "taillight", "taillightl", m_root, mesh_root, [tl_l])
+        tracker.record("SecondaryLights", "taillight", "taillightrbulbs", m_root, mesh_root, [tl_r_bulb])
+        for sec in sections.values():
+            sec.lod_vertices = sec.lod_vertices.finish()
+            sec.lod0_vertices = sec.lod0_vertices.finish()
+        tracker.bind(sections)
+        self.assertNotIn("taillight_bumperR", sections)
+        self.assertEqual(len(sections["taillight_body"].subsections), 2)
+
+    def test_lego_bilateral_primary_label_stays_on_body(self):
+        # LEG_F40_19 pattern: glassL_label_a_LODS0|glassR_label_a_LODS0 must stay on body.
+        sections: dict[str, carbin.Section] = {}
+        tracker = _LightPanelTracker(has_clips=False)
+        _add_quad(sections, "headlightL", -0.8, -0.5, 0.65, 0.85, -2.1)
+        _add_quad(sections, "body", -0.8, 0.8, 0.55, 0.85, -2.0)
+        label_sub = _add_quad(sections, "body", -0.75, 0.75, 0.70, 0.80, -2.101, lod=1, tech="body_fh4")
+        model = SimpleNamespace(skeleton=SimpleNamespace(bones=[SimpleNamespace(name="root")]))
+        mesh = SimpleNamespace(name="glassL_label_a_LODS0|glassR_label_a_LODS0", bone_index=0)
+        tracker.record("PrimaryLights", "body", "glassl", model, mesh, [label_sub])
+        for sec in sections.values():
+            sec.lod_vertices = sec.lod_vertices.finish()
+            sec.lod0_vertices = sec.lod0_vertices.finish()
+        tracker.bind(sections)
+        self.assertEqual(len(sections["headlightL"].subsections), 1)
+        self.assertEqual(len(sections["body"].subsections), 2)
+
+    def test_mesh_bone_name_handles_mock_objects(self):
+        self.assertEqual(_mesh_bone_name(Mock(), Mock()), "root")
+
 
 def _mini_upvh_with_trunk() -> bytes:
     """Minimal valid UPVH with root, chassis (38), trunk (5), and two donor light leaves."""
@@ -371,6 +435,46 @@ class MultiPanelLampSplitting(unittest.TestCase):
         self.assertEqual(len(plan.drawn_lamps()), 1)
         # Ensure UPVH binary header check still works cleanly.
         self.assertEqual(struct.unpack_from("<4s", data, 0)[0], b"AWHF")
+
+    def test_blocks_coincident_split_head_lamps_before_daytime_promotion(self):
+        # Two coincident HEAD (0x01) quads on distinct front panels do not flare until
+        # set_daytime promotes them to HEAD_DAYTIME (0x1D); _split_by_damage_panel must
+        # probe provisional daytime promotion so they never split and collide in UPVH.
+        sections: dict[str, carbin.Section] = {}
+        sub_a = _add_quad(sections, "headlightL", -0.60, -0.40, 0.70, 0.80, -2.10, lod=1, tech="oldhead")
+        sub_b = _add_quad(sections, "bumperFa", -0.60, -0.40, 0.70, 0.80, -2.10, lod=1, tech="oldhead")
+        for sec in sections.values():
+            sec.lod_vertices = sec.lod_vertices.finish()
+            sec.lod0_vertices = sec.lod0_vertices.finish()
+        body_list = list(sections.values())
+        place = Placement(0.0, 0.0)
+        plan = lights.LampPlan.build(body_list, place, 0.0, fh1=False)
+        self.assertEqual(len(plan.drawn_lamps()), 1)
+        self.assertFalse(plan.drawn_lamps()[0].daytime)
+
+        data = _mini_upvh_with_trunk()
+        h = upvh.parse(data)
+        rec_a, rec_b = h.records[2], h.records[3]
+        pair_a = (max(rec_a.slot, 0), rec_a.model)
+        pair_b = (max(rec_b.slot, 0), rec_b.model)
+        dmg = SimpleNamespace(
+            car=SimpleNamespace(body=body_list, scene=object()),
+            place=place,
+            panels={
+                pair_a: SimpleNamespace(records=[rec_a], record=rec_a, part=0),
+                pair_b: SimpleNamespace(records=[rec_b], record=rec_b, part=1),
+            },
+            assignment=lambda _secs, _lod: {
+                (id(sub_a), 0): pair_a,
+                (id(sub_a), 1): pair_a,
+                (id(sub_b), 0): pair_b,
+                (id(sub_b), 1): pair_b,
+            },
+        )
+        gen._split_by_damage_panel(plan, dmg)
+        self.assertEqual(len(plan.drawn_lamps()), 1)
+        # Ensure provisional daytime probe did not mutate the unsplit lamp.
+        self.assertFalse(plan.drawn_lamps()[0].daytime)
 
 
 if __name__ == "__main__":

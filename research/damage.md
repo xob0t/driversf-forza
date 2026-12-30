@@ -1817,21 +1817,30 @@ failures:
   - Splits `SecondaryLights` into `taillight_trunk`, `taillight_bumperR`, and
     `taillight_body` using Forza skeleton bones (`boneTrunk` / `trunk_bones` ->
     `taillight_trunk` only when a `"trunk"` section exists, preventing
-    trunkless `MCL_P1_13` from mis-binding) and exact strict-Voronoi Euclidean
-    point-to-triangle distance (`damage/uv._closest`, AABB-prefiltered) over
-    atomic lamp assemblies (grouped by transitive 3D AABB overlap within
-    part-side family `_secondary_family`). Finest-LOD anchors (including direct
-    `boneTrunk` anchors) propagate to coarse LODs by max 3D AABB intersection
-    volume.
+    trunkless `MCL_P1_13` from mis-binding) and exact surface-area-weighted
+    strict-Voronoi Euclidean point-to-triangle distance (`damage/uv._closest`,
+    AABB-prefiltered over all assembly triangles with exact winning-point
+    median distance tie-breaking) across atomic lamp assemblies. Component
+    AABBs merge transitively across L/R naming buckets (`_secondary_merge_family`,
+    merging unmirrored bulbs like `AUD_RS7_13` `taillightRBulbs_a` inside
+    `taillightL` while keeping CHMSL, reverse, fog, and center lightbars
+    distinct) and check multi-character suffixes (`rtl`, `ctl`, `cfl`, `crl`,
+    `bctl`, `ltl`, `*bulbs`) before bare single-letter `l`/`r`/`c`. Finest-LOD
+    anchors (including direct `boneTrunk` anchors) propagate to coarse LODs by
+    max 3D AABB intersection volume.
   - Routes auxiliary `PrimaryLights` (`foglight*`, `glass*fl`, `lens*fl`,
     unsided `headlight`/`headlightcovers`) by Forza bone (`boneHood`/
     `hood_bones` -> `hooda`, `boneBumperF*` -> `bumperFa`, `boneRoof` ->
-    `body`) and strict Voronoi proximity to `bumperFa`, `headlightL`/`R`
-    (excluded when `has_clips=True` so pop-up pods stay clean), `hooda`,
-    `frontlight_body_N` (ahead of wheelbase midpoint `axle_mid_z` from `hubs`),
-    or `body` (at/behind `axle_mid_z`, e.g. `TG_TrackTor_18` rear work lights,
+    `body`) and surface-area-weighted strict Voronoi proximity to `bumperFa`,
+    `headlightL`/`R` (excluded when `has_clips=True` so pop-up pods stay
+    clean), `hooda`, `frontlight_body_N` (ahead of wheelbase midpoint
+    `axle_mid_z` from `hubs`), or `body` (at/behind `axle_mid_z`, e.g.
+    `TG_TrackTor_18` rear work lights,
     `EXO_ExocetOffRoad_18`/`MER_ProjectEAT_17`/`pol_rzr1000_15` roof bars).
-    `BMW_M4_14`'s misnamed inner headlight `lenslfl`/`lensrfl` (0.1–3 mm from
+    Bilateral pipe-joined headlight sticker labels
+    (`LEG_F40_19` `glassL_label_a_LODS0|glassR_label_a_LODS0`) are skipped by
+    `_LightPanelTracker.record` so they stay on `"body"`. `BMW_M4_14`'s
+    misnamed inner headlight `lenslfl`/`lensrfl` (0.1–3 mm from
     `headlightL`/`R` vs 43 mm from `bumperFa`) route naturally to `headlightL`/
     `R` with zero special cases.
 - **`damage/host.py` (`section_rule`):**
@@ -1847,7 +1856,9 @@ failures:
     compatible drawn lamp on their own panel, then splits genuine multi-panel
     FH4 lamp clusters (e.g. inner trunk + outer quarter taillights) into
     per-panel `Lamp` entries with exact per-panel centroids, areas, and
-    normals, guarded by `<= MAX_LIGHTS` (`16`) and `_coincident_flares`.
+    normals, guarded by `<= MAX_LIGHTS` (`31`) and `_coincident_flares` probed
+    after provisional `plan.set_daytime(...)` on copies (so split `HEAD` `0x01`
+    lamps promoted to `HEAD_DAYTIME` `0x1D` cannot collide).
 
 ### Verification (`1,480`-car replay, `8`-car paired builds, `ocean` in-game)
 
@@ -1855,23 +1866,29 @@ failures:
   - **Xbox (`721` cached FH1/FM4 cars):** **`0 / 721` diffs**, `0` errors
     (byte-identical `DamagePlan`, `LampPlan`, and `generated_lights` outputs).
   - **FH4 (`759` stock cars: `757` 4-wheel + `2` 6-wheel, `0` errors):**
-    - `generated_lights` `mixed` fallback: **`591 -> 16 / 757`** (`-97.3%`;
+    - `generated_lights` `mixed` fallback: **`591 -> 14 / 757`** (`-97.6%`;
       `clean`: **`144 -> 710`**, `preserved_front`: `24 -> 33`, **`0`
-      `clean -> non-clean` regressions**). Remaining `16` cars are physical
-      body-mesh side markers straddling fender/wing/chassis seams (`11`),
-      mirror-bundled rear indicators (`2`), or >16-lamp/coincident-flare
-      tiny-tri splits (`3`).
+      `clean -> non-clean` regressions**). All `14` remaining `mixed` cars have
+      a single LOD 1 panel role on their mixed lamp (`11` `body`-mesh front
+      indicators/headlights whose coarse LODs cross fender/wing/chassis seams,
+      `2` `MER_AMGGTR_17`/`MER_AMGGTR_RETAIL_17` coarse-LOD body indicator
+      triangles bundled into the rear indicator, and `1` `KOE_Jesko_20`
+      coarse-LOD reverse lamp crossing `taillight_trunk`/`taillight_bumperR`);
+      none exceed `MAX_LIGHTS = 31` (`max = 19`) or trigger flare collisions.
     - `PrimaryLights` routed to `"body"` (`role 38`): **`697 -> 4 / 757` cars**
       (`-99.4%`; **`~1.20M -> 27,252` LOD 1 tris**). All `4` remaining cars
       are legitimate roof/rear bars (`EXO_ExocetOffRoad_18`,
-      `MER_ProjectEAT_17`, `TG_TrackTor_18`, `pol_rzr1000_15`). Net LOD 1
-      triangle moves out of `body` (`-995,101` tris): `headlightL`/`R`
-      `+513,995`, `bumperFa` `+274,819` net (`+403,391` auxiliary lights minus
-      frunk bays), `frontlight_body_*` `+195,736`, `hooda` `+33,620`.
+      `MER_ProjectEAT_17`, `TG_TrackTor_18`, `pol_rzr1000_15`), plus
+      `LEG_F40_19`'s `14`-tri bilateral `glassL_label|glassR_label` sticker
+      kept intentionally on `"body"`. Auxiliary `PrimaryLights` Voronoi moves
+      out of `body`: `bumperFa` `202` cars (`385,511` LOD 1 tris),
+      `frontlight_body_*` `81` cars (`209,464` tris), `hooda` `14` cars
+      (`41,660` tris), `headlightL`/`R` `16`/`12` cars (`5,112`/`5,384` tris
+      in addition to direct `materials.py` mappings).
     - `SecondaryLights` splitting: BEFORE had `757 / 757` cars in one global
-      `taillight` section; AFTER splits into `taillight_body` (`630` cars),
-      `taillight_trunk` (`315` cars), and `taillight_bumperR` (`231` cars),
-      with **`361 / 757` cars** cleanly spanning `>= 2` distinct damage panels.
+      `taillight` section; AFTER splits into `taillight_body` (`617` cars),
+      `taillight_trunk` (`309` cars), and `taillight_bumperR` (`196` cars),
+      with **`333 / 757` cars** cleanly spanning `>= 2` distinct damage panels.
     - Stationary bays on `bumperFa`/`bumperRa`: **`0` remaining** across all
       `757` cars (`92` `BumperF` frunk tubs + `8` `BumperR` bays moved off
       detachable bumpers; `517` entries across `511` cars safely on `body`).
@@ -1883,14 +1900,17 @@ failures:
     `picture.dds`, and **`32 / 32` (`8 cars x {exterior, full} x {front,
     rear}`) bit-exact `0 / 255` pixel diff (`max = 0, mean = 0.0000`) under
     intact `DARK` lit-lamp rendering**.
-  - All `8 / 8` AFTER builds resolve `light_generation.reason = None` with
-    exact per-panel UPVH type-17 parents (e.g. `AUD_RS7_13`:
-    `{38: 8, 50: 3, 51: 3} -> {5: 4, 35: 2, 36: 2, 38: 6, 50: 3, 51: 3}`;
-    `BMW_M4_14`: `{38: 7, 50: 3, 51: 3} -> {5: 4, 38: 5, 50: 3, 51: 3}`;
-    `FOR_MustangGT390_68`:
-    `{36: 2, 38: 2, 50: 2, 51: 2} -> {35: 2, 36: 4, 50: 1, 51: 1}`;
-    `LAM_Countach_88` preserves pop-up pods `{0: 2}` while routing bumper fogs
-    to `35` and excluding both frunk `trunkbay` and `storagerbay`).
+  - All `8 / 8` AFTER cars (plus `LEG_F40_19`) resolve
+    `light_generation.reason = None` with symmetric per-panel UPVH type-17
+    parents (`AUD_RS7_13`: `{5: 4, 35: 2, 38: 6, 50: 3, 51: 3}` with zero
+    phantom `role 36` bumper bulbs; `ACU_NSX_16`: `{5: 1, 38: 4, 50: 2, 51: 2}`
+    with symmetric outer taillights + center lightbar on `body` and diffuser
+    reflectors on `bumperR`; `MAZ_MX5_16`: `{35: 2, 36: 2, 38: 7, 50: 1, 51: 1}`
+    with symmetric taillights on `body` and lower reverse lamps on `bumperR`;
+    `BMW_M4_14`: `{5: 4, 38: 5, 50: 3, 51: 3}`; `FOR_MustangGT390_68`:
+    `{35: 2, 36: 4, 50: 1, 51: 1}`; `LAM_Countach_88` preserves pop-up pods
+    `{0: 2}` while routing bumper fogs to `35` and excluding both frunk
+    `trunkbay` and `storagerbay`).
 - **Confirmed-runtime (`-Remote ocean -Damage -DamagePanels`):**
   - `ACU_RSXTypeS_02` (ID `318`): BEFORE `ocean-20261230-110746` vs AFTER
     `ocean-20261230-112706` (`stage=finished crashed=False`). In BEFORE,

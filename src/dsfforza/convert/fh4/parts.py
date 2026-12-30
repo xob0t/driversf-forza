@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections import Counter, defaultdict
+from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import PureWindowsPath
@@ -690,7 +690,6 @@ _TRUNK_LIGHT_BONES = frozenset(
 )
 _UNSIDED_HEADLIGHT_PARTS = frozenset({"headlight", "headlightcovers"})
 _VORONOI_SNAP = 0.001  # m: CLEAR_PIECE_SNAP from lights.py (1 mm corner snap)
-_VORONOI_MAX_POINTS = 128
 _VORONOI_CHUNK_PAIRS = 65_536
 _VORONOI_REL_GUARD = 1.0 + 1e-12
 _VORONOI_ABS_GUARD = 1e-15
@@ -700,8 +699,10 @@ def _mesh_bone_name(model, mesh) -> str:
     skeleton = getattr(model, "skeleton", None)
     bones = getattr(skeleton, "bones", ())
     idx = getattr(mesh, "bone_index", -1)
-    if 0 <= idx < len(bones):
-        return bones[idx].name
+    if isinstance(idx, int) and isinstance(bones, (list, tuple)) and 0 <= idx < len(bones):
+        name = getattr(bones[idx], "name", None)
+        if isinstance(name, str):
+            return name
     return "root"
 
 
@@ -716,16 +717,34 @@ def _secondary_family(part: str) -> str:
         if part.endswith(("rr", "rrbulbs", "rrfl", "rrl")):
             return "fogr"
         return "fogc"
-    if part.endswith(("l", "ltl", "lbulbs", "ltllivery", "lcustom", "platel")) or part in (
+    # Check multi-character suffixes before bare single-letter "l"/"r"/"c" so
+    # "glassrtl"/"lensrtl"/"glassctl"/"lensctl" never match trailing "l".
+    if part.endswith(("rtl", "rbulbs", "rtllivery", "rcustom", "plater", "ltr")) or part == "reflectorr":
+        return "r"
+    if part.endswith(("ctl", "cbulbs", "cfl", "crl", "ccustom", "ctlcustom", "cemblem", "bc", "bctl")):
+        return "c"
+    if part.endswith(("ltl", "lbulbs", "ltllivery", "lcustom", "platel")) or part in (
         "taillightl1bulbs",
         "reflectorl",
     ):
         return "l"
-    if part.endswith(("r", "rtl", "rbulbs", "rtllivery", "rcustom", "plater", "ltr")) or part == "reflectorr":
+    if part.endswith("l"):
+        return "l"
+    if part.endswith("r"):
         return "r"
-    if part.endswith(("c", "ctl", "cbulbs", "cfl", "crl", "ccustom", "ctlcustom", "cemblem", "bc", "bctl")):
+    if part.endswith("c"):
         return "c"
     return "other"
+
+
+def _secondary_merge_family(part: str) -> str:
+    """Group L/R secondary lamp parts into one 3D overlap bucket while keeping
+    CHMSL, reverse, fog, and center lightbars distinct. Physical left and right
+    taillights sit on opposite sides of x=0, so their 3D AABBs only intersect
+    when Forza authored an unmirrored bulb inside the opposite side's housing
+    (e.g. AUD_RS7_13 taillightRBulbs_a inside taillightL)."""
+    fam = _secondary_family(part)
+    return "lr" if fam in ("l", "r") else fam
 
 
 def _snap_tri_components(tri_pts: np.ndarray) -> list[list[int]]:
@@ -797,12 +816,10 @@ def _panel_tri_geom(tris: np.ndarray) -> tuple:
     return lo, hi, (ax, ay, az, bx, by, bz, cx, cy, cz), edges
 
 
-def _sample_assembly_points(tris: np.ndarray) -> np.ndarray:
-    cents = tris.mean(axis=1)
-    if len(cents) > _VORONOI_MAX_POINTS:
-        step = max(1, len(cents) // _VORONOI_MAX_POINTS)
-        return np.ascontiguousarray(cents[::step][:_VORONOI_MAX_POINTS], dtype=np.float64)
-    return np.ascontiguousarray(cents, dtype=np.float64)
+def _assembly_points_and_areas(tris: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    pts = np.ascontiguousarray(tris.mean(axis=1), dtype=np.float64)
+    areas = 0.5 * np.linalg.norm(np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0]), axis=1)
+    return pts, np.ascontiguousarray(areas, dtype=np.float64)
 
 
 def _eval_points_to_subset(pts: np.ndarray, geom: tuple, cand: np.ndarray) -> np.ndarray:
@@ -838,8 +855,17 @@ def _eval_points_to_subset(pts: np.ndarray, geom: tuple, cand: np.ndarray) -> np
     return out
 
 
-def _nearest_panel_voronoi(pts: np.ndarray, candidates: dict[str, tuple]) -> str | None:
-    """Exact strict-Voronoi nearest exterior panel for a lamp assembly's query points."""
+def _nearest_panel_voronoi(
+    pts: np.ndarray,
+    candidates: dict[str, tuple],
+    weights: np.ndarray | None = None,
+) -> str | None:
+    """Exact strict-Voronoi nearest exterior panel for a lamp assembly's triangles.
+
+    Votes are weighted by triangle surface area (tessellation-invariant surface
+    integral over the lamp assembly), falling back to equal per-triangle weight
+    only if all triangles have zero area.
+    """
     if not len(pts) or not candidates:
         return None
     p_lo = pts.min(axis=0)
@@ -875,8 +901,12 @@ def _nearest_panel_voronoi(pts: np.ndarray, candidates: dict[str, tuple]) -> str
         best_d2 = np.minimum(best_d2, d2)
     stacked = np.vstack([panel_d2[name] for name in names])
     winners = np.argmin(stacked, axis=0)
-    counts = Counter(winners.tolist())
-    best_idx = max(counts, key=lambda idx: (counts[idx], -float(np.median(stacked[idx]))))
+    w = weights if (weights is not None and float(weights.sum()) > 0.0) else np.ones(len(pts), dtype=np.float64)
+    present = sorted(set(winners.tolist()))
+    best_idx = max(
+        present,
+        key=lambda idx: (float(w[winners == idx].sum()), -float(np.median(stacked[idx, winners == idx]))),
+    )
     return names[best_idx]
 
 
@@ -921,6 +951,11 @@ class _LightPanelTracker:
             for sub in subs:
                 self.secondary_subs[id(sub)] = (part, bone)
         elif kind == "PrimaryLights" and ext_name == "body":
+            mesh_name = getattr(mesh, "name", None)
+            if isinstance(mesh_name, str):
+                mesh_low = mesh_name.casefold()
+                if "|" in mesh_low and "_label" in mesh_low and part in ("glassl", "glassr"):
+                    return
             for sub in subs:
                 self.primary_subs[id(sub)] = (part, bone)
 
@@ -1006,14 +1041,14 @@ class _LightPanelTracker:
                 if len(t_arr):
                     moves.append(("taillight", sub, t_arr, "taillight_body"))
             return moves
-        extra_anchors = self._fixed_anchors(sec, bone_trunk_subs, _secondary_family, "taillight_trunk")
+        extra_anchors = self._fixed_anchors(sec, bone_trunk_subs, _secondary_merge_family, "taillight_trunk")
         moves.extend(
             self._route_by_voronoi(
                 "taillight",
                 sec,
                 rem_subs,
                 cands,
-                family_fn=_secondary_family,
+                family_fn=_secondary_merge_family,
                 target_fn=lambda winner, _box, _idx: target_map[winner],
                 extra_anchors=extra_anchors,
             )
@@ -1104,9 +1139,10 @@ class _LightPanelTracker:
             if 0.5 * float(lo[2] + hi[2]) >= mid_z:
                 return "body"
             # Mirror X into positive half-space so symmetric L/R body-mounted front lamps
-            # (e.g. grille fog pairs) share one majority group while distinct Z assemblies
-            # (e.g. roof bars vs nose fogs) vote independently.
-            mlo = np.array([min(abs(lo[0]), abs(hi[0])), lo[1], lo[2]])
+            # (e.g. grille fog pairs) share one frontlight_body_* section (fixed to role
+            # 37/38 in host.section_rule) while distinct longitudinal assemblies stay separate.
+            min_x = 0.0 if lo[0] < 0.0 < hi[0] else min(abs(lo[0]), abs(hi[0]))
+            mlo = np.array([min_x, lo[1], lo[2]])
             mhi = np.array([max(abs(lo[0]), abs(hi[0])), hi[1], hi[2]])
             for gi, (glo, ghi) in enumerate(body_groups):
                 if ((mlo <= ghi) & (glo <= mhi)).all():
@@ -1165,8 +1201,8 @@ class _LightPanelTracker:
             g_tris = np.concatenate([finest_comps[m][3] for m in members], axis=0)
             g_lo = np.min([finest_comps[m][4] for m in members], axis=0)
             g_hi = np.max([finest_comps[m][5] for m in members], axis=0)
-            pts = _sample_assembly_points(g_tris)
-            winner = _nearest_panel_voronoi(pts, cands) or "body"
+            pts, areas = _assembly_points_and_areas(g_tris)
+            winner = _nearest_panel_voronoi(pts, cands, areas) or "body"
             target = target_fn(winner, (g_lo, g_hi), gi)
             fam = finest_comps[members[0]][1]
             anchors.append((fam, g_lo, g_hi, g_tris.reshape(-1, 3).mean(axis=0), target))

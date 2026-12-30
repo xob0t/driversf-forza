@@ -507,7 +507,14 @@ def _split_by_damage_panel(plan: lights.LampPlan, damage, chase=None) -> None:
     new_drawn = [l for l in plan.drawn_lamps() if l.key not in replacements]
     for built in replacements.values():
         new_drawn.extend(sub_lamp for sub_lamp, _ in built)
-    if len(new_drawn) > MAX_LIGHTS or _coincident_flares([Entry((), l) for l in new_drawn]):
+    if len(new_drawn) > MAX_LIGHTS:
+        return
+    # HEAD (0x01) gains a flare when promoted to HEAD_DAYTIME (0x1D); probe
+    # _coincident_flares on copies after provisional set_daytime so two split
+    # HEAD lamps with identical float32 coordinates never pass and then collide.
+    probe = [replace(l) for l in new_drawn]
+    plan.set_daytime(probe, probe)
+    if _coincident_flares([Entry((), l) for l in probe]):
         return
     for key, built in replacements.items():
         del plan.lamps[key]
