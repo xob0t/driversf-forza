@@ -35,6 +35,14 @@ from dsfforza.convert.fh4_dials import (
 from dsfforza.formats import dds
 
 from .materials import (
+    _KNOCKOUT_FORBIDDEN_KEYS,
+    ALPHA_KNOCKOUT_COV_MAP,
+    ALPHA_KNOCKOUT_COV_TILING,
+    ALPHA_KNOCKOUT_OP_MAP,
+    ALPHA_KNOCKOUT_OP_MAP_ENABLED,
+    ALPHA_KNOCKOUT_OP_TILING,
+    ALPHA_KNOCKOUT_SHADERS,
+    ALPHA_KNOCKOUT_UPDATED,
     ART,
     BANNER_BASE,
     BANNER_DIFFUSE,
@@ -77,6 +85,7 @@ from .materials import (
     UNORM_MASK_FORMATS,
     _banner_base_rgb,
     _finite_nonbool,
+    _knockout_assembly,
     _passive_lamp_assembly,
     _pre_lens_role,
     _sample_wrap,
@@ -103,9 +112,11 @@ from .materials import (
     srgb_tint_rgb,
     swatch,
     unit_chromaticity,
+    valid_knockout_opacity,
     valid_lens_min,
     valid_lens_tiling,
     valid_lens_tint,
+    valid_tiling_vec,
     zero_emission_cover,
     zero_emission_lens,
 )
@@ -1280,10 +1291,115 @@ def _rgb_lens_image(window, rgb_lin: np.ndarray) -> Image.Image:
     return Image.fromarray(encoded).convert("RGBA")
 
 
+def _knockout_region_stats(
+    model,
+    mesh,
+    cov_lin: np.ndarray,
+    cov_tiling: tuple[float, float],
+    tint: tuple[float, float, float],
+    op_scalar: float | None,
+    op_lin: np.ndarray | None,
+    op_tiling: tuple[float, float] | None,
+) -> tuple[str, tuple[int, int, int] | None] | None:
+    """Classify an alpha-knockout draw as constant solid (cov==1, uniform op<1) or varying."""
+    if cov_tiling == (0.0, 0.0):
+        z = np.array([0.0])
+        c_min = float(_sample_wrap(cov_lin, z, z)[0])
+    else:
+        hit = _draw_hit_mask(model, mesh, cov_lin.shape[0], cov_lin.shape[1], cov_tiling)
+        if hit is None:
+            return None
+        c_min = float(cov_lin[hit].min())
+    if c_min < 1.0 - 0.5 / 255.0:
+        # Validate op_lin tap support when opacity map is enabled so broken UVs fail closed.
+        if (
+            op_lin is not None
+            and op_tiling != (0.0, 0.0)
+            and _draw_hit_mask(model, mesh, op_lin.shape[0], op_lin.shape[1], op_tiling) is None
+        ):
+            return None
+        return "varying", None
+    # Constant full coverage (cov == 1.0 everywhere on draw footprint).
+    if op_lin is not None:
+        if op_tiling == (0.0, 0.0):
+            z = np.array([0.0])
+            o_val = float(_sample_wrap(op_lin, z, z)[0])
+            o_min = o_max = o_val
+        else:
+            ohit = _draw_hit_mask(model, mesh, op_lin.shape[0], op_lin.shape[1], op_tiling)
+            if ohit is None:
+                return None
+            ovals = op_lin[ohit]
+            o_min, o_max = float(ovals.min()), float(ovals.max())
+        o_lo = srgb_tint_rgb(tint, 1.0 - o_max)
+        o_hi = srgb_tint_rgb(tint, 1.0 - o_min)
+        if max(o_hi[i] - o_lo[i] for i in range(3)) > 1:
+            return "varying", None
+        eff_op = 0.5 * (o_min + o_max)
+    else:
+        eff_op = op_scalar
+    if eff_op is None or eff_op >= 1.0:
+        return None  # Zero clean transmission on a solid sheet: fail closed.
+    return "solid", srgb_tint_rgb(tint, 1.0 - eff_op)
+
+
+def _knockout_fallback_image(
+    cov_lin: np.ndarray,
+    cov_tiling: tuple[float, float],
+    tint: tuple[float, float, float],
+    op_scalar: float | None,
+    op_lin: np.ndarray | None,
+    op_tiling: tuple[float, float] | None,
+    draws,
+    cell_size: tuple[int, int],
+) -> Image.Image:
+    """1x1 linear mip fallback when high-repeat knockout UVs overflow the Lights cell."""
+    cov_mean = min(max(_mean_plane_alpha(draws, cov_lin, cov_tiling), 0.0), 1.0)
+    op_mean = (
+        min(max(_mean_plane_alpha(draws, op_lin, op_tiling), 0.0), 1.0) if op_lin is not None else float(op_scalar)
+    )
+    o1 = tuple(1.0 + cov_mean * ((1.0 - op_mean) * c - 1.0) for c in tint[:3])
+    rgb = srgb_tint_rgb(o1)
+    return Image.new("RGBA", cell_size, (*rgb, round(cov_mean * 255.0)))
+
+
+def _knockout_lens_image(
+    window,
+    cov_lin: np.ndarray,
+    cov_tiling: tuple[float, float],
+    tint: tuple[float, float, float],
+    op_scalar: float | None,
+    op_lin: np.ndarray | None,
+    op_tiling: tuple[float, float] | None,
+) -> Image.Image:
+    """Bake o1 = lerp(1, (1 - op) * tint, cov) in sRGB RGB and cov in linear alpha."""
+    x, y = _window_grid(window)
+    cov_plane = _downsample_plane(cov_lin, window, cov_tiling)
+    cov = np.clip(_sample_wrap(cov_plane, x[None, :] * cov_tiling[0], y[:, None] * cov_tiling[1]), 0.0, 1.0)
+    tint_arr = np.asarray(tint, dtype=np.float64)
+    if op_lin is not None:
+        op_plane = _downsample_plane(op_lin, window, op_tiling)
+        op = np.clip(_sample_wrap(op_plane, x[None, :] * op_tiling[0], y[:, None] * op_tiling[1]), 0.0, 1.0)
+        trans = (1.0 - op)[:, :, None] * tint_arr
+    else:
+        trans = (1.0 - float(op_scalar)) * tint_arr
+    o1 = np.clip(1.0 + cov[:, :, None] * (trans - 1.0), 0.0, 1.0)
+    rgba = np.empty((*cov.shape, 4), dtype=np.uint8)
+    rgba[:, :, :3] = np.rint(paint.encode_srgb(o1) * 255.0).astype(np.uint8)
+    rgba[:, :, 3] = np.rint(cov * 255.0).astype(np.uint8)
+    return Image.fromarray(rgba, mode="RGBA")
+
+
 def _collect_passive_candidate(out, kind, part, model, mesh, mat, lods):
-    if not lods or mesh.render_pass != 0x3C or not _passive_lamp_assembly(kind, part):
+    if not lods or mesh.render_pass != 0x3C:
         return
     shader = getattr(mat.params, "shader_name", None)
+    if shader in ALPHA_KNOCKOUT_SHADERS:
+        if _knockout_assembly(kind, part):
+            out.append((kind, part, model, mesh, mat))
+        return
+    if not _passive_lamp_assembly(kind, part):
+        return
     fields = mat.params.parameters
     if (
         (shader in ILLUMINATING_GLASS and getattr(fields.get(LENS_MASK_ENABLED), "value", None) is True)
@@ -1695,6 +1811,33 @@ class Sheets:
             return None
         return "mask", path, tint, lmin, tiling
 
+    def _eligible_knockout_mask(self, kind, part, name, mat, fields):
+        if not _knockout_assembly(kind, part) or not self._is_trim_or_ps_black(
+            kind, name, _slot_role(kind, part, name, mat)
+        ):
+            return None
+        if any(k in fields for k in _KNOCKOUT_FORBIDDEN_KEYS):
+            return None
+        tint = valid_lens_tint(getattr(fields.get(GLASS_TINT), "value", None))
+        cov_path = getattr(fields.get(ALPHA_KNOCKOUT_COV_MAP), "path", None)
+        cov_tiling = valid_tiling_vec(fields, ALPHA_KNOCKOUT_COV_TILING)
+        if tint is None or not isinstance(cov_path, str) or not cov_path or cov_tiling is None:
+            return None
+        if mat.params.shader_name == ALPHA_KNOCKOUT_UPDATED:
+            op_en = getattr(fields.get(ALPHA_KNOCKOUT_OP_MAP_ENABLED), "value", None)
+            if not isinstance(op_en, bool):
+                return None
+            if op_en:
+                op_path = getattr(fields.get(ALPHA_KNOCKOUT_OP_MAP), "path", None)
+                op_tiling = valid_tiling_vec(fields, ALPHA_KNOCKOUT_OP_TILING)
+                if not isinstance(op_path, str) or not op_path or op_tiling is None:
+                    return None
+                return "knockout", cov_path, cov_tiling, tint, None, op_path, op_tiling
+        op_scalar = valid_knockout_opacity(fields)
+        if op_scalar is None:
+            return None
+        return "knockout", cov_path, cov_tiling, tint, op_scalar, None, None
+
     def _eligible_passive_mask(self, kind, part, mat):
         k = part_type(kind)
         name = mat.name.lower().split("|")[0]
@@ -1702,6 +1845,8 @@ class Sheets:
             return None
         shader = mat.params.shader_name
         fields = mat.params.parameters
+        if shader in ALPHA_KNOCKOUT_SHADERS:
+            return self._eligible_knockout_mask(k, part, name, mat, fields)
         if fh4_lamps.LIGHT_OFFSET in fields or not _valid_lens_opacity(shader, fields):
             return None
         if shader in ILLUMINATING_GLASS:
@@ -1727,9 +1872,36 @@ class Sheets:
             return ("rgb", path) if isinstance(path, str) and path else None
         return None
 
+    def _classify_knockout_candidate(self, spec, model, mesh, mask_cache, varying):
+        _, cov_path, cov_tiling, tint, op_scalar, op_path, op_tiling = spec
+        cov_plane = _decode_lens_mask_red(self.ns, cov_path, mask_cache)
+        if cov_plane is None:
+            return
+        op_plane = _decode_lens_mask_red(self.ns, op_path, mask_cache) if op_path is not None else None
+        if op_path is not None and op_plane is None:
+            return
+        stats = _knockout_region_stats(model, mesh, cov_plane, cov_tiling, tint, op_scalar, op_plane, op_tiling)
+        if stats is None:
+            return
+        if stats[0] == "solid":
+            self.passive_lens_solids[id(model), id(mesh)] = stats[1]
+            return
+        vkey = (
+            "knockout",
+            cov_path.replace("\\", "/").casefold(),
+            cov_tiling,
+            tint,
+            op_scalar,
+            op_path.replace("\\", "/").casefold() if op_path is not None else None,
+            op_tiling,
+        )
+        varying[vkey].append((model, mesh, (cov_plane, op_plane)))
+
     def _classify_passive_candidate(self, spec, model, mesh, mask_cache, rgb_cache, varying):
         mode = spec[0]
-        if mode == "mask":
+        if mode == "knockout":
+            self._classify_knockout_candidate(spec, model, mesh, mask_cache, varying)
+        elif mode == "mask":
             _, path, tint, lmin, tiling = spec
             plane = _decode_lens_mask_red(self.ns, path, mask_cache)
             stats = _mask_region_stats(model, mesh, plane, tiling, tint, lmin) if plane is not None else None
@@ -1777,6 +1949,21 @@ class Sheets:
         groups = []
         for key, items in varying.items():
             mode = key[0]
+            if mode == "knockout":
+                cov_plane, op_plane = items[0][2]
+                cov_tiling = key[2]
+                op_tiling = key[6]
+                eff_size = np.maximum(
+                    np.ceil(np.asarray((cov_plane.shape[1], cov_plane.shape[0])) * np.abs(cov_tiling)), 1
+                )
+                if op_plane is not None:
+                    op_eff = np.maximum(
+                        np.ceil(np.asarray((op_plane.shape[1], op_plane.shape[0])) * np.abs(op_tiling)), 1
+                    )
+                    eff_size = np.maximum(eff_size, op_eff)
+                for cluster in _cluster_passive_draws([(m, mesh) for m, mesh, _ in items], eff_size):
+                    groups.append(("knockout", cluster, cov_plane, cov_tiling, key[3], key[4], op_plane, op_tiling))
+                continue
             plane = items[0][2]
             src_size = (plane.shape[1], plane.shape[0])
             tiling = key[4] if mode == "mask" else (1.0, 1.0)
@@ -1793,17 +1980,29 @@ class Sheets:
     def _fit_passive_spec(self, group, pos, cell_size):
         mode = group[0]
         draws, plane = group[1], group[2]
-        tiling = group[3] if mode == "mask" else (1.0, 1.0)
+        tiling = group[3] if mode in ("mask", "knockout") else (1.0, 1.0)
         src_size = (plane.shape[1], plane.shape[0])
         eff_size = np.maximum(np.ceil(np.asarray(src_size) * np.abs(tiling)), 1)
+        if mode == "knockout" and group[6] is not None:
+            op_plane, op_tiling = group[6], group[7]
+            op_eff = np.maximum(np.ceil(np.asarray((op_plane.shape[1], op_plane.shape[0])) * np.abs(op_tiling)), 1)
+            eff_size = np.maximum(eff_size, op_eff)
         fit = _surface_window(draws, eff_size, (1, 1), cell_size) or _uv_window(draws, eff_size, (1, 1), cell_size)
         if fit is None:
+            if mode != "knockout":
+                return
+            image = _knockout_fallback_image(plane, tiling, group[4], group[5], group[6], group[7], draws, cell_size)
+            self.lamp_images[pos] = image
+            for model, mesh in draws:
+                self.passive_lens_cells[id(model), id(mesh)] = None, pos, image.size
             return
         window = fit[0]
         if mode == "mask":
             image = _passive_lens_image(window, plane, tiling, group[4], group[5])
         elif mode == "lerp":
             image = _pattern_lens_image(window, plane, group[3], group[4])
+        elif mode == "knockout":
+            image = _knockout_lens_image(window, plane, tiling, group[4], group[5], group[6], group[7])
         else:
             image = _rgb_lens_image(window, plane)
         self.lamp_images[pos] = image

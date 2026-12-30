@@ -274,12 +274,35 @@ PATTERN_MASK = 3686404753
 PATTERN_OPACITY_2 = 691601806
 PATTERN_OPACITY_LERP = 3869656548
 PATTERN_GLASS_SHADERS = fh4_lamps.PATTERN_GLASS_SHADERS
+# B3 lit glass shaders (CarLightScenario.pc.pso, #1243 PR 2)
 LIT_GLASS_SHADERS = fh4_lamps.LIT_GLASS_SHADERS
 DIFFUSE_GLASS_SHADERS = frozenset({"lighting_gls_ch1diffuse_ch2norm", "lighting_gls_ch1diffuse_ch1norm"})
 DIFFUSE_GLASS_TINT = 2380495562  # T8[18].rgb on lighting_gls_ch1diffuse_ch{1,2}norm
 MASK_TINT_GLASS = "gls_litch2bump_ch1masktint"
 MASK_TINT_ENABLED = 3234666774  # CB0[0][9].x on gls_litch2bump_ch1masktint
 MASK_TINT_MAP = 4008505140  # T8[18].rgb on gls_litch2bump_ch1masktint
+# B4 alpha-knockout glass shaders (CarLightScenario.pc.pso, #1243 PR 3):
+# - gls_ch1norm_alphaknockout (CBMP @0x734, TXMP @0x814, PS L534-537, L571, L2545-2563)
+# - gls_ch1norm_alphaknockout_updated (CBMP @0x7f4, TXMP @0x914, PS L535-546, L578-579, L2562-2580)
+# Coverage samples T5[16].r (1770825295) at TEXCOORD0 * 1334899531 (S1[1] wrap);
+# opacity uses T6[18].r (10058461) at TEXCOORD0 * 1552850904 on _updated when 699291321 is True,
+# else scalar 130281832. Output o0 scales reflection by coverage and o1 blends from 1 to
+# (1 - F) * (1 - opacity) * GLASS_TINT by coverage, with zero emission or light controllers.
+ALPHA_KNOCKOUT_SHADERS = frozenset({"gls_ch1norm_alphaknockout", "gls_ch1norm_alphaknockout_updated"})
+ALPHA_KNOCKOUT_UPDATED = "gls_ch1norm_alphaknockout_updated"
+ALPHA_KNOCKOUT_OPACITY = 130281832  # CB0[0][2].y (@0x78e) / CB0[0][4].y (@0x87a)
+ALPHA_KNOCKOUT_COV_TILING = 1334899531  # CB0[0][1].zw (@0x762) / CB0[0][3].xy (@0x84e)
+ALPHA_KNOCKOUT_COV_MAP = 1770825295  # T5[16].r (@0x816 / @0x916)
+ALPHA_KNOCKOUT_OP_MAP_ENABLED = 699291321  # CB0[0][6].x (@0x8d2, _updated only)
+ALPHA_KNOCKOUT_OP_TILING = 1552850904  # CB0[0][2].xy (@0x822, _updated only)
+ALPHA_KNOCKOUT_OP_MAP = 10058461  # T6[18].r (@0x942, _updated only)
+_KNOCKOUT_FORBIDDEN_KEYS = (
+    fh4_lamps.EMISSIVE_OFFSET,
+    fh4_lamps.LIGHT_OFFSET,
+    fh4_lamps.EMISSIVE_OFFSET_ALT,
+    fh4_lamps.PATTERN_EMISSIVE_OFFSET,
+    fh4_lamps.EMISSIVE_ENABLED,
+)
 # glm_ch1_illuminatingglass_ch1mask CB0[0][1] and [11].w (fh4-lenses.md).
 EMISSION_COLOUR = fh4_lamps.GLASS_EMISSION_COLOUR
 EMISSION_RGB_MAP = fh4_lamps.GLASS_EMISSION_RGB_MAP
@@ -340,6 +363,8 @@ def _finite_nonbool(value) -> float | None:
 
 
 def _valid_lens_opacity(shader, fields) -> bool:
+    if shader in ALPHA_KNOCKOUT_SHADERS:
+        return True
     if shader in (RIDGED_GLASS, RAD_RIDGED_GLASS) or shader in LIT_GLASS_SHADERS:
         opacity_key = RIDGED_OPACITY
     else:
@@ -381,9 +406,15 @@ def valid_lens_min(fields) -> float | None:
     return num if num is not None and num >= 0.0 else None
 
 
-def valid_lens_tiling(fields) -> tuple[float, float] | None:
-    """Validate LENS_TILING as a finite non-bool 2-component scale (including (0, 0))."""
-    val = getattr(fields.get(LENS_TILING), "value", None)
+def valid_knockout_opacity(fields) -> float | None:
+    """Validate scalar opacity 130281832 on alpha-knockout shaders as finite non-bool in [0, 1]."""
+    num = _finite_nonbool(getattr(fields.get(ALPHA_KNOCKOUT_OPACITY), "value", None))
+    return num if num is not None and 0.0 <= num <= 1.0 else None
+
+
+def valid_tiling_vec(fields, key: int) -> tuple[float, float] | None:
+    """Validate a finite non-bool 2-component UV tiling scale (including (0, 0))."""
+    val = getattr(fields.get(key), "value", None)
     if isinstance(val, np.ndarray):
         if val.ndim != 1 or len(val) != 2 or val.dtype == np.bool_:
             return None
@@ -396,9 +427,18 @@ def valid_lens_tiling(fields) -> tuple[float, float] | None:
     return (sx, sy) if sx is not None and sy is not None else None
 
 
+def valid_lens_tiling(fields) -> tuple[float, float] | None:
+    """Validate LENS_TILING as a finite non-bool 2-component scale (including (0, 0))."""
+    return valid_tiling_vec(fields, LENS_TILING)
+
+
 def srgb_tint_rgb(tint: tuple[float, float, float], scale: float = 1.0) -> tuple[int, int, int]:
     """Encode scaled linear RGB tint to sRGB bytes, matching D3D9 Lights sampler."""
     return tuple(round(paint.linear_to_srgb(min(max(c * scale, 0.0), 1.0)) * 255) for c in tint[:3])
+
+
+def _knockout_assembly(kind, part) -> bool:
+    return part_type(kind) in ("PrimaryLights", "SecondaryLights") and not part.casefold().startswith("damage")
 
 
 def _passive_lamp_assembly(kind, part) -> bool:
@@ -514,9 +554,17 @@ def _passive_b3_transmission(shader, fields, sheets, *, source=None) -> bool:
     return sheets is not None and source is not None and sheets.has_passive_lens(*source)
 
 
+def _passive_b4_transmission(fields, sheets, *, source=None) -> bool:
+    if any(k in fields for k in _KNOCKOUT_FORBIDDEN_KEYS):
+        return False
+    return sheets is not None and source is not None and sheets.has_passive_lens(*source)
+
+
 def _passive_transmission(shader, fields, sheets, *, source=None):
     if not _valid_lens_opacity(shader, fields):
         return False
+    if shader in ALPHA_KNOCKOUT_SHADERS:
+        return _passive_b4_transmission(fields, sheets, source=source)
     if shader in PASSIVE_GLASS:
         # None of these programs binds a controller. Leave unexpected bindings
         # (including the unresolved Offset_MarkerLight) on their previous route.
@@ -543,6 +591,10 @@ def _passive_transmission(shader, fields, sheets, *, source=None):
 
 def passive_lamp_lens(kind, part, mat, *, sheets=None, source=None):
     shader = mat.params.shader_name
+    if shader in ALPHA_KNOCKOUT_SHADERS:
+        if not _knockout_assembly(kind, part):
+            return False
+        return _passive_b4_transmission(mat.params.parameters, sheets, source=source)
     if (
         shader not in PASSIVE_GLASS
         and shader not in PASSIVE_EMISSIVE_GLASS

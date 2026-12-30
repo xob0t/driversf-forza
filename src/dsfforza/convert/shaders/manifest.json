@@ -132,15 +132,15 @@
     "bytes": 9488
   },
   "FORZA_EmissiveLensReflect_Full": {
-    "bytes": 12100,
-    "fxb_sha256": "b0f3344c73a84d2ff7038851bdce4aab735d959533f663ca5eae74384e641cbf",
-    "hlsl_sha256": "21dbadc8720e7fa09e19df8f654587446e8f90e2964f93bd32ad092a6d65322d",
+    "bytes": 12148,
+    "fxb_sha256": "fdd76f90dfb2f8f9e42eb1fe388282d2b4314252fc9158a9d7a11058e7845ff1",
+    "hlsl_sha256": "91547d7f0278d55a5e04df0b34b2d0a5ee7b43036e9c4e3bd57a3a7335708d48",
     "uid": "3aa024f064000000"
   },
   "FORZA_EmissiveLensReflect_LOD1": {
-    "bytes": 12688,
-    "fxb_sha256": "05ae0fcfaeb16ebddf893a9b344693be42ec922b3eddc914544b48cdf2c66c6d",
-    "hlsl_sha256": "1345ac7765afb7db9d7f02b474d840bd0d01b2a8fd63a1999afe667c0f6ac37f",
+    "bytes": 12736,
+    "fxb_sha256": "755aa52b4b1a73a5b8ed8bc52007745ebebf0d7e8dae3ab15890dfa887701245",
+    "hlsl_sha256": "38eb9845a380df05c6ad045cb515fdf088ef84c3b7deed8a4b7feacd6d4f455c",
     "uid": "3ba024f064000000"
   },
   "FORZA_FH4LampBacking_Full": {

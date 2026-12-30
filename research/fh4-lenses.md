@@ -1499,8 +1499,10 @@ controls:
 | `NIS_SentraNismo_18` (rear / Brake+Tail) | `4->5` / `6->7` | 233 | 790 -> 940 |
 | `MAZ_RX7_97` / `AUD_R8Plus_13` (controls) | `5->5` / `4->4` | 0 / 0 | 2,765 -> 2,765 / 1,592 -> 1,592 (`0` diff, byte-identical) |
 
-Remaining under `#1243`: Bucket 4 PR 3 (`B4` `gls_ch1norm_alphaknockout(_updated)`)
-and `N1` (`Offset_MarkerLight`, `eo == 72`).
+Bucket 4 PR 3 (`B4` `gls_ch1norm_alphaknockout(_updated)`) completes the
+`B1`+`B2`+`B3`+`B4`+`B5`+`B6` lamp-cover restoration below (`N1`
+`Offset_MarkerLight`, `eo == 72`, remains blocked on runtime capture; `N3`
+non-lamp darkening planes / stickers stay intentionally out of scope).
 
 ## Radiosity lamp housings (`rad_ch1_diffnorm` & `rad_ch2_diffnorm`) (#1244 PR B, confirmed-static)
 
@@ -1811,6 +1813,115 @@ All `GO` items in `#1244` are complete (`NO-GO` items documented in `#1244`:
 new RGB-emission GPCH shader for 10 multi-hue cars, absolute lit-gain scaling
 pending runtime capture of `CB2[3][1141].z`, and `Offset_MarkerLight` (`72`)
 under `#1243`).
+
+## Alpha-knockout lamp covers (`B4`) (#1243 Bucket 4 PR 3, confirmed-static)
+
+Disassembling `gls_ch1norm_alphaknockoutCarLightScenario.pc.pso` (2,568 PS /
+546 VS lines) and `gls_ch1norm_alphaknockout_updatedCarLightScenario.pc.pso`
+(2,585 PS / 546 VS lines) from `media/_library/Shaders.zip` (`d3dcompiler_47`)
+and parsing their `.shaderbin` `CBMP` (`PMBC` dir `@0x5c`, stride 22 B) and
+`TXMP` (`PMXT` dir `@0x74`, stride 22 B) tables confirms both shaders are pure
+passive optical covers with zero emission parameters and zero indexed light
+controllers:
+
+### Confirmed-static DXBC bindings (`CarLightScenario.pc.pso` / `.vso`)
+
+| Shader | `CBMP` / `TXMP` (entries) | Register / Slot | Offset (`shaderbin`) | Hash | Role (VS/PS lines) |
+| --- | --- | --- | --- | ---: | --- |
+| `gls_ch1norm_alphaknockout` | `@0x734` (10) / `@0x814` (14) | `CB0[0][0].xyz` | byte 0 (`@0x736`) | `421910975` | `GLASS_TINT` linear RGB (PS L2560) |
+| | | `CB0[0][1].zw` | byte 24 (`@0x762`) | `1334899531` | `T5[16]` coverage UV tiling on `v0.xy = TEXCOORD0` (VS L360, PS L537) |
+| | | `CB0[0][2].y` | byte 36 (`@0x78e`) | `130281832` | Clean scalar opacity `op` (PS L534–536) |
+| | | `CB0[0][3].x` | byte 48 (`@0x7d0`) | `4193360806` | Damage shatter threshold (PS L574) |
+| | | `T5[16]` | `t16` (`@0x816`) | `1770825295` | Coverage mask `cov = T5[16].r` (`S1[1]` LinearWrap, PS L571) |
+| `gls_ch1norm_alphaknockout_updated` | `@0x7f4` (13) / `@0x914` (15) | `CB0[0][0].xyz` | byte 0 (`@0x7f6`) | `421910975` | `GLASS_TINT` linear RGB (PS L2577) |
+| | | `CB0[0][2].xy` | byte 32 (`@0x822`) | `1552850904` | `T6[18]` opacity UV tiling on `v0.xy = TEXCOORD0` (PS L535) |
+| | | `CB0[0][3].xy` | byte 48 (`@0x84e`) | `1334899531` | `T5[16]` coverage UV tiling on `v0.xy = TEXCOORD0` (PS L578) |
+| | | `CB0[0][4].y` | byte 68 (`@0x87a`) | `130281832` | Clean scalar opacity fallback (PS L542) |
+| | | `CB0[0][6].x` | byte 96 (`@0x8d2`) | `699291321` | Enable opacity map `T6[18]` (PS L537–543) |
+| | | `T5[16]` | `t16` (`@0x916`) | `1770825295` | Coverage mask `cov = T5[16].r` (`S1[1]` LinearWrap, PS L579) |
+| | | `T6[18]` | `t18` (`@0x942`) | `10058461` | Opacity map `op = T6[18].r` (`S1[1]` LinearWrap, PS L536) |
+
+Both shaders produce the identical clean dual-source optical outputs (PS
+L2545–2565 on `gls_ch1norm_alphaknockout`, PS L2562–2582 on `_updated`):
+
+```text
+cov    = T5[16].r * CB3[4][28].w
+op     = T6[18].r if (updated && 699291321) else 130281832
+o0.xyz = cov * refl
+o1.xyz = lerp(1, (1 - fog) * (1 - F) * (1 - op) * GLASS_TINT, cov)
+```
+
+Across all 759 playable stock FH4 scenes, `100%` (`106 / 106`) of target
+`PrimaryLights`/`SecondaryLights` `dsf_trim_art` draws (`25` cars) bind pass
+`0x3c`, unit coverage tiling `(1.0, 1.0)`, `BC4_UNORM` (`DXGI 80`) coverage
+maps, and scalar opacity in `[0.0, 0.7091]`; the `4` `_updated` draws on
+`WM_LykanHyperSport_16` enable `699291321` with `BC7_UNORM_SRGB` (`DXGI 99`,
+`128 x 128`) opacity maps decoded via hardware sRGB-to-linear. The `25`
+non-PS/cockpit `alphaknockout` draws (`Windows`, `Doors`, `BumperR`, `Trunk`,
+`Platform`), `8` `FER_599XXEvolution_12` `gls_clear` (`None`) draws, and `2`
+`bmw_m2_16` `symbols_embossed` (`cockpit_badge`) draws stay untouched.
+
+### Shader routing and zero-ghosting reflection coverage gating
+
+- **Constant-solid (`cov == 1.0`, `op_map` off)**: `MAS_LevanteS_17` (`12`
+  draws, `op = 0.15`, white tint) routes to passive `detail_glass_fh4` solid
+  swatch (`o1 = (1 - op) * tint`, `FORZA_LensMultiply` + `FORZA_LensReflect`),
+  adding zero extra `FORZA_EmissiveLensReflect` MACOs.
+- **Varying coverage (`cov < 1.0`)**: `sheets._knockout_lens_image` bakes
+  `o1 = lerp(1, (1 - op) * tint, cov)` in sRGB RGB and linear `cov` in alpha
+  into a `Lights` atlas cell (using triangle-Jacobian power-of-two box-mip
+  downsampling and `S1[1]` wrap, or a 1 × 1 linear mip fallback when extreme
+  repeat such as `MER_E63SAMG_18`'s `145.22 x 17.53` overflows cell capacity).
+- **Coverage-gated reflection (`lamp_shaders.py`, `dsf_materials/{optics,emission}.py`,
+  `car_render/optics.py`, `web/model-renderer.js`)**:
+  `FORZA_EmissiveLensReflect_Full`/`_LOD1` (`0xF024A03A/B`,
+  `archive.lamp_shaders_v5`) already bind `g_texDiffuseMap` (`Lights`) and
+  sample `tex2D(g_samDiffuseMap, i.uv).a`. Using `g_v4GlowColor.w = -1.0`
+  (`ls.knockout_lens_spec()`, `glow = (0, 0, 0)`) as a negative sentinel
+  multiplies `refl` by `cov = tex.a` while clamping
+  `lvl = saturate(max(lc) * -1.0) = 0.0` (zero emission even behind lit lamps,
+  while preserving shatter inheritance). All existing v4/FM4/FH1/FH4
+  `FORZA_LensReflect` and `FORZA_EmissiveLensReflect` (`w >= 0`) paths stay
+  100% invariant, `FORZA_LensMultiply` stays shared (`#1270`, `0` extra `mul`
+  MACOs), and all varying knockout covers on a car share one deduplicated
+  `FORZA_EmissiveLensReflect` MACO. `car_render/optics.py` and
+  `web/model-renderer.js` (`lensFresnel.w = optics.inv_slot_scale < 0 ? 1 : 0`)
+  mirror the exact `cov` factor.
+
+### Stock replay and paired verification
+
+Full 759-car BEFORE (`00945ebe`) vs AFTER replay on `ocean` (`0` errors before/
+after, `0` `Lights` overlaps, `0` UV OOB, `0` non-B4 role or `alpha < 255`
+diffs, `0` regressions on `B1/B2/B3/B5/B6`/dials/banners/`#1244`, `734 / 759`
+untouched cars byte-identical):
+
+| Category | Draws | Cars | LOD-1 draws | Path |
+| --- | ---: | ---: | ---: | --- |
+| Constant-solid (`gls_ch1norm_alphaknockout`, `cov == 1.0`) | 12 | 1 (`MAS_LevanteS_17`) | 5 | `detail_glass_fh4` solid swatch (`FORZA_LensReflect`) |
+| Windowed knockout (`gls_ch1norm_alphaknockout`, `cov < 1.0`) | 86 | 23 | 45 | `Lights` cell (`RGB = o1`, `A = cov`) + `FORZA_EmissiveLensReflect` (`w = -1`) |
+| Windowed knockout (`gls_ch1norm_alphaknockout_updated`, `op_map=True`) | 4 | 1 (`WM_LykanHyperSport_16`) | 4 | `Lights` cell (`BC7_UNORM_SRGB` `op_map`) + `FORZA_EmissiveLensReflect` (`w = -1`) |
+| High-repeat 1 × 1 mip fallback (`145.22 x 17.53`) | 4 | 1 (`MER_E63SAMG_18`, shared with windowed) | 2 | `Lights` 1 × 1 swatch (`RGB = o1`, `A = cov`) + `FORZA_EmissiveLensReflect` (`w = -1`) |
+| **Total** | **106** | **25** | **56 (`38` emitter-occluding)** | `12` solid + `94` `alpha < 255` |
+
+Eight paired `--host-free` `fh4 fleet` packages (`6` representative changed
+cars + `2` untouched controls `MAZ_MX5_16` and `POR_CarreraGT_03`) pass
+`dsfcar.validate == []`, `upvh lint` `0 problem(s)`, and
+`upvh._check_optics_modl == []` on all 16 builds, keep `FORZA_LensMultiply`
+MACOs at `[1, 0, 1] -> [1, 0, 1]`, keep peak `MODL T <= 7 < 16`, confirm
+`model_preview.pack` parity (`inv_slot_scale == -1.0` + texture bound on all 5
+varying cars, `0` on `MAS_LevanteS_17` and both controls), and keep
+byte-identical `.dsfcar` ZIP members / `car.sp` and `0` pixel diffs on both
+controls:
+
+| Car (End / Note) | `em_refl` MACOs | `MODL T` max | `model_preview` `ak` draws | Target (DSF m) | `DAY_LIT` (`lamps=7`) diff px (max Δ) | `DARK` (`lamps=7`) diff px (max Δ) |
+| --- | :---: | :---: | :---: | :---: | ---: | ---: |
+| `ACU_NSX_16` (front / `ch1norm_ak`) | `1 -> 2` | `4 -> 5` | 1 | `0.694, -0.137, 2.035` | 284 (198) | 284 (165) |
+| `FOR_FocusRS_17` (front / `ch1norm_ak`) | `2 -> 3` | `5 -> 6` | 1 | `0.533, -0.023, 2.166` | 383 (202) | 383 (175) |
+| `CHE_Corvette_20` (front / `ch1norm_ak`) | `1 -> 2` | `4 -> 5` | 1 | `0.816, -0.033, 1.940` | 364 (95) | 441 (128) |
+| `WM_LykanHyperSport_16` (front / `updated+op_map`) | `1 -> 2` | `4 -> 5` | 1 | `0.585, -0.123, 2.045` | 1,272 (201) | 1,452 (173) |
+| `MAS_LevanteS_17` (rear / const-solid) | `0 -> 0` | `4 -> 4` | 0 | `0.651, 0.098, -2.136` | 504 (202) | 486 (174) |
+| `MER_E63SAMG_18` (rear / window+mip) | `2 -> 3` | `5 -> 6` | 1 | `0.713, 0.074, -2.205` | 2,525 (199) | 2,791 (186) |
+| `MAZ_MX5_16` / `POR_CarreraGT_03` (controls) | `4->4` / `2->2` | `7->7` / `5->5` | `0` / `0` | byte-identical | `0 (0)` / `0 (0)` | `0 (0)` / `0 (0)` |
 
 ## Remaining work
 

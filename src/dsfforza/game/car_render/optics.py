@@ -68,7 +68,9 @@ def _shade_optics_refl(
     env_ldr = np.clip(_environment(refl) * lighting.env, 0.0, 1.0)
     refl_term = env_ldr * k[:, None]
     result = (refl_term * refl_term) * lit
-    if opt.inv_slot_scale > 0 and lamp is not None and lamp_rgb is not None and mat.texture is not None:
+    if opt.inv_slot_scale < 0.0 and uv is not None and mat.texture is not None:
+        result = result * _sample(mat.texture, uv)[:, 3:4]
+    elif opt.inv_slot_scale > 0 and lamp is not None and lamp_rgb is not None and mat.texture is not None:
         on = lamp >= 0
         if on.any():
             lvl = np.clip(lamp_rgb[lamp[on]].max(axis=1) * opt.inv_slot_scale, 0.0, 1.0)

@@ -121,6 +121,39 @@ class _EmissionMixin:
             side = lamps.lamps[key].side
         return fn, side
 
+    def _resolve_backing_spec_entry(
+        self,
+        sid: int,
+        tech: str,
+        slot,
+        settings,
+        *,
+        is_fm4: bool,
+        has_head: bool,
+        has_fh1_head: bool,
+        behind: bool,
+    ):
+        from dsfforza.convert import lamp_shaders as ls
+
+        spec = ls.backing_spec(
+            tech.removeprefix(fh4_lamps.EMITTING_LENS),
+            settings,
+            fm4=is_fm4,
+            dsf_type=getattr(slot, "type", None),
+            dsf_colour=getattr(slot, "colour", None),
+            has_head_tech=has_head,
+            has_fh1_head_emitter=has_fh1_head,
+            behind_lens=behind,
+        )
+        if tech.startswith(fh4_lamps.EMITTING_LENS):
+            spec = replace(spec, emitting_lens=True, mask_mode=0)
+        elif (pbr := getattr(self, "fh4_backings", {}).get(sid)) is not None:
+            spec = replace(spec, fh4_pbr=pbr, mask_mode=0)
+        fh4_emits = getattr(self, "fh4_emissions", None)
+        if isinstance(fh4_emits, dict) and (chroma := fh4_emits.get(sid)) is not None:
+            spec = ls.apply_fh4_chromaticity(spec, chroma)
+        return spec
+
     def plan_backing_specs(self, sections, lamps=None) -> tuple[list, list, dict, dict, dict]:
         """Resolve and deduplicate `BackingSpec`s for all opaque (`FORZA_LampBacking`) and
         translucent (`FORZA_LampGlass`) native lamp subsections from the finalized `LampPlan`."""
@@ -162,10 +195,14 @@ class _EmissionMixin:
                 self.optics_backing_specs.append(spec)
             return idx
 
+        knockout_lenses = getattr(self, "knockout_lenses", ())
         for is_glass, sub_dict in ((False, self.optics_backing_subs), (True, self.optics_glass_subs)):
             prefix = OPTICS_GLASS_PREFIX if is_glass else OPTICS_BACKING_PREFIX
             dest_map = self.optics_glass_map if is_glass else self.optics_backing_map
             for sid, tech in sub_dict.items():
+                if not is_glass and sid in knockout_lenses:
+                    dest_map[sid] = _add_spec(ls.knockout_lens_spec(), is_glass=False)
+                    continue
                 sub = by_sid.get(sid)
                 if lamps is not None and sub is not None:
                     sub_lmap = (
@@ -181,23 +218,16 @@ class _EmissionMixin:
                 lb_to_idx: dict[int, int] = {}
                 for lb in lbs:
                     slot = lb_slot.get(lb) if lb > 0 else None
-                    spec = ls.backing_spec(
-                        tech.removeprefix(fh4_lamps.EMITTING_LENS),
+                    spec = self._resolve_backing_spec_entry(
+                        sid,
+                        tech,
+                        slot,
                         settings,
-                        fm4=is_fm4,
-                        dsf_type=getattr(slot, "type", None),
-                        dsf_colour=getattr(slot, "colour", None),
-                        has_head_tech=has_head,
-                        has_fh1_head_emitter=has_fh1_head,
-                        behind_lens=behind,
+                        is_fm4=is_fm4,
+                        has_head=has_head,
+                        has_fh1_head=has_fh1_head,
+                        behind=behind,
                     )
-                    if tech.startswith(fh4_lamps.EMITTING_LENS):
-                        spec = replace(spec, emitting_lens=True, mask_mode=0)
-                    elif (pbr := getattr(self, "fh4_backings", {}).get(sid)) is not None:
-                        spec = replace(spec, fh4_pbr=pbr, mask_mode=0)
-                    fh4_emits = getattr(self, "fh4_emissions", None)
-                    if isinstance(fh4_emits, dict) and (chroma := fh4_emits.get(sid)) is not None:
-                        spec = ls.apply_fh4_chromaticity(spec, chroma)
                     lb_to_idx[lb] = _add_spec(spec, is_glass=is_glass)
                 unique_idxs = sorted(set(lb_to_idx.values()))
                 dest_map[sid] = unique_idxs[0]
