@@ -577,24 +577,29 @@ _PATH_ALLOWED_STROKES = frozenset(
 )
 
 
-def _fuel_vis_op(node: ET.Element, name: str, st: _GearEvalState) -> tuple[str, float]:
+def _fuel_ov(node: ET.Element, st: _GearEvalState) -> Mapping[str, str | float] | None:
+    """Return any static full-tank `{Binding Fuel}` override for `node` by explicit `x:Name`/`Name` only."""
+    return st.fuel_t1.get(_node_name(node))
+
+
+def _fuel_vis_op(node: ET.Element, st: _GearEvalState) -> tuple[str, float]:
     """Return `(Visibility, Opacity)` for `node`, applying any static full-tank `{Binding Fuel}` override."""
-    ov = st.fuel_t1.get(name)
+    ov = _fuel_ov(node, st)
     vis = str(ov["vis"]) if (ov and "vis" in ov) else node.get("Visibility", "Visible")
     op = float(ov["op"]) if (ov and "op" in ov) else float(node.get("Opacity", 1))
     return vis, op
 
 
-def _is_fuel_zero_op(name: str, st: _GearEvalState) -> bool:
+def _is_fuel_zero_op(node: ET.Element, st: _GearEvalState) -> bool:
     """True when static `{Binding Fuel}` sets `Opacity = 0.0` at `t = 1.0` on an exclusive target."""
+    name = _node_name(node)
     ov = st.fuel_t1.get(name)
     return bool(ov and "op" in ov and float(ov["op"]) == 0.0 and name not in st.controlled_targets)
 
 
 def _is_static_hidden(node: ET.Element, st: _GearEvalState) -> bool:
     """True when `node` has static (or Fuel t=1.0) Visibility='Hidden'/'Collapsed' and no active storyboard/trigger can alter it."""
-    name = _node_name(node)
-    ov = st.fuel_t1.get(name)
+    ov = _fuel_ov(node, st)
     vis = str(ov["vis"]) if (ov and "vis" in ov) else node.get("Visibility", "Visible")
     if vis not in {"Hidden", "Collapsed"}:
         return False
@@ -798,14 +803,14 @@ def _rect_or_image_outside(
     tg = _element_transform(node, tag)
     if tg is not None:
         if name not in st.anim_map and name not in st.geom_targets:
-            tg = _apply_tg_overrides(tg, st.fuel_t1.get(name))
+            tg = _apply_tg_overrides(tg, _fuel_ov(node, st))
         # WPF Rectangle.Stroke is strictly inset inside [0, W] x [0, H] (stroke_pad = 0.0).
         return _animated_outside(
             rx, ry, rw, rh, tg, rto, st.anim_map.get(name), st.box_n, stroke_pad=0.0, parent_m=parent_m
         )
     if name in st.anim_map or name in st.geom_targets:
         return False
-    local_m = _element_affine_matrix(node, tag, rx, ry, rw, rh, transform_overrides=st.fuel_t1.get(name))
+    local_m = _element_affine_matrix(node, tag, rx, ry, rw, rh, transform_overrides=_fuel_ov(node, st))
     if local_m is None:
         return False
     tot_m = (parent_m @ local_m) if parent_m is not None else local_m
@@ -850,7 +855,7 @@ def _rect_or_image_local_aabb(
     node: ET.Element, tag: str, name: str, st: _GearEvalState
 ) -> tuple[float, float, float, float] | None:
     """Conservative parent-space AABB of one Rectangle/Image over base + storyboard keyframes."""
-    if _is_static_hidden(node, st) or _is_fuel_zero_op(name, st):
+    if _is_static_hidden(node, st) or _is_fuel_zero_op(node, st):
         return _EMPTY_AABB
     if node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
         return None
@@ -878,11 +883,11 @@ def _rect_or_image_local_aabb(
     tg = _element_transform(node, tag)
     if tg is not None:
         if name not in st.anim_map and name not in st.geom_targets:
-            tg = _apply_tg_overrides(tg, st.fuel_t1.get(name))
+            tg = _apply_tg_overrides(tg, _fuel_ov(node, st))
         return _animated_box_aabb(rx, ry, rw, rh, tg, rto, st.anim_map.get(name), stroke_pad=0.0)
     if name in st.anim_map or name in st.geom_targets:
         return None
-    local_m = _element_affine_matrix(node, tag, rx, ry, rw, rh, transform_overrides=st.fuel_t1.get(name))
+    local_m = _element_affine_matrix(node, tag, rx, ry, rw, rh, transform_overrides=_fuel_ov(node, st))
     return _transform_box_aabb(local_m, 0.0, 0.0, rw, rh) if local_m is not None else None
 
 
@@ -964,11 +969,11 @@ def _subtree_local_aabb(node: ET.Element, st: _GearEvalState) -> tuple[float, fl
     if tag in {"StoryboardController", "VisualStateManager.VisualStateGroups"}:
         return _EMPTY_AABB
     if tag == "Path":
-        if _is_empty_path(node, name, st) or _is_static_hidden(node, st) or _is_fuel_zero_op(name, st):
+        if _is_empty_path(node, name, st) or _is_static_hidden(node, st) or _is_fuel_zero_op(node, st):
             return _EMPTY_AABB
         return _static_path_local_aabb(node, st)
     if tag == "Canvas":
-        if _is_static_hidden(node, st) or _is_fuel_zero_op(name, st):
+        if _is_static_hidden(node, st) or _is_fuel_zero_op(node, st):
             return _EMPTY_AABB
         if name in st.geom_targets or name in st.anim_map:
             return _animated_canvas_local_aabb(node, name, st)
@@ -991,7 +996,7 @@ def _subtree_local_aabb(node: ET.Element, st: _GearEvalState) -> tuple[float, fl
     if tag == "FastTextBlock":
         if (
             _is_static_hidden(node, st)
-            or _is_fuel_zero_op(name, st)
+            or _is_fuel_zero_op(node, st)
             or (node.get("Text", "") in _UNRESOLVED_TEXT_BINDINGS and not _subtree_has_target(node, st.all_targets))
         ):
             return _EMPTY_AABB
@@ -1015,11 +1020,11 @@ def _subtree_outside_crop(
         return (
             _is_empty_path(node, name, st)
             or _is_static_hidden(node, st)
-            or _is_fuel_zero_op(name, st)
+            or _is_fuel_zero_op(node, st)
             or _static_path_outside(node, px, py, st, parent_m)
         )
     if tag == "Canvas":
-        if _is_static_hidden(node, st) or _is_fuel_zero_op(name, st):
+        if _is_static_hidden(node, st) or _is_fuel_zero_op(node, st):
             return True
         if name in st.geom_targets:
             local_box = _animated_canvas_local_aabb(node, name, st)
@@ -1050,13 +1055,13 @@ def _subtree_outside_crop(
     if tag in ("Rectangle", "Image"):
         return (
             _is_static_hidden(node, st)
-            or _is_fuel_zero_op(name, st)
+            or _is_fuel_zero_op(node, st)
             or _rect_or_image_outside(node, tag, px, py, name, st, parent_m)
         )
     if tag == "FastTextBlock":
         if (
             _is_static_hidden(node, st)
-            or _is_fuel_zero_op(name, st)
+            or _is_fuel_zero_op(node, st)
             or (node.get("Text", "") in _UNRESOLVED_TEXT_BINDINGS and not _subtree_has_target(node, st.all_targets))
         ):
             return True
@@ -1481,7 +1486,7 @@ def _eval_rect(
         return False
     fill_col, fill_a, stroke_col, stroke_a, sw = paint
     ov_tx, ov_ty = _analog_tx_ty(name, st, node, "Rectangle")
-    fuel_ov = None if is_ag else st.fuel_t1.get(name)
+    fuel_ov = None if is_ag else _fuel_ov(node, st)
     local_m = _element_affine_matrix(
         node, "Rectangle", rx, ry, rw, rh, override_tx=ov_tx, override_ty=ov_ty, transform_overrides=fuel_ov
     )
@@ -1720,7 +1725,7 @@ def _eval_image(
         return False
     rw, rh, img = sized
     ov_tx, ov_ty = _analog_tx_ty(name, st, node, "Image")
-    fuel_ov = None if is_ag else st.fuel_t1.get(name)
+    fuel_ov = None if is_ag else _fuel_ov(node, st)
     placed = _resolve_image_placement(node, rx, ry, rw, rh, ov_tx, ov_ty, parent_m, transform_overrides=fuel_ov)
     if placed is None:
         return False
@@ -1821,7 +1826,8 @@ def _eval_text(
     if node.attrib.keys() & _UNSUPPORTED_TEXT_ATTRS:
         return False
     st_props = _resolve_text_style(node, st)
-    has_fuel_vis = "vis" in st.fuel_t1.get(_node_name(node), ())
+    fuel_ov = _fuel_ov(node, st)
+    has_fuel_vis = bool(fuel_ov and "vis" in fuel_ov)
     if (
         st_props is None
         or (not has_fuel_vis and st_props.get("Visibility", "Visible") != "Visible")
@@ -1878,7 +1884,7 @@ def _eval_leaf_visibility(
     parent_m: np.ndarray | None = None,
 ) -> tuple[bool, float | None]:
     """Resolve leaf visibility/opacity. Returns `(ok, opacity_or_None_if_skipped)`."""
-    vis, op = _fuel_vis_op(node, name, st)
+    vis, op = _fuel_vis_op(node, st)
     if not (math.isfinite(op) and 0 <= op <= 1):
         return False, None
     if st.is_analog_target(name):
@@ -1923,7 +1929,7 @@ def _eval_node(
         return (
             _is_empty_path(node, name, st)
             or _is_static_hidden(node, st)
-            or _is_fuel_zero_op(name, st)
+            or _is_fuel_zero_op(node, st)
             or _static_path_outside(node, px, py, st, parent_m)
         )
     if tag == "Canvas":
@@ -2163,7 +2169,7 @@ def _eval_canvas(
     st: _GearEvalState,
     parent_m: np.ndarray | None = None,
 ) -> bool:
-    vis, op = _fuel_vis_op(node, name, st)
+    vis, op = _fuel_vis_op(node, st)
     if not (math.isfinite(op) and 0 <= op <= 1):
         return False
     if st.is_analog_target(name):
@@ -2266,7 +2272,7 @@ def _canvas_transform_matrix(node: ET.Element, name: str, st: _GearEvalState) ->
     cx, cy = float(node.get("Canvas.Left", 0)), float(node.get("Canvas.Top", 0))
     if not (math.isfinite(cx) and math.isfinite(cy)):
         return None
-    fuel_ov = st.fuel_t1.get(name)
+    fuel_ov = _fuel_ov(node, st)
     has_fuel_tf = _has_transform_overrides(fuel_ov)
     if rt_node is None:
         if has_fuel_tf:

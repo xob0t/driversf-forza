@@ -223,6 +223,54 @@ class StaticFuelTier1Tests(unittest.TestCase):
         self.assertGreater(max(rgb[0] for rgb in samples), 200)
         self.assertEqual(max(rgb[2] for rgb in samples), 0)
 
+    def test_pure_tach_unqualified_name_and_tag_name_collision_regression(self):
+        _, sub, uv, ix = t_9e._island_mesh(500.0, 280.0, 680.0, 420.0)
+        # 1. Pure tach page with unqualified Name="FuelBar" (Opacity: 1 -> 0.5) must apply Fuel override -> (128, 128, 128).
+        sb_fuel = (
+            '<Storyboard x:Key="Fuel Gauge">'
+            '<DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Opacity)" Storyboard.TargetName="FuelBar">'
+            '<EasingDoubleKeyFrame KeyTime="0" Value="1"/>'
+            '<EasingDoubleKeyFrame KeyTime="0:0:1" Value="0.5"/>'
+            "</DoubleAnimationUsingKeyFrames></Storyboard>"
+        )
+        sb_tach = f'<Storyboard x:Key="Tach">{t_9e._vis_track("Led0")}</Storyboard>'
+        tach_body = (
+            '<f:StoryboardController SeekPct="{Binding Fuel}" Target="{StaticResource Fuel Gauge}"/>'
+            '<f:StoryboardController SeekPct="{Binding Tach}" Target="{StaticResource Tach}"/>'
+            '<Rectangle Name="FuelBar" Fill="#FFFFFFFF" Canvas.Left="510" Canvas.Top="360" Width="30" Height="20" Opacity="1"/>'
+            '<Rectangle x:Name="Led0" Fill="#FF00FF00" Canvas.Left="600" Canvas.Top="300" Width="30" Height="30" Visibility="Hidden"/>'
+        )
+        panel_t = fixtures._find(
+            fixtures._page(tach_body, resources=sb_fuel + sb_tach, max_rpm=8000), sub, uv, ix, fonts=self.fonts
+        )
+        self.assertIsNotNone(panel_t)
+        self.assertIsNotNone(panel_t.tach)
+        base = panel_t.tach.bases[0].pixels
+        # Base crop is 4px-aligned around [500..680, 280..420] -> ox=496, oy=276.
+        self.assertEqual(tuple(base[370 - 276, 520 - 496]), (128, 128, 128))
+        atlas._assert_zero_atlas_overlap(self, panel_t)
+
+        # 2. Fuel target named "Rectangle" (Opacity: 1 -> 0) must NOT collide with an unrelated unnamed <Rectangle>.
+        sb_tag = (
+            '<Storyboard x:Key="Fuel Gauge">'
+            '<DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Opacity)" Storyboard.TargetName="Rectangle">'
+            '<EasingDoubleKeyFrame KeyTime="0" Value="1"/>'
+            '<EasingDoubleKeyFrame KeyTime="0:0:1" Value="0"/>'
+            "</DoubleAnimationUsingKeyFrames></Storyboard>"
+        )
+        tag_body = (
+            '<f:StoryboardController SeekPct="{Binding Fuel}" Target="{StaticResource Fuel Gauge}"/>'
+            '<Rectangle x:Name="Rectangle" Fill="#FFFF0000" Canvas.Left="510" Canvas.Top="320" Width="30" Height="20" Opacity="1"/>'
+            '<Rectangle Fill="#FF00FF00" Canvas.Left="510" Canvas.Top="360" Width="30" Height="20"/>'
+            '<f:FastTextBlock Text="{Binding Gear}" FontFamily="Horizon_A" Foreground="White" '
+            'TextAlignment="Center" Canvas.Left="580" Canvas.Top="290" Width="70" FontSize="56"/>'
+        )
+        panel_g = fixtures._find(fixtures._page(tag_body, resources=sb_tag), sub, uv, ix, fonts=self.fonts)
+        self.assertIsNotNone(panel_g)
+        self.assertEqual(_panel_rgb_at(panel_g, 520, 330), (0, 0, 0))  # x:Name="Rectangle" hidden at t=1
+        self.assertEqual(_panel_rgb_at(panel_g, 520, 370), (0, 255, 0))  # unnamed <Rectangle> unaffected!
+        atlas._assert_zero_atlas_overlap(self, panel_g)
+
 
 class StaticFuelTier2TransformTests(unittest.TestCase):
     def setUp(self):

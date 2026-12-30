@@ -22,6 +22,7 @@ from dsfforza.convert.fh4_gauges.canvas import (
     _compose_canvas_frame,
     _eval_needle_image,
     _eval_text_binding,
+    _fuel_ov,
     _fuel_vis_op,
     _GearEvalState,
     _image_resolved_dims,
@@ -157,7 +158,7 @@ class _TachEvalState:
 
 def _tach_static_skip(node: ET.Element, name: str, op: float, st: _GearEvalState) -> bool:
     """True when an un-animated element is a harmless startup opacity=0/hidden mask or static hidden node."""
-    if name in st.startup_hidden:
+    if name in st.startup_hidden or _is_fuel_zero_op(node, st):
         return True
     if op == 0.0 and name not in st.controlled_targets:
         return True
@@ -294,7 +295,7 @@ def _eval_tach_rect_geom(
         return None
     fill_col, fill_a, stroke_col, stroke_a, sw = paint
     ov_tx, ov_ty = _analog_tx_ty(name, st, node, "Rectangle") if is_ag else (None, None)
-    fuel_ov = None if is_ag else st.fuel_t1.get(name)
+    fuel_ov = None if is_ag else _fuel_ov(node, st)
     local_m = _element_affine_matrix(
         node, "Rectangle", rx, ry, rw, rh, override_tx=ov_tx, override_ty=ov_ty, transform_overrides=fuel_ov
     )
@@ -606,7 +607,7 @@ def _eval_tach_image(
     if not (math.isfinite(rx) and math.isfinite(ry)) or not tst.has_base:
         return False
     ov_tx, ov_ty = _analog_tx_ty(name, st, node, "Image") if is_ag else (None, None)
-    fuel_ov = None if is_ag else st.fuel_t1.get(name)
+    fuel_ov = None if is_ag else _fuel_ov(node, st)
     resolved = _resolve_tach_image(
         node, rx, ry, st, override_tx=ov_tx, override_ty=ov_ty, transform_overrides=fuel_ov, parent_m=parent_m
     )
@@ -636,7 +637,8 @@ def _eval_tach_text(
     if node.attrib.keys() & _UNSUPPORTED_TEXT_ATTRS:
         return False
     st_props = _resolve_text_style(node, st)
-    has_fuel_vis = "vis" in st.fuel_t1.get(name, ())
+    fuel_ov = _fuel_ov(node, st)
+    has_fuel_vis = bool(fuel_ov and "vis" in fuel_ov)
     if (
         st_props is None
         or (not has_fuel_vis and st_props.get("Visibility", "Visible") != "Visible")
@@ -772,7 +774,7 @@ def _eval_tach_canvas(
     parent_m: np.ndarray | None = None,
 ) -> bool:
     st = tst.base_st
-    vis, op = _fuel_vis_op(node, name, st)
+    vis, op = _fuel_vis_op(node, st)
     if not (math.isfinite(op) and 0.0 <= op <= 1.0):
         return False
     is_tach_canvas = name in tst.plan.tracks
@@ -820,7 +822,7 @@ def _eval_tach_path(node, name, px, py, anc_chain, tst, parent_m=None):
     if (
         _is_empty_path(node, name, st)
         or _is_static_hidden(node, st)
-        or _is_fuel_zero_op(name, st)
+        or _is_fuel_zero_op(node, st)
         or _static_path_outside(node, px, py, st, parent_m)
     ):
         return True
@@ -843,7 +845,7 @@ def _eval_tach_path(node, name, px, py, anc_chain, tst, parent_m=None):
     if bounds[2] < a or bounds[3] < b or bounds[0] > c or bounds[1] > d:
         return True
     col_a = _xaml_colour_alpha(node.get("Fill"))
-    vis, op = _fuel_vis_op(node, name, st)
+    vis, op = _fuel_vis_op(node, st)
     rects = wipe.path_rects(node.get("Data", ""), bounds)
     if not rects or col_a is None or not 0 <= op <= 1 or vis != "Visible":
         return False
@@ -884,7 +886,7 @@ def _eval_tach_node(
         return _eval_tach_path(node, name, px, py, anc_chain, tst, parent_m)
     if tag == "Canvas":
         return _eval_tach_canvas(node, root, px, py, name, anc_chain, tst, parent_m)
-    vis, op = _fuel_vis_op(node, name, tst.base_st)
+    vis, op = _fuel_vis_op(node, tst.base_st)
     if not (math.isfinite(op) and 0.0 <= op <= 1.0):
         return False
     if tag == "Rectangle":
