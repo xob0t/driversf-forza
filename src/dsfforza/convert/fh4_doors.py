@@ -25,6 +25,10 @@ REAR_DOOR_ROLES = (("boneDoorLR", 54), ("boneDoorRR", 55))
 ALL_DOOR_ROLES = DOOR_ROLES + REAR_DOOR_ROLES
 # Lid roles on vanilla 266 (UPVH records 59 and 68): 4 is bonnet, 5 is boot/tailgate.
 LID_ROLES = (("hood", 4), ("trunk", 5))
+# Mirror child bones below boneDoorLF/RF route to mirrorL (40) / mirrorR (41),
+# falling back to doorLF (31) / doorRF (32) -> chassis (38) when mirror role is absent.
+MIRROR_BONE_ROLES = (("boneMirrorL", 40), ("boneMirrorR", 41))
+MIRROR_FALLBACK_DOOR = {"boneMirrorL": "boneDoorLF", "boneMirrorR": "boneDoorRF"}
 _LID_ROLE_SET = frozenset(role for _, role in LID_ROLES)
 _CANONICAL_DOOR_BONES = {bone.casefold(): bone for bone, _ in ALL_DOOR_ROLES}
 # Alias retained for host_select._fh4_rear_doors.
@@ -213,25 +217,128 @@ def _coarse_root_door_bone(bindings, kind, mesh, bone_name):
     return None
 
 
-def door_origin(bindings, kind, model, mesh, part, mat):
-    """Tag direct rigid companions on proved front and rear door bones, excluding child bones."""
-    if not bindings or mesh.skinning_elements_count:
+def _mirror_bone_tag(bone_name_low: str) -> str | None:
+    if bone_name_low.startswith("bonemirrorl"):
+        return "boneMirrorL"
+    if bone_name_low.startswith("bonemirrorr"):
+        return "boneMirrorR"
+    return None
+
+
+def _skeleton_door_ancestor(skeleton, bone_name: str, bindings: dict) -> tuple[str | None, str | None]:
+    """Walk `_skeleton.gr2` parents to find `(proved_door_bone, mirror_tag_below_door)`."""
+    skel_bones = getattr(skeleton, "bones", None)
+    if not isinstance(skel_bones, dict) or not bone_name:
+        return None, None
+    exact = _find_bone_ci(skeleton, bone_name)
+    if exact is None:
+        return None, None
+    mirror_tag = None
+    seen: set[str] = set()
+    cur: str | None = exact
+    while cur is not None and cur not in seen and cur in skel_bones:
+        seen.add(cur)
+        low = cur.casefold()
+        if mirror_tag is None:
+            mirror_tag = _mirror_bone_tag(low)
+        door = _CANONICAL_DOOR_BONES.get(low)
+        if door is not None and door in bindings:
+            return door, mirror_tag
+        cur = getattr(skel_bones[cur], "parent", None)
+    return None, None
+
+
+def _bone_transform(bone) -> tuple | None:
+    xf = getattr(bone, "transform", None)
+    if xf is None:
         return None
-    bones = model.skeleton.bones
-    if not 0 <= mesh.bone_index < len(bones):
+    try:
+        return tuple(map(tuple, xf))
+    except TypeError:
         return None
-    bone = bones[mesh.bone_index]
-    raw_name = bone.name
-    bone_name = _CANONICAL_DOOR_BONES.get(raw_name.casefold(), raw_name)
-    transform = bindings.get(bone_name)
-    if transform is not None:
-        if tuple(map(tuple, bone.transform)) != transform:
+
+
+def _resolve_door_bone_index(bones, index: int, bindings: dict, *, skeleton=None) -> tuple[str, tuple] | None:
+    """Resolve one bone index to `(canonical_door_or_mirror_bone, door_transform)` via
+    local `parent_index` walk with `_skeleton.gr2` fallback."""
+    if not isinstance(bones, (list, tuple)) or not isinstance(index, int) or not 0 <= index < len(bones):
+        return None
+    start_name = getattr(bones[index], "name", None)
+    if not isinstance(start_name, str):
+        return None
+    mirror_tag = None
+    seen: set[int] = set()
+    cur = index
+    while 0 <= cur < len(bones) and cur not in seen:
+        seen.add(cur)
+        bone = bones[cur]
+        bname = getattr(bone, "name", None)
+        if not isinstance(bname, str):
             return None
+        low = bname.casefold()
+        if mirror_tag is None:
+            mirror_tag = _mirror_bone_tag(low)
+        door = _CANONICAL_DOOR_BONES.get(low)
+        if door is not None:
+            transform = bindings.get(door)
+            if transform is None or _bone_transform(bone) != transform:
+                return None
+            if mirror_tag is not None and door in ("boneDoorLF", "boneDoorRF"):
+                return mirror_tag, transform
+            return door, transform
+        parent = getattr(bone, "parent_index", -1)
+        cur = parent if isinstance(parent, int) else -1
+    if skeleton is not None and start_name.casefold() not in ("root", "<root>"):
+        door, sk_mirror = _skeleton_door_ancestor(skeleton, start_name, bindings)
+        if door is not None:
+            transform = bindings[door]
+            final_mirror = mirror_tag or sk_mirror
+            if final_mirror is not None and door in ("boneDoorLF", "boneDoorRF"):
+                return final_mirror, transform
+            return door, transform
+    return None
+
+
+def _skinned_door_bone(model, mesh, bindings: dict, *, skeleton=None) -> tuple[str, tuple] | None:
+    """Resolve a skinned draw when every positively weighted bone descends from one proved door."""
+    from dsfforza.convert.fh4.lids import _skin_indices
+
+    indices = _skin_indices(model, mesh)
+    if not indices:
+        return None
+    bones = getattr(getattr(model, "skeleton", None), "bones", None)
+    if not isinstance(bones, (list, tuple)):
+        return None
+    owners = {_resolve_door_bone_index(bones, i, bindings, skeleton=skeleton) for i in indices}
+    if None in owners or len(owners) != 1:
+        return None
+    return next(iter(owners))
+
+
+def door_origin(bindings, kind, model, mesh, part, mat, *, skeleton=None):
+    """Tag rigid/skinned companions on proved doors and their child bones (splitting mirror child bones)."""
+    if not bindings:
+        return None
+    bones = getattr(getattr(model, "skeleton", None), "bones", None)
+    if not isinstance(bones, (list, tuple)):
+        return None
+    resolved: tuple[str, tuple] | None
+    if getattr(mesh, "skinning_elements_count", 0):
+        resolved = _skinned_door_bone(model, mesh, bindings, skeleton=skeleton)
     else:
-        bone_name = _coarse_root_door_bone(bindings, kind, mesh, raw_name)
-        if bone_name is None:
+        idx = getattr(mesh, "bone_index", None)
+        if not isinstance(idx, int) or not 0 <= idx < len(bones):
             return None
-        transform = bindings[bone_name]
+        resolved = _resolve_door_bone_index(bones, idx, bindings, skeleton=skeleton)
+        if resolved is None:
+            raw_name = getattr(bones[idx], "name", None)
+            if isinstance(raw_name, str):
+                coarse = _coarse_root_door_bone(bindings, kind, mesh, raw_name)
+                if coarse is not None:
+                    resolved = (coarse, bindings[coarse])
+    if resolved is None:
+        return None
+    bone_name, transform = resolved
     index = next(i for i, item in enumerate(model.meshes) if item is mesh)
     return fh4_glass.DoorDraw(*model.attachment, index, kind, part, mat.params.shader_name, bone_name, transform)
 

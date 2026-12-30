@@ -27,7 +27,14 @@ from dsfforza.convert.fh4_dials import DialSection, GaugeCover
 from dsfforza.formats import carbin
 
 from .clips import dial_bindings
-from .lids import LidSection, RootLidTracker, _lid_bind
+from .lids import (
+    LidSection,
+    RootLidTracker,
+    _ancestor_lid,
+    _attachment_stem,
+    _lid_bind,
+    _mesh_tokens,
+)
 from .materials import (
     COCKPIT,
     EXTERIOR,
@@ -128,6 +135,81 @@ class ExhaustDraw(carbin.SubSection):
     assembly: str | None = field(compare=False)
 
 
+@dataclass
+class FenderSection(carbin.SubSection):
+    """Retain stock FH4 Fenders identity through split_exposed without moving the draw."""
+
+    assembly: str | None = field(default=None, compare=False)
+
+
+_FENDER_EXCLUDE_PREFIXES = ("trunkbay", "storagerbay", "enginebay", "wiper", "wingmirror", "mirrorbase")
+
+
+def _load_archive_skeleton(archive):
+    """Read `scene/*_skeleton.gr2` once per archive, failing closed on mocks/stubs."""
+    namelist = getattr(archive, "namelist", None)
+    read_fn = getattr(archive, "read", None)
+    if not callable(namelist) or not callable(read_fn):
+        return None
+    try:
+        sk_name = fh4_doors._skeleton_member(archive)
+        if sk_name is None:
+            return None
+        from dsfforza.formats import fh4_skeleton
+
+        return fh4_skeleton.read_skeleton(read_fn(sk_name))
+    except (ValueError, KeyError, TypeError, AttributeError, OSError):
+        return None
+
+
+def _is_fender_draw(
+    kind: str,
+    ext_name: str,
+    model,
+    mesh,
+    part: str,
+    mat,
+    *,
+    lid_bind=None,
+    origin=None,
+    dial=None,
+    exhaust: bool = False,
+    aero=None,
+    skeleton=None,
+) -> bool:
+    """True for exterior front-fender draws from `kind == 'Fenders'` (excluding lid-boned
+    draws, stationary bays, wipers, rear fender*LR/RR, mirrors, and undercarriage liners)."""
+    if (
+        kind.casefold() != "fenders"
+        or ext_name != "body"
+        or lid_bind is not None
+        or origin is not None
+        or dial is not None
+        or exhaust
+    ):
+        return False
+    mat_name = getattr(mat, "name", None)
+    if isinstance(mat_name, str):
+        mlow = mat_name.lower()
+        if "undercarr" in mlow or "bedliner" in mlow:
+            return False
+    tokens = _mesh_tokens(getattr(mesh, "name", ""))
+    if part:
+        tokens.append(part.lower())
+    stem = _attachment_stem(model)
+    if stem:
+        tokens.append(stem)
+    for tok in tokens:
+        if tok.startswith(_FENDER_EXCLUDE_PREFIXES):
+            return False
+        if tok.startswith("fender") and tok.endswith(("lr", "rr")):
+            return False
+    bones = getattr(getattr(model, "skeleton", None), "bones", None)
+    idx = getattr(mesh, "bone_index", None)
+    animated = {n.casefold() for n in aero.affected_bones} if aero else set()
+    return _ancestor_lid(bones, idx, animated, skeleton=skeleton) is None
+
+
 @dataclass(slots=True)
 class _BackingPoint:
     position: tuple[float, float, float]
@@ -183,14 +265,14 @@ def _finish_sections(sections):
             _bind_dial_vertices(sec)
 
 
-def _add_indicators(sections, name, lods, xyz, vertices, indices, origin):
+def _add_indicators(sections, name, lods, xyz, vertices, indices, origin, *, fender=False, assembly=None):
     before = len(sections[name].subsections) if name in sections else 0
     channels = carbin.pool_arrays(vertices)[:4]
     for side, used, local in indicator_faces(xyz, indices):
         arrays = tuple(channel[used] for channel in channels)
         subset = _MeshPool((*arrays, None), vertices.numpy_uv[used])
         for lod in lods:
-            _add_mesh(sections, name, lod, side, subset, local, origin=origin)
+            _add_mesh(sections, name, lod, side, subset, local, origin=origin, fender=fender, assembly=assembly)
     return sections[name].subsections[before:] if name in sections else []
 
 
@@ -208,6 +290,7 @@ def add(
     assembly=None,
     lid_bind=None,
     exhaust=False,
+    fender=False,
     batch=False,
 ):
     zero = (0.0, 0.0, 0.0)
@@ -225,6 +308,8 @@ def add(
         sub = LidSection(*args, lid_bind, assembly)
     elif exhaust:
         sub = ExhaustDraw(*args, assembly)
+    elif fender:
+        sub = FenderSection(*args, assembly)
     elif assembly:
         sub = fh4_forzavista.DrivingSection(*args, assembly)
     else:
@@ -416,11 +501,11 @@ def _fork_rear_wheel(sections, *, shared, kind):
         )
 
 
-def _door_origin(bindings, door_bones, kind, model, mesh, part, mat, *, dial=None):
+def _door_origin(bindings, door_bones, kind, model, mesh, part, mat, *, dial=None, skeleton=None):
     if dial is not None:
         return None
     if door_bones is not None:
-        return fh4_doors.door_origin(bindings, kind, model, mesh, part, mat)
+        return fh4_doors.door_origin(bindings, kind, model, mesh, part, mat, skeleton=skeleton)
     return fh4_glass.door_origin(bindings, kind, model, mesh, part, mat)
 
 
@@ -557,7 +642,7 @@ def _emit_driver_mesh(
         displays.append((section, cabin[section].subsections[-1], uv, indices))
 
 
-def _emit_deferred_cockpit(deferred_cockpit, driver_meshes, sheets, hubs, bindings, door_bones):
+def _emit_deferred_cockpit(deferred_cockpit, driver_meshes, sheets, hubs, bindings, door_bones, *, skeleton=None):
     for kind, part, mat, name, tech, model, mesh, shift in deferred_cockpit:
         xyz, vertices, indices, badge = mesh_data(
             model,
@@ -571,7 +656,7 @@ def _emit_deferred_cockpit(deferred_cockpit, driver_meshes, sheets, hubs, bindin
         )
         if not len(indices) or (kind == "Dash" and detached_dash(xyz, indices, hubs)):
             continue
-        origin = _door_origin(bindings, door_bones, kind, model, mesh, part, mat)
+        origin = _door_origin(bindings, door_bones, kind, model, mesh, part, mat, skeleton=skeleton)
         section, material = driver_binding(
             kind, part, mat, name, "cockpit_badge" if badge else tech, render_pass=mesh.render_pass
         )
@@ -641,10 +726,31 @@ def _emit_exterior_lods(
     assembly,
     origin,
     dial,
+    skeleton=None,
 ):
     ext_tech, ext_vertices = _exterior_draw(tech, vertices, route)
     ext_name, exhaust = _exhaust_binding(kind, ext_name, model, mesh, mat, spec)
-    lid_bind = _lid_bind(kind, ext_name, ext_tech, model, mesh, part=part, aero=aero) if lods else None
+    lid_bind = (
+        _lid_bind(kind, ext_name, ext_tech, model, mesh, part=part, aero=aero, skeleton=skeleton) if lods else None
+    )
+    is_fender = (
+        _is_fender_draw(
+            kind,
+            ext_name,
+            model,
+            mesh,
+            part,
+            mat,
+            lid_bind=lid_bind,
+            origin=origin,
+            dial=dial,
+            exhaust=exhaust,
+            aero=aero,
+            skeleton=skeleton,
+        )
+        if lods
+        else False
+    )
     for lod in lods:
         _add_mesh(
             sections,
@@ -657,6 +763,7 @@ def _emit_exterior_lods(
             assembly=assembly,
             lid_bind=lid_bind,
             exhaust=exhaust,
+            fender=is_fender,
             origin=origin,
             dial=dial,
         )
@@ -665,7 +772,18 @@ def _emit_exterior_lods(
         ext_idx = len(subs) - len(lods)
         added = subs[ext_idx:]
         light_panels.record(kind, ext_name, part, model, mesh, added)
-        root_lids.record(kind, ext_name, ext_tech, model, mesh, part, lid_bind, added)
+        mat_name = getattr(mat, "name", "")
+        root_lids.record(
+            kind,
+            ext_name,
+            ext_tech,
+            model,
+            mesh,
+            part,
+            lid_bind,
+            added,
+            mat_name=mat_name if isinstance(mat_name, str) else "",
+        )
         root_ext = (ext_name, ext_idx) if lid_bind is None and kind.casefold() in ("hood", "trunk") else None
         return lid_bind, root_ext
     return lid_bind, None
@@ -711,6 +829,41 @@ def _mesh_bone_name(model, mesh) -> str:
         if isinstance(name, str):
             return name
     return "root"
+
+
+def _mesh_bone_chain(model, mesh, *, skeleton=None) -> tuple[str, ...]:
+    """Lowercased bone + ancestor names for a rigid draw (local parent_index + skeleton fallback)."""
+    skeleton_local = getattr(model, "skeleton", None)
+    bones = getattr(skeleton_local, "bones", ())
+    idx = getattr(mesh, "bone_index", -1)
+    if not (isinstance(idx, int) and isinstance(bones, (list, tuple)) and 0 <= idx < len(bones)):
+        return ("root",)
+    chain: list[str] = []
+    seen: set[int] = set()
+    cur = idx
+    while 0 <= cur < len(bones) and cur not in seen:
+        seen.add(cur)
+        name = getattr(bones[cur], "name", None)
+        if not isinstance(name, str):
+            break
+        chain.append(name.casefold())
+        parent = getattr(bones[cur], "parent_index", -1)
+        cur = parent if isinstance(parent, int) else -1
+    if not chain:
+        return ("root",)
+    skel_bones = getattr(skeleton, "bones", None)
+    if isinstance(skel_bones, dict) and chain[0] not in _ROOT_BONES:
+        start = getattr(bones[idx], "name", "")
+        exact = start if start in skel_bones else next((k for k in skel_bones if k.casefold() == chain[0]), None)
+        seen_s: set[str] = set()
+        cur_s = exact
+        while cur_s is not None and cur_s not in seen_s and cur_s in skel_bones:
+            seen_s.add(cur_s)
+            low = cur_s.casefold()
+            if low not in chain:
+                chain.append(low)
+            cur_s = getattr(skel_bones[cur_s], "parent", None)
+    return tuple(chain)
 
 
 def _secondary_family(part: str) -> str:
@@ -937,26 +1090,27 @@ class _LightPanelTracker:
     assemblies at the finest LOD, propagating ownership consistently to coarser LODs.
     """
 
-    def __init__(self, *, has_clips: bool, hubs=()):
+    def __init__(self, *, has_clips: bool, hubs=(), skeleton=None):
         self.has_clips = has_clips
+        self.skeleton = skeleton
         self.axle_mid_z = 0.5 * (min(h[2] for h in hubs) + max(h[2] for h in hubs)) if hubs else None
         self.trunk_bones: set[str] = set()
         self.hood_bones: set[str] = set()
-        self.primary_subs: dict[int, tuple[str, str]] = {}  # id(sub) -> (part, bone)
-        self.secondary_subs: dict[int, tuple[str, str]] = {}  # id(sub) -> (part, bone)
+        self.primary_subs: dict[int, tuple[str, tuple[str, ...]]] = {}  # id(sub) -> (part, bone_chain)
+        self.secondary_subs: dict[int, tuple[str, tuple[str, ...]]] = {}  # id(sub) -> (part, bone_chain)
 
     def record(self, kind: str, ext_name: str, part: str, model, mesh, subs: list) -> None:
         if not subs:
             return
-        bone = _mesh_bone_name(model, mesh)
-        bone_low = bone.casefold()
+        chain = _mesh_bone_chain(model, mesh, skeleton=self.skeleton)
+        bone_low = chain[0]
         if ext_name == "trunk" and bone_low not in _ROOT_BONES:
             self.trunk_bones.add(bone_low)
         elif ext_name == "hooda" and bone_low not in _ROOT_BONES:
             self.hood_bones.add(bone_low)
         if kind == "SecondaryLights" and ext_name == "taillight":
             for sub in subs:
-                self.secondary_subs[id(sub)] = (part, bone)
+                self.secondary_subs[id(sub)] = (part, chain)
         elif kind == "PrimaryLights" and ext_name == "body":
             mesh_name = getattr(mesh, "name", None)
             if isinstance(mesh_name, str):
@@ -964,7 +1118,7 @@ class _LightPanelTracker:
                 if "|" in mesh_low and "_label" in mesh_low and part in ("glassl", "glassr"):
                     return
             for sub in subs:
-                self.primary_subs[id(sub)] = (part, bone)
+                self.primary_subs[id(sub)] = (part, chain)
 
     def bind(self, sections: dict[str, carbin.Section]) -> None:
         if not self.primary_subs and not self.secondary_subs:
@@ -1024,9 +1178,8 @@ class _LightPanelTracker:
             meta = self.secondary_subs.get(id(sub))
             if meta is None:
                 continue
-            part, bone = meta
-            bone_low = bone.casefold()
-            if has_trunk and bone_low not in _ROOT_BONES and bone_low in trunk_bone_set:
+            part, chain = meta
+            if has_trunk and any(b not in _ROOT_BONES and b in trunk_bone_set for b in chain):
                 t_arr = sub.tri_array()
                 if len(t_arr):
                     moves.append(("taillight", sub, t_arr, "taillight_trunk"))
@@ -1083,12 +1236,12 @@ class _LightPanelTracker:
         return anchors
 
     def _direct_primary_moves(
-        self, sec: carbin.Section, sub, part: str, bone: str, sections: dict[str, carbin.Section]
+        self, sec: carbin.Section, sub, part: str, chain: tuple[str, ...], sections: dict[str, carbin.Section]
     ) -> list[tuple] | None:
         t_arr = sub.tri_array()
         if not len(t_arr):
             return []
-        bone_low = bone.casefold()
+        bone_low = chain[0]
         if not self.has_clips and part in _UNSIDED_HEADLIGHT_PARTS:
             xyz = carbin.pool_arrays(sec.vertices_for(sub))[0]
             left = xyz[t_arr, 0].mean(axis=1) < 0.0
@@ -1100,7 +1253,7 @@ class _LightPanelTracker:
             return out
         if bone_low == "boneroof" or "roof" in part:
             return []
-        if bone_low not in _ROOT_BONES and bone_low in self.hood_bones and "hooda" in sections:
+        if "hooda" in sections and any(b not in _ROOT_BONES and b in self.hood_bones for b in chain):
             return [("body", sub, t_arr, "hooda")]
         if bone_low.startswith("bonebumperf") and "bumperFa" in sections:
             return [("body", sub, t_arr, "bumperFa")]
@@ -1341,10 +1494,13 @@ def read_parts(
     forzavista=None,
     aero=None,
 ):
-    displays, deferred_cockpit = [], []
-    backing = [] if backing is None else backing
+    displays, deferred_cockpit, backing = [], [], ([] if backing is None else backing)
     hubs = [(m.transform[3][0], 0, -m.transform[3][2]) for m in scene.part_wheels.models]
-    root_lids, light_panels = RootLidTracker(archive), _LightPanelTracker(has_clips=has_clips, hubs=hubs)
+    skeleton = _load_archive_skeleton(archive)
+    root_lids, light_panels = (
+        RootLidTracker(archive),
+        _LightPanelTracker(has_clips=has_clips, hubs=hubs, skeleton=skeleton),
+    )
     parts = list(models(lib, scene, tyres, spec, hidden=hidden))
     fh4_forzavista.collect(lib, parts, forzavista)
     panes = inner_panes(parts)
@@ -1427,14 +1583,26 @@ def read_parts(
                 if private and indices is decoded[3] and len(xyz) == len(decoded[0])
                 else None
             )
-            origin = _door_origin(bindings, door_bones, kind, model, mesh, part, mat, dial=dial)
+            origin = _door_origin(bindings, door_bones, kind, model, mesh, part, mat, dial=dial, skeleton=skeleton)
             ext_name = (
                 fh4_aero.section_for_bone(aero, model, mesh) or name
                 if lods and not rear and kind not in ("Wheels", "TireCompound", "Brakes")
                 else name
             )
             if tech.startswith("indicator_") and "|" in mesh.name:
-                added = _add_indicators(sections, ext_name, lods, xyz, vertices, indices, origin)
+                added = _add_indicators(
+                    sections,
+                    ext_name,
+                    lods,
+                    xyz,
+                    vertices,
+                    indices,
+                    origin,
+                    fender=_is_fender_draw(
+                        kind, ext_name, model, mesh, part, mat, origin=origin, dial=dial, aero=aero, skeleton=skeleton
+                    ),
+                    assembly=assembly,
+                )
                 light_panels.record(kind, ext_name, part, model, mesh, added)
                 continue
             lid_bind, root_ext = _emit_exterior_lods(
@@ -1457,6 +1625,7 @@ def read_parts(
                 assembly=assembly,
                 origin=origin,
                 dial=dial,
+                skeleton=skeleton,
             )
             if driver and kind == "Dash" and part in inputs and part in pivots:
                 _add_mesh(cabin, part + "_min", 0, tech, vertices, indices)
@@ -1486,7 +1655,7 @@ def read_parts(
                     banner_sheet=banner_sheet,
                 )
         backing.extend(fh4_backing.collect(kind, model, mask, sections.get(backing_section), first))
-    _emit_deferred_cockpit(deferred_cockpit, driver_meshes, sheets, hubs, bindings, door_bones)
+    _emit_deferred_cockpit(deferred_cockpit, driver_meshes, sheets, hubs, bindings, door_bones, skeleton=skeleton)
     driver_meshes.finish()
     _finish_sections((*sections.values(), *cabin.values()))
     root_lids.bind(sections)
