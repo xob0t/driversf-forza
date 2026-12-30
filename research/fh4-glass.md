@@ -1976,28 +1976,33 @@ Disassembly of `int_ch1_windshieldlivery_001CarLightScenario.pc.pso` (CBMP in
 `int_ch1_windshieldlivery_001.shaderbin`) confirms the exact blending maths for
 the `pass=0x3c` interior livery / sun-strip program:
 
-* CBMP parameters: `base` (`1639511185`), `opac` (`65870207`), `use_mask`
-  (`3900938605`), `force_coverage` (`1395131121`), `t16` mask (`1770825295`),
-  `t17` diffuse (`3165326196`), plus runtime `banner_flags` (`paint_flag`
-  `!= 0` reads per-swatch `ManufacturerColors.bin` paint registers and remains
-  deferred on `3` cars: `FOR_14_FiestaGRC_17`, `MER_24_RaceTruck_15`,
-  `PEU_207Super2000_07`).
-* Opaque forced-coverage draws (`force_coverage=True` and `opac >= 0.999`,
-  currently `VW_94_IDR_18`) stay on their existing opaque `interior` route.
+* CBMP/TXMP parameters (`int_ch1_windshieldlivery_001.shaderbin`,
+  `materials.py`): `BANNER_BASE` (`2561877057`), `BANNER_OPACITY` (`65870207`),
+  `BANNER_USE_MASK` (`3073366582`), `BANNER_FORCE_COVERAGE` (`1395131121`),
+  `BANNER_MASK` `t16` (`3809937978`), `BANNER_DIFFUSE` `t17` (`4238628311`),
+  plus runtime `banner_flags` (`paint_flag != 0` reads per-swatch
+  `ManufacturerColors.bin` paint registers and remains deferred on `3` cars:
+  `FOR_14_FiestaGRC_17`, `MER_24_RaceTruck_15`, `PEU_207Super2000_07`).
+* Opaque forced-coverage draws (`force_coverage=True`, `opac == 1`,
+  `use_mask=False`, currently `VW_94_IDR_18`) stay on their existing opaque
+  `interior` route.
 * Zero-flag (`banner_flags == 0`), non-opaque draws with a decoded `t17`
   (`25` draws across `23` cars: `19` `InteriorWindows` sun strips + `6`
   non-`InteriorWindows` draws on `FOR_HoonicornV2_65` `Pillar/pillartrim`,
   `AH_3000_65` `Gauges/gaugecluster`, and `FOR_Phoenix_16` / `FOR_PhoenixWP_16`
-  `Doors/doorcardcustomlf/rf`) evaluate:
+  `Doors/doorcardcustomlf/rf`) evaluate DXBC `L97–126` (`sheets.py`):
   * `DXGI_FORMAT_BC4_UNORM (80)` expands to D3D11 `(R, 0, 0, 1.0)` (linear,
     alpha `1.0`); `DXGI_FORMAT_BC7_UNORM (98)` decodes linear RGB/alpha (RGB
     encoded to sRGB before DXT5 pack); `DXGI_FORMAT_BC7_UNORM_SRGB (99)` keeps
     encoded sRGB RGB and linear alpha.
-  * When `use_mask=True`, `rgb = lerp(base.rgb, t17.rgb, t16.r)` and
-    `a = lerp(base.a, t17.a, t16.r)` (resampling `t16` with periodic
-    `LinearWrap` when dimensions differ). Otherwise `rgb = t17.rgb` and
-    `a = t17.a`.
-  * Final coverage is `a_final = (1.0 if force_coverage else a) * opac`.
+  * When `t16` and `t17` dimensions differ, both are resampled to
+    `(max(H), max(W))` with periodic `LinearWrap`.
+  * Blending equations (linear light, encoded to sRGB RGB + linear alpha):
+    ```text
+    weight  = t16.r if use_mask else t17.a
+    albedo  = lerp(base.rgb, t17.rgb, weight) if force_coverage else t17.rgb
+    a_final = (1.0 if force_coverage else weight) * opac
+    ```
 * All `25` draws route onto the shipped kind-1 `FORZA_Trim_LOD1` shader
   (`0xF024A051, 100`, `g_fAlphaClip = 0.0`, `rs_zwriteenable = 0`,
   `SortMode = 1`, `lods = []`, `driver = True`, `mat_layout = (32, 7)`),
@@ -2059,8 +2064,8 @@ the `pass=0x3c` interior livery / sun-strip program:
     (`4,917 -> 2,213`) and `11,922` packed kind-2 exterior textured tris
     (`123,558 -> 111,636`); `FER_FXX_05` shifts `48` exterior tris from `glass`
     to `trim` (`2,090 -> 2,042`, `374 -> 422`); `PLY_AtomicPunkBJ_59` maps
-    kind-0 exterior canopy UVs into the `glassF` windscreen band
-    (`max v: 0.244 -> 0.143`).
+    kind-0/kind-2 exterior canopy glass UVs into the `glassF` windscreen band
+    (`V: [0.006, 0.244] -> [0.006, 0.122]`).
   * Verified visually via `car_render` (`physical=True`, `DAY`) DriverEye and
     dash close-up before/after comparisons; no in-game VM run.
 
