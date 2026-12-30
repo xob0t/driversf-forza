@@ -195,6 +195,9 @@ class _EmissionMixin:
                         spec = replace(spec, emitting_lens=True, mask_mode=0)
                     elif (pbr := getattr(self, "fh4_backings", {}).get(sid)) is not None:
                         spec = replace(spec, fh4_pbr=pbr, mask_mode=0)
+                    fh4_emits = getattr(self, "fh4_emissions", None)
+                    if isinstance(fh4_emits, dict) and (chroma := fh4_emits.get(sid)) is not None:
+                        spec = ls.apply_fh4_chromaticity(spec, chroma)
                     lb_to_idx[lb] = _add_spec(spec, is_glass=is_glass)
                 unique_idxs = sorted(set(lb_to_idx.values()))
                 dest_map[sid] = unique_idxs[0]

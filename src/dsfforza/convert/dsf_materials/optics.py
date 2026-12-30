@@ -31,6 +31,7 @@ class _OpticsMixin:
     def _reset_native_optics_state(self) -> None:
         self.optics_mul_specs = []
         self.fh4_backings = {}
+        self.fh4_emissions = {}
         self.emitting_lenses = set()
         self.optics_mul_map = {}
         self.optics_cov_specs = []
@@ -48,6 +49,9 @@ class _OpticsMixin:
     def _collect_backing(self, sid, material, settings, sheets):
         from dsfforza.convert import lenses
 
+        emit = sheets.emission(material.bounds) if sheets is not None and hasattr(sheets, "emission") else None
+        if isinstance(emit, tuple) and len(emit) == 3:
+            self.fh4_emissions[sid] = emit
         t = material.technique.lower()
         glass = (t.startswith(lenses.LAMP_GLASS) and t not in TEXTURED_COVERS) or t == "reflector"
         if glass and float(settings.get(t, {}).get("glassmaxopacity", 1.0)) < 0.999:

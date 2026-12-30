@@ -944,6 +944,167 @@ LBK_SCALES = {
     "lbk_ch1normal_ch3illumination": LBK_CH3_F0,
 }
 
+# Confirmed-static CarLightScenario.pc.pso emission colour & RGB-map bindings (#1244 PR C):
+# - lighting_ch1simple (@0x68c, PS L145-154) & lighting_rainlightch1(_nofade) (@0x6d4/@0x77c, L141-150):
+#     selects T5[16].rgb (2408123936) when [8].z (3755275132) else (1, 1, 1),
+#     then overwrites with T5[16].r * CB0[0][2].rgb (1149437674) when [8].w (128760095) is zero.
+# - lighting_ch1simple_wrad (@0x704, L148-153, L193):
+#     multiplies (T5[16].rgb when [15].z (3755275132) else (1, 1, 1)) by CB0[0][2].rgb (1149437674).
+# - lighting_ch1normlitertint (@0x734, L139-143), (int_)m_ch1normglossalphaemissive (@0x764/@0x7c4):
+#     selects T_emit.rgb (1156339763) when 128760095 else T_emit.r * 3272132913.
+# - lbk_ch1normal_ch{1,3}illumination (@0x794, L171-180; CH3 VS L353 v1.xy = TEXCOORD2):
+#     sums T6[18](r1 * 763429556) with optional T4[16](uv{0|2} * 3582298242) gated by 1547525043,
+#     then replaces with r5.x * 3272132913 when 128760095 is zero.
+# - glm_* / gls_* / lighting_gls_* / gls_litch2bump_ch1masktint:
+#     selects T_emit.rgb (1156339763) when 4285001346 else T_emit.r * 2614023278 (200487307 gate on GLASS_EMISSIVE_SHADERS).
+# - PATTERN_GLASS_SHADERS: interpolates 3519705867 -> 1210586378 by T_mask.r (L1284-1285 / L1195-1196).
+LIGHTING_EMISSION_COLOUR = 1149437674
+SIMPLE_RGB_MAP = 3755275132
+EMIT_RGB_MAP = 128760095
+GLASS_EMISSION_T8_SWITCH = 3589082118
+LBK_ADD_EMIT_ENABLED = 1547525043
+LBK_ADD_EMIT_MAP = 2343487776
+LBK_ADD_EMIT_TILING = 3582298242
+SIMPLE_EMIT_SHADERS = frozenset({"lighting_ch1simple", "lighting_rainlightch1", "lighting_rainlightch1_nofade"})
+SCALAR_LIGHTING_EMIT_SHADERS = frozenset(
+    {
+        "lighting_ch1normlite_ch1mask",
+        "lighting_ch1normlite_ch1mask_wrad",
+        "lighting_ch1normlite_ch1mask_ch1opacity",
+        "lighting_ch2normlite_ch1mask",
+        "lighting_ch2normlite_ch1mask_wrad",
+        "lighting_nomaps",
+        "lighting_flashinglights_001",
+    }
+)
+GLASS_RGB_EMIT_SHADERS = fh4_lamps.GLASS_EMISSIVE_SHADERS | LIT_GLASS_SHADERS
+CH1_METAL_EMIT_SHADERS = frozenset(
+    {"lighting_ch1normlitertint", "m_ch1normglossalphaemissive", "int_m_ch1normglossalphaemissive"}
+)
+CH2_METAL_EMIT_SHADERS = frozenset({"m_ch2normglossalphaemissive", "int_m_ch2normglossalphaemissive"})
+
+
+def unit_chromaticity(rgb) -> tuple[float, float, float] | None:
+    """Scale-invariant linear chromaticity c / max(c); fails closed (None) on zero/invalid."""
+    if isinstance(rgb, np.ndarray):
+        if rgb.ndim != 1 or len(rgb) not in (3, 4) or rgb.dtype == np.bool_:
+            return None
+        items = rgb[:3].tolist()
+    elif isinstance(rgb, (tuple, list)) and len(rgb) in (3, 4):
+        items = rgb[:3]
+    else:
+        return None
+    nums = [_finite_nonbool(x) for x in items]
+    if any(x is None or x < 0.0 for x in nums):
+        return None
+    peak = max(nums)
+    if peak <= 0.0:
+        return None
+    return nums[0] / peak, nums[1] / peak, nums[2] / peak
+
+
+def _field_unit_chroma(fields: dict, key: int) -> tuple[float, float, float] | None:
+    return unit_chromaticity(getattr(fields.get(key), "value", None))
+
+
+def _scalar_mode(fields: dict, key: int) -> tuple | None:
+    chroma = _field_unit_chroma(fields, key)
+    return ("scalar", chroma) if chroma is not None else None
+
+
+def _simple_emission_mode(shader: str, fields: dict) -> tuple | None:
+    if shader == "lighting_ch1simple_wrad":
+        use_tex = getattr(fields.get(SIMPLE_RGB_MAP), "value", None)
+        chroma = _field_unit_chroma(fields, LIGHTING_EMISSION_COLOUR)
+        if chroma is None or not isinstance(use_tex, bool):
+            return None
+        return ("rgb_map", 2408123936, 694459652, 0, chroma) if use_tex else ("scalar", chroma)
+    use_rgb = getattr(fields.get(EMIT_RGB_MAP), "value", None)
+    if use_rgb is False:
+        return _scalar_mode(fields, LIGHTING_EMISSION_COLOUR)
+    if use_rgb is True:
+        use_tex = getattr(fields.get(SIMPLE_RGB_MAP), "value", None)
+        if use_tex is True:
+            return ("rgb_map", 2408123936, 694459652, 0, None)
+        if use_tex is False:
+            return ("scalar", (1.0, 1.0, 1.0))
+    return None
+
+
+def _metal_emission_mode(shader: str, fields: dict) -> tuple | None:
+    if getattr(fields.get(fh4_lamps.EMISSIVE_ENABLED), "value", None) is not True:
+        return None
+    use_rgb = getattr(fields.get(EMIT_RGB_MAP), "value", None)
+    if use_rgb is False:
+        return _scalar_mode(fields, METAL_EMISSION_COLOUR)
+    if use_rgb is not True:
+        return None
+    if shader in CH1_METAL_EMIT_SHADERS:
+        return ("rgb_map", 1156339763, 763429556, 0, None)
+    add_t4 = getattr(fields.get(LBK_ADD_EMIT_ENABLED), "value", None)
+    if not isinstance(add_t4, bool):
+        return None
+    t4_ch = 2 if shader == "lbk_ch1normal_ch3illumination" else 0
+    return ("lbk_rgb", 1156339763, add_t4, LBK_ADD_EMIT_MAP, LBK_ADD_EMIT_TILING, t4_ch)
+
+
+def _glass_emission_mode(shader: str, fields: dict) -> tuple | None:
+    if (
+        shader in fh4_lamps.GLASS_EMISSIVE_SHADERS
+        and getattr(fields.get(fh4_lamps.EMISSIVE_ENABLED), "value", None) is not True
+    ):
+        return None
+    use_rgb = getattr(fields.get(EMISSION_RGB_MAP), "value", None)
+    if use_rgb is False:
+        return _scalar_mode(fields, EMISSION_COLOUR)
+    if use_rgb is not True:
+        return None
+    if (
+        shader in ("glm_ch1_illuminatingglass_ch1mask", "glm_ch2_illuminatingglass_ch1mask")
+        and getattr(fields.get(GLASS_EMISSION_T8_SWITCH), "value", None) is not False
+    ):
+        return None
+    return ("rgb_map", 1156339763, 763429556, int(shader.startswith("glm_ch2")), None)
+
+
+def _pattern_emission_mode(fields: dict) -> tuple | None:
+    if getattr(fields.get(fh4_lamps.EMISSIVE_ENABLED), "value", None) is not True:
+        return None
+    c0 = _banner_base_rgb(fields.get(fh4_lamps.PATTERN_EMISSION_COLOURS[0]))
+    c1 = _banner_base_rgb(fields.get(fh4_lamps.PATTERN_EMISSION_COLOURS[1]))
+    if c0 is None or c1 is None:
+        return None
+    p0, p1 = max(c0), max(c1)
+    if p0 <= 0.0 and p1 <= 0.0:
+        return None
+    if p0 <= 0.0:
+        return ("scalar", unit_chromaticity(c1))
+    if p1 <= 0.0 or c0 == c1:
+        return ("scalar", unit_chromaticity(c0))
+    return ("pattern_lerp", c0, c1)
+
+
+def emission_mode(shader: str | None, fields: dict | None) -> tuple | None:
+    """Confirmed-static DXBC emission colour/RGB-map descriptor, failing closed on missing/invalid."""
+    if not shader or not isinstance(fields, dict):
+        return None
+    if shader in SIMPLE_EMIT_SHADERS or shader == "lighting_ch1simple_wrad":
+        return _simple_emission_mode(shader, fields)
+    if shader in SCALAR_LIGHTING_EMIT_SHADERS:
+        return _scalar_mode(fields, LIGHTING_EMISSION_COLOUR)
+    if shader in CH1_METAL_EMIT_SHADERS or shader in LBK_SCALES:
+        return _metal_emission_mode(shader, fields)
+    if shader in GLASS_RGB_EMIT_SHADERS:
+        return _glass_emission_mode(shader, fields)
+    if shader in PATTERN_GLASS_SHADERS:
+        return _pattern_emission_mode(fields)
+    if shader in CH2_METAL_EMIT_SHADERS:
+        if getattr(fields.get(fh4_lamps.EMISSIVE_ENABLED), "value", None) is not True:
+            return None
+        return _scalar_mode(fields, EMISSION_COLOUR)
+    return None
+
+
 # rad_ch1_diffnorm / rad_ch2_diffnorm CarLightScenario.pc.pso
 # (CBMP @0x65c, TXMP @0x908, PS L108-121, L1222-1235, L1244-1265; research/fh4-lenses.md, #1244):
 # - [15].x (94634471): diffuse map switch -> T5[16] (3165326196 @ UV0*142355561 | 3394122313 @ UV1*822378793)

@@ -555,7 +555,16 @@ def _emit_driver_mesh(
 
 def _emit_deferred_cockpit(deferred_cockpit, driver_meshes, sheets, hubs, bindings, door_bones):
     for kind, part, mat, name, tech, model, mesh, shift in deferred_cockpit:
-        xyz, vertices, indices, badge = mesh_data(model, mesh, mat, part, shift, sheets, chrome=tech == "chrome")
+        xyz, vertices, indices, badge = mesh_data(
+            model,
+            mesh,
+            mat,
+            part,
+            shift,
+            sheets,
+            lamp=fm.classify(tech) == (fm.TEXTURED, fm.LIGHTS),
+            chrome=tech == "chrome",
+        )
         if not len(indices) or (kind == "Dash" and detached_dash(xyz, indices, hubs)):
             continue
         origin = _door_origin(bindings, door_bones, kind, model, mesh, part, mat)
@@ -760,6 +769,7 @@ def read_parts(
                 shift,
                 sheets,
                 lamp_lens=tech == "detail_glass_fh4",
+                lamp=fm.classify(tech) == (fm.TEXTURED, fm.LIGHTS),
                 chrome=(route is not None and not driver)
                 or (not lods and driver and id(mesh) in sheets.cabin_routes)
                 or tech == fm.CABIN_BADGES

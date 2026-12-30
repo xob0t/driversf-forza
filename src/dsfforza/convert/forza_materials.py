@@ -1260,12 +1260,20 @@ class SceneSheets:
     backings: tuple[tuple[float, float, float, float, tuple[bool, float]], ...]
 
     cabin_badges: tuple[int, int, bytes] | None = field(default=None, kw_only=True)
+    # Cell bounds in normalized sheet coordinates and unit linear emission chromaticity (r, g, b).
+    emissions: tuple[tuple[float, float, float, float, tuple[float, float, float]], ...] = field(
+        default=(), kw_only=True
+    )
 
     def backing(self, bounds):
         u, v, right, bottom = bounds
         return next(
             (spec for x, y, r, b, spec in self.backings if x <= u <= right <= r and y <= v <= bottom <= b), None
         )
+
+    def emission(self, bounds):
+        u, v, right, bottom = bounds
+        return next((rgb for x, y, r, b, rgb in self.emissions if x <= u <= right <= r and y <= v <= bottom <= b), None)
 
 
 # Different parts of the converter open independent caches for the same source.
