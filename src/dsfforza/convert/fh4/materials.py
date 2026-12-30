@@ -23,8 +23,12 @@ PANELS = {
     "hoodliner": "hooda",
     "headlightl": "headlightL",
     "headlightr": "headlightR",
+    "headlightlbulbs": "headlightL",
+    "headlightrbulbs": "headlightR",
     "glasslhl": "headlightL",
     "glassrhl": "headlightR",
+    "lenslhl": "headlightL",
+    "lensrhl": "headlightR",
     "trunk": "trunk",
     "trunkliner": "trunk",
     "wingmirrorl": "mirrorL",
@@ -37,6 +41,68 @@ PANELS = {
     "exhaustr": "exhaust",
     "exhaustl": "exhaust",
 }
+
+# Stationary luggage/storage/engine tubs packaged inside BumperF or BumperR
+# modelbins across the 759-car FH4 roster (e.g. BumperF/trunkbay_a on 122 cars
+# including LAM_Countach_88 and BAC_Mono_14, BumperF/trunkbayf_a on
+# REN_AlpineA110_73, BumperR/trunkbay* on 509 cars, BumperR/storagerbay_a on
+# LAM_Countach_88). They belong to the chassis rather than detachable bumpers.
+STATIONARY_BAYS = ("trunkbay", "storagerbay", "enginebay")
+
+# Explicit sided PrimaryLights headlight assembly parts outside PANELS
+# (759-car FH4 stock roster census, research/damage.md).
+_PRIMARY_HEADLIGHT_L = frozenset(
+    {
+        "headlightlbulbs001",
+        "headlightlbulbs002",
+        "headlightbulbl",
+        "headlightllightbulb",
+        "headlightlcustom",
+        "headlightcustoml",
+        "headlightlcover",
+        "headlightcoversl",
+        "headlightlcoveremblem",
+        "headlightlglass",
+        "headlightllens",
+        "headlightltrim",
+        "headlightllivery",
+        "headlightlliveryemmisive",
+        "llenslhl",
+        "glasslhllens",
+        "glasslenslhl",
+        "incandescentl",
+        "bucketl",
+    }
+)
+_PRIMARY_HEADLIGHT_R = frozenset(
+    {
+        "headlightrbulbs001",
+        "headlightrbulbs002",
+        "headlightbulbr",
+        "headlightrlightbulb",
+        "headlightrmbulbs",
+        "headlightrsbulbs",
+        "headlightrcustom",
+        "headlightcustomr",
+        "headlightrcover",
+        "headlightcoversr",
+        "headlightrglass",
+        "headlightrlens",
+        "headlightrlivery",
+        "headlighr",
+        "llensrhl",
+        "lensrhr",
+        "lenslhr",
+        "glassrhllens",
+        "glasslensrhl",
+        "glasslhr",
+        "glassrhllivery",
+        "incandescentr",
+        "bucketr",
+    }
+)
+_HEADLIGHT_L_STEMS = ("headlightl", "glasslhl", "lenslhl")
+_HEADLIGHT_R_STEMS = ("headlightr", "glassrhl", "lensrhl")
 
 
 PART_TYPES = {
@@ -111,20 +177,44 @@ def _pipe_panel(mesh_name: str | None, attachment_path: str | None) -> str | Non
     return None
 
 
+def _attachment_stem(attachment_path: str | None) -> str:
+    return PureWindowsPath(attachment_path).stem.lower().split("_")[0] if attachment_path else ""
+
+
+def _is_stationary_bay(part: str, attachment_path: str | None) -> bool:
+    return part.startswith(STATIONARY_BAYS) or _attachment_stem(attachment_path).startswith(STATIONARY_BAYS)
+
+
+def _primary_headlight_section(part: str, attachment_path: str | None) -> str | None:
+    if part in _PRIMARY_HEADLIGHT_L:
+        return "headlightL"
+    if part in _PRIMARY_HEADLIGHT_R:
+        return "headlightR"
+    if part in ("lens", "lensl", "lensr"):
+        stem = _attachment_stem(attachment_path)
+        if stem.startswith(_HEADLIGHT_L_STEMS):
+            return "headlightL"
+        if stem.startswith(_HEADLIGHT_R_STEMS):
+            return "headlightR"
+    return None
+
+
 def section_name(kind, part, *, mesh_name=None, attachment_path=None):
     kind = part_type(kind)
     if kind in ("Wheels", "TireCompound", "Brakes"):
         return "wheel"
     if part in PANELS:
         return PANELS[part]
+    if kind == "PrimaryLights" and (hl := _primary_headlight_section(part, attachment_path)):
+        return hl
     if panel := _pipe_panel(mesh_name, attachment_path):
         return panel
     if kind in CABIN or part.startswith("doorcard"):
         return "interior"
     if kind == "BumperF":
-        return "bumperFa"
-    if kind == "BumperR" and part != "trunkbay":
-        return "bumperRa"
+        return "body" if _is_stationary_bay(part, attachment_path) else "bumperFa"
+    if kind == "BumperR":
+        return "body" if _is_stationary_bay(part, attachment_path) else "bumperRa"
     if kind == "SecondaryLights":
         return "taillight"
     return "body"

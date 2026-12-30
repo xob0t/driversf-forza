@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import PureWindowsPath
@@ -21,6 +22,7 @@ from dsfforza.convert import (
     fh4_paint,
 )
 from dsfforza.convert import forza_materials as fm
+from dsfforza.convert.damage.uv import _closest
 from dsfforza.convert.fh4_dials import DialSection, GaugeCover
 from dsfforza.formats import carbin
 
@@ -182,12 +184,14 @@ def _finish_sections(sections):
 
 
 def _add_indicators(sections, name, lods, xyz, vertices, indices, origin):
+    before = len(sections[name].subsections) if name in sections else 0
     channels = carbin.pool_arrays(vertices)[:4]
     for side, used, local in indicator_faces(xyz, indices):
         arrays = tuple(channel[used] for channel in channels)
         subset = _MeshPool((*arrays, None), vertices.numpy_uv[used])
         for lod in lods:
             _add_mesh(sections, name, lod, side, subset, local, origin=origin)
+    return sections[name].subsections[before:] if name in sections else []
 
 
 def add(
@@ -617,6 +621,7 @@ def _view_roles(kind, part, mesh, mat, lods, driver, inserts, sheets, routes, *,
 def _emit_exterior_lods(
     sections,
     root_lids,
+    light_panels,
     *,
     kind,
     ext_name,
@@ -656,16 +661,9 @@ def _emit_exterior_lods(
     if lods:
         subs = sections[ext_name].subsections
         ext_idx = len(subs) - len(lods)
-        root_lids.record(
-            kind,
-            ext_name,
-            ext_tech,
-            model,
-            mesh,
-            part,
-            lid_bind,
-            subs[ext_idx:],
-        )
+        added = subs[ext_idx:]
+        light_panels.record(kind, ext_name, part, model, mesh, added)
+        root_lids.record(kind, ext_name, ext_tech, model, mesh, part, lid_bind, added)
         root_ext = (ext_name, ext_idx) if lid_bind is None and kind.casefold() in ("hood", "trunk") else None
         return lid_bind, root_ext
     return lid_bind, None
@@ -677,6 +675,643 @@ def _window_section_name(kind, part, mat, name, tech, panels):
     if kind == "Windows" and pane_position(part, mat.params.shader_name) == "glassf" and tech == "frontwindow":
         return "glassF"
     return name
+
+
+_ROOT_BONES = frozenset({"root", "<root>"})
+_TRUNK_LIGHT_BONES = frozenset(
+    {
+        "bonetrunk",
+        "bone_trunk",
+        "bonetrunkcustom",
+        "bonetrunkfollow",
+        "trunkfollow",
+        "trunkslavetop",
+    }
+)
+_UNSIDED_HEADLIGHT_PARTS = frozenset({"headlight", "headlightcovers"})
+_VORONOI_SNAP = 0.001  # m: CLEAR_PIECE_SNAP from lights.py (1 mm corner snap)
+_VORONOI_CHUNK_PAIRS = 65_536
+_VORONOI_REL_GUARD = 1.0 + 1e-12
+_VORONOI_ABS_GUARD = 1e-15
+
+
+def _mesh_bone_name(model, mesh) -> str:
+    skeleton = getattr(model, "skeleton", None)
+    bones = getattr(skeleton, "bones", ())
+    idx = getattr(mesh, "bone_index", -1)
+    if isinstance(idx, int) and isinstance(bones, (list, tuple)) and 0 <= idx < len(bones):
+        name = getattr(bones[idx], "name", None)
+        if isinstance(name, str):
+            return name
+    return "root"
+
+
+def _secondary_family(part: str) -> str:
+    if "chmsl" in part or "chml" in part:
+        return "chmsl"
+    if part.startswith("reverselight"):
+        return "rev"
+    if "fog" in part or part in ("glasslrfl", "glassrrfl", "lenslrl", "lensrrl"):
+        if part.endswith(("lr", "lrbulbs", "lrfl", "lrl")):
+            return "fogl"
+        if part.endswith(("rr", "rrbulbs", "rrfl", "rrl")):
+            return "fogr"
+        return "fogc"
+    # Check multi-character suffixes before bare single-letter "l"/"r"/"c" so
+    # "glassrtl"/"lensrtl"/"glassctl"/"lensctl" never match trailing "l".
+    if part.endswith(("rtl", "rbulbs", "rtllivery", "rcustom", "plater", "ltr")) or part == "reflectorr":
+        return "r"
+    if part.endswith(("ctl", "cbulbs", "cfl", "crl", "ccustom", "ctlcustom", "cemblem", "bc", "bctl")):
+        return "c"
+    if part.endswith(("ltl", "lbulbs", "ltllivery", "lcustom", "platel")) or part in (
+        "taillightl1bulbs",
+        "reflectorl",
+    ):
+        return "l"
+    if part.endswith("l"):
+        return "l"
+    if part.endswith("r"):
+        return "r"
+    if part.endswith("c"):
+        return "c"
+    return "other"
+
+
+def _secondary_merge_family(part: str) -> str:
+    """Group L/R secondary lamp parts into one 3D overlap bucket while keeping
+    CHMSL, reverse, fog, and center lightbars distinct. Physical left and right
+    taillights sit on opposite sides of x=0, so their 3D AABBs only intersect
+    when Forza authored an unmirrored bulb inside the opposite side's housing
+    (e.g. AUD_RS7_13 taillightRBulbs_a inside taillightL)."""
+    fam = _secondary_family(part)
+    return "lr" if fam in ("l", "r") else fam
+
+
+def _snap_tri_components(tri_pts: np.ndarray) -> list[list[int]]:
+    n = len(tri_pts)
+    if not n:
+        return []
+    q = np.rint(tri_pts / _VORONOI_SNAP).astype(np.int64)
+    parent = list(range(n))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    seen: dict[tuple[int, int, int], int] = {}
+    for ti, tri in enumerate(q.tolist()):
+        for pt in tri:
+            k = (pt[0], pt[1], pt[2])
+            other = seen.setdefault(k, ti)
+            ra, rb = root(ti), root(other)
+            if ra != rb:
+                parent[ra] = rb
+    groups: dict[int, list[int]] = defaultdict(list)
+    for ti in range(n):
+        groups[root(ti)].append(ti)
+    return list(groups.values())
+
+
+def _merge_overlapping_boxes(boxes: list[tuple[np.ndarray, np.ndarray]], keys: list[str]) -> list[list[int]]:
+    """Transitively merge components sharing `key` whose 3D AABBs intersect."""
+    n = len(boxes)
+    parent = list(range(n))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    by_key: dict[str, list[int]] = defaultdict(list)
+    for i, key in enumerate(keys):
+        by_key[key].append(i)
+    for idxs in by_key.values():
+        m = len(idxs)
+        for a in range(m):
+            ia = idxs[a]
+            lo_a, hi_a = boxes[ia]
+            for b in range(a + 1, m):
+                ib = idxs[b]
+                lo_b, hi_b = boxes[ib]
+                if ((lo_a <= hi_b) & (lo_b <= hi_a)).all():
+                    ra, rb = root(ia), root(ib)
+                    if ra != rb:
+                        parent[ra] = rb
+    groups: dict[int, list[int]] = defaultdict(list)
+    for i in range(n):
+        groups[root(i)].append(i)
+    return list(groups.values())
+
+
+def _panel_tri_geom(tris: np.ndarray) -> tuple:
+    lo = tris.min(axis=1)
+    hi = tris.max(axis=1)
+    ax, ay, az = tris[:, 0, 0], tris[:, 0, 1], tris[:, 0, 2]
+    bx, by, bz = tris[:, 1, 0], tris[:, 1, 1], tris[:, 1, 2]
+    cx, cy, cz = tris[:, 2, 0], tris[:, 2, 1], tris[:, 2, 2]
+    edges = (bx - ax, by - ay, bz - az, cx - ax, cy - ay, cz - az)
+    return lo, hi, (ax, ay, az, bx, by, bz, cx, cy, cz), edges
+
+
+def _assembly_points_and_areas(tris: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    pts = np.ascontiguousarray(tris.mean(axis=1), dtype=np.float64)
+    areas = 0.5 * np.linalg.norm(np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0]), axis=1)
+    return pts, np.ascontiguousarray(areas, dtype=np.float64)
+
+
+def _eval_points_to_subset(pts: np.ndarray, geom: tuple, cand: np.ndarray) -> np.ndarray:
+    _, _, corners, edges = geom
+    n_pts = len(pts)
+    n_c = len(cand)
+    if not n_pts or not n_c:
+        return np.full(n_pts, np.inf, dtype=np.float64)
+    ax_c, ay_c, az_c, bx_c, by_c, bz_c, cx_c, cy_c, cz_c = (arr[cand] for arr in corners)
+    ed_c = tuple(arr[cand] for arr in edges)
+    out = np.full(n_pts, np.inf, dtype=np.float64)
+    step = max(1, _VORONOI_CHUNK_PAIRS // n_c)
+    for s0 in range(0, n_pts, step):
+        s1 = min(n_pts, s0 + step)
+        m = s1 - s0
+        px = np.repeat(pts[s0:s1, 0], n_c)
+        py = np.repeat(pts[s0:s1, 1], n_c)
+        pz = np.repeat(pts[s0:s1, 2], n_c)
+        d2 = _closest(
+            (px, py, pz),
+            np.tile(ax_c, m),
+            np.tile(ay_c, m),
+            np.tile(az_c, m),
+            np.tile(bx_c, m),
+            np.tile(by_c, m),
+            np.tile(bz_c, m),
+            np.tile(cx_c, m),
+            np.tile(cy_c, m),
+            np.tile(cz_c, m),
+            edges=tuple(np.tile(e, m) for e in ed_c),
+        )[0].reshape(m, n_c)
+        out[s0:s1] = d2.min(axis=1)
+    return out
+
+
+def _nearest_panel_voronoi(
+    pts: np.ndarray,
+    candidates: dict[str, tuple],
+    weights: np.ndarray | None = None,
+) -> str | None:
+    """Exact strict-Voronoi nearest exterior panel for a lamp assembly's triangles.
+
+    Votes are weighted by triangle surface area (tessellation-invariant surface
+    integral over the lamp assembly), falling back to equal per-triangle weight
+    only if all triangles have zero area.
+    """
+    if not len(pts) or not candidates:
+        return None
+    p_lo = pts.min(axis=0)
+    p_hi = pts.max(axis=0)
+    p_mid = pts.mean(axis=0)
+    names = list(candidates)
+    best_d2 = np.full(len(pts), np.inf, dtype=np.float64)
+    panel_d2: dict[str, np.ndarray] = {}
+    # Seed tight upper bounds from the closest 8 AABB triangles per candidate panel.
+    for name in names:
+        lo, hi, _, _ = candidates[name]
+        dx = np.maximum(np.maximum(lo[:, 0] - p_mid[0], 0.0), p_mid[0] - hi[:, 0])
+        dy = np.maximum(np.maximum(lo[:, 1] - p_mid[1], 0.0), p_mid[1] - hi[:, 1])
+        dz = np.maximum(np.maximum(lo[:, 2] - p_mid[2], 0.0), p_mid[2] - hi[:, 2])
+        mid_d2 = dx * dx + dy * dy + dz * dz
+        k = min(8, len(lo))
+        near = np.argpartition(mid_d2, k - 1)[:k]
+        d2 = _eval_points_to_subset(pts, candidates[name], near)
+        panel_d2[name] = d2
+        best_d2 = np.minimum(best_d2, d2)
+    # Exact check against every triangle whose AABB could beat the current global bound.
+    for name in names:
+        lo, hi, _, _ = candidates[name]
+        cap = float(best_d2.max()) * _VORONOI_REL_GUARD + _VORONOI_ABS_GUARD
+        dx = np.maximum(np.maximum(lo[:, 0] - p_hi[0], 0.0), p_lo[0] - hi[:, 0])
+        dy = np.maximum(np.maximum(lo[:, 1] - p_hi[1], 0.0), p_lo[1] - hi[:, 1])
+        dz = np.maximum(np.maximum(lo[:, 2] - p_hi[2], 0.0), p_lo[2] - hi[:, 2])
+        cand = np.flatnonzero(dx * dx + dy * dy + dz * dz <= cap)
+        if not len(cand):
+            continue
+        d2 = np.minimum(panel_d2[name], _eval_points_to_subset(pts, candidates[name], cand))
+        panel_d2[name] = d2
+        best_d2 = np.minimum(best_d2, d2)
+    stacked = np.vstack([panel_d2[name] for name in names])
+    winners = np.argmin(stacked, axis=0)
+    w = weights if (weights is not None and float(weights.sum()) > 0.0) else np.ones(len(pts), dtype=np.float64)
+    present = sorted(set(winners.tolist()))
+    best_idx = max(
+        present,
+        key=lambda idx: (float(w[winners == idx].sum()), -float(np.median(stacked[idx, winners == idx]))),
+    )
+    return names[best_idx]
+
+
+def _extract_sub_pool(pool, tri_idx: np.ndarray) -> tuple[object, np.ndarray]:
+    used, inv = np.unique(tri_idx.ravel(), return_inverse=True)
+    if isinstance(pool, _MeshPool):
+        arrays = tuple(ch[used] for ch in carbin.pool_arrays(pool)[:4])
+        return _MeshPool((*arrays, None), pool.numpy_uv[used]), inv
+    return [pool[i] for i in used.tolist()], inv
+
+
+def _sub_with_indices(sub, indices: list[int]):
+    return replace(sub, indices=indices)
+
+
+class _LightPanelTracker:
+    """Route FH4 auxiliary PrimaryLights and split SecondaryLights to their owning panels.
+
+    Uses Forza skeleton bones first (e.g. boneTrunk -> taillight_trunk, boneHood -> hooda),
+    then exact strict-Voronoi Euclidean point-to-triangle proximity across atomic lamp
+    assemblies at the finest LOD, propagating ownership consistently to coarser LODs.
+    """
+
+    def __init__(self, *, has_clips: bool, hubs=()):
+        self.has_clips = has_clips
+        self.axle_mid_z = 0.5 * (min(h[2] for h in hubs) + max(h[2] for h in hubs)) if hubs else None
+        self.trunk_bones: set[str] = set()
+        self.hood_bones: set[str] = set()
+        self.primary_subs: dict[int, tuple[str, str]] = {}  # id(sub) -> (part, bone)
+        self.secondary_subs: dict[int, tuple[str, str]] = {}  # id(sub) -> (part, bone)
+
+    def record(self, kind: str, ext_name: str, part: str, model, mesh, subs: list) -> None:
+        if not subs:
+            return
+        bone = _mesh_bone_name(model, mesh)
+        bone_low = bone.casefold()
+        if ext_name == "trunk" and bone_low not in _ROOT_BONES:
+            self.trunk_bones.add(bone_low)
+        elif ext_name == "hooda" and bone_low not in _ROOT_BONES:
+            self.hood_bones.add(bone_low)
+        if kind == "SecondaryLights" and ext_name == "taillight":
+            for sub in subs:
+                self.secondary_subs[id(sub)] = (part, bone)
+        elif kind == "PrimaryLights" and ext_name == "body":
+            mesh_name = getattr(mesh, "name", None)
+            if isinstance(mesh_name, str):
+                mesh_low = mesh_name.casefold()
+                if "|" in mesh_low and "_label" in mesh_low and part in ("glassl", "glassr"):
+                    return
+            for sub in subs:
+                self.primary_subs[id(sub)] = (part, bone)
+
+    def bind(self, sections: dict[str, carbin.Section]) -> None:
+        if not self.primary_subs and not self.secondary_subs:
+            return
+        excluded = set(self.primary_subs) | set(self.secondary_subs)
+        ref_geoms = self._reference_geoms(sections, excluded)
+        moves: list[tuple[str, object, np.ndarray, str]] = []  # (src_name, sub, tri_idx, dst_name)
+        if self.secondary_subs and "taillight" in sections:
+            moves.extend(self._plan_secondary(sections, ref_geoms))
+        if self.primary_subs and "body" in sections:
+            moves.extend(self._plan_primary(sections, ref_geoms))
+        if moves:
+            self._apply_moves(sections, moves)
+
+    @staticmethod
+    def _reference_geoms(sections: dict[str, carbin.Section], excluded: set[int]) -> dict[str, tuple]:
+        want = ("bumperFa", "bumperRa", "trunk", "hooda", "headlightL", "headlightR", "glassR", "body")
+        finest = min(
+            (
+                sub.lod
+                for name, sec in sections.items()
+                if name not in ("wheel", "rear_wheel", "interior", "steering_wheel")
+                for sub in getattr(sec, "subsections", ())
+                if getattr(sub, "lod", 0) > 0
+            ),
+            default=None,
+        )
+        if finest is None:
+            return {}
+        geoms: dict[str, tuple] = {}
+        for name in want:
+            sec = sections.get(name)
+            if sec is None:
+                continue
+            chunks = []
+            for sub in sec.subsections:
+                if sub.lod != finest or id(sub) in excluded:
+                    continue
+                t_arr = sub.tri_array()
+                if not len(t_arr):
+                    continue
+                xyz = carbin.pool_arrays(sec.vertices_for(sub))[0]
+                chunks.append(xyz[t_arr])
+            if chunks:
+                arr = np.concatenate(chunks, axis=0).astype(np.float64)
+                geoms[name] = _panel_tri_geom(arr)
+        return geoms
+
+    def _plan_secondary(self, sections: dict[str, carbin.Section], ref_geoms: dict[str, tuple]) -> list[tuple]:
+        sec = sections["taillight"]
+        has_trunk = "trunk" in sections
+        trunk_bone_set = self.trunk_bones | _TRUNK_LIGHT_BONES
+        moves: list[tuple] = []
+        rem_subs = []
+        bone_trunk_subs = []
+        for sub in sec.subsections:
+            meta = self.secondary_subs.get(id(sub))
+            if meta is None:
+                continue
+            part, bone = meta
+            bone_low = bone.casefold()
+            if has_trunk and bone_low not in _ROOT_BONES and bone_low in trunk_bone_set:
+                t_arr = sub.tri_array()
+                if len(t_arr):
+                    moves.append(("taillight", sub, t_arr, "taillight_trunk"))
+                    bone_trunk_subs.append((sub, part))
+            else:
+                rem_subs.append((sub, part))
+        if not rem_subs:
+            return moves
+        cands = {k: ref_geoms[k] for k in ("trunk", "bumperRa", "body", "glassR") if k in ref_geoms}
+        target_map = {
+            "trunk": "taillight_trunk",
+            "bumperRa": "taillight_bumperR",
+            "body": "taillight_body",
+            "glassR": "taillight_body",
+        }
+        if not cands:
+            for sub, _ in rem_subs:
+                t_arr = sub.tri_array()
+                if len(t_arr):
+                    moves.append(("taillight", sub, t_arr, "taillight_body"))
+            return moves
+        extra_anchors = self._fixed_anchors(sec, bone_trunk_subs, _secondary_merge_family, "taillight_trunk")
+        moves.extend(
+            self._route_by_voronoi(
+                "taillight",
+                sec,
+                rem_subs,
+                cands,
+                family_fn=_secondary_merge_family,
+                target_fn=lambda winner, _box, _idx: target_map[winner],
+                extra_anchors=extra_anchors,
+            )
+        )
+        return moves
+
+    @staticmethod
+    def _fixed_anchors(sec: carbin.Section, sub_list: list[tuple[object, str]], family_fn, target: str) -> list[tuple]:
+        if not sub_list:
+            return []
+        finest = min(sub.lod for sub, _ in sub_list)
+        anchors: list[tuple] = []
+        for sub, part in sub_list:
+            if sub.lod != finest:
+                continue
+            t_arr = sub.tri_array()
+            if not len(t_arr):
+                continue
+            xyz = carbin.pool_arrays(sec.vertices_for(sub))[0]
+            tri_pts = xyz[t_arr]
+            fam = family_fn(part)
+            for idxs in _snap_tri_components(tri_pts):
+                flat = tri_pts[idxs].reshape(-1, 3)
+                anchors.append((fam, flat.min(axis=0), flat.max(axis=0), flat.mean(axis=0), target))
+        return anchors
+
+    def _direct_primary_moves(
+        self, sec: carbin.Section, sub, part: str, bone: str, sections: dict[str, carbin.Section]
+    ) -> list[tuple] | None:
+        t_arr = sub.tri_array()
+        if not len(t_arr):
+            return []
+        bone_low = bone.casefold()
+        if not self.has_clips and part in _UNSIDED_HEADLIGHT_PARTS:
+            xyz = carbin.pool_arrays(sec.vertices_for(sub))[0]
+            left = xyz[t_arr, 0].mean(axis=1) < 0.0
+            out = []
+            if left.any():
+                out.append(("body", sub, t_arr[left], "headlightL"))
+            if (~left).any():
+                out.append(("body", sub, t_arr[~left], "headlightR"))
+            return out
+        if bone_low == "boneroof" or "roof" in part:
+            return []
+        if bone_low not in _ROOT_BONES and bone_low in self.hood_bones and "hooda" in sections:
+            return [("body", sub, t_arr, "hooda")]
+        if bone_low.startswith("bonebumperf") and "bumperFa" in sections:
+            return [("body", sub, t_arr, "bumperFa")]
+        return None
+
+    def _plan_primary(self, sections: dict[str, carbin.Section], ref_geoms: dict[str, tuple]) -> list[tuple]:
+        sec = sections["body"]
+        moves: list[tuple] = []
+        rem_subs = []
+        for sub in sec.subsections:
+            meta = self.primary_subs.get(id(sub))
+            if meta is None:
+                continue
+            part, bone = meta
+            direct = self._direct_primary_moves(sec, sub, part, bone, sections)
+            if direct is not None:
+                moves.extend(direct)
+            else:
+                rem_subs.append((sub, part))
+        if not rem_subs:
+            return moves
+        cand_names = ["bumperFa", "hooda", "body", *(() if self.has_clips else ("headlightL", "headlightR"))]
+        cands = {k: ref_geoms[k] for k in cand_names if k in ref_geoms}
+        if not cands:
+            return moves
+        body_groups: list[tuple[np.ndarray, np.ndarray]] = []
+        mid_z = (
+            self.axle_mid_z
+            if self.axle_mid_z is not None
+            else (
+                0.5 * float(ref_geoms["body"][0][:, 2].min() + ref_geoms["body"][1][:, 2].max())
+                if "body" in ref_geoms
+                else 0.0
+            )
+        )
+
+        def _primary_target(winner: str, box: tuple[np.ndarray, np.ndarray], _idx: int) -> str:
+            if winner != "body":
+                return winner
+            # Rear-half work/cab lights inside PrimaryLights (e.g. TG_TrackTor_18,
+            # Forza +z rearward past wheelbase midpoint) belong to chassis 38, never front 37.
+            lo, hi = box
+            if 0.5 * float(lo[2] + hi[2]) >= mid_z:
+                return "body"
+            # Mirror X into positive half-space so symmetric L/R body-mounted front lamps
+            # (e.g. grille fog pairs) share one frontlight_body_* section (fixed to role
+            # 37/38 in host.section_rule) while distinct longitudinal assemblies stay separate.
+            min_x = 0.0 if lo[0] < 0.0 < hi[0] else min(abs(lo[0]), abs(hi[0]))
+            mlo = np.array([min_x, lo[1], lo[2]])
+            mhi = np.array([max(abs(lo[0]), abs(hi[0])), hi[1], hi[2]])
+            for gi, (glo, ghi) in enumerate(body_groups):
+                if ((mlo <= ghi) & (glo <= mhi)).all():
+                    body_groups[gi] = (np.minimum(glo, mlo), np.maximum(ghi, mhi))
+                    return f"frontlight_body_{gi}"
+            gi = len(body_groups)
+            body_groups.append((mlo, mhi))
+            return f"frontlight_body_{gi}"
+
+        moves.extend(
+            self._route_by_voronoi(
+                "body",
+                sec,
+                rem_subs,
+                cands,
+                family_fn=lambda _p: "all",
+                target_fn=_primary_target,
+            )
+        )
+        return moves
+
+    @staticmethod
+    def _route_by_voronoi(
+        src_name: str,
+        sec: carbin.Section,
+        sub_list: list[tuple[object, str]],
+        cands: dict[str, tuple],
+        *,
+        family_fn,
+        target_fn,
+        extra_anchors: list[tuple] = (),
+    ) -> list[tuple]:
+        finest = min(sub.lod for sub, _ in sub_list)
+        finest_comps = []  # (sub, fam, tri_idx, pts_tri, lo, hi, cent)
+        for sub, part in sub_list:
+            if sub.lod != finest:
+                continue
+            t_arr = sub.tri_array()
+            if not len(t_arr):
+                continue
+            xyz = carbin.pool_arrays(sec.vertices_for(sub))[0]
+            tri_pts = xyz[t_arr]
+            fam = family_fn(part)
+            for idxs in _snap_tri_components(tri_pts):
+                ctris = t_arr[idxs]
+                cpts = tri_pts[idxs]
+                flat = cpts.reshape(-1, 3)
+                finest_comps.append((sub, fam, ctris, cpts, flat.min(axis=0), flat.max(axis=0), flat.mean(axis=0)))
+        if not finest_comps and not extra_anchors:
+            return []
+        groups = _merge_overlapping_boxes([(c[4], c[5]) for c in finest_comps], [c[1] for c in finest_comps])
+        anchors: list[tuple[str, np.ndarray, np.ndarray, np.ndarray, str]] = list(extra_anchors)
+        sub_targets: dict[tuple[int, str], list[np.ndarray]] = defaultdict(list)
+        sub_objs: dict[int, object] = {}
+        for gi, members in enumerate(groups):
+            g_tris = np.concatenate([finest_comps[m][3] for m in members], axis=0)
+            g_lo = np.min([finest_comps[m][4] for m in members], axis=0)
+            g_hi = np.max([finest_comps[m][5] for m in members], axis=0)
+            pts, areas = _assembly_points_and_areas(g_tris)
+            winner = _nearest_panel_voronoi(pts, cands, areas) or "body"
+            target = target_fn(winner, (g_lo, g_hi), gi)
+            fam = finest_comps[members[0]][1]
+            anchors.append((fam, g_lo, g_hi, g_tris.reshape(-1, 3).mean(axis=0), target))
+            for m in members:
+                sub = finest_comps[m][0]
+                sub_objs[id(sub)] = sub
+                sub_targets[(id(sub), target)].append(finest_comps[m][2])
+
+        # Propagate finest-LOD assembly ownership to coarser LODs (preferring largest
+        # 3D AABB intersection volume among overlapping anchors, else nearest centroid).
+        for sub, part in sub_list:
+            if sub.lod == finest:
+                continue
+            t_arr = sub.tri_array()
+            if not len(t_arr):
+                continue
+            xyz = carbin.pool_arrays(sec.vertices_for(sub))[0]
+            tri_pts = xyz[t_arr]
+            fam = family_fn(part)
+            same_fam = [a for a in anchors if a[0] == fam]
+            pool = same_fam or anchors
+            sub_objs[id(sub)] = sub
+            for idxs in _snap_tri_components(tri_pts):
+                ctris = t_arr[idxs]
+                flat = tri_pts[idxs].reshape(-1, 3)
+                lo, hi, cent = flat.min(axis=0), flat.max(axis=0), flat.mean(axis=0)
+                overlapping = [a for a in pool if ((lo <= a[2]) & (a[1] <= hi)).all()]
+                if overlapping:
+                    best = max(
+                        overlapping,
+                        key=lambda a: (
+                            float(np.prod(np.maximum(np.minimum(hi, a[2]) - np.maximum(lo, a[1]), 0.0))),
+                            -float(np.linalg.norm(cent - a[3])),
+                        ),
+                    )
+                else:
+                    best = min(pool, key=lambda a: float(np.linalg.norm(cent - a[3])))
+                sub_targets[(id(sub), best[4])].append(ctris)
+
+        moves: list[tuple] = []
+        for (sid, target), chunks in sub_targets.items():
+            merged = chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
+            moves.append((src_name, sub_objs[sid], merged, target))
+        return moves
+
+    @staticmethod
+    def _init_dst_state(sections: dict[str, carbin.Section], dst_chunks: dict, name: str):
+        state = dst_chunks.get(name)
+        if state is not None:
+            return state
+        sec = sections.get(name)
+        lod_v, lod0_v = _VertexChunks(), _VertexChunks()
+        subs = []
+        if sec is not None:
+            if len(sec.lod_vertices):
+                lod_v.extend(sec.lod_vertices)
+            if len(sec.lod0_vertices):
+                lod0_v.extend(sec.lod0_vertices)
+            subs = list(sec.subsections)
+        state = (lod_v, lod0_v, subs)
+        dst_chunks[name] = state
+        return state
+
+    @staticmethod
+    def _commit_dst_chunks(sections: dict[str, carbin.Section], dst_chunks: dict, removed_by_src: dict) -> None:
+        for src_name, removed_ids in removed_by_src.items():
+            if src_name in dst_chunks:
+                lod_v, lod0_v, dst_subs = dst_chunks[src_name]
+                dst_chunks[src_name] = (lod_v, lod0_v, [s for s in dst_subs if id(s) not in removed_ids])
+            else:
+                src_sec = sections[src_name]
+                src_sec.subsections = [s for s in src_sec.subsections if id(s) not in removed_ids]
+                if not src_sec.subsections and src_name == "taillight":
+                    del sections[src_name]
+        zero = (0.0, 0.0, 0.0)
+        for dst_name, (lod_v, lod0_v, dst_subs) in dst_chunks.items():
+            if not dst_subs and dst_name == "taillight":
+                sections.pop(dst_name, None)
+                continue
+            sec = sections.get(dst_name)
+            if sec is None:
+                sec = carbin.Section(dst_name, zero, zero, zero, lod_v, lod0_v)
+                sections[dst_name] = sec
+            else:
+                sec.lod_vertices = lod_v
+                sec.lod0_vertices = lod0_v
+            sec.subsections = dst_subs
+            _finish_sections((sec,))
+
+    @classmethod
+    def _apply_moves(cls, sections: dict[str, carbin.Section], moves: list[tuple]) -> None:
+        by_src_sub: dict[tuple[str, int], list[tuple[object, np.ndarray, str]]] = defaultdict(list)
+        for src_name, sub, tri_idx, dst_name in moves:
+            by_src_sub[(src_name, id(sub))].append((sub, tri_idx, dst_name))
+        dst_chunks: dict[str, tuple[_VertexChunks, _VertexChunks, list]] = {}
+        removed_by_src: dict[str, set[int]] = defaultdict(set)
+        for (src_name, sid), entries in by_src_sub.items():
+            if len(entries) == 1 and entries[0][2] == src_name:
+                continue
+            src_pool = sections[src_name].vertices_for(entries[0][0])
+            removed_by_src[src_name].add(sid)
+            for sub, tri_idx, dst_name in entries:
+                lod_v, lod0_v, dst_subs = cls._init_dst_state(sections, dst_chunks, dst_name)
+                pool = lod_v if sub.lod else lod0_v
+                sub_verts, inv = _extract_sub_pool(src_pool, tri_idx)
+                offset = len(pool)
+                pool.extend(sub_verts)
+                dst_subs.append(_sub_with_indices(sub, (inv + offset).tolist()))
+        cls._commit_dst_chunks(sections, dst_chunks, removed_by_src)
 
 
 def read_parts(
@@ -699,11 +1334,10 @@ def read_parts(
     forzavista=None,
     aero=None,
 ):
-    displays = []
-    deferred_cockpit = []
-    root_lids = RootLidTracker(archive)
+    displays, deferred_cockpit = [], []
     backing = [] if backing is None else backing
     hubs = [(m.transform[3][0], 0, -m.transform[3][2]) for m in scene.part_wheels.models]
+    root_lids, light_panels = RootLidTracker(archive), _LightPanelTracker(has_clips=has_clips, hubs=hubs)
     parts = list(models(lib, scene, tyres, spec, hidden=hidden))
     fh4_forzavista.collect(lib, parts, forzavista)
     panes = inner_panes(parts)
@@ -793,11 +1427,13 @@ def read_parts(
                 else name
             )
             if tech.startswith("indicator_") and "|" in mesh.name:
-                _add_indicators(sections, ext_name, lods, xyz, vertices, indices, origin)
+                added = _add_indicators(sections, ext_name, lods, xyz, vertices, indices, origin)
+                light_panels.record(kind, ext_name, part, model, mesh, added)
                 continue
             lid_bind, root_ext = _emit_exterior_lods(
                 sections,
                 root_lids,
+                light_panels,
                 kind=kind,
                 ext_name=ext_name,
                 tech=tech,
@@ -848,4 +1484,5 @@ def read_parts(
     _finish_sections((*sections.values(), *cabin.values()))
     root_lids.bind(sections)
     driver_meshes.sync_root_lids(sections)
+    light_panels.bind(sections)
     return displays
