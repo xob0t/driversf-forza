@@ -196,14 +196,60 @@ class B4ConstantAndVaryingKnockout(unittest.TestCase):
         px = tuple(np.asarray(sheets.lamp_images[pos])[0, 0].tolist())
         # o1 = 1 + 0.5 * (0.9 - 1) = 0.95 -> sRGB 249; alpha = round(0.5 * 255) = 128.
         self.assertEqual(px, (*materials.srgb_tint_rgb((0.95, 0.95, 0.95)), 128))
-        # Verify swatch with alpha < 255 also triggers _has_knockout_alpha while alpha == 255 does not.
-        tex = dm.Texturing(car_dir=None)
-        m_sw_ko = fm.SubMaterial("detail_glass_fh4", fm.TEXTURED, fm.LIGHTS, "swatch", (0, 1, 0, 1), (0, 0, 1, 1), px)
-        m_sw_ok = fm.SubMaterial(
-            "detail_glass_fh4", fm.TEXTURED, fm.LIGHTS, "swatch", (0, 1, 0, 1), (0, 0, 1, 1), (237, 237, 237, 255)
+        # Verify single-point-UV 1x1 fallback (fm.resolve -> kind="swatch", colour=None,
+        # BEFORE fm.sample_colours runs) routes alpha < 255 into knockout_lenses (w = -1)
+        # and keeps alpha == 255 on regular optics_mul_map (FORZA_LensReflect).
+        raw = np.full((16, 16, 4), 255, dtype=np.uint8)
+        raw[0, 0] = list(px)  # (249, 249, 249, 128): 1x1 mip knockout cell (alpha < 255)
+        raw[0, 1] = [237, 237, 237, 255]  # constant-solid swatch (alpha == 255)
+        uv_ko = (0.5 / 16.0, 0.5 / 16.0)
+        uv_ok = (1.5 / 16.0, 0.5 / 16.0)
+        verts = [
+            carbin.Vertex((0, 0, 0), uv_ko, (0, 0), (0, 1, 0)),
+            carbin.Vertex((1, 0, 0), uv_ko, (0, 0), (0, 1, 0)),
+            carbin.Vertex((0, 1, 0), uv_ko, (0, 0), (0, 1, 0)),
+            carbin.Vertex((0, 0, 0), uv_ok, (0, 0), (0, 1, 0)),
+            carbin.Vertex((1, 0, 0), uv_ok, (0, 0), (0, 1, 0)),
+            carbin.Vertex((0, 1, 0), uv_ok, (0, 0), (0, 1, 0)),
+        ]
+        sub_ko = carbin.SubSection("detail_glass_fh4", 1, 4, (0, 1, 0, 1) * 2, [0, 1, 2])
+        sub_ok = carbin.SubSection("detail_glass_fh4", 1, 4, (0, 1, 0, 1) * 2, [3, 4, 5])
+        sec = carbin.Section("glassLTL", (0, 0, 0), (0, 0, 0), (0, 0, 0), verts, [])
+        sec.subsections = [sub_ko, sub_ok]
+        m_ko = fm.resolve(sec, sub_ko)
+        m_ok = fm.resolve(sec, sub_ok)
+        self.assertEqual(m_ko.kind, "swatch")
+        self.assertIsNone(m_ko.colour)
+        self.assertEqual(m_ok.kind, "swatch")
+        self.assertIsNone(m_ok.colour)
+
+        atlases = Obj(
+            get=lambda fam: (16, 16, raw.tobytes()) if fam == fm.LIGHTS_FH4 else (_ for _ in ()).throw(KeyError(fam))
         )
-        self.assertTrue(tex._has_knockout_alpha(m_sw_ko))
-        self.assertFalse(tex._has_knockout_alpha(m_sw_ok))
+        tex = dm.Texturing(car_dir=fm.Path("."))
+        tex.atlases = atlases
+        tex.resolved[(id(sec), id(sub_ko))] = m_ko
+        tex.resolved[(id(sec), id(sub_ok))] = m_ok
+        with (
+            mock.patch.object(ls, "parse_lamp_settings", return_value={}),
+            mock.patch.object(fm, "decoded_atlas", return_value=raw.tobytes()),
+            mock.patch.object(fm, "scene_sheets", return_value=None),
+        ):
+            tex._collect_native_optics([sec])
+
+        self.assertIn(id(sub_ko), tex.knockout_lenses)
+        self.assertIn(id(sub_ko), tex.emitting_lenses)
+        self.assertNotIn(id(sub_ko), tex.optics_mul_map)
+        self.assertIn(id(sub_ok), tex.optics_mul_map)
+        self.assertNotIn(id(sub_ok), tex.knockout_lenses)
+
+        with mock.patch.object(ls, "parse_lamp_settings", return_value={}):
+            b_specs, _, b_map, _, _ = tex.plan_backing_specs([sec], lamps=None)
+        self.assertEqual(len(b_specs), 1)
+        self.assertEqual(b_specs[0], ls.knockout_lens_spec())
+        self.assertEqual(b_specs[0].inv_slot_scale, -1.0)
+        self.assertEqual(b_map[id(sub_ko)], 0)
+        self.assertNotIn(id(sub_ok), b_map)
 
     def test_updated_shader_samples_srgb_opacity_map_when_enabled(self):
         # WM_LykanHyperSport_16 pattern: gls_ch1norm_alphaknockout_updated with 699291321=True
@@ -440,7 +486,7 @@ class B4FailClosedNegativeTests(unittest.TestCase):
             )
         )
         # _has_knockout_alpha fails closed cleanly on Mock() atlases.
-        tex = dm.Texturing(car_dir=None)
+        tex = dm.Texturing(car_dir=fm.Path("."))
         tex.atlases = mock.Mock()
         tex.atlases.get.side_effect = KeyError("missing")
         m_sub = fm.SubMaterial(

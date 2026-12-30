@@ -70,8 +70,11 @@ class _OpticsMixin:
         """True when a detail_glass_fh4 cell carries fractional/zero alpha coverage (cov < 1)."""
         if material.kind == "swatch":
             colour = getattr(material, "colour", None)
-            return bool(isinstance(colour, tuple) and len(colour) == 4 and colour[3] < 255)
-        if material.kind != "textured" or material.bounds is None or self.atlases is None:
+            if isinstance(colour, tuple) and len(colour) == 4:
+                return colour[3] < 255
+        elif material.kind != "textured":
+            return False
+        if material.bounds is None or self.atlases is None:
             return False
         bounds = material.bounds
         if not isinstance(bounds, (tuple, list)) or len(bounds) != 4:
