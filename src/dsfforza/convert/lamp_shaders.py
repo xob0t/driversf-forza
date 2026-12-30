@@ -1061,6 +1061,51 @@ def _r3(rgb: tuple[float, float, float]) -> tuple[float, float, float]:
     return (round(max(0.0, float(rgb[0])), 5), round(max(0.0, float(rgb[1])), 5), round(max(0.0, float(rgb[2])), 5))
 
 
+def apply_fh4_chromaticity(spec: BackingSpec, chroma: tuple[float, float, float] | None) -> BackingSpec:
+    """Apply scale-invariant FH4 unit chromaticity u = c / max(c) preserving peak brightness."""
+    if chroma is None or spec.mask_mode == 3 or not isinstance(chroma, tuple) or len(chroma) != 3:
+        return spec
+    vals = []
+    for c in chroma:
+        if isinstance(c, bool) or not isinstance(c, (int, float)):
+            return spec
+        num = float(c)
+        if not math.isfinite(num) or num < 0.0:
+            return spec
+        vals.append(num)
+    c_peak = max(vals)
+    if c_peak <= 0.0:
+        return spec
+    u = tuple(v / c_peak for v in vals)
+    pk = max(spec.glow_rgb_lin)
+    glow = _r3((pk * u[0], pk * u[1], pk * u[2])) if pk > 0.0 else spec.glow_rgb_lin
+    rpk = max(spec.glow_run_rgb_lin)
+    run = _r3((rpk * u[0], rpk * u[1], rpk * u[2])) if rpk > 0.0 else spec.glow_run_rgb_lin
+    if glow == spec.glow_rgb_lin and run == spec.glow_run_rgb_lin:
+        return spec
+    return BackingSpec(
+        glass_rgb_lin=spec.glass_rgb_lin,
+        paint_scale=spec.paint_scale,
+        ambient_rgb_lin=spec.ambient_rgb_lin,
+        cube_scale=spec.cube_scale,
+        f0=spec.f0,
+        fresnel_scalar=spec.fresnel_scalar,
+        env_dampner=spec.env_dampner,
+        is_lamp_glass=spec.is_lamp_glass,
+        is_fm4=spec.is_fm4,
+        mask_mode=spec.mask_mode,
+        inv_slot_scale=spec.inv_slot_scale,
+        glow_rgb_lin=glow,
+        glow_run_rgb_lin=run,
+        run_lvl=spec.run_lvl,
+        glass_w=spec.glass_w,
+        max_opacity=spec.max_opacity,
+        behind_lens=spec.behind_lens,
+        fh4_pbr=spec.fh4_pbr,
+        emitting_lens=spec.emitting_lens,
+    )
+
+
 def _resolve_fh1_head_glow(
     t: str, fl, inv_scale: float, run_frac: float
 ) -> tuple[int, float, tuple[float, float, float], tuple[float, float, float], float]:
