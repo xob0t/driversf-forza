@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import struct
+from collections.abc import Mapping
 from dataclasses import dataclass
 from xml.etree import ElementTree as ET
 
@@ -21,9 +22,11 @@ from dsfforza.convert.fh4_gauges.canvas import (
     _compose_canvas_frame,
     _eval_needle_image,
     _eval_text_binding,
+    _fuel_vis_op,
     _GearEvalState,
     _image_resolved_dims,
     _is_empty_path,
+    _is_fuel_zero_op,
     _is_static_hidden,
     _make_eval_state,
     _node_name,
@@ -43,6 +46,7 @@ from dsfforza.convert.fh4_gauges.canvas import (
 from dsfforza.convert.fh4_gauges.geometry import (
     _elem_transformed_bounds,
     _element_affine_matrix,
+    _has_transform_overrides,
     _is_axis_aligned_pos,
     _locate_island,
     _trans_2d,
@@ -290,7 +294,10 @@ def _eval_tach_rect_geom(
         return None
     fill_col, fill_a, stroke_col, stroke_a, sw = paint
     ov_tx, ov_ty = _analog_tx_ty(name, st, node, "Rectangle") if is_ag else (None, None)
-    local_m = _element_affine_matrix(node, "Rectangle", rx, ry, rw, rh, override_tx=ov_tx, override_ty=ov_ty)
+    fuel_ov = None if is_ag else st.fuel_t1.get(name)
+    local_m = _element_affine_matrix(
+        node, "Rectangle", rx, ry, rw, rh, override_tx=ov_tx, override_ty=ov_ty, transform_overrides=fuel_ov
+    )
     if local_m is None:
         return None
     tot_m = (parent_m @ local_m) if parent_m is not None else local_m
@@ -457,6 +464,7 @@ def _resolve_tach_image(
     *,
     override_tx: float | None = None,
     override_ty: float | None = None,
+    transform_overrides: Mapping[str, str | float] | None = None,
     parent_m: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None, float, float, tuple[float, float, float, float]] | str | None:
     """Resolve Image affine matrix + bounds, cull off-crop before loading explicit-sized Sources, validate Stretch."""
@@ -476,14 +484,22 @@ def _resolve_tach_image(
     tot_m: np.ndarray | None = None
     axis_bounds = (
         _elem_transformed_bounds(node, "Image", rx, ry, rw, rh, override_tx=override_tx, override_ty=override_ty)
-        if parent_m is None
+        if (parent_m is None and not _has_transform_overrides(transform_overrides))
         else None
     )
     if axis_bounds is not None:
         bx0, by0, bx1, by1 = axis_bounds
     else:
         local_m = _element_affine_matrix(
-            node, "Image", rx, ry, rw, rh, override_tx=override_tx, override_ty=override_ty
+            node,
+            "Image",
+            rx,
+            ry,
+            rw,
+            rh,
+            override_tx=override_tx,
+            override_ty=override_ty,
+            transform_overrides=transform_overrides,
         )
         if local_m is None:
             return None
@@ -590,7 +606,10 @@ def _eval_tach_image(
     if not (math.isfinite(rx) and math.isfinite(ry)) or not tst.has_base:
         return False
     ov_tx, ov_ty = _analog_tx_ty(name, st, node, "Image") if is_ag else (None, None)
-    resolved = _resolve_tach_image(node, rx, ry, st, override_tx=ov_tx, override_ty=ov_ty, parent_m=parent_m)
+    fuel_ov = None if is_ag else st.fuel_t1.get(name)
+    resolved = _resolve_tach_image(
+        node, rx, ry, st, override_tx=ov_tx, override_ty=ov_ty, transform_overrides=fuel_ov, parent_m=parent_m
+    )
     if resolved == "outside":
         if is_ag:
             st.record_analog_hit()
@@ -617,9 +636,10 @@ def _eval_tach_text(
     if node.attrib.keys() & _UNSUPPORTED_TEXT_ATTRS:
         return False
     st_props = _resolve_text_style(node, st)
+    has_fuel_vis = "vis" in st.fuel_t1.get(name, ())
     if (
         st_props is None
-        or st_props.get("Visibility", "Visible") != "Visible"
+        or (not has_fuel_vis and st_props.get("Visibility", "Visible") != "Visible")
         or st_props.keys() & _UNSUPPORTED_TEXT_ATTRS
     ):
         return False
@@ -752,10 +772,9 @@ def _eval_tach_canvas(
     parent_m: np.ndarray | None = None,
 ) -> bool:
     st = tst.base_st
-    op = float(node.get("Opacity", 1))
+    vis, op = _fuel_vis_op(node, name, st)
     if not (math.isfinite(op) and 0.0 <= op <= 1.0):
         return False
-    vis = node.get("Visibility", "Visible")
     is_tach_canvas = name in tst.plan.tracks
     if name in tst.plan.unsupported:
         return _subtree_outside_crop(node, px, py, st, parent_m)
@@ -801,6 +820,7 @@ def _eval_tach_path(node, name, px, py, anc_chain, tst, parent_m=None):
     if (
         _is_empty_path(node, name, st)
         or _is_static_hidden(node, st)
+        or _is_fuel_zero_op(name, st)
         or _static_path_outside(node, px, py, st, parent_m)
     ):
         return True
@@ -823,9 +843,9 @@ def _eval_tach_path(node, name, px, py, anc_chain, tst, parent_m=None):
     if bounds[2] < a or bounds[3] < b or bounds[0] > c or bounds[1] > d:
         return True
     col_a = _xaml_colour_alpha(node.get("Fill"))
-    op = float(node.get("Opacity", 1))
+    vis, op = _fuel_vis_op(node, name, st)
     rects = wipe.path_rects(node.get("Data", ""), bounds)
-    if not rects or col_a is None or not 0 <= op <= 1 or node.get("Visibility", "Visible") != "Visible":
+    if not rects or col_a is None or not 0 <= op <= 1 or vis != "Visible":
         return False
     col, fa = col_a
     if fa <= 0.0:
@@ -864,8 +884,7 @@ def _eval_tach_node(
         return _eval_tach_path(node, name, px, py, anc_chain, tst, parent_m)
     if tag == "Canvas":
         return _eval_tach_canvas(node, root, px, py, name, anc_chain, tst, parent_m)
-    vis = node.get("Visibility", "Visible")
-    op = float(node.get("Opacity", 1))
+    vis, op = _fuel_vis_op(node, name, tst.base_st)
     if not (math.isfinite(op) and 0.0 <= op <= 1.0):
         return False
     if tag == "Rectangle":
