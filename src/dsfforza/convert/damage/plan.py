@@ -116,6 +116,16 @@ class DamagePlan(
             # Expose front windscreen box (role 8) so host-free crush bounds front crumple
             # zones strictly ahead of the rigid windscreen (#1316).
             self._hf_panel_boxes[8] = host_free_layout.windscreen[0]
+        if host_free_layout is not None and host_free_layout.wheel_hubs:
+            # Expose rigid tyre cylinders (roles 27..30) as exact cylinder AABBs so
+            # host-free crush clamps bodywork outside the tyres.
+            for w_role, hub in host_free_layout.wheel_hubs.items():
+                rad, wid = host_free_layout.front_tyre if w_role in (27, 28) else host_free_layout.rear_tyre
+                hw = wid * 0.5
+                self._hf_panel_boxes[w_role] = Box(
+                    (hub[0] - hw, hub[1] - rad, hub[2] - rad),
+                    (hub[0] + hw, hub[1] + rad, hub[2] + rad),
+                )
         nonr = child(full, "NONR")
         self._entries = stream, full, exterior, interior
         self.upvh = payload(stream, child(nonr, "UPVH"))

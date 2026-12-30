@@ -33,14 +33,13 @@ vanilla vehicle fleet (`research/host-free-mesh.md`, Parts B and C):
     median `61.2 mm`, bonnet `28.7 mm`).
   - `DEFAULT_CRUSH_PARAMS` is fitted roster-wide (`fit_crush_params`) with zero
     per-car exceptions and validated strictly held-out (`run_loo()`):
-    - 146 non-266 crushable vanilla cars (strict LOO): `85.8 / 95.7 mm`
+    - 146 non-266 crushable vanilla cars (strict LOO): `83.8 / 94.0 mm`
       median/mean 3D RMSE vs `114.7 / 142.4 mm` for Desanne `266` role-NN
-      (`-25.2%` median, `-32.8%` mean, beats `266` on `111 / 146` cars) and
-      `165.0 / 167.6 mm` for zero crush.
-    - 48 vanilla/Forza pairs (strict LOO): `78.5 / 89.8 mm` vs `108.9 / 110.8 mm`
-      for Desanne `266` (`-27.9%` median, beats `266` on `37 / 48` pairs) and
-      `168.3 / 169.4 mm` for zero crush; strict family-disjoint 48-pair holdout
-      (fitted only on the 89 non-pair-family vanilla cars): `79.3 / 90.3 mm`.
+      (`-26.9%` median, `-34.0%` mean) and `165.0 / 167.6 mm` for zero crush.
+    - 48 vanilla/Forza pairs (strict LOO): `75.8 / 87.8 mm` vs `108.9 / 110.8 mm`
+      for Desanne `266` (`-30.4%` median) and `168.3 / 169.4 mm` for zero crush;
+      strict family-disjoint 48-pair holdout (fitted only on the 89
+      non-pair-family vanilla cars): `76.6 / 88.4 mm`.
 
 Run strict held-out LOO verification directly:
 
@@ -78,18 +77,23 @@ SUSPENSION_SCALE_ENGINE = 10.0
 SUSPENSION_TRAVEL_DY = 1.0 / SUSPENSION_SCALE_ENGINE
 SUSPENSION_ROLES = frozenset({188, 189, 190, 191})
 
-# Rigid / zero-crush roles across 150 vanilla vehicles (median |d| = 0.000..0.004 m; Part B.4).
-ZERO_CRUSH_ROLES = frozenset({8, 1, 40, 41, 155, 156, 31, 32, 54, 55, 52, 53})
+# Rigid / zero-crush roles across 150 vanilla vehicles (glass, steering wheel, mirrors,
+# front hubs; doors 31/32/54/55/52/53 dent inward via `door_x` below; research/damage.md).
+ZERO_CRUSH_ROLES = frozenset({8, 1, 40, 41, 155, 156})
 
 # Role groupings for the parametric crush field (Part B.4 & B.5).
 FRONT_CRUSH_ROLES = (35, 50, 51, 14)
 FRONT_STRUCT_ROLE = 37
 BONNET_ROLE = 4
 WING_ROLES = (33, 34)
+DOOR_CRUSH_ROLES = (31, 32, 54, 55, 52, 53)
+LEFT_DOOR_ROLES = frozenset({31, 54, 52})
 REAR_CRUSH_ROLES = (36, 15, 136)
 BOOT_ROLES = (5, 124)
 CHASSIS_ROLE = 38
 GLASS_ROLE = 8
+WHEEL_ROLES = (27, 28, 29, 30)
+WHEEL_CLAMP_EXEMPT_ROLES = SUSPENSION_ROLES | frozenset({155, 156, 27, 28, 29, 30})
 
 # Clean unscratched corner of SSIC 00122b6db3fa1227 (R~124, A=255) and 001251560b05e528 (B=0, A~2)
 # (research/host-free-mesh.md, Part A & Part C.2).
@@ -129,14 +133,24 @@ DOOR_STRIP_ROLES = frozenset({31, 32, 54, 55, 52, 53})
 # Front-door roles used to bound cab-over front overhang when a vehicle has no bonnet (role 4).
 FRONT_DOOR_ROLES = (31, 32)
 
-# Waist-gated chassis (role 38) side-profile projection (Part C.3 & C.4):
-# roof & upper pillars (y_rel > 0.65) and horizontal/inward faces (|nx| <= 0.4) stay clean;
-# lower sills/quarters project onto the bottom (-y, left +x) or top (+y, right -x) side strips.
+# Waist-gated chassis (role 38) and front-structure (role 37) projection (Part C.3 & C.4;
+# research/damage.md): roof, upper pillars (y_rel > 0.65), and horizontal/inward faces stay clean;
+# lower sides project onto the bottom (-y, left +x) or top (+y, right -x) side strips;
+# low front-facing nose faces (z_rel >= 0.70, nz > 0.4) project onto the front bumper tile and
+# low rear-facing tail faces (z_rel <= 0.30, nz < -0.4) onto the rear bumper tile (matching
+# vanilla role-37 front p5 z_rel=0.947 and role-38 rear p95 z_rel=0.064; both v <= 0.134 < 0.1963,
+# strictly disjoint from the broken-lamp shatter tile).
+CHASSIS_UV_ROLES = (CHASSIS_ROLE, FRONT_STRUCT_ROLE)
 CHASSIS_SIDE_U = (0.045, 0.940)
 CHASSIS_SIDE_V_LEFT = (0.807, 0.955)
 CHASSIS_SIDE_V_RIGHT = (0.461, 0.614)
+CHASSIS_FRONT_U, CHASSIS_FRONT_V = DECAL_ROLE_TILES[35][0], DECAL_ROLE_TILES[35][1]
+CHASSIS_REAR_U, CHASSIS_REAR_V = DECAL_ROLE_TILES[36][0], DECAL_ROLE_TILES[36][1]
 WAIST_Y_REL = 0.65
 SIDE_NORMAL_X_MIN = 0.4
+END_NORMAL_Z_MIN = 0.4
+CHASSIS_FRONT_Z_REL_MIN = 0.70
+CHASSIS_REAR_Z_REL_MAX = 0.30
 
 # Disjoint UV1 chart identifiers used by `synthesize_decal_uv1_triangles` to split seam
 # vertices so no triangle stretches across atlas regions (matching vanilla's 0.36% fleet rate).
@@ -144,7 +158,9 @@ CHART_CLEAN = 0
 CHART_ROLE_TILE = 1
 CHART_CHASSIS_LEFT = 2
 CHART_CHASSIS_RIGHT = 3
-CHART_LIT_BASE = 4  # 4..7 = corner lamp quadrants (x >= mid_x) * 2 + (z >= mid_z)
+CHART_CHASSIS_FRONT = 4
+CHART_CHASSIS_REAR = 5
+CHART_LIT_BASE = 6  # 6..9 = corner lamp quadrants (x >= mid_x) * 2 + (z >= mid_z)
 
 # Non-crushable vanilla trailers (zero body crush in out/vanilla/Install/dngvehicles.sp)
 # and the legacy single-template donor Desanne 266 used as the LOO comparison baseline.
@@ -158,49 +174,54 @@ DESANNE_SPOOL_ID = 266
 class CrushParams:
     """Roster-wide dimension-normalized crush coefficients (authored domain).
 
-    All 10 coefficients are fitted strictly by per-car median OLS (`fit_crush_params`)
+    All 13 coefficients are fitted strictly by per-car median OLS (`fit_crush_params`)
     across crushable vanilla vehicles, with zero per-car exceptions. Front crumple
-    terms (`front_z`, `front_struct_z`, `bonnet_y`, `bonnet_z`, `wing_z`) scale by
-    panel / front-crumple depth rather than total vehicle length `L` or height `H`,
-    and `front_struct_z` applies uniformly to both `role 37` and front-zone `role 38`
-    (under-hood engine bay) below bonnet height (`research/damage.md`, #1316; `run_loo()`).
+    terms (`front_z`, `front_cheek_z`, `front_struct_z`, `bonnet_y`, `bonnet_z`, `wing_z`)
+    scale by panel / front-crumple depth; front and rear bumpers taper quadratically from
+    centre (`1 - xf^2`) to outer cheeks (`xf^2`); lower door skins dent inward via a
+    zero-boundary dome (`sin^3(pi*zf) * sin^2(pi*yf)` below waist so hinge, jamb, sill,
+    and glass edges stay at `0.0 mm`); `boot_y` projects by lid horizontal slope cosine
+    `bl / hypot(bl, bh)` so vertical tailgates/van doors do not buckle upward; and
+    `front_struct_z` applies uniformly to both `role 37` and front-zone `role 38`
+    (`research/damage.md`, #1316; `run_loo()`).
     """
 
-    front_z: float  # roles 35, 50, 51, 14: dz / front_depth
+    front_z: float  # roles 35, 50, 51, 14: centre dz / front_depth * (1 - xf^2)
+    front_cheek_z: float  # roles 35, 50, 51, 14: cheek dz / front_depth * xf^2
     front_struct_z: float  # roles 37 & front-zone 38: dz / front_depth * wf^1.5 * wy
     bonnet_y: float  # role 4: peak arch dy / bonnet_len * sin(pi * zf)
     bonnet_z: float  # role 4: nose lip dz / bonnet_len * zf^1.5
     wing_z: float  # roles 33, 34: nose lip dz / wing_len * zf^1.5
     wing_x: float  # roles 33, 34: outward flare dx / W * sin(pi * zf)
-    rear_z: float  # roles 36, 15, 136: dz / L
-    boot_y: float  # roles 5, 124: rear lip dy / H * zf^1.2
+    door_x: float  # roles 31, 32, 54, 55, 52, 53: inward dent -sx * dx / W * sin^3(pi*zf)*sin^2(pi*yf)
+    rear_z: float  # roles 36, 15, 136: centre dz / L * (1 - xf^2)
+    rear_cheek_z: float  # roles 36, 15, 136: cheek dz / L * xf^2
+    boot_y: float  # roles 5, 124: rear lip dy / (H * cos_tilt) * zf^1.2
     boot_z: float  # roles 5, 124: rear lip dz / L * zf^1.5
     chassis_rear_z: float  # role 38: lower rear ramp dz / L
 
 
 # Exact output of `fit_crush_params` on all 147 crushable vanilla vehicles in
-# out/vanilla/Install/dngvehicles.sp (research/damage.md, #1316).
-# All 10 coefficients stay within <= 1.81% of the full-fleet fit across all 146
-# strict LOO folds (max min-to-max spread 3.58% on wing_x):
-# front_z [-0.22503..-0.22441], front_struct_z [-0.34854..-0.34760],
-# bonnet_y [+0.18942..+0.19283], bonnet_z [-0.30943..-0.30557],
-# wing_z [-0.22698..-0.22563], wing_x [+0.01920..+0.01990],
-# rear_z [+0.02129..+0.02179], boot_y [+0.04351..+0.04426],
-# boot_z [+0.02776..+0.02859], chassis_rear_z [+0.04307..+0.04323].
-# Strict LOO across 146 non-266 crushable vanilla cars: 85.8 / 95.7 mm median/mean
-# 3D RMSE (vs 90.1 / 114.4 mm length/height-scaled baseline and 114.7 / 142.4 mm
-# Desanne 266 role-NN; -25.2% median, -32.8% mean vs 266).
-# Strict LMFO: 85.9 / 95.7 mm (146 cars) | 78.5 / 89.8 mm (48 pairs).
-# Strict family-disjoint 48-pair holdout: 79.3 / 90.3 mm (48-pair LOO: 78.5 / 89.8 mm).
+# out/vanilla/Install/dngvehicles.sp (research/damage.md).
+# Strict LOO across 146 non-266 crushable vanilla cars: 83.8 / 94.0 mm median/mean
+# 3D RMSE (down from 85.8 / 95.7 mm baseline and 114.7 / 142.4 mm Desanne 266 role-NN;
+# -26.9% median, -34.0% mean vs 266).
+# Strict LMFO: 84.1 / 94.1 mm (146 cars) | 75.8 / 87.8 mm (48 pairs).
+# Strict family-disjoint 48-pair holdout: 76.6 / 88.4 mm (48-pair LOO: 75.8 / 87.8 mm).
+# Per-role LOO 146-car median drops: front bumper 35 117.1->107.0 mm, rear bumper 36
+# 109.2->99.6 mm, boot 5 80.2->77.4 mm, doors 31/32/54/55 14.1->13.3 mm.
 DEFAULT_CRUSH_PARAMS = CrushParams(
-    front_z=-0.22452,
+    front_z=-0.27472,
+    front_cheek_z=-0.11394,
     front_struct_z=-0.34854,
     bonnet_y=0.19157,
     bonnet_z=-0.30817,
     wing_z=-0.22630,
     wing_x=0.01955,
-    rear_z=0.02154,
-    boot_y=0.04413,
+    door_x=0.01453,
+    rear_z=0.03192,
+    rear_cheek_z=0.00092,
+    boot_y=0.05695,
     boot_z=0.02827,
     chassis_rear_z=0.04311,
 )
@@ -254,6 +275,29 @@ def _panel_z_range(
         if boxes:
             return min(float(b.lo[2]) for b in boxes), max(float(b.hi[2]) for b in boxes)
     return float(z_vals.min()), float(z_vals.max())
+
+
+def _panel_yz_range(
+    pos_sub: np.ndarray,
+    role_ids: Sequence[int],
+    panel_boxes: Mapping[int, Box] | None,
+) -> tuple[float, float, float, float]:
+    """`(y_min, y_max, z_min, z_max)` for a panel group, preferring `panel_boxes`."""
+    if panel_boxes:
+        boxes = [panel_boxes[r] for r in role_ids if r in panel_boxes]
+        if boxes:
+            return (
+                min(float(b.lo[1]) for b in boxes),
+                max(float(b.hi[1]) for b in boxes),
+                min(float(b.lo[2]) for b in boxes),
+                max(float(b.hi[2]) for b in boxes),
+            )
+    return (
+        float(pos_sub[:, 1].min()),
+        float(pos_sub[:, 1].max()),
+        float(pos_sub[:, 2].min()),
+        float(pos_sub[:, 2].max()),
+    )
 
 
 def _axis_frac(values: np.ndarray, lo: float, hi: float, sign: int) -> np.ndarray:
@@ -347,6 +391,71 @@ def _front_crumple_zone(
     return float(hi[2]) - front_depth, default_y_max, front_depth, cabin_z
 
 
+def _door_dome_basis(
+    positions: np.ndarray,
+    roles: np.ndarray,
+    width: float,
+    y_waist: float,
+    panel_boxes: Mapping[int, Box] | None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Zero-boundary inward dome basis `-sx * W * sin^3(pi*zf) * sin^2(pi*yf)` for lower door skins."""
+    m_doors = np.isin(roles, DOOR_CRUSH_ROLES)
+    if not m_doors.any():
+        return None
+    vec = np.zeros(int(m_doors.sum()), dtype=np.float64)
+    idx_all = np.flatnonzero(m_doors)
+    for role in DOOR_CRUSH_ROLES:
+        rm = roles[idx_all] == role
+        if not rm.any():
+            continue
+        pr = positions[idx_all[rm]]
+        y0, y_hi, z0, z1 = _panel_yz_range(pr, (role,), panel_boxes)
+        y1 = min(y_hi, y_waist)
+        if z1 - z0 < 0.05 or y1 - y0 < 0.05:
+            continue
+        zf = np.clip((pr[:, 2] - z0) / (z1 - z0), 0.0, 1.0)
+        yf = np.clip((pr[:, 1] - y0) / (y1 - y0), 0.0, 1.0)
+        in_skin = pr[:, 1] <= y1
+        sx = 1.0 if role in LEFT_DOOR_ROLES else -1.0
+        dome = np.where(in_skin, (np.sin(math.pi * zf) ** 3) * (np.sin(math.pi * yf) ** 2), 0.0)
+        vec[rm] = -sx * width * dome
+    return m_doors, vec
+
+
+def _add_rear_basis(
+    basis: dict[str, tuple[np.ndarray, np.ndarray]],
+    positions: np.ndarray,
+    roles: np.ndarray,
+    pn: np.ndarray,
+    height: float,
+    length: float,
+    panel_boxes: Mapping[int, Box] | None,
+) -> None:
+    """Populate rear bumper, boot/hatch, and lower rear chassis crush basis terms."""
+    m_rear = np.isin(roles, REAR_CRUSH_ROLES)
+    if m_rear.any():
+        xf2 = np.clip(np.abs(pn[m_rear, 0]), 0.0, 1.0) ** 2
+        basis["rear_z"] = (m_rear, length * (1.0 - xf2))
+        basis["rear_cheek_z"] = (m_rear, length * xf2)
+
+    m_boot = np.isin(roles, BOOT_ROLES)
+    if m_boot.any():
+        pb = positions[m_boot]
+        y_min, y_max, z_min, z_max = _panel_yz_range(pb, BOOT_ROLES, panel_boxes)
+        bl = max(z_max - z_min, _MIN_BOX_SPAN)
+        bh = max(y_max - y_min, _MIN_BOX_SPAN)
+        zf = np.clip((z_max - pb[:, 2]) / bl, 0.0, 1.0)
+        cos_tilt = bl / math.hypot(bl, bh)
+        basis["boot_y"] = (m_boot, height * cos_tilt * np.power(zf, _BOOT_Y_EXP))
+        basis["boot_z"] = (m_boot, length * np.power(zf, _BOOT_Z_EXP))
+
+    m_38 = roles == CHASSIS_ROLE
+    if m_38.any():
+        wy = np.clip((_CHASSIS_LOWER_Y0 - pn[m_38, 1]) / (1.0 - _CHASSIS_LOWER_Y0), 0.0, 1.0)
+        wr = np.power(np.clip((-pn[m_38, 2] - _CHASSIS_REAR_Z0) / (1.0 - _CHASSIS_REAR_Z0), 0.0, 1.0), _CHASSIS_Z_EXP)
+        basis["chassis_rear_z"] = (m_38, length * wr * wy)
+
+
 def _crush_basis(
     positions: np.ndarray,
     roles: np.ndarray,
@@ -364,7 +473,9 @@ def _crush_basis(
 
     m_front = np.isin(roles, FRONT_CRUSH_ROLES)
     if m_front.any():
-        basis["front_z"] = (m_front, np.full(int(m_front.sum()), front_depth, dtype=np.float64))
+        xf2 = np.clip(np.abs(pn[m_front, 0]), 0.0, 1.0) ** 2
+        basis["front_z"] = (m_front, front_depth * (1.0 - xf2))
+        basis["front_cheek_z"] = (m_front, front_depth * xf2)
 
     m_37 = roles == FRONT_STRUCT_ROLE
     m_38 = roles == CHASSIS_ROLE
@@ -396,39 +507,124 @@ def _crush_basis(
         basis["wing_z"] = (m_wing, wing_len * np.power(zf, _WING_Z_EXP))
         basis["wing_x"] = (m_wing, sx * width * np.sin(math.pi * zf))
 
-    m_rear = np.isin(roles, REAR_CRUSH_ROLES)
-    if m_rear.any():
-        basis["rear_z"] = (m_rear, np.full(int(m_rear.sum()), length, dtype=np.float64))
+    door_entry = _door_dome_basis(positions, roles, width, float(lo[1]) + WAIST_Y_REL * height, panel_boxes)
+    if door_entry is not None:
+        basis["door_x"] = door_entry
 
-    m_boot = np.isin(roles, BOOT_ROLES)
-    if m_boot.any():
-        zb = positions[m_boot, 2]
-        z_min, z_max = _panel_z_range(zb, BOOT_ROLES, panel_boxes)
-        zf = np.clip((z_max - zb) / max(z_max - z_min, _MIN_BOX_SPAN), 0.0, 1.0)
-        basis["boot_y"] = (m_boot, height * np.power(zf, _BOOT_Y_EXP))
-        basis["boot_z"] = (m_boot, length * np.power(zf, _BOOT_Z_EXP))
-
-    if m_38.any():
-        wy = np.clip((_CHASSIS_LOWER_Y0 - pn[m_38, 1]) / (1.0 - _CHASSIS_LOWER_Y0), 0.0, 1.0)
-        wr = np.power(np.clip((-pn[m_38, 2] - _CHASSIS_REAR_Z0) / (1.0 - _CHASSIS_REAR_Z0), 0.0, 1.0), _CHASSIS_Z_EXP)
-        basis["chassis_rear_z"] = (m_38, length * wr * wy)
-
+    _add_rear_basis(basis, positions, roles, pn, height, length, panel_boxes)
     return basis
 
 
 # Maps each CrushParams field name to the displacement coordinate axis (0=x, 1=y, 2=z).
 _CRUSH_TERM_AXIS: tuple[tuple[str, int], ...] = (
     ("front_z", 2),
+    ("front_cheek_z", 2),
     ("front_struct_z", 2),
     ("bonnet_y", 1),
     ("bonnet_z", 2),
     ("wing_z", 2),
     ("wing_x", 0),
+    ("door_x", 0),
     ("rear_z", 2),
+    ("rear_cheek_z", 2),
     ("boot_y", 1),
     ("boot_z", 2),
     ("chassis_rear_z", 2),
 )
+
+
+def _extract_wheel_cylinders(
+    panel_boxes: Mapping[int, Box] | None,
+) -> list[tuple[float, float, float, float, float]]:
+    """Extract rigid tyre cylinders `(hx, hy, hz, radius, half_width)` from `panel_boxes[27..30]`."""
+    if not panel_boxes:
+        return []
+    cyls: list[tuple[float, float, float, float, float]] = []
+    for w_role in WHEEL_ROLES:
+        box = panel_boxes.get(w_role)
+        if box is None:
+            continue
+        hx, hy, hz = box.centre
+        hw = 0.5 * float(box.size[0])
+        rad = 0.5 * max(float(box.size[1]), float(box.size[2]))
+        if hw > _MIN_BOX_SPAN and rad > _MIN_BOX_SPAN:
+            cyls.append((float(hx), float(hy), float(hz), rad, hw))
+    return cyls
+
+
+def _clamp_to_wheel_cylinders(
+    pos: np.ndarray,
+    s12_pos: np.ndarray,
+    roles: np.ndarray,
+    wheel_cylinders: Sequence[tuple[float, float, float, float, float]],
+) -> np.ndarray:
+    """Clamp deformed bodywork `s12_pos` so the shader segment `p0 + f*(s12 - p0)` (`f in [0, 1]`)
+    never enters any rigid tyre cylinder `(hx, hy, hz, radius, half_width)`.
+
+    Exact decodable geometry: intact vertices (`disp == 0` or already inside a cylinder at `p0`)
+    and suspension/hub/wheel roles are untouched. Stopping at the exact first entry fraction
+    `t_enter in [0, 1]` guarantees `0.0 mm` tyre penetration at every shader `fDamage in [0, 1]`
+    and under any seam-pinning scale `w in [0, 1]`.
+    """
+    if not wheel_cylinders or not len(pos):
+        return s12_pos
+    disp = s12_pos - pos
+    moving = (~np.isin(roles, tuple(WHEEL_CLAMP_EXEMPT_ROLES))) & ((disp * disp).sum(axis=1) > 1e-12)
+    if not moving.any():
+        return s12_pos
+    idx = np.flatnonzero(moving)
+    p0_i = pos[idx]
+    d_i = disp[idx]
+    t_max = np.ones(len(idx), dtype=np.float64)
+    dx, dy, dz = d_i[:, 0], d_i[:, 1], d_i[:, 2]
+    nz_x = np.abs(dx) > 1e-12
+    a_yz = dy * dy + dz * dz
+    nz_r = a_yz > 1e-12
+
+    for hx, hy, hz, rad, hw in wheel_cylinders:
+        if hw <= _MIN_BOX_SPAN or rad <= _MIN_BOX_SPAN:
+            continue
+        x0, y0, z0 = p0_i[:, 0] - hx, p0_i[:, 1] - hy, p0_i[:, 2] - hz
+        c_yz = y0 * y0 + z0 * z0 - rad * rad
+        in0 = (np.abs(x0) < hw) & (c_yz < 0.0)
+
+        # X-slab interval [tx0, tx1] where |x0 + t*dx| <= hw
+        tx0 = np.zeros(len(idx), dtype=np.float64)
+        tx1 = np.ones(len(idx), dtype=np.float64)
+        miss = in0 | ((~nz_x) & (np.abs(x0) >= hw))
+        if nz_x.any():
+            ta = (-hw - x0[nz_x]) / dx[nz_x]
+            tb = (hw - x0[nz_x]) / dx[nz_x]
+            tx0[nz_x] = np.maximum(0.0, np.minimum(ta, tb))
+            tx1[nz_x] = np.minimum(1.0, np.maximum(ta, tb))
+        miss |= tx0 >= tx1
+
+        # YZ-disk interval [tr0, tr1] where (y0 + t*dy)^2 + (z0 + t*dz)^2 <= rad^2
+        tr0 = np.zeros(len(idx), dtype=np.float64)
+        tr1 = np.ones(len(idx), dtype=np.float64)
+        miss |= (~nz_r) & (c_yz >= 0.0)
+        if nz_r.any():
+            b_yz = 2.0 * (y0[nz_r] * dy[nz_r] + z0[nz_r] * dz[nz_r])
+            disc = b_yz * b_yz - 4.0 * a_yz[nz_r] * c_yz[nz_r]
+            sdisc = np.sqrt(np.maximum(disc, 0.0))
+            inv_2a = 0.5 / a_yz[nz_r]
+            r_lo = np.maximum(0.0, (-b_yz - sdisc) * inv_2a)
+            r_hi = np.minimum(1.0, (-b_yz + sdisc) * inv_2a)
+            tr0[nz_r] = r_lo
+            tr1[nz_r] = r_hi
+            miss[nz_r] |= (disc <= 0.0) | (r_lo >= r_hi)
+
+        t_enter = np.maximum(tx0, tr0)
+        t_exit = np.minimum(tx1, tr1)
+        hit = (~miss) & (t_enter < t_exit) & (t_enter < 1.0)
+        if hit.any():
+            t_max[hit] = np.minimum(t_max[hit], np.maximum(0.0, t_enter[hit]))
+
+    if (t_max >= 1.0).all():
+        return s12_pos
+    out = s12_pos.copy()
+    out[idx] = p0_i + d_i * t_max[:, None]
+    return out
 
 
 # --- Public synthesizers ------------------------------------------------------------
@@ -442,6 +638,7 @@ def synthesize_crush(
     *,
     params: CrushParams = DEFAULT_CRUSH_PARAMS,
     panel_boxes: Mapping[int, Box] | None = None,
+    wheel_cylinders: Sequence[tuple[float, float, float, float, float]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Synthesize host-free crush target positions `(s12_pos, s12_w)` in car-space metres.
 
@@ -451,7 +648,9 @@ def synthesize_crush(
         roles: `(N,)` integer UPVH panel role per vertex.
         body_box: Car body AABB (`Box` or `(lo, hi)`), or `None` to derive from `positions`.
         params: Roster-wide `CrushParams` (defaults to `DEFAULT_CRUSH_PARAMS`).
-        panel_boxes: Optional per-role `Box` map for cross-LOD longitudinal consistency.
+        panel_boxes: Optional per-role `Box` map for cross-LOD longitudinal consistency
+            (keys `27..30` supply wheel cylinder AABBs when `wheel_cylinders` is omitted).
+        wheel_cylinders: Optional sequence of rigid tyre cylinders `(hx, hy, hz, radius, half_width)`.
 
     Returns:
         `(s12_pos, s12_w)` where `s12_pos` has shape `(N, 3)` (`float64`, finite crushed
@@ -489,6 +688,9 @@ def synthesize_crush(
         delta[m_susp, 1] = SUSPENSION_TRAVEL_DY
 
     s12_pos = pos + delta
+    cyls = _extract_wheel_cylinders(panel_boxes) if wheel_cylinders is None else list(wheel_cylinders)
+    if cyls:
+        s12_pos = _clamp_to_wheel_cylinders(pos, s12_pos, rol, cyls)
     return s12_pos, s12_w
 
 
@@ -530,6 +732,51 @@ def _project_role_tile(
     fv = _axis_frac(p[:, iv], v_lo, v_hi, sv)
     uv[mask, 0] = u0 + fu * (u1 - u0)
     uv[mask, 1] = v0 + fv * (v1 - v0)
+
+
+def _project_chassis_uv1(
+    pos: np.ndarray,
+    nrm: np.ndarray,
+    uv: np.ndarray,
+    mask: np.ndarray,
+    lo: np.ndarray,
+    hi: np.ndarray,
+    size: np.ndarray,
+) -> None:
+    """Project lower side, front-nose, and rear-tail chassis/front-structure vertices."""
+    idx_all = np.flatnonzero(mask)
+    p = pos[idx_all]
+    n = nrm[idx_all]
+    y_rel = (p[:, 1] - float(lo[1])) / float(size[1])
+    z_rel = (p[:, 2] - float(lo[2])) / float(size[2])
+    low = y_rel <= WAIST_Y_REL
+
+    side = low & (np.abs(n[:, 0]) > SIDE_NORMAL_X_MIN)
+    if side.any():
+        idx_s = idx_all[side]
+        zr = np.clip((float(hi[2]) - pos[idx_s, 2]) / float(size[2]), 0.0, 1.0)
+        yr = np.clip(y_rel[side] / WAIST_Y_REL, 0.0, 1.0)
+        uv[idx_s, 0] = CHASSIS_SIDE_U[0] + zr * (CHASSIS_SIDE_U[1] - CHASSIS_SIDE_U[0])
+        v_left = CHASSIS_SIDE_V_LEFT[0] + (1.0 - yr) * (CHASSIS_SIDE_V_LEFT[1] - CHASSIS_SIDE_V_LEFT[0])
+        v_right = CHASSIS_SIDE_V_RIGHT[0] + yr * (CHASSIS_SIDE_V_RIGHT[1] - CHASSIS_SIDE_V_RIGHT[0])
+        uv[idx_s, 1] = np.where(n[side, 0] > 0.0, v_left, v_right)
+
+    not_side = low & (~side)
+    front = not_side & (n[:, 2] > END_NORMAL_Z_MIN) & (z_rel >= CHASSIS_FRONT_Z_REL_MIN)
+    if front.any():
+        idx_f = idx_all[front]
+        fx = np.clip((pos[idx_f, 0] - float(lo[0])) / float(size[0]), 0.0, 1.0)
+        fy = np.clip(1.0 - y_rel[front] / WAIST_Y_REL, 0.0, 1.0)
+        uv[idx_f, 0] = CHASSIS_FRONT_U[0] + fx * (CHASSIS_FRONT_U[1] - CHASSIS_FRONT_U[0])
+        uv[idx_f, 1] = CHASSIS_FRONT_V[0] + fy * (CHASSIS_FRONT_V[1] - CHASSIS_FRONT_V[0])
+
+    rear = not_side & (n[:, 2] < -END_NORMAL_Z_MIN) & (z_rel <= CHASSIS_REAR_Z_REL_MAX)
+    if rear.any():
+        idx_r = idx_all[rear]
+        fx = np.clip((float(hi[0]) - pos[idx_r, 0]) / float(size[0]), 0.0, 1.0)
+        fy = np.clip(1.0 - y_rel[rear] / WAIST_Y_REL, 0.0, 1.0)
+        uv[idx_r, 0] = CHASSIS_REAR_U[0] + fx * (CHASSIS_REAR_U[1] - CHASSIS_REAR_U[0])
+        uv[idx_r, 1] = CHASSIS_REAR_V[0] + fy * (CHASSIS_REAR_V[1] - CHASSIS_REAR_V[0])
 
 
 def _project_lit_lamps(
@@ -617,21 +864,13 @@ def synthesize_decal_uv1(
         if m.any():
             _project_role_tile(pos, uv, m, role, float(lo[1]), waist_y, panel_boxes)
 
-    # Role 38 chassis: roof, pillars, upper cabin, and horizontal/inward surfaces stay on the
-    # clean corner; lower left/right sills and rear quarters project onto the side strips.
-    m38 = unlit_body & (rol == CHASSIS_ROLE)
-    if m38.any():
-        y_rel = (pos[m38, 1] - float(lo[1])) / float(size[1])
-        nx = nrm[m38, 0]
-        side = (y_rel <= WAIST_Y_REL) & (np.abs(nx) > SIDE_NORMAL_X_MIN)
-        idx38 = np.flatnonzero(m38)[side]
-        if len(idx38):
-            zr = np.clip((float(hi[2]) - pos[idx38, 2]) / float(size[2]), 0.0, 1.0)
-            yr = np.clip(y_rel[side] / WAIST_Y_REL, 0.0, 1.0)
-            uv[idx38, 0] = CHASSIS_SIDE_U[0] + zr * (CHASSIS_SIDE_U[1] - CHASSIS_SIDE_U[0])
-            v_left = CHASSIS_SIDE_V_LEFT[0] + (1.0 - yr) * (CHASSIS_SIDE_V_LEFT[1] - CHASSIS_SIDE_V_LEFT[0])
-            v_right = CHASSIS_SIDE_V_RIGHT[0] + yr * (CHASSIS_SIDE_V_RIGHT[1] - CHASSIS_SIDE_V_RIGHT[0])
-            uv[idx38, 1] = np.where(nx[side] > 0.0, v_left, v_right)
+    # Chassis (role 38) and front structure (role 37): roof, pillars, upper cabin, and
+    # horizontal/inward surfaces stay clean; lower sides project onto the side strips;
+    # low front-facing nose and rear-facing tail surfaces project onto the front/rear
+    # bumper scratch tiles (disjoint from the broken-lamp shatter tile).
+    m_body = unlit_body & np.isin(rol, CHASSIS_UV_ROLES)
+    if m_body.any():
+        _project_chassis_uv1(pos, nrm, uv, m_body, lo, hi, size)
 
     # Lit lamps map per corner quadrant onto the broken-lamp shatter tile (+x, -y) so each
     # corner lamp spans the shatter-blob region rather than compressing into an edge sliver.
@@ -688,6 +927,7 @@ def _classify_tri_charts(
         fn_unit[degen] = np.divide(avg_n, np.where(avg_l > 1e-12, avg_l, 1.0)[:, None])
 
     cent_y_rel = (p[:, :, 1].mean(axis=1) - float(lo[1])) / float(size[1])
+    cent_z_rel = (p[:, :, 2].mean(axis=1) - float(lo[2])) / float(size[2])
     tri_plate = plate_mask[tri].any(axis=1)
     # Only all-lit triangles enter the shatter tile so non-lit vertices never leak (#916).
     tri_lit = eligible_lit[tri].all(axis=1) & (~tri_plate)
@@ -707,10 +947,17 @@ def _classify_tri_charts(
         keep_tile = is_tile_role & ((~is_door) | (cent_y_rel <= WAIST_Y_REL))
         tri_chart[keep_tile] = CHART_ROLE_TILE
 
-    is_r38 = unlit & (tri_role == CHASSIS_ROLE) & (cent_y_rel <= WAIST_Y_REL)
-    if is_r38.any():
-        tri_chart[is_r38 & (fn_unit[:, 0] > SIDE_NORMAL_X_MIN)] = CHART_CHASSIS_LEFT
-        tri_chart[is_r38 & (fn_unit[:, 0] < -SIDE_NORMAL_X_MIN)] = CHART_CHASSIS_RIGHT
+    is_body = unlit & np.isin(tri_role, CHASSIS_UV_ROLES) & (cent_y_rel <= WAIST_Y_REL)
+    if is_body.any():
+        tri_chart[is_body & (fn_unit[:, 0] > SIDE_NORMAL_X_MIN)] = CHART_CHASSIS_LEFT
+        tri_chart[is_body & (fn_unit[:, 0] < -SIDE_NORMAL_X_MIN)] = CHART_CHASSIS_RIGHT
+        end_ok = is_body & (np.abs(fn_unit[:, 0]) <= SIDE_NORMAL_X_MIN)
+        tri_chart[end_ok & (fn_unit[:, 2] > END_NORMAL_Z_MIN) & (cent_z_rel >= CHASSIS_FRONT_Z_REL_MIN)] = (
+            CHART_CHASSIS_FRONT
+        )
+        tri_chart[end_ok & (fn_unit[:, 2] < -END_NORMAL_Z_MIN) & (cent_z_rel <= CHASSIS_REAR_Z_REL_MAX)] = (
+            CHART_CHASSIS_REAR
+        )
 
     return tri_chart
 
@@ -763,6 +1010,20 @@ def _project_chart_vertices(
             out[mc, 0] = CHASSIS_SIDE_U[0] + zr * (CHASSIS_SIDE_U[1] - CHASSIS_SIDE_U[0])
             frac_y = (1.0 - yr) if invert_y else yr
             out[mc, 1] = v_bounds[0] + frac_y * (v_bounds[1] - v_bounds[0])
+
+    for chart_id, u_bounds, v_bounds, invert_x in (
+        (CHART_CHASSIS_FRONT, CHASSIS_FRONT_U, CHASSIS_FRONT_V, False),
+        (CHART_CHASSIS_REAR, CHASSIS_REAR_U, CHASSIS_REAR_V, True),
+    ):
+        mc = chart_ids == chart_id
+        if mc.any():
+            p = pos[v_idx[mc]]
+            xr = np.clip(
+                ((float(hi[0]) - p[:, 0]) if invert_x else (p[:, 0] - float(lo[0]))) / float(size[0]), 0.0, 1.0
+            )
+            yr = np.clip(1.0 - ((p[:, 1] - float(lo[1])) / float(size[1])) / WAIST_Y_REL, 0.0, 1.0)
+            out[mc, 0] = u_bounds[0] + xr * (u_bounds[1] - u_bounds[0])
+            out[mc, 1] = v_bounds[0] + yr * (v_bounds[1] - v_bounds[0])
 
     for q in range(4):
         mq = chart_ids == (CHART_LIT_BASE + q)
@@ -827,13 +1088,13 @@ def synthesize_decal_uv1_triangles(
     tri_chart = _classify_tri_charts(pos, nrm, rol, tri, lo, hi, size, eligible_lit, plate_mask)
 
     # Deduplicate (vertex, chart) pairs; majority chart stays on the original vertex, secondary
-    # charts receive duplicated vertices appended after N.
+    # charts receive duplicated vertices appended after N (4 bits hold charts 0..15).
     flat_v = tri.ravel()
     flat_c = np.repeat(tri_chart, 3)
-    keys = (flat_v << np.int64(3)) | flat_c.astype(np.int64)
+    keys = (flat_v << np.int64(4)) | flat_c.astype(np.int64)
     uniq_keys, inv, counts = np.unique(keys, return_inverse=True, return_counts=True)
-    uk_v = uniq_keys >> np.int64(3)
-    uk_c = (uniq_keys & np.int64(7)).astype(np.int32)
+    uk_v = uniq_keys >> np.int64(4)
+    uk_c = (uniq_keys & np.int64(15)).astype(np.int32)
 
     # Since uniq_keys is sorted by (v, chart), each vertex's entries form a contiguous run.
     run_starts = np.flatnonzero(np.concatenate([[True], uk_v[1:] != uk_v[:-1]]))
@@ -913,18 +1174,61 @@ class LooReport:
 
 
 def _sample_basis_slopes(sample: VanillaCarSample) -> dict[str, float]:
-    """Per-car closed-form OLS slope `dot(b, d) / dot(b, b)` for each present crush term."""
+    """Per-car closed-form OLS slopes (joint OLS for overlapping terms on one axis)."""
     lo, hi = _box_bounds(sample.box, sample.positions)
     basis = _crush_basis(sample.positions, sample.roles, lo, hi)
-    slopes: dict[str, float] = {}
+    n = len(sample.positions)
+    by_axis: dict[int, list[str]] = defaultdict(list)
+    nz_support: dict[str, np.ndarray] = {}
     for term, axis in _CRUSH_TERM_AXIS:
         entry = basis.get(term)
         if entry is None:
             continue
         mask, vec = entry
-        energy = float(np.dot(vec, vec))
-        if energy > _MIN_BASIS_ENERGY:
-            slopes[term] = float(np.dot(vec, sample.disp[mask, axis])) / energy
+        sup = np.zeros(n, dtype=bool)
+        sup[mask] = vec != 0.0
+        if sup.any():
+            by_axis[axis].append(term)
+            nz_support[term] = sup
+
+    slopes: dict[str, float] = {}
+    for axis, tlist in by_axis.items():
+        used: set[str] = set()
+        for t0 in tlist:
+            if t0 in used:
+                continue
+            comp = [t0]
+            used.add(t0)
+            m_union = nz_support[t0].copy()
+            changed = True
+            while changed:
+                changed = False
+                for t1 in tlist:
+                    if t1 not in used and (m_union & nz_support[t1]).any():
+                        comp.append(t1)
+                        used.add(t1)
+                        m_union |= nz_support[t1]
+                        changed = True
+            if len(comp) == 1:
+                mask, vec = basis[comp[0]]
+                energy = float(np.dot(vec, vec))
+                if energy > _MIN_BASIS_ENERGY:
+                    slopes[comp[0]] = float(np.dot(vec, sample.disp[mask, axis])) / energy
+            else:
+                idx = np.flatnonzero(m_union)
+                pos_map = np.full(n, -1, dtype=np.int64)
+                pos_map[idx] = np.arange(len(idx))
+                x_mat = np.zeros((len(idx), len(comp)), dtype=np.float64)
+                for j, tk in enumerate(comp):
+                    mask, vec = basis[tk]
+                    loc = pos_map[np.flatnonzero(mask)]
+                    ok = loc >= 0
+                    x_mat[loc[ok], j] = vec[ok]
+                xtx = x_mat.T @ x_mat
+                if np.all(np.diag(xtx) > _MIN_BASIS_ENERGY) and float(np.linalg.cond(xtx)) < 1e6:
+                    coef = np.linalg.solve(xtx, x_mat.T @ sample.disp[idx, axis])
+                    for j, tk in enumerate(comp):
+                        slopes[tk] = float(coef[j])
     return slopes
 
 

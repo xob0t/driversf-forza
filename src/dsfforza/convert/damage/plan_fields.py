@@ -217,13 +217,58 @@ def _attach_tri_caches(
     f._tri_meta = (n, cell, lo, hi, pairs, paint)
 
 
+def _split_front_structure_tris(layout) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Split non-detachable chassis triangles (`layout.panel_tris[38]`) into front-structure
+    (`role 37`: ahead of `_front_crumple_zone` and below bonnet height `y_fmax`, matching
+    vanilla's 100% below-bonnet / 89.4% front-zone `role 37` geometry) and rear/cabin
+    chassis (`role 38`), preserving per-triangle paint flags."""
+    from dsfforza.convert.damage import mesh_fields
+
+    raw_38 = layout.panel_tris.get(38)
+    if raw_38 is None or not len(raw_38):
+        return None
+    pboxes = dict(layout.panels)
+    if layout.windscreen is not None:
+        pboxes[mesh_fields.GLASS_ROLE] = layout.windscreen[0]
+    lo = np.asarray(layout.body_box.lo, dtype=np.float64)
+    hi = np.asarray(layout.body_box.hi, dtype=np.float64)
+    empty_pos = np.empty((0, 3), dtype=np.float64)
+    empty_rol = np.empty(0, dtype=np.int32)
+    z_fmin, y_fmax, front_depth, _ = mesh_fields._front_crumple_zone(empty_pos, empty_rol, lo, hi, pboxes)
+    if front_depth <= 1e-3:
+        return None
+    cent = raw_38.mean(axis=1)
+    is_37 = (cent[:, 2] >= z_fmin) & (cent[:, 1] <= y_fmax)
+    if not is_37.any() or is_37.all():
+        return None
+    paint_map = getattr(layout, "panel_tris_paint", None)
+    raw_paint = paint_map.get(38) if paint_map is not None else None
+    if raw_paint is not None and len(raw_paint) == len(raw_38):
+        paint_38 = np.asarray(raw_paint, dtype=bool)
+    else:
+        paint_38 = np.ones(len(raw_38), dtype=bool)
+    return raw_38[is_37], paint_38[is_37], raw_38[~is_37], paint_38[~is_37]
+
+
 def _panel_norm_tris(
-    panel: Panel, box: Box, layout, centre: np.ndarray, half_size: np.ndarray
+    panel: Panel,
+    box: Box,
+    layout,
+    centre: np.ndarray,
+    half_size: np.ndarray,
+    *,
+    split_37_38: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
     """Normalised triangle corners, unit face normals and per-triangle paint flags for one BODY panel."""
     if panel.role not in BODY:
         return None
-    raw_tris = None if panel.role == 37 else layout.panel_tris.get(panel.role)
+    raw_paint = None
+    if split_37_38 is not None and panel.role == 37:
+        raw_tris, raw_paint = split_37_38[0], split_37_38[1]
+    elif split_37_38 is not None and panel.role == 38:
+        raw_tris, raw_paint = split_37_38[2], split_37_38[3]
+    else:
+        raw_tris = None if panel.role == 37 else layout.panel_tris.get(panel.role)
     has_real = raw_tris is not None and len(raw_tris) > 0
     if not has_real and panel.role in SWINGS:
         chassis_tris = layout.panel_tris.get(38)
@@ -235,8 +280,10 @@ def _panel_norm_tris(
     valid = clen > 1e-12
     if not valid.any():
         return None
-    paint_map = getattr(layout, "panel_tris_paint", None)
-    raw_paint = paint_map.get(panel.role) if (has_real and paint_map is not None) else None
+    if raw_paint is None and has_real:
+        paint_map = getattr(layout, "panel_tris_paint", None)
+        if paint_map is not None:
+            raw_paint = paint_map.get(panel.role)
     if raw_paint is not None and len(raw_paint) == len(tri_arr):
         paint_ok = np.asarray(raw_paint, dtype=bool)[valid]
     else:
@@ -255,6 +302,8 @@ def _build_host_free_field(
     ref_box = norm_box if norm_box is not None else layout.body_box
     centre = np.asarray(ref_box.centre, dtype=np.float64)
     half_size = np.maximum(np.asarray(ref_box.size, dtype=np.float64) * 0.5, 1e-3)
+    has_r37 = any(p.role == 37 for p in panels.values())
+    split_37_38 = _split_front_structure_tris(layout) if has_r37 else None
 
     points: list[tuple[float, float, float]] = []
     disp: list[tuple[float, float, float]] = []
@@ -286,7 +335,7 @@ def _build_host_free_field(
         all_norm.extend(norm_c)
         by_pair[pair] = Grid(norm_c, list(range(base_idx, base_idx + len(corners))))
 
-        panel_tris = _panel_norm_tris(panel, box, layout, centre, half_size)
+        panel_tris = _panel_norm_tris(panel, box, layout, centre, half_size, split_37_38=split_37_38)
         if panel_tris is not None:
             nt, n_ok, paint_ok = panel_tris
             nt_chunks.append(nt)
