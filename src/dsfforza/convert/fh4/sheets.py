@@ -60,6 +60,8 @@ from .materials import (
     MASK_TINT_ENABLED,
     MASK_TINT_GLASS,
     MASK_TINT_MAP,
+    METAL_EMISSIVE_CH2_SHADERS,
+    METAL_EMISSIVE_SHADERS,
     OPACITY,
     PATTERN_GLASS_SHADERS,
     PATTERN_MASK,
@@ -139,7 +141,40 @@ def _surface_cells(paths, count):
     return cells
 
 
-def _surface_window(draws, size, tiling, capacity):
+def _padded_bounds_ch(model, mesh, source_size, channel: int = 0):
+    """Bound TEXCOORD<channel> domain without clipping or rescaling."""
+    if channel == 0:
+        return _padded_bounds(model, mesh, source_size)
+    from dsfforza.convert.fh4_dials import _aligned_bounds
+
+    uv = model.vertex_layouts[mesh.vertex_layout_id].elements.get(f"TEXCOORD{channel}")
+    transforms = getattr(mesh, "uv_transforms", None)
+    if getattr(uv, "format", None) != 35 or not transforms or len(transforms) <= channel or transforms[channel] is None:
+        return None
+    transform = np.asarray(transforms[channel], dtype=float)
+    if transform.shape != (2, 2) or not np.isfinite(transform).all():
+        return None
+    offset, scale = transform.T
+    ends = np.array([offset, offset + scale]) * source_size
+    return _aligned_bounds(ends.min(0), ends.max(0))
+
+
+def _joint_window_ch(draws, source_size, channel: int = 0):
+    if channel == 0:
+        return joint_gauge_window(draws, source_size, (math.inf, math.inf))
+    from dsfforza.convert.fh4_dials import GaugeWindow
+
+    if not draws:
+        return None
+    bounds = [_padded_bounds_ch(model, mesh, source_size, channel) for model, mesh in draws]
+    if any(b is None for b in bounds):
+        return None
+    lo = np.minimum.reduce([b[0] for b in bounds])
+    hi = np.maximum.reduce([b[1] for b in bounds])
+    return GaugeWindow(source_size, tuple(lo.tolist()), tuple((hi - lo).tolist()))
+
+
+def _surface_window(draws, size, tiling, capacity, *, channel: int = 0):
     # The VS expands UNORM16, then the PS scales the unflipped coordinates.
     # Keep the full repeat domain and padding. Reduce resolution only along
     # axes which overflow the available sheet cell.
@@ -153,7 +188,7 @@ def _surface_window(draws, size, tiling, capacity):
     scale = np.asarray(size)
     while True:
         effective = tuple(scale * tiling)
-        window = joint_gauge_window(draws, effective, (math.inf, math.inf))
+        window = _joint_window_ch(draws, effective, channel)
         if window is None:
             return None
         if window.fits(capacity):
@@ -174,8 +209,8 @@ def _inset_cell(cell: tuple[int, int, int, int]) -> tuple[int, int, int, int] | 
     return (x + ALIGN, y + ALIGN, iw, ih) if iw > 0 and ih > 0 else None
 
 
-def _uv_window(draws, size, tiling, capacity):
-    """Fallback periodic GaugeWindow from decoded UV0 when uv_transforms is absent."""
+def _uv_window(draws, size, tiling, capacity, *, channel: int = 0):
+    """Fallback periodic GaugeWindow from decoded TEXCOORD<channel> when uv_transforms is absent."""
     from dsfforza.convert.dsf_materials import ALIGN, PAD
     from dsfforza.convert.fh4_dials import GaugeWindow, _aligned_bounds
 
@@ -189,9 +224,9 @@ def _uv_window(draws, size, tiling, capacity):
         if not len(indices):
             continue
         model_uvs = getattr(model, "uvs", None)
-        if not model_uvs or start < 0 or start + len(xyz) > len(model_uvs[0]):
+        if not model_uvs or len(model_uvs) <= channel or start < 0 or start + len(xyz) > len(model_uvs[channel]):
             return None
-        uv = np.asarray(model_uvs[0][start : start + len(xyz)], dtype=float)[indices]
+        uv = np.asarray(model_uvs[channel][start : start + len(xyz)], dtype=float)[indices]
         if not len(uv) or not np.isfinite(uv).all():
             return None
         uvs.append(uv * (1.0, -1.0) + (0.0, 1.0))
@@ -431,6 +466,13 @@ def _emission_maps(shader, fields):
                 yield 2408123936, 694459652, 0
         if enabled(fh4_lamps.LIGHT_MASK_ENABLED):
             yield 70589296, 734603102, 0
+    elif shader in METAL_EMISSIVE_SHADERS:
+        # m_ch1 PS L748/L833-843, int_m_ch1 PS L159/L189-213: UV0 * 763429556;
+        # m_ch2 PS L194/L824-832, int_m_ch2 PS L114/L188-209: UV1 * (2964886654, 3436818853).
+        # Strictly gated by EMISSIVE_ENABLED (200487307).
+        if enabled(fh4_lamps.EMISSIVE_ENABLED):
+            ch = int(shader in METAL_EMISSIVE_CH2_SHADERS)
+            yield 1156339763, (fh4_emblems.CH2_TILING if ch else 763429556), ch
 
 
 def _sample_channel(image, x, y, channel="R"):
@@ -643,7 +685,7 @@ def _b2_emission_alpha(window, draws, ns, shader, fields, mask_lin, mask_cache):
     return np.clip(m * col_w, 0.0, 1.0)
 
 
-def _lamp_image(window, rgb, maps, colour, draws, *, b2_alpha=None):
+def _lamp_image(window, rgb, maps, colour, draws, *, b2_alpha=None, cell_channel: int = 0):
     w, h = window.size
     x, y = (
         (np.arange(n) + off + 0.5) / scale
@@ -672,14 +714,14 @@ def _lamp_image(window, rgb, maps, colour, draws, *, b2_alpha=None):
         for item in maps:
             if item[0] == "lin_plane":
                 _, plane, (sx, sy), channel = item
-                if channel:
+                if channel != cell_channel:
                     alpha *= _project_uv_plane(window, draws, plane, (sx, sy), channel=channel)
                 else:
                     mip = _downsample_plane(plane, window, (sx, sy))
                     alpha *= _sample_wrap(mip, x[None, :] * sx, y * sy)
             else:
                 src, (sx, sy), channel = item
-                if channel:
+                if channel != cell_channel:
                     alpha *= _project_ch2(window, draws, src, (sx, sy))
                 else:
                     alpha *= _sample_channel(src, x * sx, y * sy)
@@ -942,6 +984,46 @@ def _valid_tiling2(fields: dict, key: int) -> tuple[float, float] | None:
         return None
     sx, sy = _finite_nonbool(items[0]), _finite_nonbool(items[1])
     return (sx, sy) if sx is not None and sy is not None else None
+
+
+def _valid_tiling(fields: dict, key: int | tuple[int, int]) -> tuple[float, float] | None:
+    """Validate a 2-component tiling vector or split (ku, kv) scalar tiling pair."""
+    if isinstance(key, tuple):
+        if len(key) != 2 or key[0] not in fields or key[1] not in fields:
+            return None
+        sx = _finite_nonbool(getattr(fields[key[0]], "value", None))
+        sy = _finite_nonbool(getattr(fields[key[1]], "value", None))
+        return (sx, sy) if sx is not None and sy is not None else None
+    return _valid_tiling2(fields, key)
+
+
+def _mean_plane_alpha(draws, plane: np.ndarray, tiling: tuple[float, float], *, channel: int = 0) -> float:
+    """Fallback linear mean alpha on UV footprint (or full plane) when a window cannot fit."""
+    if tiling == (0.0, 0.0):
+        z = np.array([0.0])
+        return float(_sample_wrap(plane, z, z)[0])
+    h, w = plane.shape
+    hit = np.zeros((h, w), dtype=bool)
+    any_decoded = False
+    for model, mesh in draws:
+        mask = _draw_hit_mask(model, mesh, h, w, tiling, channel=channel)
+        if mask is not None:
+            any_decoded = True
+            hit |= mask
+            if hit.all():
+                break
+    return float(plane[hit].mean()) if (any_decoded and hit.any()) else float(plane.mean())
+
+
+def _lamp_fallback_image(shader: str, rgb, maps, draws, cell_size: tuple[int, int]) -> Image.Image:
+    """Fallback flat Lights cell when no periodic UV window fits."""
+    if shader in METAL_EMISSIVE_SHADERS and maps:
+        mean_a = 1.0
+        for item in maps:
+            if item[0] == "lin_plane":
+                mean_a *= _mean_plane_alpha(draws, item[1], item[2], channel=item[3])
+        return Image.new("RGBA", cell_size, (*rgb, round(min(max(mean_a, 0.0), 1.0) * 255)))
+    return Image.new("RGBA", cell_size, rgb)
 
 
 def _draw_hit_mask(model, mesh, h: int, w: int, tiling: tuple[float, float], *, channel: int = 0) -> np.ndarray | None:
@@ -1251,6 +1333,7 @@ class Sheets:
         self.ns = ns
         self.cells = {}
         self.lamp_cells = {}
+        self.lamp_uv_channels = {}
         self.lamp_images = {}
         self.backings = []
         self.emissions = []
@@ -1534,6 +1617,13 @@ class Sheets:
         for key, scale, ch in _emission_maps(shader, fields):
             if rgb_alpha is not None and (key, scale, ch) == rgb_alpha[0]:
                 maps.append(("lin_plane", rgb_alpha[1], rgb_alpha[2], ch))
+            elif shader in METAL_EMISSIVE_SHADERS:
+                path = getattr(fields.get(key), "path", None)
+                tiling = _valid_tiling(fields, scale)
+                cache = mask_cache if mask_cache is not None else {}
+                plane = _decode_lens_mask_red(self.ns, path, cache) if path and tiling is not None else None
+                if plane is not None:
+                    maps.append(("lin_plane", plane, tiling, ch))
             elif m := load(key, scale):
                 maps.append((*m, ch))
         colour_map = self._lamp_colour_map(shader, fields, load, lens=lens, mask_cache=mask_cache, rgb_cache=rgb_cache)
@@ -1751,11 +1841,12 @@ class Sheets:
             rgb = (
                 self._lamp_lens_rgb(mat, rgb_cache)
                 if (lens or mat.params.shader_name in PATTERN_GLASS_SHADERS)
-                else swatch(self.ns, mat, texture_fallback=True)
+                else swatch(self.ns, mat, texture_fallback=True, lamp=True)
             )
             if rgb is None:
                 continue
             draws = [(entry[0], entry[1]) for entry in group]
+            uv_ch = 1 if (not lens and mat.params.shader_name in METAL_EMISSIVE_CH2_SHADERS) else 0
             chroma, rgb_alpha = (
                 self._resolve_lamp_emission(mat, draws, rgb_cache, mask_cache) if active else (None, None)
             )
@@ -1780,16 +1871,22 @@ class Sheets:
                 else None
             )
             size = np.ceil(np.max(size_terms, axis=0)) if size_terms else None
-            fit = _surface_window(draws, np.maximum(size, 1), (1, 1), (cw, ch)) if size is not None else None
-            if fit is None and lens and size is not None and all(hasattr(m, "uvs") for m, _ in draws):
-                fit = _uv_window(draws, np.maximum(size, 1), (1, 1), (cw, ch))
+            fit = (
+                _surface_window(draws, np.maximum(size, 1), (1, 1), (cw, ch), channel=uv_ch)
+                if size is not None
+                else None
+            )
+            if fit is None and (lens or uv_ch != 0) and size is not None and all(hasattr(m, "uvs") for m, _ in draws):
+                fit = _uv_window(draws, np.maximum(size, 1), (1, 1), (cw, ch), channel=uv_ch)
             if fit:
                 window = fit[0]
-                image = _lamp_image(window, rgb, maps, colour_map, draws, b2_alpha=b2_alpha)
+                image = _lamp_image(window, rgb, maps, colour_map, draws, b2_alpha=b2_alpha, cell_channel=uv_ch)
             else:
                 window = None
-                image = Image.new("RGBA", (cw, ch), rgb)
+                image = _lamp_fallback_image(mat.params.shader_name, rgb, maps, draws, (cw, ch))
             self.lamp_cells[key] = window, (x, y), image.size
+            if uv_ch:
+                self.lamp_uv_channels[key] = uv_ch
             self.lamp_images[x, y] = image
             if not lens and (pbr := backing_pbr(mat.params)) is not None:
                 self.backings.append((x / SIZE, y / SIZE, (x + cw) / SIZE, (y + ch) / SIZE, pbr))
@@ -2330,15 +2427,18 @@ class Sheets:
         return atlas_uv(samples, *pos, *self.images[pos].size)
 
     @staticmethod
-    def _cell_uv(cell, model, start, count):
+    def _cell_uv(cell, model, start, count, *, channel: int = 0):
         window, pos, size = cell
-        if window is None:
+        uvs = getattr(model, "uvs", None)
+        if window is None or not uvs or len(uvs) <= channel:
             return [tuple((np.asarray(size) / 2 + pos) / SIZE)] * count
-        uv = np.asarray(model.uvs[0][start : start + count], dtype=float)
+        uv = np.asarray(uvs[channel][start : start + count], dtype=float)
         return [tuple(p) for p in (window.pixels(uv) + pos) / SIZE]
 
     def lamp_uv(self, mat, model, start, count):
-        return self._cell_uv(self.lamp_cells[id(mat)], model, start, count)
+        return self._cell_uv(
+            self.lamp_cells[id(mat)], model, start, count, channel=self.lamp_uv_channels.get(id(mat), 0)
+        )
 
     def _swatch_rgb(self, mat, model, start: int, count: int, mesh=None):
         if self.rotors and model is not None:
