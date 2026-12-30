@@ -261,10 +261,9 @@ def _active_slots(shader: str, fields: dict[int, Any], *, mat: Any = None) -> It
 
 def active_paths(mat: Any) -> tuple[str, ...]:
     """Paths bound to the active texture slots of a badge shader, or () if invalid."""
-    shader = getattr(getattr(mat, "params", None), "shader_name", None)
-    if shader not in _BAKE_SHADERS:
+    shader, fields = fh4_paint.effective_livery_params(mat)
+    if shader not in _BAKE_SHADERS or fields is None:
         return ()
-    fields = mat.params.parameters
     try:
         return tuple(
             path for key, _ in _active_slots(shader, fields, mat=mat) if (path := _slot_path(mat, fields, key))
@@ -276,10 +275,11 @@ def active_paths(mat: Any) -> tuple[str, ...]:
 class _Inputs:
     def __init__(self, mat: Any, load: Loader):
         self.mat = mat
-        self.shader = mat.params.shader_name
-        self.fields = mat.params.parameters
-        if self.shader not in _BAKE_SHADERS:
+        shader, fields = fh4_paint.effective_livery_params(mat)
+        if shader not in _BAKE_SHADERS or fields is None:
             raise UnsupportedBadgeError("unknown badge shader")
+        self.shader = shader
+        self.fields = fields
         self.textures = {}
         self.shape = (1, 1)
         self.tiling = None

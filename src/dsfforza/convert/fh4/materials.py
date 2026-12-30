@@ -918,7 +918,7 @@ def _pre_lens_role(kind, part, name, mat, sheets=None):
     if kind == "Wheels":
         return "rim" if name == "wheel_emblem" else name
     shader = mat.params.shader_name
-    if getattr(mat, "mfr_nodraw", False) or shader in ("nodraw", "gls_backface_totalinternalreflection"):
+    if getattr(mat, "mfr_nodraw", False) is True or shader in ("nodraw", "gls_backface_totalinternalreflection"):
         return None
     if shader == WINDSCREEN_LIVERY and kind != "Windows" and blended_banner(mat):
         return INTERIOR_BANNER
@@ -1065,7 +1065,7 @@ def backing_technique(tech, params):
 def fallback_role(kind, part, mat):
     if section_name(kind, part) in ("interior", "steering_wheel"):
         return "interior"
-    if getattr(mat, "primary_paint", False):
+    if getattr(mat, "primary_paint", False) is True:
         return "body_fh4"
     # car_limotintglass writes only the opaque reflection target. Reuse the
     # named gls_limotint technique for unnamed exterior trim (fh4-glass.md).
@@ -2310,6 +2310,14 @@ def _carpaint_param_rgb(params, key, fallback_hash) -> tuple[int, int, int] | No
     return tuple(round(paint.linear_to_srgb(min(max(x, 0.0), 1.0)) * 255) for x in col) if col is not None else None
 
 
+def _mat_t17_path(mat, params) -> str | None:
+    override = getattr(mat, "mfr_livery_t17", None)
+    if isinstance(override, str) and override:
+        return override
+    path = getattr(params.get(CARPAINT_DIFFUSE_TEX), "path", None) if isinstance(params, dict) else None
+    return path if isinstance(path, str) else None
+
+
 def _carpaint_liverylerp_swatch(ns, mat, params, keys) -> tuple[bool, tuple[int, int, int] | None]:
     """Decode carpaint_liverylerp fallback swatch without ever picking neon-green PaintColorGroup."""
     if not isinstance(params, dict):
@@ -2319,7 +2327,7 @@ def _carpaint_liverylerp_swatch(ns, mat, params, keys) -> tuple[bool, tuple[int,
     if diff_field is None and diff_sw != CARPAINT_DIFFUSE_TEX_SWITCH:
         diff_field = params.get(CARPAINT_DIFFUSE_TEX_SWITCH)
     if getattr(diff_field, "value", None) is True:
-        t17_path = getattr(mat, "mfr_livery_t17", None) or getattr(params.get(CARPAINT_DIFFUSE_TEX), "path", None)
+        t17_path = _mat_t17_path(mat, params)
         cutout = getattr(params.get(CARPAINT_ALPHA_SWITCH), "value", None) is True
         if (rgb := _t17_visible_mean(ns, t17_path, cutout=cutout)) is not None:
             return True, rgb
@@ -2331,7 +2339,7 @@ def _carpaint_liverylerp_swatch(ns, mat, params, keys) -> tuple[bool, tuple[int,
 
 def _carpaint_textured_fallback(ns, mat, params, keys, mfr_rgb) -> tuple[int, int, int] | None:
     """Resolve fallback swatch for ch1d=True carpaint without ever reading disabled UniqueBase."""
-    t17_path = getattr(mat, "mfr_livery_t17", None) or getattr(params.get(CARPAINT_DIFFUSE_TEX), "path", None)
+    t17_path = _mat_t17_path(mat, params)
     cutout = getattr(params.get(CARPAINT_ALPHA_SWITCH), "value", None) is True
     if (rgb := _t17_visible_mean(ns, t17_path, cutout=cutout)) is not None:
         return rgb
@@ -2363,6 +2371,10 @@ def _carpaint_solid_param(params, keys) -> tuple[int, int, int] | None:
 
 def _carpaint_swatch(ns, mat, shader, params, keys) -> tuple[bool, tuple[int, int, int] | None]:
     """Decode carpaint_standard(_interior/_flakeglossmask)/liverylerp without disabled UniqueBase red."""
+    if getattr(mat, "mfr_livery_ref", None) is not None:
+        eff_shader, eff_params = fh4_paint.effective_livery_params(mat)
+        if eff_shader is not None and eff_params is not None:
+            shader, params = eff_shader, eff_params
     if shader == CARPAINT_LIVERYLERP:
         return _carpaint_liverylerp_swatch(ns, mat, params, keys)
     if shader in BANNER_SHADERS:
@@ -2375,7 +2387,7 @@ def _carpaint_swatch(ns, mat, shader, params, keys) -> tuple[bool, tuple[int, in
     if shader not in CARPAINT_SWATCH_SHADERS:
         return False, None
     mfr_rgb = _valid_srgb_swatch(getattr(mat, "mfr_paint", None))
-    if getattr(mat, "mfr_solid_override", False) and mfr_rgb is not None:
+    if getattr(mat, "mfr_solid_override", False) is True and mfr_rgb is not None:
         return True, mfr_rgb
     uniq_sw = getattr(keys, "UniqueBaseColorSwitchBool", None) if keys is not None else None
     diff_sw = getattr(keys, "CH1DiffuseTextureSwitchBool", None) if keys is not None else None

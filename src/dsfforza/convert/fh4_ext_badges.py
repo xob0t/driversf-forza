@@ -111,15 +111,17 @@ def _is_ch1_art_cutout(mat: Any) -> bool:
 
 def _is_primary_body_carpaint(mat: Any) -> bool:
     """Preserve selectable DSF body_fh4 panels on PRIMARY_PAINT_MASKS + bare carpaint slots."""
-    mask = getattr(mat, "paint_mask", None)
     name = getattr(mat, "name", None)
-    if not isinstance(mask, int) or isinstance(mask, bool) or mask not in fh4_paint.PRIMARY_PAINT_MASKS:
+    if not isinstance(name, str) or name.lower().split("|")[0] != "carpaint":
         return False
-    return isinstance(name, str) and name.lower().split("|")[0] == "carpaint"
+    for attr in ("paint_mask", "raw_paint_mask"):
+        mask = getattr(mat, attr, None)
+        if isinstance(mask, int) and not isinstance(mask, bool) and mask in fh4_paint.PRIMARY_PAINT_MASKS:
+            return True
+    return False
 
 
-def _is_livery_or_banner(shader: str, mat: Any) -> bool:
-    fields = getattr(getattr(mat, "params", None), "parameters", None)
+def _is_livery_or_banner(shader: str, mat: Any, fields: dict[int, Any] | None) -> bool:
     if not isinstance(fields, dict):
         return False
     if shader in bake.LIVERY_CARPAINT_SHADERS:
@@ -131,22 +133,20 @@ def _is_livery_or_banner(shader: str, mat: Any) -> bool:
             or getattr(fields.get(bake.PAINT_METALLIC_MAP_SWITCH), "value", None) is not False
         ):
             return False
-        path = getattr(mat, "mfr_livery_t17", None) or getattr(fields.get(bake.PAINT_DIFFUSE_TEX), "path", None)
-        return not fh4_paint.is_placeholder_t17(path)
+        return not fh4_paint.is_placeholder_t17(bake._slot_path(mat, fields, bake.PAINT_DIFFUSE_TEX))
     if shader == bake.CARPAINT_LIVERYLERP:
         if _is_primary_body_carpaint(mat):
             return False
         if getattr(fields.get(bake.PAINT_DIFFUSE_TEX_SWITCH), "value", None) is not True:
             return False
-        path = getattr(mat, "mfr_livery_t17", None) or getattr(fields.get(bake.PAINT_DIFFUSE_TEX), "path", None)
-        return not fh4_paint.is_placeholder_t17(path)
+        return not fh4_paint.is_placeholder_t17(bake._slot_path(mat, fields, bake.PAINT_DIFFUSE_TEX))
     if shader in bake.BANNER_SHADERS:
         use_tex = getattr(fields.get(bake.BANNER_DIFFUSE_SWITCH), "value", None)
         use_alpha = getattr(fields.get(bake.PAINT_ALPHA_SWITCH), "value", None)
         if not isinstance(use_tex, bool) or not isinstance(use_alpha, bool):
             return False
         if use_tex or use_alpha:
-            return not fh4_paint.is_placeholder_t17(getattr(fields.get(bake.PAINT_DIFFUSE_TEX), "path", None))
+            return not fh4_paint.is_placeholder_t17(bake._slot_path(mat, fields, bake.PAINT_DIFFUSE_TEX))
         return True
     return False
 
@@ -154,20 +154,20 @@ def _is_livery_or_banner(shader: str, mat: Any) -> bool:
 def is_exterior_badge(kind: str, part: str, mat: Any) -> bool:
     """Filter exterior draws only. Wheels and driver art have separate owners."""
     if (
-        getattr(mat, "primary_paint", False)
-        or getattr(mat, "mfr_nodraw", False)
-        or getattr(mat, "mfr_solid_override", False)
+        getattr(mat, "primary_paint", False) is True
+        or getattr(mat, "mfr_nodraw", False) is True
+        or getattr(mat, "mfr_solid_override", False) is True
         or part_type(kind) in CABIN
         or part_type(kind) in ("Wheels", "Brakes", "TireCompound", "InteriorWindows", "ControlArm", "Plate")
         or part.casefold().startswith(("doorcard", "steeringwheel"))
     ):
         return False
-    shader = getattr(getattr(mat, "params", None), "shader_name", None)
+    shader, fields = fh4_paint.effective_livery_params(mat)
     if shader in bake.SHADERS:
         return True
     if shader == bake.DIFF_CH1_EMISSIVE:
         return _is_ch1_art_cutout(mat)
-    return isinstance(shader, str) and shader in bake.LIVERY_SHADERS and _is_livery_or_banner(shader, mat)
+    return isinstance(shader, str) and shader in bake.LIVERY_SHADERS and _is_livery_or_banner(shader, mat, fields)
 
 
 def _bounds(lo_px: np.ndarray, hi_px: np.ndarray) -> tuple[np.ndarray, tuple[int, int]]:
@@ -252,6 +252,25 @@ def _coordinates(draw: BadgeDraw, tile: bake.BadgeBake) -> np.ndarray:
     return pixels
 
 
+def _downsample_cutout(rgba: np.ndarray) -> np.ndarray:
+    """Alpha-weighted 2x2 RGB box filter for cutout tiles (avoids dark background fringe halos)."""
+    h, w = rgba.shape[:2]
+    sh, sw = (2 if h >= 2 else 1), (2 if w >= 2 else 1)
+    nh, nw = h // sh, w // sw
+    blocks = rgba[: nh * sh, : nw * sw].reshape(nh, sh, nw, sw, 4)
+    rgb = blocks[..., :3].astype(np.float64)
+    a = blocks[..., 3:4].astype(np.float64)
+    a_sum = a.sum(axis=(1, 3))
+    a_mean = a.mean(axis=(1, 3))
+    rgb_weighted = (rgb * a).sum(axis=(1, 3))
+    rgb_plain = rgb.mean(axis=(1, 3))
+    rgb_out = np.where(a_sum > 0.0, rgb_weighted / np.where(a_sum > 0.0, a_sum, 1.0), rgb_plain)
+    out = np.empty((nh, nw, 4), dtype=np.uint8)
+    out[..., :3] = np.rint(np.clip(rgb_out, 0.0, 255.0)).astype(np.uint8)
+    out[..., 3:4] = np.rint(np.clip(a_mean, 0.0, 255.0)).astype(np.uint8)
+    return out
+
+
 @dataclass
 class _Group:
     tile: bake.BadgeBake
@@ -303,8 +322,12 @@ class _Group:
         return min_w < cur_w or min_h < cur_h
 
     def downsample(self) -> None:
-        data, w, h = dds.downsample(self.tile.rgba.tobytes(), *self.tile.rgba.shape[1::-1])
-        self.tile = replace(self.tile, rgba=np.frombuffer(data, np.uint8).reshape(h, w, 4))
+        if self.tile.is_cutout:
+            rgba = _downsample_cutout(self.tile.rgba)
+        else:
+            data, w, h = dds.downsample(self.tile.rgba.tobytes(), *self.tile.rgba.shape[1::-1])
+            rgba = np.frombuffer(data, np.uint8).reshape(h, w, 4)
+        self.tile = replace(self.tile, rgba=rgba)
 
     def install(self, plan: BadgePlan, x: int, y: int) -> None:
         (u, v), (w, h) = self.bounds()

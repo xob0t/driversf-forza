@@ -5,20 +5,23 @@ import math
 import os
 import struct
 
-from dsfforza.convert import fh4_emblems
+from dsfforza.convert import fh4_emblems, paint
 
 CARPAINT_SHADERS = ("carpaint_standard", "carpaint_standard_interior")
 LIVERY_CARPAINT_SHADERS = ("carpaint_standard", "carpaint_standard_flakeglossmask")
 PRIMARY_PAINT_MASKS = (1, 4, 8, 16)
 # carpaint_standardCarLightScenario.pc.pso CBMP & TXMP hashes (research/fh4-paint.md).
+CARPAINT_BASE_COLOUR = 3234539552  # CB0[0][2] PaintColorColorParam (type 1 linear RGBA)
 CARPAINT_METALLIC_F0 = 2752865311  # CB0[0][3] metallic/flake F0 (type 0 vector)
+CARPAINT_GROUP_SWITCH = 2013285020  # CB0[0][14].y ColorGroupSwitchBool
 CARPAINT_DIFFUSE_TEX_SWITCH = 1902750849  # CB0[0][14].w CH1DiffuseTextureSwitchBool
+CARPAINT_UNIQUE_COL_SWITCH = 3789039613  # CB0[0][15].x UniqueBaseColorSwitchBool
 CARPAINT_DIFFUSE_TEX = 3165326196  # T8[17] diffuse/livery texture
 _PLACEHOLDER_T17_PREFIXES = ("defaultch1_diff", "defaultshader", "ch1_normao_diffopac_diff")
 
 
-def material_flags(stream):
-    """Read the two CarRenderModel11 v16 arrays skipped by the pinned reader."""
+def _read_material_flags(stream) -> tuple[dict[str, int], dict[str, int]]:
+    """Read CarRenderModel11 v16 overrides and paint masks, returning (filtered, raw)."""
     # Starts immediately after the model version. Path, 4x4 transform, LOD,
     # bone, bone index, one flag byte and draw groups precede the overrides.
     stream.read_string()
@@ -30,14 +33,21 @@ def material_flags(stream):
         overrides.add(stream.read_string())
         stream.seek(stream.read_u32(), os.SEEK_CUR)
     flags = {}
+    raw_flags = {}
     for _ in range(stream.read_u32()):
         name = stream.read_string()
         mask = stream.read_u32()
+        raw_flags[name] = mask
         # Override bundles can change the shader and switches. Keep their
         # existing path until the override data is applied.
         if name not in overrides:
             flags[name] = mask
-    return flags
+    return flags, raw_flags
+
+
+def material_flags(stream):
+    """Read the two CarRenderModel11 v16 arrays skipped by the pinned reader."""
+    return _read_material_flags(stream)[0]
 
 
 def bind(ns):
@@ -50,7 +60,7 @@ def bind(ns):
         if self.version == 16:
             end = stream.tell()
             stream.seek(start + 2)
-            self.paint_flags = material_flags(stream)
+            self.paint_flags, self.raw_paint_flags = _read_material_flags(stream)
             stream.seek(end)
 
     model.deserialize = deserialize
@@ -69,6 +79,20 @@ def bind(ns):
 
         param_cls.deserialize = param_deserialize
         param_cls._wheel_paint_bound = True
+
+
+def effective_livery_params(mat) -> tuple[str | None, dict | None]:
+    """Return (shader_name, parameters) from mfr_livery_ref when attached, else mat.params."""
+    ref = getattr(mat, "mfr_livery_ref", None)
+    if ref is not None:
+        ref_shader = getattr(ref, "shader_name", None)
+        ref_params = getattr(ref, "parameters", None)
+        if isinstance(ref_shader, str) and isinstance(ref_params, dict):
+            return ref_shader, ref_params
+    params = getattr(mat, "params", None)
+    shader = getattr(params, "shader_name", None)
+    fields = getattr(params, "parameters", None)
+    return (shader if isinstance(shader, str) else None), (fields if isinstance(fields, dict) else None)
 
 
 def is_placeholder_t17(path: str | None) -> bool:
@@ -125,6 +149,28 @@ def _valid_mfr_rgb(rgb):
     ):
         return None
     return (round(rgb[0] * 255.0), round(rgb[1] * 255.0), round(rgb[2] * 255.0))
+
+
+def _ref_solid_srgb(ref_obj) -> tuple[int, int, int] | None:
+    """Decode PaintColorColorParam (linear RGB) from a solid carpaint_standard ref .materialbin."""
+    if getattr(ref_obj, "shader_name", None) != "carpaint_standard":
+        return None
+    params = getattr(ref_obj, "parameters", None)
+    if not isinstance(params, dict):
+        return None
+    if getattr(params.get(CARPAINT_UNIQUE_COL_SWITCH), "value", None) is True:
+        return None
+    if getattr(params.get(CARPAINT_GROUP_SWITCH), "value", None) is True:
+        return None
+    val = getattr(params.get(CARPAINT_BASE_COLOUR), "value", None)
+    if not isinstance(val, (tuple, list)) or len(val) < 3:
+        return None
+    if not all(
+        isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c) and 0.0 <= c <= 1.0
+        for c in val[:3]
+    ):
+        return None
+    return tuple(round(paint.linear_to_srgb(float(c)) * 255.0) for c in val[:3])
 
 
 def _mfr_finish_rgb(mask, mfr_groups):
@@ -216,8 +262,10 @@ def _apply_mfr_ref(lib, material, mask, mfr_materials, diff_sw_key) -> bool:
         ref_t17 = getattr(ref_params.get(CARPAINT_DIFFUSE_TEX), "path", None) if isinstance(ref_params, dict) else None
         if not is_placeholder_t17(ref_t17):
             material.mfr_livery_t17 = ref_t17
+            material.mfr_livery_ref = ref_obj
     elif ref_ch1d is False or ref_shader == "carpaint_pbc":
-        material.mfr_paint = mfr_rgb
+        solid_rgb = _ref_solid_srgb(ref_obj) if ref_ch1d is False else None
+        material.mfr_paint = solid_rgb if solid_rgb is not None else mfr_rgb
         material.mfr_solid_override = True
     return False
 
@@ -240,13 +288,31 @@ def constant_paint(keys, material):
     )
 
 
+def _apply_wheel_emblem(lib, material, *, layered: bool) -> None:
+    name = material.name.lower().split("|")[0]
+    shader = material.params.shader_name
+    if name == "wheel_emblem":
+        material.wheel_emblem = fh4_emblems.image(lib.ns, material) or fh4_emblems.wheel_badge(lib.ns, material)
+    elif name in fh4_emblems.DIFFUSE_FOLDERS and shader == "carpaint_standard":
+        material.wheel_emblem = fh4_emblems.diffuse(lib.ns, material) or fh4_emblems.paint_cutout(lib.ns, material)
+    elif name in fh4_emblems.DIFFUSE_FOLDERS and shader in (
+        "badge_simplemetal",
+        "badge_ch1difnormglossao",
+        fh4_emblems.CLC,
+    ):
+        material.wheel_emblem = fh4_emblems.wheel_badge(lib.ns, material)
+    elif name == "wheel_badge" and not layered:
+        material.wheel_emblem = fh4_emblems.badge(lib.ns, material)
+
+
 def apply(lib, attachment, *, wheel=False):
     """Match full slot names, including the suffix after a vertical bar."""
     model = lib.model(lib.read(attachment.path))
     flags = getattr(attachment, "paint_flags", {})
-    if not flags:
+    raw_flags = getattr(attachment, "raw_paint_flags", {})
+    if not flags and not raw_flags:
         return model
-    keys = lib.ns["ShaderParameterName"]
+    keys = lib.ns.get("ShaderParameterName") if isinstance(lib.ns, dict) else None
     diff_sw_key = getattr(keys, "CH1DiffuseTextureSwitchBool", CARPAINT_DIFFUSE_TEX_SWITCH)
     mfr_groups = lib.ns.get("manufacturer_groups") if isinstance(lib.ns, dict) else None
     mfr_materials = lib.ns.get("manufacturer_materials") if isinstance(lib.ns, dict) else None
@@ -254,29 +320,16 @@ def apply(lib, attachment, *, wheel=False):
     # until their different lighting is mapped (RX-7, research/fh4-paint.md).
     layered = wheel and any(m.name.lower().startswith("wheel_emblem") for m in model.materials)
     for material in model.materials:
-        mask = flags.get(material.name)
+        if not wheel and isinstance(raw_flags, dict) and (raw_mask := raw_flags.get(material.name)) is not None:
+            material.raw_paint_mask = raw_mask
+        mask = flags.get(material.name) if isinstance(flags, dict) else None
         if wheel and mask == 0:
-            name = material.name.lower().split("|")[0]
-            shader = material.params.shader_name
-            if name == "wheel_emblem":
-                material.wheel_emblem = fh4_emblems.image(lib.ns, material) or fh4_emblems.wheel_badge(lib.ns, material)
-            elif name in fh4_emblems.DIFFUSE_FOLDERS and shader == "carpaint_standard":
-                material.wheel_emblem = fh4_emblems.diffuse(lib.ns, material) or fh4_emblems.paint_cutout(
-                    lib.ns, material
-                )
-            elif name in fh4_emblems.DIFFUSE_FOLDERS and shader in (
-                "badge_simplemetal",
-                "badge_ch1difnormglossao",
-                fh4_emblems.CLC,
-            ):
-                material.wheel_emblem = fh4_emblems.wheel_badge(lib.ns, material)
-            elif name == "wheel_badge" and not layered:
-                material.wheel_emblem = fh4_emblems.badge(lib.ns, material)
+            _apply_wheel_emblem(lib, material, layered=layered)
         if not wheel and mask is not None:
             material.paint_mask = mask
             if mask > 0 and _apply_mfr_ref(lib, material, mask, mfr_materials, diff_sw_key):
                 continue
-        if mask is None or not constant_paint(keys, material):
+        if mask is None or keys is None or not constant_paint(keys, material):
             continue
         if wheel:
             if mask == 0 and material.params.shader_name == "carpaint_standard":

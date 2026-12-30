@@ -4,6 +4,7 @@ import io
 import struct
 import unittest
 from types import SimpleNamespace as Obj
+from unittest.mock import Mock
 
 import numpy as np
 from tests.test_fh4_emblems import badge_metal_mat, bc7
@@ -311,7 +312,72 @@ class ManufacturerColorsRefTests(unittest.TestCase):
             ),
             "game:/media/cars/_library/materials/carcolors/viper_livery.materialbin": Obj(
                 shader_name="carpaint_standard",
-                parameters={1902750849: Obj(value=True), 3165326196: Obj(path=MFR_LIVERY)},
+                parameters={
+                    1902750849: Obj(value=True),
+                    3789039613: Obj(value=False),
+                    4030612271: Obj(value=False),
+                    3780761211: Obj(value=False),
+                    1948413061: Obj(value=1.0),
+                    2263846833: Obj(value=0.0),
+                    3165326196: Obj(path=MFR_LIVERY),
+                },
+            ),
+            "game:/media/cars/_library/materials/carcolors/gto_livery.materialbin": Obj(
+                shader_name="carpaint_standard",
+                parameters={
+                    1902750849: Obj(value=True),
+                    3789039613: Obj(value=False),
+                    4030612271: Obj(value=False),
+                    3780761211: Obj(value=True),
+                    1948413061: Obj(value=1.0),
+                    2263846833: Obj(value=0.0),
+                    3165326196: Obj(path=MFR_LIVERY),
+                },
+            ),
+            "game:/media/cars/_library/materials/carcolors/cj5_livery.materialbin": Obj(
+                shader_name="carpaint_standard",
+                parameters={
+                    1902750849: Obj(value=True),
+                    3789039613: Obj(value=False),
+                    4030612271: Obj(value=False),
+                    3780761211: Obj(value=False),
+                    1948413061: Obj(value=0.2),
+                    2263846833: Obj(value=0.5),
+                    2752865311: Obj(value=(0.9, 0.9, 0.9, 1.0)),
+                    3165326196: Obj(path=MFR_LIVERY),
+                },
+            ),
+            "game:/media/cars/_library/materials/carcolors/viper_red.materialbin": Obj(
+                shader_name="carpaint_standard",
+                parameters={
+                    1902750849: Obj(value=False),
+                    3789039613: Obj(value=False),
+                    2013285020: Obj(value=False),
+                    3234539552: Obj(
+                        value=(
+                            paint.srgb_to_linear(232 / 255),
+                            paint.srgb_to_linear(30 / 255),
+                            paint.srgb_to_linear(25 / 255),
+                            1.0,
+                        )
+                    ),
+                },
+            ),
+            "game:/media/cars/_library/materials/carcolors/coupe_cream.materialbin": Obj(
+                shader_name="carpaint_standard",
+                parameters={
+                    1902750849: Obj(value=False),
+                    3789039613: Obj(value=False),
+                    2013285020: Obj(value=False),
+                    3234539552: Obj(
+                        value=(
+                            paint.srgb_to_linear(233 / 255),
+                            paint.srgb_to_linear(224 / 255),
+                            paint.srgb_to_linear(181 / 255),
+                            1.0,
+                        )
+                    ),
+                },
             ),
         }
 
@@ -402,6 +468,120 @@ class ManufacturerColorsRefTests(unittest.TestCase):
         self.assertFalse(hasattr(real_mati, "mfr_livery_t17"))
         self.assertTrue(ext.is_exterior_badge("Doors", "doorlflivery", real_mati))
 
+    def test_mfr_tex_ref_binds_ref_alpha_switch_and_metallic_scalars(self):
+        mfr = _mfr_bin(
+            [
+                (2, (1.0, 0.0, 0.0), r"Game:\Media\cars\_library\materials\carcolors\viper_livery.materialbin"),
+                (64, (0.1, 0.1, 0.1), r"Game:\Media\cars\_library\materials\carcolors\gto_livery.materialbin"),
+                (1048576, (0.8, 0.0, 0.0), r"Game:\Media\cars\_library\materials\carcolors\cj5_livery.materialbin"),
+            ]
+        )
+        lib, _ = self._lib(mfr)
+        orig_read = lib.read
+        # DOD_ViperACR_16: modelbin placeholder has CH1AlphaSwitchBool=True, ref has False -> opaque!
+        viper = _carpaint_livery_mat(name="carPaint", t17=DEFAULT_CH1, alpha_on=True)
+        # PON_GTOJudge_69: modelbin has CH1AlphaSwitchBool=False, ref has True -> cutout!
+        gto = _carpaint_livery_mat(name="gto_stripe", t17=DEFAULT_CH1, alpha_on=False)
+        # jee_cj5renegade_76: modelbin has alpha_on=True, w_m=0.0; ref has alpha_on=False, w_m=0.5, F0_m=0.9.
+        cj5 = _carpaint_livery_mat(name="cj5_stripe", t17=DEFAULT_CH1, alpha_on=True, diffuse_scale=1.0, w_m=0.0)
+        lib.model = lambda _: Obj(materials=[viper, gto, cj5])
+        lib.read = lambda p: "model" if p == "m" else orig_read(p)
+        fh4_paint.apply(lib, Obj(path="m", paint_flags={"carPaint": 2, "gto_stripe": 64, "cj5_stripe": 1048576}))
+
+        # Texture with alpha=0 on left half (would be 100% clipped if modelbin's alpha_on=True were used).
+        rgba = np.zeros((4, 8, 4), dtype=np.uint8)
+        rgba[:, :4] = (200, 40, 40, 0)
+        rgba[:, 4:] = (200, 40, 40, 255)
+        tex = _rgba_dds(rgba, fmt=28)
+
+        tile_v = bake.bake_badge(viper, lambda _: tex)
+        self.assertFalse(tile_v.is_cutout)
+        self.assertTrue(np.all(tile_v.rgba[..., 3] == 255))
+
+        tile_g = bake.bake_badge(gto, lambda _: tex)
+        self.assertTrue(tile_g.is_cutout)
+        self.assertEqual(tile_g.rgba[0, 0, 3], 0)
+        self.assertEqual(tile_g.rgba[0, 7, 3], 255)
+
+        tile_c = bake.bake_badge(cj5, lambda _: tex)
+        self.assertFalse(tile_c.is_cutout)
+        r7 = np.array([200, 40, 40]) / 255.0
+        d = np.clip(r7 * 0.2, 0.0, 0.75)
+        r_base = 0.5 * d + 0.5 * (r7 * 0.9)
+        self.assertEqual(tuple(tile_c.rgba[0, 0, :3]), _ink(r_base * 0.96 + 0.04))
+
+    def test_mfr_solid_override_prefers_ref_paint_color_for_carpaint_standard(self):
+        # DOD_ViperSRT10ACR_08: mfr_rgb=(0,0,0), ref PaintColorColorParam=Viper Red (232,30,25).
+        # FOR_Coupe_32: mfr_rgb=(2,29,56), ref PaintColorColorParam=Cream (233,224,181).
+        # fer_fxxk_16: carpaint_pbc ref has no linear solid PaintColor -> keeps mfr_rgb.
+        mfr = _mfr_bin(
+            [
+                (2, (0.0, 0.0, 0.0), r"Game:\Media\cars\_library\materials\carcolors\viper_red.materialbin"),
+                (
+                    4,
+                    (2 / 255, 29 / 255, 56 / 255),
+                    r"Game:\Media\cars\_library\materials\carcolors\coupe_cream.materialbin",
+                ),
+                (
+                    1048576,
+                    (198 / 255, 193 / 255, 181 / 255),
+                    r"Game:\Media\cars\_library\materials\carcolors\pbc_blue.materialbin",
+                ),
+            ]
+        )
+        lib, ns = self._lib(mfr)
+        orig_read = lib.read
+        viper_s = _carpaint_livery_mat(name="viper_s", t17=DEFAULT_CH1)
+        coupe_s = _carpaint_livery_mat(name="coupe_s", t17=DEFAULT_CH1)
+        fxxk_s = _carpaint_livery_mat(name="fxxk_s", t17=DEFAULT_CH1)
+        lib.model = lambda _: Obj(materials=[viper_s, coupe_s, fxxk_s])
+        lib.read = lambda p: "model" if p == "m" else orig_read(p)
+        fh4_paint.apply(lib, Obj(path="m", paint_flags={"viper_s": 2, "coupe_s": 4, "fxxk_s": 1048576}))
+
+        self.assertEqual(fh4.swatch(ns, viper_s), (232, 30, 25))
+        self.assertEqual(fh4.swatch(ns, coupe_s), (233, 224, 181))
+        self.assertEqual(fh4.swatch(ns, fxxk_s), (198, 193, 181))
+
+    def test_raw_paint_mask_blocks_overridden_primary_body_carpaint(self):
+        # FOR_FiestaSTRX43_15 / FOR_FocusRSRXG10_16: overridden bare carPaint has paint_flags={}
+        # but raw_paint_flags={"carPaint": 4}; must stay on body_fh4 and never enter ext_badges.
+        # FOR_2_GT40_66 / EXO_ExocetOffRoad_18: overridden bare carPaint with raw_mask=2 IS admitted.
+        lib = Obj(ns={"ShaderParameterName": self.keys}, read=lambda p: p)
+        hood = _carpaint_livery_mat(name="carPaint", t17=REAL_LIVERY)
+        overlay = _carpaint_livery_mat(name="carPaint|bodylivery_a", t17=REAL_LIVERY)
+        lib.model = lambda _: Obj(materials=[hood, overlay])
+        fh4_paint.apply(
+            lib,
+            Obj(path="m", paint_flags={}, raw_paint_flags={"carPaint": 4, "carPaint|bodylivery_a": 2}),
+        )
+        self.assertEqual(getattr(hood, "raw_paint_mask", None), 4)
+        self.assertFalse(hasattr(hood, "paint_mask"))
+        self.assertFalse(ext.is_exterior_badge("Hood", "hood", hood))
+        self.assertEqual(fh4.role("Hood", "hood", hood), "body_fh4")
+
+        self.assertEqual(getattr(overlay, "raw_paint_mask", None), 2)
+        self.assertTrue(ext.is_exterior_badge("Platform", "bodylivery", overlay))
+
+        # Verify _read_material_flags captures both filtered and raw masks from a v16 stream.
+        def counted(text):
+            return struct.pack("<I", len(text)) + text.encode()
+
+        data = counted("hood") + bytes(66) + counted("<root>") + bytes(7)
+        data += struct.pack("<I", 1) + counted("carPaint") + counted("override_blob")
+        data += struct.pack("<I", 2) + counted("carPaint") + struct.pack("<I", 4)
+        data += counted("carPaint_livery") + struct.pack("<I", 2)
+
+        class Stream(io.BytesIO):
+            def read_u32(self):
+                return struct.unpack("<I", self.read(4))[0]
+
+            def read_string(self):
+                return self.read(self.read_u32()).decode()
+
+        filtered, raw = fh4_paint._read_material_flags(Stream(data))
+        self.assertEqual(filtered, {"carPaint_livery": 2})
+        self.assertEqual(raw, {"carPaint": 4, "carPaint_livery": 2})
+
     def test_bind_retains_metallic_f0_type0(self):
         class Param:
             def deserialize(self, stream):
@@ -484,6 +664,14 @@ class SwatchFailSafeAndGuardTests(unittest.TestCase):
         lerp_body.paint_mask = 1
         self.assertFalse(ext.is_exterior_badge("Platform", "body", lerp_body))
 
+    def test_mock_safety_on_mfr_flags(self):
+        # unittest.mock.Mock attributes are truthy; strict `is True` / isinstance checks prevent false suppression.
+        mat = Mock()
+        mat.name = "carPaint_livery"
+        mat.params = _carpaint_livery_mat(name="carPaint_livery").params
+        self.assertTrue(ext.is_exterior_badge("Doors", "doorlflivery", mat))
+        self.assertEqual(fh4.role("Doors", "doorlflivery", mat), "dsf_trim_art")
+
 
 class MipStepPackingTests(unittest.TestCase):
     def test_2048_livery_downsamples_while_preserving_sibling_badge(self):
@@ -515,6 +703,27 @@ class MipStepPackingTests(unittest.TestCase):
         r_badge = plan.routes[id(d_badge.mesh)]
         uv_b = r_badge.uv * ext.SIZE
         np.testing.assert_allclose(uv_b - uv_b[0], [(0, 0), (8, 0), (0, 4)])
+
+    def test_alpha_weighted_cutout_downsampling_avoids_dark_fringe_halo(self):
+        # 1 opaque white texel beside 3 transparent black texels must keep pure white RGB (255,255,255)
+        # with alpha 64 (mean of 255,0,0,0), rather than darkening RGB to (64,64,64).
+        # All-zero alpha block falls back to unweighted RGB mean.
+        rgba = np.zeros((2, 4, 4), dtype=np.uint8)
+        rgba[0, 0] = (255, 255, 255, 255)
+        rgba[0, 1] = (0, 0, 0, 0)
+        rgba[1, 0] = (0, 0, 0, 0)
+        rgba[1, 1] = (0, 0, 0, 0)
+        rgba[:, 2:] = (80, 120, 160, 0)
+        down = ext._downsample_cutout(rgba)
+        self.assertEqual(down.shape, (1, 2, 4))
+        self.assertEqual(tuple(down[0, 0]), (255, 255, 255, 64))
+        self.assertEqual(tuple(down[0, 1]), (80, 120, 160, 0))
+
+        # Verify _Group.downsample dispatches cutout tiles through _downsample_cutout.
+        tile_cut = bake.BadgeBake(rgba=rgba.copy(), tiling=(1, 1), is_cutout=True, clamp_alpha=False)
+        grp = ext._Group(tile_cut)
+        grp.downsample()
+        self.assertEqual(tuple(grp.tile.rgba[0, 0]), (255, 255, 255, 64))
 
 
 if __name__ == "__main__":
