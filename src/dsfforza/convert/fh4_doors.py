@@ -248,6 +248,16 @@ def _skeleton_door_ancestor(skeleton, bone_name: str, bindings: dict) -> tuple[s
     return None, None
 
 
+def _bone_transform(bone) -> tuple | None:
+    xf = getattr(bone, "transform", None)
+    if xf is None:
+        return None
+    try:
+        return tuple(map(tuple, xf))
+    except TypeError:
+        return None
+
+
 def _resolve_door_bone_index(bones, index: int, bindings: dict, *, skeleton=None) -> tuple[str, tuple] | None:
     """Resolve one bone index to `(canonical_door_or_mirror_bone, door_transform)` via
     local `parent_index` walk with `_skeleton.gr2` fallback."""
@@ -271,7 +281,7 @@ def _resolve_door_bone_index(bones, index: int, bindings: dict, *, skeleton=None
         door = _CANONICAL_DOOR_BONES.get(low)
         if door is not None:
             transform = bindings.get(door)
-            if transform is None or tuple(map(tuple, bone.transform)) != transform:
+            if transform is None or _bone_transform(bone) != transform:
                 return None
             if mirror_tag is not None and door in ("boneDoorLF", "boneDoorRF"):
                 return mirror_tag, transform

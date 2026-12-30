@@ -17,7 +17,7 @@ from dsfforza.convert.damage import hierarchy_gen as hg
 from dsfforza.convert.damage.core import Box
 from dsfforza.convert.dsf_common import Placement
 from dsfforza.convert.fh4.lids import FixedWingSection, RootLidTracker, _lid_bind
-from dsfforza.convert.fh4.parts import _is_fender_draw, _mesh_bone_chain
+from dsfforza.convert.fh4.parts import FenderSection, _is_fender_draw, _mesh_bone_chain
 from dsfforza.convert.forza2dsf.car import SceneInputs
 from dsfforza.formats import carbin, fh4_skeleton, upvh
 
@@ -358,8 +358,8 @@ class RootLidTrackerWingsAndCompanions(unittest.TestCase):
             mesh_name="wing_a_LODS0",
             part="wing",
             lod=1,
-            pts=_quad(-0.4, 0.4, 0.01, 1.5, 1.9)[0],
-            idx=_quad(-0.4, 0.4, 0.01, 1.5, 1.9)[1],
+            pts=_quad(-0.4, 0.4, 0.002, 1.5, 1.9)[0],
+            idx=_quad(-0.4, 0.4, 0.002, 1.5, 1.9)[1],
         )
         self._rec(
             tracker,
@@ -378,6 +378,74 @@ class RootLidTrackerWingsAndCompanions(unittest.TestCase):
         self.assertEqual(len(bound), 2)
         self.assertEqual({r for _, r in bound}, {5})
         self.assertEqual(sum(isinstance(s, FixedWingSection) for s in sections["body"].subsections), 0)
+
+    def test_trunk_wing_with_embedded_taillight_chmsl_binds_to_trunk(self):
+        # Trunk-mounted spoiler sitting 2 mm above trunk with an embedded taillight CHMSL at d=0.0
+        # (NIS_GTR_12 / SUB_Impreza22b_98 / FOR_FiestaST_14): non-structural lamp sections must not
+        # out-vote the trunk mount and misclassify the spoiler as FixedWingSection (role 124).
+        sections = {}
+        tracker = RootLidTracker()
+        self._rec(
+            tracker,
+            sections,
+            kind="Trunk",
+            ext_name="trunk",
+            mesh_name="trunk_a_LODS0",
+            part="trunk",
+            lod=1,
+            pts=_quad(-0.6, 0.6, 0.0, 1.0, 2.0)[0],
+            idx=_quad(-0.6, 0.6, 0.0, 1.0, 2.0)[1],
+        )
+        _add_quad(sections, "body", 1, *_quad(-0.6, 0.6, 0.0, 0.0, 1.0))
+        # Embedded CHMSL lamp mesh directly flush (d = 0.0) with the spoiler geometry.
+        _add_quad(sections, "taillight", 1, *_quad(-0.4, 0.4, 0.002, 1.5, 1.9), tech="lights_body")
+        _add_quad(sections, "taillight_body", 1, *_quad(-0.4, 0.4, 0.002, 1.5, 1.9), tech="lights_body")
+        self._rec(
+            tracker,
+            sections,
+            kind="Trunk",
+            ext_name="body",
+            mesh_name="wing_a_LODS0",
+            part="wing",
+            lod=1,
+            pts=_quad(-0.4, 0.4, 0.002, 1.5, 1.9)[0],
+            idx=_quad(-0.4, 0.4, 0.002, 1.5, 1.9)[1],
+        )
+        tracker.bind(sections)
+        body = list(sections.values())
+        bound = list(fh4.lid_accessories(body, body, 1))
+        self.assertEqual(len(bound), 1)
+        self.assertEqual(bound[0][1], 5)
+        self.assertEqual(sum(isinstance(s, FixedWingSection) for s in sections["body"].subsections), 0)
+
+    def test_coarse_lod_fender_section_carries_forward_lid_bind(self):
+        # Coarse LOD2 FenderSection (e.g. FOR_SVTRaptor_12 fendersBadge collapsed to root at LOD2)
+        # inherits its unambiguous LOD1 boneHood LidSection bind.
+        xf = np.eye(4)
+        bones = [_bone("root", parent_index=-1), _bone("boneHood", parent_index=0, transform=xf)]
+        model = SimpleNamespace(
+            attachment=(0, "Fenders/fendersbadge_a.modelbin"), skeleton=SimpleNamespace(bones=bones)
+        )
+        m_l1 = SimpleNamespace(name="fendersBadge_a_LODS0", bone_index=1, skinning_elements_count=0)
+        m_l2 = SimpleNamespace(name="fendersBadge_a_LOD2", bone_index=0, skinning_elements_count=0)
+        bind_h = ("fenders", "bonehood", tuple(map(tuple, xf)))
+        sections = {}
+        tracker = RootLidTracker()
+        _add_quad(
+            sections,
+            "hooda",
+            1,
+            *_quad(-0.5, 0.5, 0.0, -2.0, -1.0),
+            lid_bind=("hood", "bonehood", tuple(map(tuple, xf))),
+        )
+        s_l1 = _add_quad(sections, "body", 1, *_quad(-0.2, 0.2, 0.05, -1.5, -1.3), lid_bind=bind_h)
+        tracker.record("Fenders", "body", "chrome", model, m_l1, "fendersbadge", bind_h, [s_l1], mat_name="chrome")
+        s_l2 = _add_quad(sections, "body", 2, *_quad(-0.2, 0.2, 0.05, -1.5, -1.3), fender=True)
+        self.assertIsInstance(s_l2, FenderSection)
+        tracker.record("Fenders", "body", "chrome", model, m_l2, "fendersbadge", None, [s_l2], mat_name="chrome")
+        tracker.bind(sections)
+        body = list(sections.values())
+        self.assertEqual([r for _, r in fh4.lid_accessories(body, body, 2)], [4])
 
     def test_chassis_mounted_wing_and_companion_become_fixed_wing_section(self):
         # Boned trunk + root wing + root wingCustom -> both become FixedWingSection (role 124).
@@ -777,8 +845,9 @@ class MultiComponentFendersAndFixedWing124(unittest.TestCase):
         )
         self.assertIsNone(hg._detect_fixed_wing(car_aero, place))
 
-        # DamagePlan assigns FixedWingSection to role 124 without recording box_votes.
+        # DamagePlan assigns FixedWingSection to role 124 in host-free mode without box_votes.
         plan = _plan({CHASSIS: [(0, 0, 0)], SPOILER: [(0.0, 1.05, -1.9)]}, {CHASSIS: 38, SPOILER: 124})
+        plan._host_free_mesh = True
         plan.car = car
         plan.place = place
         plan._assign, plan._members, plan.report, plan.swinging, plan._host_cache = {}, {}, {}, set(), None
@@ -787,6 +856,71 @@ class MultiComponentFendersAndFixedWing124(unittest.TestCase):
         self.assertEqual(labels.sub_pairs(id(fw_sub)), {SPOILER})
         self.assertNotIn(id(fw_sub), labels.box_votes)
         self.assertEqual(plan.bound(SPOILER), SPOILER)
+
+    def test_legacy_host_role_124_guard(self):
+        # Legacy host mode only binds FixedWingSection to role 124 when the donor's role-124 record
+        # is unhinged (hinge < 0) AND parented directly under chassis (role 38).
+        body_sec = _box_section("body", (-0.85, 0.0, -2.0), (0.85, 1.1, 2.0), material="body_fh4")
+        pts_w, idx_w = _quad(-0.70, 0.70, 1.05, 1.75, 2.05)
+        verts_w = [carbin.Vertex(p, (0, 0), (0, 0), (0, 1, 0)) for p in pts_w]
+        base = len(body_sec.lod_vertices)
+        body_sec.lod_vertices.extend(verts_w)
+        fw_sub = FixedWingSection("body_fh4", 1, 4, (0, 1, 0, 1) * 2, (idx_w + base).tolist())
+        body_sec.subsections.append(fw_sub)
+        trunk_sec = _box_section("trunk", (-0.65, 0.4, 1.3), (0.65, 0.85, 1.95), material="body_fh4")
+        car = SimpleNamespace(
+            name="CHE_CorvetteZR1_19",
+            game="fh4",
+            folder=Path(),
+            body=[body_sec, trunk_sec],
+            scene=SceneInputs([], {}, []),
+        )
+        dims = SimpleNamespace(
+            radius=0.34,
+            tyre_width=0.28,
+            track_outer=1.80,
+            rear_track_outer=1.84,
+            ride_height=0.14,
+            mid_z=0.0,
+            wheelbase=2.70,
+        )
+        place = Placement(0.0, 0.0)
+        layout = hg.detect_layout(car, dims, place, info=SimpleNamespace(body="coupe", doors=2), engine="front")
+
+        # Case 1: legacy donor with unhinged role 124 under chassis (38) -> binds to SPOILER.
+        gen_chassis = hg.generate_hierarchy(layout, spool_id=328, uid_prefix=b"lg38")
+        h_ch = upvh.parse(gen_chassis.upvh)
+        r124_ch = next(r for r in h_ch.records if r.type == 1 and r.role == 124)
+
+        # Case 2: legacy donor with role 124 parented under boot (role 5) -> must NOT bind.
+        layout_boot = hg.detect_layout(car, dims, place, info=SimpleNamespace(body="coupe", doors=2), engine="front")
+        layout_boot.spoiler_on_chassis = False
+        gen_boot = hg.generate_hierarchy(layout_boot, spool_id=328, uid_prefix=b"lg05")
+        h_bt = upvh.parse(gen_boot.upvh)
+        r124_bt = next(r for r in h_bt.records if r.type == 1 and r.role == 124)
+        self.assertEqual(h_bt.records[upvh.parents(h_bt)[r124_bt.index]].role, 5)
+
+        # Case 3: legacy donor with role 124 under chassis (38) but hinged (hinge = 0) -> must NOT bind.
+        hinged_upvh = bytearray(gen_chassis.upvh)
+        at = upvh.HEADER_SIZE + r124_ch.index * upvh.RECORD_SIZE + 0x1C
+        struct.pack_into("<h", hinged_upvh, at, 0)
+
+        for label, raw_upvh, rec, expected_pair in (
+            ("unhinged_under_38", gen_chassis.upvh, r124_ch, SPOILER),
+            ("boot_mounted_under_5", gen_boot.upvh, r124_bt, CHASSIS),
+            ("hinged_under_38", bytes(hinged_upvh), r124_ch, CHASSIS),
+        ):
+            with self.subTest(label=label):
+                plan = _plan({CHASSIS: [(0, 0, 0)], SPOILER: [(0.0, 1.05, -1.9)]}, {CHASSIS: 38, SPOILER: 124})
+                plan._host_free_mesh = False
+                plan.upvh = raw_upvh
+                plan.panels[SPOILER].records = [rec]
+                plan.car = car
+                plan.place = place
+                plan._assign, plan._members, plan.report, plan.swinging, plan._host_cache = {}, {}, {}, set(), None
+                plan._nearest_pairs = lambda points, *_: [CHASSIS] * len(points)
+                labels = plan.assignment([body_sec], 1)
+                self.assertEqual(labels.sub_pairs(id(fw_sub)), {expected_pair})
 
 
 if __name__ == "__main__":

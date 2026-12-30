@@ -44,10 +44,17 @@ _STATIONARY_LID_PREFIXES = ("trunkbay", "trunkframe", "enginebay", "storagerbay"
 _WING_COMPANION_PARTS = frozenset(
     {"winglivery", "wingcustom", "wingemblem", "wingbadge", "wingtrim", "wingcustomlivery"}
 )
-# Surface-contact radius (m) and trunk-share threshold for root-boned Trunk/wing binding
-# on un-boned/un-animated trunks (759-car FH4 audit, P0 #2B).
-_WING_CONTACT_RADIUS = 0.04
+# Physical mounting-base contact radius (0.005 m; compare SEAM_NEAR = 0.003 m vs
+# MOUNT_TOUCH = 0.02 m in damage/core.py) and trunk-share threshold for root-boned
+# Trunk/wing binding on un-boned/un-animated trunks. At 0.02-0.04 m, non-touching
+# wing overhangs above rear quarter panels dilute trunk_share on pedestal wings
+# (PON_GTOJudge_69, TOY_MR2GT_95, NIS_SkylineGTR_93); 0.005 m isolates direct base
+# contact across all 84 un-boned Trunk/wing FH4 cars (research/hierarchy.md, P0 #2B).
+_WING_CONTACT_RADIUS = 0.005
 _WING_CONTACT_SHARE = 0.70
+# Non-structural lamp/interior section prefixes excluded from competing wing mount
+# surfaces so embedded CHMSLs inside spoilers never out-vote the trunk mount.
+_WING_NON_STRUCTURAL_PREFIXES = ("taillight", "headlight", "indicator", "primarylights")
 # Wheel sections live at the car origin before DSF places them at the hubs.
 _WHEEL_SECTIONS = frozenset({"wheel", "rear_wheel"})
 # Conservative float64 rounding guard for AABB prefiltering before exact _closest.
@@ -170,24 +177,6 @@ def _ancestor_lid(
                     if xf is not None:
                         return lid_key, xf, bi
             return lid_key, None, None
-    return None
-
-
-def _ancestor(bones, index, animated):
-    seen = set()
-    while 0 <= index < len(bones) and index not in seen:
-        seen.add(index)
-        bone = bones[index]
-        bname = getattr(bone, "name", None)
-        if not isinstance(bname, str):
-            return None
-        name = bname.casefold()
-        if name in animated:
-            return None
-        if name in ("bonehood", "bonetrunk"):
-            return index
-        parent = getattr(bone, "parent_index", -1)
-        index = parent if isinstance(parent, int) else -1
     return None
 
 
@@ -538,10 +527,15 @@ def _sub_triangles(xyz: np.ndarray, sub, *, need_points: bool) -> tuple[np.ndarr
     return tris, pts
 
 
+def _is_promotable_lid_sub(sub) -> bool:
+    """True for plain, DrivingSection, or FenderSection draws eligible for LidSection promotion."""
+    return type(sub) in (carbin.SubSection, fh4_forzavista.DrivingSection) or type(sub).__name__ == "FenderSection"
+
+
 def _promote_subsections(section, target_ids: set[int], bind_key: tuple) -> None:
-    """Replace eligible plain/DrivingSection subsections in-place with LidSection."""
+    """Replace eligible plain/DrivingSection/FenderSection subsections in-place with LidSection."""
     for i, sub in enumerate(section.subsections):
-        if id(sub) in target_ids and type(sub) in (carbin.SubSection, fh4_forzavista.DrivingSection):
+        if id(sub) in target_ids and _is_promotable_lid_sub(sub):
             section.subsections[i] = LidSection(
                 sub.material,
                 sub.lod,
@@ -629,22 +623,32 @@ def _min_dist2_within_radius(points: np.ndarray, tris: np.ndarray, radius: float
     return out
 
 
+def _is_non_structural_wing_competitor(section_name: str) -> bool:
+    low = section_name.lower()
+    return low == "interior" or low.startswith(_WING_NON_STRUCTURAL_PREFIXES)
+
+
 def _wing_touches_trunk(sections: dict[str, carbin.Section], wing_subs: list, excluded_ids: set[int]) -> bool:
-    """True when >= 70% of finest-LOD wing contact points within 0.04 m sit strictly closer to trunk."""
+    """True when >= 70% of finest-LOD wing contact points within 0.005 m sit strictly closer to trunk."""
     if not wing_subs or "trunk" not in sections or "body" not in sections:
         return False
     finest = min(sub.lod for sub in wing_subs)
     finest_ids = {id(sub) for sub in wing_subs if sub.lod == finest}
     by_lod = _collect_exterior_triangles(sections, {finest}, finest_ids)
     entries = by_lod.get(finest, ())
-    trunk_tris = [tris for name, _, tris, _ in entries if name == "trunk"]
+    lid_ids = _lid_surface_ids("trunk", sections)
+    trunk_tris = [tris for _, oid, tris, _ in entries if oid in lid_ids]
     if not trunk_tris:
         return False
     pts_list = [pts for _, sid, _, pts in entries if sid in finest_ids and pts is not None]
     if not pts_list:
         return False
     pts = pts_list[0] if len(pts_list) == 1 else np.vstack(pts_list)
-    comp_tris = [tris for name, sid, tris, _ in entries if name != "trunk" and sid not in excluded_ids]
+    comp_tris = [
+        tris
+        for name, sid, tris, _ in entries
+        if sid not in lid_ids and sid not in excluded_ids and not _is_non_structural_wing_competitor(name)
+    ]
     trunk_d2 = _min_dist2_within_radius(pts, np.concatenate(trunk_tris, axis=0), _WING_CONTACT_RADIUS)
     if comp_tris:
         comp_d2 = _min_dist2_within_radius(pts, np.concatenate(comp_tris, axis=0), _WING_CONTACT_RADIUS)
@@ -672,7 +676,7 @@ class RootLidTracker:
         self._promoted_coarse_ids: set[int] = set()
         self.boned_wing_binds: set[tuple] = set()
         self.trunk_wing_subs: list[tuple[object, bool]] = []  # (sub, is_root)
-        self.wing_companions: list[tuple[object, bool, str]] = []  # (sub, is_root, kind)
+        self.wing_companions: list[tuple[object, bool]] = []  # (sub, is_root)
 
     @property
     def excluded(self) -> set[str]:
@@ -706,7 +710,7 @@ class RootLidTracker:
             return
         eligible = [s for s in subs if type(s) in (carbin.SubSection, fh4_forzavista.DrivingSection)]
         if k == "trunk" and _is_wing_companion_part(part, stem):
-            self.wing_companions.extend((s, is_root, k) for s in eligible)
+            self.wing_companions.extend((s, is_root) for s in eligible)
             return
         if _is_trunk_wing_draw(k, "body", part, stem):
             self.trunk_wing_subs.extend((s, is_root) for s in eligible)
@@ -748,12 +752,7 @@ class RootLidTracker:
             if sub.lod == 1:
                 for tok in tokens:
                     self._lod1_binds[(att_path, tok, mat_name, ext_name)].add(lid_bind)
-            elif (
-                sub.lod > 1
-                and lid_bind is None
-                and is_root
-                and type(sub) in (carbin.SubSection, fh4_forzavista.DrivingSection)
-            ):
+            elif sub.lod > 1 and lid_bind is None and is_root and _is_promotable_lid_sub(sub):
                 self._coarse_root_draws.append((ext_name, att_path, tuple(tokens), mat_name, sub))
 
     def _propagate_coarse_lid_binds(self, sections: dict[str, carbin.Section]) -> None:
@@ -841,13 +840,13 @@ class RootLidTracker:
         _promote_subsections(sections["body"], cand_ids, bind_key)
 
     def _resolve_wings(self, sections: dict[str, carbin.Section]) -> None:
-        """Bind root trunk wings via MOUNT_TOUCH on un-boned trunks, tag fixed rear wings
-        as FixedWingSection, and route wing companions to their sibling wing's owner."""
+        """Bind root trunk wings via 0.005 m base contact on un-boned trunks, tag fixed rear
+        wings as FixedWingSection, and route wing companions to their sibling wing's owner."""
         if "body" not in sections:
             return
         has_aero_wings = any(name.startswith("wing_fh4_") for name in sections)
         primary = [(s, r) for s, r in self.trunk_wing_subs if id(s) not in self._promoted_coarse_ids]
-        companions = [(s, r, k) for s, r, k in self.wing_companions if id(s) not in self._promoted_coarse_ids]
+        companions = [(s, r) for s, r in self.wing_companions if id(s) not in self._promoted_coarse_ids]
         if not primary and not companions:
             return
         unboned_trunk = (
@@ -861,7 +860,7 @@ class RootLidTracker:
         if primary:
             prim_subs = [s for s, _ in primary]
             prim_ids = {id(s) for s in prim_subs}
-            comp_ids = {id(s) for s, _, _ in companions}
+            comp_ids = {id(s) for s, _ in companions}
             finest_lod = min(s.lod for s in prim_subs)
             finest_all_root = all(r for s, r in primary if s.lod == finest_lod)
             if (
@@ -880,11 +879,11 @@ class RootLidTracker:
         elif len(self.boned_wing_binds) == 1:
             owner_kind, owner_val = "lid", next(iter(self.boned_wing_binds))
         elif not has_aero_wings and companions:
-            # Cars whose sole wing mesh is named wingCustom (e.g. ACU_NSX_16, BMW_M3GTR_05).
-            comp_subs = [s for s, _, _ in companions]
+            # Cars whose sole wing mesh is named wingCustom (e.g. BMW_M3GTR_05).
+            comp_subs = [s for s, _ in companions]
             comp_ids = {id(s) for s in comp_subs}
             finest_lod = min(s.lod for s in comp_subs)
-            finest_all_root = all(r for s, r, _ in companions if s.lod == finest_lod)
+            finest_all_root = all(r for s, r in companions if s.lod == finest_lod)
             if unboned_trunk and finest_all_root and _wing_touches_trunk(sections, comp_subs, comp_ids):
                 bind_key = ("trunk", "root", ("trunk",))
                 _promote_subsections(sections["trunk"], {id(s) for s in self.root_skins["trunk"]}, bind_key)
@@ -895,7 +894,7 @@ class RootLidTracker:
 
         if not companions:
             return
-        comp_ids = {id(s) for s, _, _ in companions}
+        comp_ids = {id(s) for s, _ in companions}
         if owner_kind == "lid":
             _promote_subsections(sections["body"], comp_ids, owner_val)
         elif owner_kind == "fixed":

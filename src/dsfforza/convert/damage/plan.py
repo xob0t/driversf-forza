@@ -846,13 +846,19 @@ class DamagePlan(
         for pr, ks in cur_ks.items():
             pair_ids[ks] = _pid(pr)
         changed = False
+        from dsfforza.convert.damage.hierarchy_gen import fender_wing_role
+
         for idxs in by_comp.values():
             c_pts = placed_arr[t_arr[idxs]].reshape(-1, 3)
-            lo_x, hi_x = float(c_pts[:, 0].min()), float(c_pts[:, 0].max())
-            cx = 0.5 * (lo_x + hi_x)
-            cz = 0.5 * float(c_pts[:, 2].min() + c_pts[:, 2].max())
-            if not (lo_x < 0.0 < hi_x) and abs(cx) >= 0.02 and cz >= mid_z - 0.1:
-                target = wing_l if cx > 0.0 else wing_r
+            c_box = Box(
+                (float(c_pts[:, 0].min()), float(c_pts[:, 1].min()), float(c_pts[:, 2].min())),
+                (float(c_pts[:, 0].max()), float(c_pts[:, 1].max()), float(c_pts[:, 2].max())),
+            )
+            f_role = fender_wing_role(c_box, mid_z)
+            if f_role == 33:
+                target = wing_l
+            elif f_role == 34:
+                target = wing_r
             else:
                 target = self.chassis
             if target is not None:
@@ -863,6 +869,39 @@ class DamagePlan(
                     changed = True
         if changed:
             self._reassign_sub_by_ids(out, sub, pair_ids, pair_table, counts)
+
+    def _chassis_spoiler_pair(self) -> tuple | None:
+        """Return the role-124 panel pair eligible for a chassis-mounted fixed rear wing.
+
+        In host-free mode hierarchy_gen emits unhinged role 124 directly under chassis (38).
+        In legacy host mode, verify the donor's role-124 record is unhinged (hinge < 0) and
+        parented under chassis (38) so a chassis-mounted wing never binds to a boot-mounted
+        or hinged donor spoiler.
+        """
+        pair = self._first((124,))
+        if pair is None or self._host_free_mesh:
+            return pair
+        panel = self.panels.get(pair)
+        raw = getattr(self, "upvh", None)
+        if panel is None or not isinstance(raw, (bytes, bytearray, memoryview)):
+            return None
+        try:
+            h = upvh_mod.parse(bytes(raw))
+        except ValueError:
+            return None
+        parents = upvh_mod.parents(h)
+        recs = getattr(panel, "records", None) or ()
+        if not recs:
+            return None
+        for rec in recs:
+            idx = getattr(rec, "index", None)
+            if not isinstance(idx, int) or not 0 <= idx < len(h.records):
+                return None
+            r = h.records[idx]
+            par = h.records[parents[idx]].role if parents[idx] is not None else -1
+            if r.hinge >= 0 or par != 38:
+                return None
+        return pair
 
     def _apply_fh4_accessories(
         self,
@@ -887,13 +926,13 @@ class DamagePlan(
             if isinstance(hf_mid, (int, float))
             else (self.forza_box.centre[2] if getattr(self, "forza_box", None) is not None else 0.0)
         )
-        pair_124 = self._first((124,))
+        pair_124 = self._chassis_spoiler_pair()
         door_map = active_doors
         if not door_map and (db := getattr(getattr(self.car, "scene", None), "door_bones", ())):
             door_map = fh4_doors.swinging_doors(self, db)
         mirror_pairs = {
-            "boneMirrorL": self._first((40,)) or door_map.get("boneDoorLF"),
-            "boneMirrorR": self._first((41,)) or door_map.get("boneDoorRF"),
+            bone: self._first((role,)) or door_map.get(fh4_doors.MIRROR_FALLBACK_DOOR[bone])
+            for bone, role in fh4_doors.MIRROR_BONE_ROLES
         }
         sub_sec: dict[int, str] = {}
         for section in sections:

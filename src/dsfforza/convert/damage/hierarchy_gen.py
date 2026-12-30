@@ -1152,9 +1152,15 @@ def _assign_side_pair(
         _store_side_hit(role, sign, hit, used, panels, panel_pts, panel_tris_paint, half_w, fallback)
 
 
-def _fender_wing_role(box: Box, mid_z: float) -> int | None:
+def fender_wing_role(box: Box, mid_z: float) -> int | None:
     """Return DSF wing role 33 (+x left) or 34 (-x right) for a strictly single-sided
-    front-half FH4 FenderSection component (DSF +Z forward), else None (chassis 38)."""
+    front-half FH4 FenderSection component (DSF +Z forward), else None (chassis 38).
+
+    Bounds (research/hierarchy.md, P0 #2B): non-straddling (`not lo_x < 0 < hi_x`),
+    `|cx| >= 0.02 m` (excludes centerline nose trim/emblems), and `cz >= mid_z - 0.1 m`
+    (retains front fenders overhanging the A-pillar while keeping rear quarter flares
+    on chassis 38).
+    """
     if box.lo[0] < 0.0 < box.hi[0]:
         return None
     cx, _, cz = box.centre
@@ -1177,7 +1183,7 @@ def _claim_fender_wings(
     for idx, comp in enumerate(comps):
         if idx in used or not comp.is_fender:
             continue
-        f_role = _fender_wing_role(comp.box, mid_z)
+        f_role = fender_wing_role(comp.box, mid_z)
         if f_role is not None:
             by_role[f_role].append((idx, comp))
     claimed: set[int] = set()
