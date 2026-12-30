@@ -156,3 +156,122 @@ zero z-fighting across all changed cars:
   at `k2`).
 - `FIA_131AbarthStradale_80`: closes see-through grille aperture (`3,927` px
   at `k0` m16).
+
+---
+
+# Wave 2 inner backing — stationary FH4 wheel-arch tubs and recessed front radiators (confirmed static)
+
+## Problem
+
+When front wings (`wingL`/`wingR`, UPVH roles `33`/`34`) or the front bumper
+(`bumperFa`, role `35`) detach on stock FH4 ports:
+
+1. Stock exterior `Fenders` carries opaque (`render_pass == 0x11`) root-bound
+   unskinned `undercarriage*` inner wheel-arch tubs/undertrays inside `body`.
+   Under `nearest` panel voting, parts of these centreline-straddling tubs can
+   bind to detachable wings (`33`/`34`) or rigid `chassis` (`38`) instead of
+   `FRONT_STRUCTURE` (`37`).
+2. Stock exterior `BumperF` carries opaque (`render_pass == 0x11`) root-bound
+   unskinned `*radiator*`/`*innercooler*`/`*intercooler*` cores inside
+   `bumperFa` (`role 35`), which fly off with the detached bumper even when
+   physically recessed behind the nose and disconnected from the bumper skin.
+
+Blanket moving `BumperF`/`BumperR` `frame`/`undercarriage*` or `Fenders`
+`frame` causes 83–90% crush poke-through because those draws are stitched
+outer trim, lips, and valances. Only topology-verified disconnected inner
+components belong on `FRONT_STRUCTURE` (`37`), which crushes backward with the
+nose while staying attached when `33`/`34`/`35` detach.
+
+## Rules (data-derived, zero fitting)
+
+Implemented in `src/dsfforza/convert/fh4_backing.py`
+(`plan_stationary_inner_backing`), `src/dsfforza/convert/fh4/parts.py`,
+`src/dsfforza/convert/damage/host.py`, and `src/dsfforza/convert/damage/plan.py`:
+
+1. **Candidate eligibility** (stock exterior draws, `render_pass == 0x11`,
+   unskinned, bound to `root`):
+   - `Fenders` (`ext_name == "body"`): material base name
+     `mat.name.split("|")[0].lower().startswith("undercarriage")`.
+   - `BumperF` (`ext_name == "bumperFa"`, excluding stationary bays such as
+     `trunkBay` which already route to `body`): material base name containing
+     `"radiator"`, `"innercooler"`, or `"intercooler"`.
+2. **Cross-attachment opaque non-`frame` skin**: at each LOD (`1..5`), collect
+   all opaque (`0x11`) draws across all exterior models of the same `kind` and
+   target section (`body` for `Fenders`, `bumperFa` for `BumperF`), excluding
+   `backfacingGeo`, `frame`, and candidate materials. Checking across sibling
+   models of the same `kind` catches cross-attachment radiator/grille
+   intersections (`PAG_Huayra_12` `bumperf_a` vs `bumperfhoneycomb`,
+   `VAU_CorsaVXR_16` `bumperf_a` vs `grille_a`) and provides `bumperf_a` nose
+   bounds for standalone `bumperfcustom_a` radiators (`MCL_P1Owen_13`).
+3. **Zero-fit per-component topological invariants** (partitioned by exact
+   position-welded connectivity via `part_components` at each LOD):
+   - **Centreline-straddling (`lo.x < 0.0 < hi.x`):** cannot belong to a single
+     left/right wing (`33`/`34`).
+   - **Zero shared-vertex contacts** with the opaque non-`frame` skin at this
+     LOD (`c_pts.isdisjoint(skin_pts)`).
+   - **Strictly inboard in X (`lo.x >= skin_lo.x` and `hi.x <= skin_hi.x`).**
+   - **Zero strict 3D triangle intersections** (`_intersects_shell == False`)
+     against the opaque non-`frame` skin at this LOD.
+   - **`BumperF` nose recess (`lo.z > skin_lo.z`):** strictly recessed behind
+     the front bumper nose (in decoded Forza coordinates, `-Z` is forward and
+     `+Z` is rearward).
+4. **Section routing, `fh4_backing` preservation, and legacy-host fallback:**
+   - Passing components route to dedicated section `"front_struct_fh4"`
+     (`host.section_rule("front_struct_fh4") == ("fixed", (37, 38))`), with
+     `BumperF` radiators tagged as `BumperRadiatorSection`.
+   - `fh4_backing.collect(..., extra=...)` scans newly emitted `Fenders`
+     `front_struct_fh4` subsections alongside `body` so `Fenders` closed
+     `backfacingGeo` returns (`required_role == 37`) bridging `carpaint`,
+     `frame`, and `undercarriage` keep 100% of their contacts (`ALF_155_92`,
+     `BMW_M3E30_91`, `BUG_EB110SS_92`, `FER_355Berlinetta_94`, `LOT_Esprit_02`,
+     `VAU_VX220_04`).
+   - In `DamagePlan._init_host_fields`, `_host_free_layout_with_front_struct`
+     restores finest-LOD `Fenders` tub triangles into a shallow copy of
+     `host_free_layout.panel_tris[38]` (with `paint=False`) before
+     `_build_host_free_field`, keeping `_split_front_structure_tris` identical
+     to before (preventing 12-tri bounding-box fallback on `ALF_4C_14` and
+     `LAM_DiabloGTR_99` where `undercarriage*` held the only front-zone `body`
+     triangles).
+   - In legacy host mode, if a donor lacks `role 37`, `BumperRadiatorSection`
+     stays on `role 35` (`bumperFa`) rather than rigid `chassis` (`38`) so it
+     cannot poke through a crushed front bumper.
+
+## Full 759-car stock FH4 replay (`0bdf4367` before vs after)
+
+Replayed across all **759** stock player FH4 scenes (`0` errors, `0` triangle
+conservation mismatches, `0` `fh4_backing` regressions):
+
+- **`Fenders` `undercarriage*` inner wheel-arch tubs -> `front_struct_fh4`:**
+  **284** cars across all LODs (**1,265** subsections, **16,523** triangles):
+  LOD1 `266` cars (`7,726` tris), LOD2 `263` (`3,186`), LOD3 `256` (`2,343`),
+  LOD4 `256` (`2,044`), LOD5 `224` (`1,224`).
+- **`BumperF` recessed `*radiator*`/`*cooler*` -> `front_struct_fh4`:**
+  **53** cars across all LODs (**121** subsections, **1,383** triangles):
+  LOD1 `20` cars (`561` tris), LOD2 `34` (`364`), LOD3 `30` (`230`),
+  LOD4 `21` (`162`), LOD5 `11` (`66`).
+- **Union of changed cars:** **310** (`27` cars have both `Fenders` tubs and
+  `BumperF` recessed radiators).
+- **Xbox control cars (`ALF_8C_08`, `AST_DB5Vantage_64`, `BMW_M3GTR_05`):**
+  `100%` SHA-256 byte-identical `dngvehicles.sp` (`0` differing binary files).
+
+## Paired `--host-free` verification (10 changed + 2 untouched controls)
+
+| FH4 media | Category | `validate` / `lint` | `picture.dds` | `k2` m2 `r37` delta | Intact z-diff | `fDamage=1.0` skin poke (4 views) | Detached `r37` retained px (front/side) |
+| --- | --- | --- | --- | ---: | ---: | --- | --- |
+| `ALF_4C_14` | Fenders + BumperF | OK / 0 | IDENTICAL | +32 (`r35 -32`) | 0 | 0 / 0 / 0 / 0 | 2,529 / 0 |
+| `MER_AMGGT_15` | BumperF radiator | OK / 0 | IDENTICAL | +104 (`r35 -104`) | 0 | 0 / 0 / 0 / 0 | 1,445 / 39 |
+| `AUD_RS4_01` | Fenders + BumperF | OK / 0 | IDENTICAL | +29 (`r35 -26`) | 0 | 0 / 0 / 0 / 0 | 770 / 0 |
+| `FOR_5_EscortMk2_77` | BumperF `grille_a` | OK / 0 | IDENTICAL | +20 (`r35 -20`) | 0 | 0 / 0 / 0 / 0 | 1,372 / 2 |
+| `MCL_P1_13` | Fenders + BumperF custom | OK / 0 | IDENTICAL | +26 (`r35 -10, r38 -16`) | 0 | 3 / 0 / 0 / 0 | 623 / 32 |
+| `FOR_14_FiestaGRC_17` | Fenders L1–5 + BumperF L5 | OK / 0 | IDENTICAL | +8 (`r38 -8`) | 0 | 0 / 0 / 0 / 0 | 0 / 0 (underbody tub) |
+| `BMW_M3E30_91` | Fenders + `fh4_backing` r37 | OK / 0 | IDENTICAL | +5 (`r34 -1, r38 -4`) | 0 | 0 / 0 / 0 / 0 | 0 / 0 (wheel-well tub) |
+| `ALF_155_92` | Fenders + `fh4_backing` r37 | OK / 0 | IDENTICAL | 0 (`k0 m8: +20`) | 0 | 0 / 0 / 0 / 0 | 0 / 0 (wheel-well tub) |
+| `for_gt_05` | Fenders L1–2 | OK / 0 | IDENTICAL | +2 (`r38 -2`) | 0 | 0 / 0 / 0 / 0 | 0 / 0 (underbody tub) |
+| `ACU_RSXTypeS_02` | Fenders L2 | OK / 0 | IDENTICAL | 0 (LOD2 tub) | 0 | 0 / 0 / 0 / 0 | 0 / 0 (LOD2 tub) |
+| `MER_SLSAMG_11` | Control | OK / 0 | IDENTICAL (`car.sp` IDENTICAL) | 0 | 0 | 0 / 0 / 0 / 0 | 0 / 0 |
+| `FOR_SVTRaptor_12` | Control | OK / 0 | IDENTICAL (`car.sp` IDENTICAL) | 0 | 0 | 0 / 0 / 0 / 0 | 0 / 0 |
+
+Note on `MCL_P1_13`: the 3 front pixels at full `fDamage = 1.0` occur at the
+open lower intake corner (`x = ±0.25`) where `DamagePlan`'s `SEAM_REACH`
+couples `role 37` to an adjacent `role 37`/`38` intake seam (`0` pixels intact,
+`0` pixels on front-3/4 and side views).

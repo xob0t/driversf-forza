@@ -312,7 +312,7 @@ def section_rule(name: str) -> tuple[str, tuple]:
         return "fixed", (36, 38)
     if n == "taillight_body":
         return "fixed", (38,)
-    if n.startswith("frontlight_body"):
+    if n.startswith("frontlight_body") or n == "front_struct_fh4":
         return "fixed", (37, 38)
     if n.startswith("taillight") or n in ("glassltl", "glassrtl"):
         return "majority", (5, 38, 36)
