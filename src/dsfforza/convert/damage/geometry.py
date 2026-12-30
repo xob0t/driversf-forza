@@ -12,6 +12,218 @@ from dsfforza.convert.damage.core import BODY, LAYOUT
 from dsfforza.convert.damage.host import HostField, Panel, section_rule
 from dsfforza.convert.damage.normals import _write_normal_deltas
 from dsfforza.convert.damage.tree import compact
+from dsfforza.convert.damage.uv import _closest
+
+# Conservative float64 rounding guards for AABB prefiltering before exact _closest.
+_AABB_REL_GUARD = 1.0 + 1e-12
+_AABB_ABS_GUARD = 1e-15
+
+
+def _is_vec3(value) -> bool:
+    return (
+        isinstance(value, (list, tuple))
+        and len(value) == 3
+        and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in value)
+    )
+
+
+def _plate_query_points(plate, lod: int, centre: tuple[float, float, float]) -> np.ndarray:
+    pts = [(float(centre[0]), float(centre[1]), float(centre[2]))]
+    corners_fn = getattr(plate, "corners", None)
+    if callable(corners_fn):
+        raw = corners_fn(lod)
+        if isinstance(raw, (list, tuple)):
+            pts.extend((float(p[0]), float(p[1]), float(p[2])) for p in raw if _is_vec3(p))
+    return np.asarray(pts, dtype=np.float64)
+
+
+def _assigned_body_source(dmg):
+    """Return `(body, finest_lod, assign, dy, dz)` for `dmg.car.body`, or None when unavailable."""
+    car = getattr(dmg, "car", None)
+    body = getattr(car, "body", None)
+    place = getattr(dmg, "place", None)
+    if not isinstance(body, (list, tuple)) or not body or place is None:
+        return None
+    dy, dz = getattr(place, "dy", None), getattr(place, "dz", None)
+    if not (isinstance(dy, (int, float)) and not isinstance(dy, bool)):
+        return None
+    if not (isinstance(dz, (int, float)) and not isinstance(dz, bool)):
+        return None
+    pos_lods = [
+        sub.lod
+        for s in body
+        for sub in (getattr(s, "subsections", None) or ())
+        if isinstance(getattr(sub, "lod", None), int) and sub.lod > 0
+    ]
+    if not pos_lods:
+        return None
+    finest = min(pos_lods)
+    assign_map = getattr(dmg, "_assign", None)
+    assign = assign_map.get((id(body), finest)) if isinstance(assign_map, dict) else None
+    if assign is None:
+        assign_fn = getattr(dmg, "assignment", None)
+        assign = assign_fn(body, finest) if callable(assign_fn) else None
+    if not isinstance(assign, (_AssignMap, dict)):
+        return None
+    return body, finest, assign, float(dy), float(dz)
+
+
+def _assigned_panel_tris(dmg, pairs: set[tuple[int, int]]) -> dict[tuple[int, int], np.ndarray]:
+    """Extract placed DSF car-space triangles `(T, 3, 3)` per panel pair from `dmg.car.body`
+    at its finest positive LOD via `dmg.assignment`, covering all roles including trunk (5)
+    and bumpers (35/36) which `HostField.tris` omits in host-free mode."""
+    source = _assigned_body_source(dmg)
+    if source is None:
+        return {}
+    body, finest, assign, dy_f, dz_f = source
+    d_dict = getattr(dmg, "__dict__", None)
+    cache_key = (id(body), finest, id(assign))
+    cached = d_dict.get("_plate_body_tris") if isinstance(d_dict, dict) else None
+    if cached is not None and cached[0] == cache_key:
+        by_pair_cache = cached[1]
+    else:
+        by_pair_cache = {}
+        if isinstance(d_dict, dict):
+            d_dict["_plate_body_tris"] = (cache_key, by_pair_cache)
+
+    missing = {pr for pr in pairs if pr not in by_pair_cache}
+    if missing:
+        from dsfforza.formats.carbin import pool_arrays
+
+        pair_sub_tris, _ = _GeometryMixin._group_sub_tris(body, finest, assign)
+        sub_pool = {
+            id(sub): pool_arrays(s.vertices_for(sub))[0] for s in body for sub in s.subsections if sub.lod == finest
+        }
+        for pr in missing:
+            chunks = []
+            for sid, (_, tri_arr) in pair_sub_tris.get(pr, {}).items():
+                pos = sub_pool.get(sid)
+                if pos is None or not len(tri_arr):
+                    continue
+                pts = pos[tri_arr]
+                dsf = np.empty_like(pts, dtype=np.float64)
+                dsf[:, :, 0] = -pts[:, :, 0]
+                dsf[:, :, 1] = pts[:, :, 1] + dy_f
+                dsf[:, :, 2] = -pts[:, :, 2] + dz_f
+                chunks.append(dsf)
+            by_pair_cache[pr] = (
+                (chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0))
+                if chunks
+                else np.empty((0, 3, 3), dtype=np.float64)
+            )
+    return {pr: by_pair_cache[pr] for pr in pairs if len(by_pair_cache[pr])}
+
+
+def _field_panel_tris(f, pairs: set[tuple[int, int]]) -> dict[tuple[int, int], np.ndarray]:
+    """Return `{pair: world_tris (T, 3, 3)}` in DSF car-space metres for `pairs`, or empty dict."""
+    box = getattr(f, "box", None)
+    if box is None:
+        return {}
+    b_centre = getattr(box, "centre", None)
+    b_size = getattr(box, "size", None)
+    if not (_is_vec3(b_centre) and _is_vec3(b_size)):
+        return {}
+    tris = getattr(f, "tris", None)
+    if tris is None:
+        return {}
+    c_arr = np.asarray(b_centre, dtype=np.float64)
+    hs_arr = np.maximum(np.asarray(b_size, dtype=np.float64) * 0.5, 1e-3)
+
+    raw_corners = getattr(tris, "_corners", None)
+    raw_pairs = getattr(tris, "_pairs", None)
+    if (
+        isinstance(raw_corners, np.ndarray)
+        and raw_corners.ndim == 3
+        and raw_corners.shape[1:] == (3, 3)
+        and isinstance(raw_pairs, (list, tuple))
+        and len(raw_pairs) == len(raw_corners)
+    ):
+        n_tris = len(raw_corners)
+        f_dict = getattr(f, "__dict__", None)
+        cache = f_dict.get("_plate_world_tris") if isinstance(f_dict, dict) else None
+        if cache is None or cache[0] != n_tris:
+            by_idx: dict[tuple[int, int], list[int]] = defaultdict(list)
+            for idx, pr in enumerate(raw_pairs):
+                by_idx[pr].append(idx)
+            cache = (n_tris, by_idx, {})
+            if isinstance(f_dict, dict):
+                f_dict["_plate_world_tris"] = cache
+        _, by_idx, world_cache = cache
+        out: dict[tuple[int, int], np.ndarray] = {}
+        for pr in pairs:
+            if pr in world_cache:
+                out[pr] = world_cache[pr]
+                continue
+            idxs = by_idx.get(pr)
+            if idxs:
+                w = raw_corners[np.asarray(idxs, dtype=np.intp)] * hs_arr + c_arr
+                world_cache[pr] = w
+                out[pr] = w
+        return out
+
+    if not isinstance(tris, (list, tuple)) or not tris:
+        return {}
+    by_pair: dict[tuple[int, int], list] = defaultdict(list)
+    for item in tris:
+        if isinstance(item, (list, tuple)) and len(item) >= 2 and item[1] in pairs:
+            by_pair[item[1]].append(item[0])
+    return {pr: np.asarray(cs, dtype=np.float64) * hs_arr + c_arr for pr, cs in by_pair.items() if cs}
+
+
+def _point_to_tris_d2(pts: np.ndarray, tris: np.ndarray) -> np.ndarray:
+    """Exact minimum squared Euclidean distance from each query point (M, 3) to `tris` (T, 3, 3)."""
+    lo = tris.min(axis=1)
+    hi = tris.max(axis=1)
+    ax, ay, az = tris[:, 0, 0], tris[:, 0, 1], tris[:, 0, 2]
+    bx, by, bz = tris[:, 1, 0], tris[:, 1, 1], tris[:, 1, 2]
+    cx, cy, cz = tris[:, 2, 0], tris[:, 2, 1], tris[:, 2, 2]
+    edges = (bx - ax, by - ay, bz - az, cx - ax, cy - ay, cz - az)
+    n = len(lo)
+    out = np.empty(len(pts), dtype=np.float64)
+    for i, p in enumerate(pts):
+        if n <= 16:
+            out[i] = float(_closest(p, ax, ay, az, bx, by, bz, cx, cy, cz, edges)[0].min())
+            continue
+        dx = np.maximum(np.maximum(lo[:, 0] - p[0], 0.0), p[0] - hi[:, 0])
+        dy = np.maximum(np.maximum(lo[:, 1] - p[1], 0.0), p[1] - hi[:, 1])
+        dz = np.maximum(np.maximum(lo[:, 2] - p[2], 0.0), p[2] - hi[:, 2])
+        box_d2 = dx * dx + dy * dy + dz * dz
+        near = np.argpartition(box_d2, 8)[:8]
+        ub = float(
+            _closest(
+                p,
+                ax[near],
+                ay[near],
+                az[near],
+                bx[near],
+                by[near],
+                bz[near],
+                cx[near],
+                cy[near],
+                cz[near],
+                tuple(e[near] for e in edges),
+            )[0].min()
+        )
+        cand = np.flatnonzero(box_d2 <= ub * _AABB_REL_GUARD + _AABB_ABS_GUARD)
+        if not len(cand):
+            out[i] = ub
+        else:
+            out[i] = float(
+                _closest(
+                    p,
+                    ax[cand],
+                    ay[cand],
+                    az[cand],
+                    bx[cand],
+                    by[cand],
+                    bz[cand],
+                    cx[cand],
+                    cy[cand],
+                    cz[cand],
+                    tuple(e[cand] for e in edges),
+                )[0].min()
+            )
+    return np.maximum(out, 0.0)
 
 
 class _GeometryMixin:
@@ -236,6 +448,44 @@ class _GeometryMixin:
                         for a in range(3)
                     )
 
+                cand_pairs = {p.pair for p in cands}
+                q_pts = _plate_query_points(plate, lod, centre)
+
+                body_tris = _assigned_panel_tris(self, cand_pairs)
+                if body_tris:
+                    scored = [p for p in cands if p.pair in body_tris]
+                    return min(
+                        scored,
+                        key=lambda p: float(np.sqrt(_point_to_tris_d2(q_pts, body_tris[p.pair])).mean()),
+                    ).pair
+
+                f = getattr(self, "full_field", None)
+                src_map: dict[tuple[int, int], tuple[tuple[int, int], bool]] = {}
+                source_fn = getattr(self, "_source", None)
+                for p in cands:
+                    src, flip = (p.pair, False)
+                    if callable(source_fn) and f is not None:
+                        got = source_fn(f, p.pair)
+                        if (
+                            isinstance(got, tuple)
+                            and len(got) == 2
+                            and isinstance(got[0], tuple)
+                            and isinstance(got[1], bool)
+                        ):
+                            src, flip = got
+                    src_map[p.pair] = (src, flip)
+                world_tris = _field_panel_tris(f, {src for src, _ in src_map.values()}) if f is not None else {}
+                if world_tris and all(src_map[p.pair][0] in world_tris for p in cands):
+
+                    def _surface_dist(panel: Panel) -> float:
+                        src, flip = src_map[panel.pair]
+                        tris = world_tris[src]
+                        if flip:
+                            tris = tris.copy()
+                            tris[:, :, 0] *= -1.0
+                        return float(np.sqrt(_point_to_tris_d2(q_pts, tris)).mean())
+
+                    return min(cands, key=_surface_dist).pair
                 return min(cands, key=_box_dist2).pair
         return self._first(roles) or self.chassis
 

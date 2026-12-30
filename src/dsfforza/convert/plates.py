@@ -1670,8 +1670,10 @@ def _rest_fallback(
 
 
 def _bone_section(bone: str) -> str:
-    """Fallback damage section name from an FH4 plate locator's skeleton bone."""
+    """Damage section name from an FH4 plate locator's skeleton bone."""
     low = bone.lower()
+    if low.startswith("root"):
+        return "body"
     if "trunk" in low:
         return "trunk"
     if "bumperr" in low:
@@ -1721,10 +1723,14 @@ def _locator_depth_and_surface(
     bend: float,
     d_back: float,
     bone: str,
+    *,
+    section_names: frozenset[str] | None = None,
 ) -> tuple[float, str, bool]:
     """Snap locator depth and damage section to LOD-1 body behind the plate rectangle.
 
-    Falls back to the locator's rear plane and skeleton bone when unbacked within OPENING.
+    Preserves an explicit non-root locator bone (`trunk`, `bumperFa`, `bumperRa`) when
+    that section exists in the car and the depth-map hit landed on `"body"`. Falls back
+    to the locator's rear plane and skeleton bone when unbacked within OPENING.
     """
     cs, cy = centre
     w, h = size
@@ -1740,6 +1746,7 @@ def _locator_depth_and_surface(
     dm = depth_map(w_tris, end, *window)
     win = dm.depth
     ok = np.isfinite(win)
+    bone_surface = _bone_section(bone)
     if ok.any():
         ii, jj = np.mgrid[0 : win.shape[0], 0 : win.shape[1]]
         plane_off = tilt * (dm.y_of(ii) - cy) + bend * np.abs(dm.s_of(jj) - cs)
@@ -1748,14 +1755,25 @@ def _locator_depth_and_surface(
         if backed.sum() / max(1, win.size) > 1.0 - UNBACKED_DROP:
             depth = float(np.min(body_rel[backed])) - PROUD
             sec_idx = Counter(dm.sec[backed].ravel().tolist()).most_common(1)[0][0]
-            surface = dm.names[sec_idx] if sec_idx >= 0 else _bone_section(bone)
+            hit_surface = dm.names[sec_idx] if sec_idx >= 0 else "body"
+            if bone_surface != "body" and hit_surface.casefold() == "body":
+                avail = (
+                    section_names
+                    if section_names is not None
+                    else frozenset(n.casefold() for n in (tris[2] if is_pack else (t[2] for t in tris)))
+                )
+                surface = bone_surface if bone_surface.casefold() in avail else hit_surface
+            else:
+                surface = hit_surface if sec_idx >= 0 else bone_surface
             return depth, surface, True
         if backed.any():
-            return min(d_back, float(np.min(body_rel[backed]))) - PROUD, _bone_section(bone), False
-    return d_back - PROUD, _bone_section(bone), False
+            return min(d_back, float(np.min(body_rel[backed]))) - PROUD, bone_surface, False
+    return d_back - PROUD, bone_surface, False
 
 
-def _plan_scene_locator(tris, end: str, host: HostPlate, scene_locator) -> Plate:
+def _plan_scene_locator(
+    tris, end: str, host: HostPlate, scene_locator, *, section_names: frozenset[str] | None = None
+) -> Plate:
     """Place a DSF plate from an FH4 stock Plate base slab (US or EU aspect fitted)."""
     dsf_pts, dsf_nrm, bone = scene_locator
     v = np.empty_like(dsf_pts, dtype=np.float64)
@@ -1800,7 +1818,9 @@ def _plan_scene_locator(tris, end: str, host: HostPlate, scene_locator) -> Plate
     if bend * (size[0] / 2) < LOCATOR_FLAT_DEFLECTION:
         bend = 0.0
     d_back = float(np.median(bv[:, 2] - tilt * (bv[:, 1] - cy) - bend * np.abs(bv[:, 0] - cs)))
-    depth, surface, snapped = _locator_depth_and_surface(tris, end, (cs, cy), size, tilt, bend, d_back, bone)
+    depth, surface, snapped = _locator_depth_and_surface(
+        tris, end, (cs, cy), size, tilt, bend, d_back, bone, section_names=section_names
+    )
     kind = "eu" if is_eu else "us"
     note = f"fh4 locator ({kind} {w:.2f} x {h_slant:.2f} m, {'body snap' if snapped else 'unbacked'})"
     return Plate(end, (cs, cy), size, tilt, depth, "forza-locator", surface, note=note, bend=bend)
@@ -1825,6 +1845,7 @@ def plan_end(
     lamps=(),
     *,
     scene_locator=None,
+    section_names: frozenset[str] | None = None,
 ) -> Plate:
     base = host.size
     if not (math.isfinite(base[0]) and math.isfinite(base[1]) and base[0] > 0 and base[1] > 0):
@@ -1847,7 +1868,7 @@ def plan_end(
         depth = float(min(v[:, 2] - b * (v[:, 1] - cy))) - 0.002
         return Plate(end, (cs, cy), size, b, depth, "forza-mesh", name)
     if scene_locator is not None:
-        return _plan_scene_locator(tris, end, host, scene_locator)
+        return _plan_scene_locator(tris, end, host, scene_locator, section_names=section_names)
 
     dm = depth_map(tris, end, (-half_width, half_width), (ground + 0.05, ground + 1.6))
     height, width = dm.depth.shape
@@ -1978,6 +1999,7 @@ def plan(car_body, place, ground: float, host: HostPlates | None, lods, log=prin
         "rear": _body_tris_slice(pack, z_cent <= z_mid),
     }
     plates, report = [], {}
+    section_names = frozenset(s.name.casefold() for s in car_body)
     hy0, hy1 = host.body_y
     for end in ("rear", "front"):
         hp = host.plates.get(end)
@@ -1995,7 +2017,18 @@ def plan(car_body, place, ground: float, host: HostPlates | None, lods, log=prin
         if lamps and end in POCKET_ENDS:
             prior_y = lamp_height(lamps, hp.size[1], lamp_aim(car_body, end, place, z_mid, first))
         try:
-            p = plan_end(by_end[end], end, hp, prior_y, ground, half_width, mesh, lamps, scene_locator=locator)
+            p = plan_end(
+                by_end[end],
+                end,
+                hp,
+                prior_y,
+                ground,
+                half_width,
+                mesh,
+                lamps,
+                scene_locator=locator,
+                section_names=section_names,
+            )
         except ValueError as error:
             report[end] = {"source": "none", "note": str(error)}
             log(f"plates: {error}")
