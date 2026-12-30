@@ -726,6 +726,7 @@ _EXTRA_NON_OCCLUDER_TECHNIQUES: frozenset[str] = frozenset(
         "defrost_lines",
         "scaling_text",
         "interior_banner",
+        "interior_banner.fh4",  # Kind-1 FORZA_Trim_LOD1 fractional alpha-blended FH4 windscreen banner / overlay.
         "gauge_emissive_alpha",
     }
 )

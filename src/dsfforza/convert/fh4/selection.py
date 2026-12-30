@@ -11,6 +11,12 @@ from dsfforza.convert import fh4_lamps, paint
 
 from . import materials
 from .materials import (
+    BANNER_BASE,
+    BANNER_DIFFUSE,
+    BANNER_FORCE_COVERAGE,  # noqa: F401
+    BANNER_MASK,  # noqa: F401
+    BANNER_OPACITY,  # noqa: F401
+    BANNER_USE_MASK,  # noqa: F401
     COCKPIT,
     EDGE_GLASS,
     EXTERIOR,
@@ -20,7 +26,9 @@ from .materials import (
     PANE_SHADERS,
     PANELS,
     WINDSCREEN_LIVERY,
+    blended_banner,
     clear_window_view,
+    opaque_banner,
     pane_position,
 )
 
@@ -310,26 +318,6 @@ def heater_mask(part, mat):
     return opacity
 
 
-BANNER_BASE = 2561877057
-BANNER_OPACITY = 65870207
-BANNER_USE_MASK = 3073366582
-BANNER_FORCE_COVERAGE = 1395131121
-BANNER_DIFFUSE = 4238628311
-
-
-def opaque_banner(mat):
-    """Only the forced-coverage branch can guarantee opacity at every mip."""
-    fields = mat.params.parameters
-    return (
-        getattr(mat, "banner_flags", None) == 0
-        and getattr(fields.get(BANNER_FORCE_COVERAGE), "value", None) is True
-        and getattr(fields.get(BANNER_OPACITY), "value", None) == 1
-        and getattr(fields.get(BANNER_USE_MASK), "value", None) is False
-        and getattr(fields.get(BANNER_BASE), "value", None) is not None
-        and bool(getattr(fields.get(BANNER_DIFFUSE), "path", None))
-    )
-
-
 def banner_colour(sheets, fields, uv):
     """Resolve a constant UV0 with zero derivatives. Never flatten varying artwork."""
     if not np.all(uv == uv[0]):
@@ -360,12 +348,14 @@ def banner_colour(sheets, fields, uv):
 
 def driver_draw(kind, part, mesh, mat, panes):
     """Keep a single pane for DSF and only supported inside window passes."""
+    shader = getattr(getattr(mat, "params", None), "shader_name", None)
     if kind not in ("Windows", "InteriorWindows"):
-        return True
-    shader = mat.params.shader_name
+        return blended_banner(mat) if shader == WINDSCREEN_LIVERY else True
     if shader == WINDSCREEN_LIVERY:
-        return kind == "InteriorWindows" and opaque_banner(mat)
+        return kind == "InteriorWindows" and (opaque_banner(mat) or blended_banner(mat))
     if shader in PANE_SHADERS:
+        if kind == "InteriorWindows" and shader == "car_windsheild_lego":
+            return False
         return kind == "InteriorWindows" or pane_position(part, shader) not in panes
     if face := clear_window_view(kind, mat):
         return face == COCKPIT
@@ -414,6 +404,8 @@ def selected_meshes(kind, model, mask, panes):
             continue
         mat = model.materials[mesh.material_id]
         if lods and clear_window_view(kind, mat) == COCKPIT:
+            lods = []
+        if lods and getattr(getattr(mat, "params", None), "shader_name", None) == WINDSCREEN_LIVERY:
             lods = []
         driver = driver and driver_draw(kind, part, mesh, mat, panes)
         if lods or driver:

@@ -1299,3 +1299,108 @@ class DecalTests(unittest.TestCase):
             for rejected in (sub_bad, sub_bad_dtype, sub_bad_small, sub_bad_uv):
                 self.assertNotIn(id(rejected), plan.sub_info)
                 self.assertIn(id(rejected), plan.empty_subs)
+
+    def test_plan_and_install_cockpit_banner_forza_trim_lod1_and_fail_closed(self):
+        import tempfile
+        from pathlib import Path
+
+        from dsfforza.convert import decal_shaders as fx
+        from dsfforza.convert import forza_materials as fm
+        from dsfforza.convert.fh4.sheets import BannerSheet
+        from dsfforza.formats import carbin, dds
+
+        xform = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
+        # 16x16 banner with fractional alpha < 128 (must NOT be culled by summed_128!) and wrapped UVs.
+        img = np.zeros((16, 16, 4), dtype=np.uint8)
+        img[:, :, :3] = (40, 80, 200)
+        img[:, :, 3] = 64  # < 128, would be dropped if summed_128 culling ran!
+        sheet = BannerSheet(("banner_diff", None, False, True, (0.0, 0.0, 0.0), 0.25), img)
+
+        v_wrap = [
+            carbin.Vertex((0.0, 0.0, 0.0), (-0.05, 0.1), (0.0, 0.0), (0.0, 1.0, 0.0)),
+            carbin.Vertex((0.1, 0.0, 0.0), (1.10, 0.1), (0.0, 0.0), (0.0, 1.0, 0.0)),
+            carbin.Vertex((0.0, 0.1, 0.0), (0.50, 0.9), (0.0, 0.0), (0.0, 1.0, 0.0)),
+        ]
+        v_nan = [
+            carbin.Vertex((0.0, 0.0, 0.0), (float("nan"), 0.5), (0.0, 0.0), (0.0, 1.0, 0.0)),
+            carbin.Vertex((0.1, 0.0, 0.0), (0.5, 0.5), (0.0, 0.0), (0.0, 1.0, 0.0)),
+            carbin.Vertex((0.0, 0.1, 0.0), (0.5, 0.6), (0.0, 0.0), (0.0, 1.0, 0.0)),
+        ]
+        sub_ok = carbin.SubSection("interior_banner.fh4", 0, 4, xform, [0, 1, 2])
+        sub_ok.banner_sheet = sheet
+        sub_bad = carbin.SubSection("interior_banner.fh4", 0, 4, xform, [0, 1, 2])
+        sub_bad.banner_sheet = BannerSheet(("bad",), np.zeros((2, 4, 4), dtype=np.uint8))
+        sub_nan = carbin.SubSection("interior_banner.fh4", 0, 4, xform, [0, 1, 2])
+        sub_nan.banner_sheet = sheet
+
+        sec_ok = carbin.Section("window_trim", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, [], v_wrap, [sub_ok, sub_bad])
+        sec_nan = carbin.Section("interior", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, [], v_nan, [sub_nan])
+
+        class _NoAtlases:
+            def get(self, _fam):
+                raise AssertionError("banner_sheet should not read scene_atlas")
+
+        with tempfile.TemporaryDirectory() as td:
+            plan = decals.plan_cockpit(
+                Path(td),
+                [sec_ok, sec_nan],
+                atlases=_NoAtlases(),
+                classifier=fm.classify_cockpit,
+                outside=lambda s: s.name == "window_trim",
+                settings={},
+                lod0=True,
+            )
+            self.assertEqual(list(plan.textures), ["banner_0"])
+            self.assertEqual(list(plan.materials), ["cabin_interior_banner_0"])
+            self.assertEqual(plan.materials["cabin_interior_banner_0"][1].clip, 0.0)
+            self.assertIn(id(sub_ok), plan.sub_info)
+            self.assertIn(id(sub_bad), plan.empty_subs)
+            self.assertIn(id(sub_nan), plan.empty_subs)
+            # Fractional alpha < 128 must NOT be culled by CockpitAtlasLayout.
+            lay = plan.layout_for(plan.sub_info[id(sub_ok)])
+            self.assertIsNone(lay.summed_128)
+            raw_u = np.array([[[-0.05, 0.1], [1.10, 0.1], [0.50, 0.9]]], dtype=np.float64)
+            keep, mapped, _, _ = lay.map_batch(raw_u, xform)
+            self.assertIsNone(keep)
+            np.testing.assert_allclose(mapped, raw_u)
+
+            # Verify install_cockpit emits FORZA_Trim_LOD1, flag 7, optics_order = -3, and blend states.
+            tpl = _template()
+            tex_tpl = chnk.Entry(
+                "TEXC",
+                0,
+                0,
+                0,
+                4,
+                b"",
+                children=[
+                    chnk.Entry("UIDC", 0, 0, 8, 0, b"", payload=bytes(8)),
+                    chnk.Entry("DXTC", 0, 0, 128, 4, b"", payload=dds.dds_header(4, 4, 1)),
+                ],
+            )
+            drsp = chnk.Entry("DRSP", 0, 0, 0, 4, b"", children=[tex_tpl])
+            optics_order: dict[bytes, int] = {}
+            mat_uids, _, mat_layout = decals.install_cockpit(
+                io.BytesIO(), drsp, tpl, plan, b"\x11\x22\x33\x44", optics_order=optics_order
+            )
+            m_uid = mat_uids["cabin_interior_banner_0"]
+            self.assertEqual(mat_layout[m_uid], (32, 7))
+            self.assertEqual(optics_order[m_uid], -3)
+            maco = next(e for e in drsp.children if e.tag == "MACO" and chnk.child(e, "MAHE").payload[:8] == m_uid)
+            colour_marc = next(
+                m
+                for m in maco.children
+                if m.tag == "MARC"
+                and struct.unpack_from("<I", chnk.child(m, "MARH").payload)[0] not in (fx.DAMAGED_DEPTH, fx.CLEAN_DEPTH)
+            )
+            gpch_uid = chnk.child(colour_marc, "MARH").payload[16:24]
+            self.assertEqual(gpch_uid, fx.TRIM_UIDS[fx.TRIM_EXTERIOR])
+            from dsfforza.convert import dsf_materials as dm
+
+            marps = {
+                p.name: p.value for e in colour_marc.children if e.tag == "MARP" for p in (dm.parse_marp(e.payload),)
+            }
+            self.assertEqual(struct.unpack_from("<f", marps["g_fAlphaClip"])[0], 0.0)
+            self.assertEqual(struct.unpack_from("<II", marps["rs_alphablendenable"])[1], 1)
+            self.assertEqual(struct.unpack_from("<II", marps["rs_zwriteenable"])[1], 0)
+            self.assertEqual(struct.unpack_from("<II", marps["SortMode"])[1], 1)

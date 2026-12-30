@@ -6,7 +6,7 @@ import io
 import math
 import struct
 from collections import defaultdict
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import numpy as np
 from PIL import Image
@@ -36,6 +36,12 @@ from dsfforza.formats import dds
 
 from .materials import (
     ART,
+    BANNER_BASE,
+    BANNER_DIFFUSE,
+    BANNER_FORCE_COVERAGE,
+    BANNER_MASK,
+    BANNER_OPACITY,
+    BANNER_USE_MASK,
     CHECK_LENS,
     DIFFUSE,
     DIFFUSE_GLASS_SHADERS,
@@ -64,6 +70,7 @@ from .materials import (
     SIZE,
     SRGB_MASK_FORMATS,
     UNORM_MASK_FORMATS,
+    _banner_base_rgb,
     _finite_nonbool,
     _passive_lamp_assembly,
     _pre_lens_role,
@@ -73,6 +80,7 @@ from .materials import (
     atlas_uv,
     backing_pbr,
     backing_technique,
+    blended_banner,
     constant_transmission,
     gauge_art,
     inset_lens_uv,
@@ -775,6 +783,121 @@ def _decode_lens_rgb_bytes(data: bytes | None) -> np.ndarray | None:
     return rgb_u8.astype(np.float64) / 255.0
 
 
+@dataclass(frozen=True, eq=False)
+class BannerSheet:
+    """Baked sRGB RGB + linear fractional alpha for kind-1 FORZA_Trim_LOD1 (#937)."""
+
+    key: tuple
+    rgba: np.ndarray
+
+
+def _decode_banner_rgba_bytes(data: bytes | None) -> tuple[np.ndarray, np.ndarray] | None:
+    """Decode an UNORM/SRGB DX10 DDS to hardware-linear (rgb_f64, alpha_f64).
+
+    Honors D3D11 semantics:
+    - BC4_UNORM (DXGI 80) samples (R, 0, 0, 1.0) (no greyscale expansion).
+    - SRGB formats (29/72/75/78/99) decode RGB from sRGB while keeping alpha linear.
+    - Linear UNORM formats (28/71/74/77/98) keep RGB and alpha linear.
+    """
+    if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) < 148:
+        return None
+    if bytes(data[:4]) != b"DDS " or bytes(data[84:88]) != b"DX10":
+        return None
+    fmt = struct.unpack_from("<I", data, 128)[0]
+    if fmt not in UNORM_MASK_FORMATS:
+        return None
+    h, w = struct.unpack_from("<II", data, 12)
+    if w <= 0 or h <= 0:
+        return None
+    if fmt in (28, 29):
+        if len(data) < 148 + w * h * 4:
+            return None
+        rgba_u8 = np.frombuffer(data, np.uint8, w * h * 4, 148).reshape(h, w, 4)
+    else:
+        block_bytes = 8 if fmt in (71, 72, 80) else 16
+        if w % 4 or h % 4 or len(data) < 148 + (w // 4) * (h // 4) * block_bytes:
+            return None
+        decoded = fh4_calipers._decode_dds_rgba(bytes(data))
+        if decoded is None or decoded[0].shape != (h, w, 4):
+            return None
+        rgba_u8 = decoded[0]
+    if fmt == 80:
+        rgb_lin = np.zeros((h, w, 3), dtype=np.float64)
+        rgb_lin[:, :, 0] = rgba_u8[:, :, 0].astype(np.float64) / 255.0
+        return rgb_lin, np.ones((h, w), dtype=np.float64)
+    alpha_lin = rgba_u8[:, :, 3].astype(np.float64) / 255.0
+    if fmt in SRGB_MASK_FORMATS:
+        return fh4_emblems._SRGB_TO_LINEAR[rgba_u8[:, :, :3]], alpha_lin
+    return rgba_u8[:, :, :3].astype(np.float64) / 255.0, alpha_lin
+
+
+def _decode_banner_rgba_linear(
+    ns, path: str, cache: dict[str, tuple[np.ndarray, np.ndarray] | None]
+) -> tuple[np.ndarray, np.ndarray] | None:
+    if not isinstance(ns, dict) or "Texture" not in ns or not isinstance(path, str) or not path:
+        return None
+    key = path.replace("\\", "/").casefold()
+    if key in cache:
+        return cache[key]
+    data = fh4_calipers._load_dds_bytes(ns, path, {})
+    decoded = _decode_banner_rgba_bytes(data)
+    cache[key] = decoded
+    return decoded
+
+
+def _bake_banner_sheet(ns, mat, rgba_cache, mask_cache, sheets_by_key) -> BannerSheet | None:
+    """Evaluate int_ch1_windshieldlivery_001CarLightScenario.pc.pso (L97-126, 1581-1584)."""
+    fields = mat.params.parameters
+    use_mask = fields[BANNER_USE_MASK].value
+    force_cov = fields[BANNER_FORCE_COVERAGE].value
+    opacity = float(fields[BANNER_OPACITY].value)
+    diff_path = fields[BANNER_DIFFUSE].path
+    mask_path = fields[BANNER_MASK].path if use_mask else None
+    base_rgb = _banner_base_rgb(fields.get(BANNER_BASE)) if force_cov else None
+    key = (
+        diff_path.replace("\\", "/").casefold(),
+        mask_path.replace("\\", "/").casefold() if mask_path is not None else None,
+        use_mask,
+        force_cov,
+        base_rgb,
+        opacity,
+    )
+    if key in sheets_by_key:
+        return sheets_by_key[key]
+    decoded = _decode_banner_rgba_linear(ns, diff_path, rgba_cache)
+    if decoded is None:
+        return None
+    rgb_lin, alpha_lin = decoded
+    if use_mask:
+        weight = _decode_lens_mask_red(ns, mask_path, mask_cache)
+        if weight is None:
+            return None
+    else:
+        weight = alpha_lin
+    if weight.shape != rgb_lin.shape[:2]:
+        shape = (max(weight.shape[0], rgb_lin.shape[0]), max(weight.shape[1], rgb_lin.shape[1]))
+        if weight.shape != shape:
+            weight = fh4_badge_bake._sample(weight[:, :, None], shape, clamp=False)[:, :, 0]
+        if rgb_lin.shape[:2] != shape:
+            rgb_lin = fh4_badge_bake._sample(rgb_lin, shape, clamp=False)
+    h, w = weight.shape
+    if h < 4 or w < 4:
+        return None
+    if force_cov:
+        base_arr = np.asarray(base_rgb, dtype=np.float64).reshape(1, 1, 3)
+        albedo_lin = base_arr + weight[:, :, None] * (rgb_lin - base_arr)
+        alpha_out = np.full((h, w), opacity, dtype=np.float64)
+    else:
+        albedo_lin = rgb_lin
+        alpha_out = weight * opacity
+    rgba = np.empty((h, w, 4), dtype=np.uint8)
+    rgba[:, :, :3] = np.rint(paint.encode_srgb(np.clip(albedo_lin, 0.0, 1.0)) * 255.0).astype(np.uint8)
+    rgba[:, :, 3] = np.rint(np.clip(alpha_out, 0.0, 1.0) * 255.0).astype(np.uint8)
+    sheet = BannerSheet(key, rgba)
+    sheets_by_key[key] = sheet
+    return sheet
+
+
 def _decode_lens_rgb(ns, path: str, cache: dict[str, np.ndarray | None]) -> np.ndarray | None:
     if not isinstance(ns, dict) or "Texture" not in ns or not isinstance(path, str) or not path:
         return None
@@ -1055,6 +1178,7 @@ class Sheets:
         self.printed_gauge_placements = {}
         self.dial_alpha_cells = {}
         self.dial_alpha_sheets = {}
+        self.banner_sheets = {}
         self.shift_patterns = {}
         self.label_art = {}
         self.surfaces = {}
@@ -1082,10 +1206,13 @@ class Sheets:
             defaultdict(list),
         )
         gauges, auxiliary, doors, passive_candidates = [], [], [], []
-        interior_labels, rotors, cabin_badges, cabin_emboss = [], [], [], []
+        interior_labels, rotors, cabin_badges, cabin_emboss, banners = [], [], [], [], []
         label_cache, other_gayge, other_mats = {}, False, set()
         for kind, model, mask, *_ in parts:
             for mesh, part, mat, lods, driver in selected_meshes(kind, model, mask, panes):
+                if driver and blended_banner(mat):
+                    banners.append((model, mesh, mat))
+                    continue
                 _collect_badges(badge_draws, cabin_badges, cabin_emboss, kind, part, model, mesh, mat, lods, driver)
                 if path := shift_pattern_path(mesh, mat):
                     patterns[path].append((model, mesh))
@@ -1140,6 +1267,19 @@ class Sheets:
         self.plan_lamps(lamps, self.plan_passive_lenses(passive_candidates))
         self.plan_cabin_badges(cabin_badges, cabin_labels)
         self.plan_cabin_emboss(cabin_emboss)
+        self.plan_banners(banners)
+
+    def plan_banners(self, draws):
+        """Bake zero-flag int_ch1_windshieldlivery_001 draws for kind-1 FORZA_Trim_LOD1 (#937)."""
+        if not draws:
+            return
+        rgba_cache: dict[str, tuple[np.ndarray, np.ndarray] | None] = {}
+        mask_cache: dict[str, np.ndarray | None] = {}
+        sheets_by_key: dict[tuple, BannerSheet] = {}
+        for model, mesh, mat in draws:
+            sheet = _bake_banner_sheet(self.ns, mat, rgba_cache, mask_cache, sheets_by_key)
+            if sheet is not None:
+                self.banner_sheets[id(model), id(mesh)] = sheet
 
     def _rotor_draw_rgb(self, model, mesh, mat):
         from .mesh import decode

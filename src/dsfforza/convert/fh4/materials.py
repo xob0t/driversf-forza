@@ -738,7 +738,7 @@ def inner_panes(parts):
             if m.material_id < 0 or not m.render_pass & 16 or not m.levels_of_detail & mask & LOD0:
                 continue
             shader = model.materials[m.material_id].params.shader_name
-            if shader in PANE_SHADERS:
+            if shader in PANE_SHADERS and shader != "car_windsheild_lego":
                 positions.add(pane_position(m.name.split("_")[0].lower(), shader))
     return positions
 
@@ -776,6 +776,10 @@ def _pre_lens_role(kind, part, name, mat, sheets=None):
     if kind == "Wheels":
         return "rim" if name == "wheel_emblem" else name
     shader = mat.params.shader_name
+    if shader == "gls_backface_totalinternalreflection":
+        return None
+    if shader == WINDSCREEN_LIVERY and kind != "Windows" and blended_banner(mat):
+        return INTERIOR_BANNER
     if clear_window_view(kind, mat):
         return "frontwindow" if pane_position(part, shader) == "glassf" else "window"
     if pane := window_role(kind, shader, part):
@@ -804,6 +808,8 @@ def _pre_lens_role(kind, part, name, mat, sheets=None):
 def _slot_role(kind, part, name, mat):
     if name == "gls_clear":
         return None
+    if mat.params.shader_name == "car_limotintglass" and name in ("gls_window", "gls_winddow", "gls_windsheild"):
+        return "black_glass"
     if name == "gls_winddow" and part == "glassf":
         return "frontwindow"
     return ROLES.get(name) or fallback_role(kind, part, mat)
@@ -1792,6 +1798,72 @@ COCKPIT = 0x02
 LOD0 = 0x02
 
 
-# int_ch1_windshieldlivery_001 CBMP bytes 0, 36, 48 and 52, TXMP t17.
+# int_ch1_windshieldlivery_001 CBMP bytes 0, 36, 48 and 52, TXMP t16/t17.
 # See research/fh4-glass.md, "Interior windscreen liveries".
 WINDSCREEN_LIVERY = "int_ch1_windshieldlivery_001"
+INTERIOR_BANNER = "interior_banner.fh4"
+BANNER_BASE = 2561877057
+BANNER_OPACITY = 65870207
+BANNER_USE_MASK = 3073366582
+BANNER_FORCE_COVERAGE = 1395131121
+BANNER_MASK = 3809937978
+BANNER_DIFFUSE = 4238628311
+
+
+def _banner_base_rgb(field) -> tuple[float, float, float] | None:
+    """Validate linear base RGB (CB0[0][0].xyz) as 3- or 4-component non-negative finite floats."""
+    val = getattr(field, "value", None)
+    if isinstance(val, np.ndarray):
+        if val.ndim != 1 or len(val) not in (3, 4) or val.dtype == np.bool_:
+            return None
+        items = val[:3].tolist()
+    elif isinstance(val, (tuple, list)) and len(val) in (3, 4):
+        items = val[:3]
+    else:
+        return None
+    nums = [_finite_nonbool(x) for x in items]
+    if any(x is None or x < 0.0 for x in nums):
+        return None
+    return nums[0], nums[1], nums[2]
+
+
+def opaque_banner(mat) -> bool:
+    """Only the forced-coverage branch with unit opacity guarantees opacity at every mip."""
+    fields = mat.params.parameters
+    return (
+        getattr(mat, "banner_flags", None) == 0
+        and getattr(fields.get(BANNER_FORCE_COVERAGE), "value", None) is True
+        and getattr(fields.get(BANNER_OPACITY), "value", None) == 1
+        and getattr(fields.get(BANNER_USE_MASK), "value", None) is False
+        and getattr(fields.get(BANNER_BASE), "value", None) is not None
+        and bool(getattr(fields.get(BANNER_DIFFUSE), "path", None))
+    )
+
+
+def blended_banner(mat) -> bool:
+    """Zero-flag int_ch1_windshieldlivery_001 draws routed to kind-1 FORZA_Trim_LOD1 (#937)."""
+    if getattr(getattr(mat, "params", None), "shader_name", None) != WINDSCREEN_LIVERY:
+        return False
+    if getattr(mat, "banner_flags", None) != 0 or opaque_banner(mat):
+        return False
+    fields = getattr(mat.params, "parameters", None)
+    if not isinstance(fields, dict):
+        return False
+    use_mask = getattr(fields.get(BANNER_USE_MASK), "value", None)
+    force_cov = getattr(fields.get(BANNER_FORCE_COVERAGE), "value", None)
+    opacity = _finite_nonbool(getattr(fields.get(BANNER_OPACITY), "value", None))
+    diff_path = getattr(fields.get(BANNER_DIFFUSE), "path", None)
+    if (
+        not isinstance(use_mask, bool)
+        or not isinstance(force_cov, bool)
+        or opacity is None
+        or not (0.0 < opacity <= 1.0)
+        or not isinstance(diff_path, str)
+        or not diff_path
+    ):
+        return False
+    if use_mask:
+        mask_path = getattr(fields.get(BANNER_MASK), "path", None)
+        if not isinstance(mask_path, str) or not mask_path:
+            return False
+    return not (force_cov and _banner_base_rgb(fields.get(BANNER_BASE)) is None)

@@ -330,6 +330,9 @@ def test_body_skies_excludes_glass_occluders_and_ignores_garbage_ao():
     np.testing.assert_allclose(sk_lens[id(floor_zero_ao.lod_vertices)], 1.0)
     # Opaque roof blocks overhead sky on the floor.
     assert float(np.mean(sk_opaque[id(floor_zero_ao.lod_vertices)])) < 0.7
+    # Translucent FH4 windscreen banners are excluded as sky occluders (#937).
+    assert not v._is_sky_occluder_material("interior_banner.fh4")
+    assert not v._is_sky_occluder_material("cockpit_interior_banner.fh4")
 
 
 def test_vertex_sky_fallback_uses_derived_scale():

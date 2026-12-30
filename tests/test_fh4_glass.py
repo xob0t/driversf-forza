@@ -429,7 +429,14 @@ class DriverDraws(unittest.TestCase):
             self.assertEqual(len(indices), 0)
         for key, value in ((65870207, 0.85), (1395131121, False), (3073366582, True)):
             with self.subTest(key=key), patch.object(fields[key], "value", value):
-                self.assertFalse(selected())
+                self.assertFalse(fh4.opaque_banner(mat))
+                if key == 3073366582:
+                    # use_mask=True without BANNER_MASK (3809937978) fails closed.
+                    self.assertFalse(selected())
+                else:
+                    # Fractional zero-flag banners route to kind-1 FORZA_Trim_LOD1 (#937).
+                    self.assertEqual(selected(), [(mesh, "glassfintlivery", mat, [], True)])
+                    self.assertEqual(fh4.role("InteriorWindows", "glassfintlivery", mat), "interior_banner.fh4")
             with patch.dict(fields):
                 del fields[key]
                 self.assertFalse(selected())
@@ -438,6 +445,178 @@ class DriverDraws(unittest.TestCase):
                 self.assertFalse(selected())
         model.draw_groups = 1
         self.assertFalse(selected())
+
+    def test_glazing_hygiene_limotint_lego_tir_senna_and_atomic_punk(self):
+        # 1. car_limotintglass with gls_window/gls_winddow/gls_windsheild -> black_glass (no collateral diffs).
+        for slot in ("gls_window", "gls_winddow", "gls_windsheild"):
+            self.assertEqual(fh4.role("Windows", "glassf", material(slot, "car_limotintglass")), "black_glass")
+        self.assertEqual(fh4.role("Platform", "body", material("carpaint", "car_limotintglass")), "body_fh4")
+        self.assertIsNone(fh4.role("Windows", "glassf", material("gls_clear", "car_limotintglass")))
+        self.assertEqual(fh4.role("Dash", "dash", material("11_limo", "car_limotintglass")), "interior")
+
+        # 2. gls_backface_totalinternalreflection omitted on exterior and cockpit draws.
+        tir = material("gls_backface", "gls_backface_totalinternalreflection")
+        for kind, part in (("PrimaryLights", "glasslhl"), ("SecondaryLights", "glassltl"), ("Platform", "body")):
+            self.assertIsNone(fh4.role(kind, part, tir))
+
+        # 3. LEG_Senna_19 InteriorWindows car_windsheild_lego omitted in inner_panes and driver_draw.
+        lego_ext = material("InternalReflection", "car_windsheild_lego")
+        lego_int = material("gls_clear", "car_windsheild_interior_lego")
+        mesh = SimpleNamespace(name="glassFInt_a", render_pass=0x1C, levels_of_detail=2, material_id=0)
+        m_ext = SimpleNamespace(draw_groups=38, meshes=[mesh], materials=[lego_ext])
+        m_int = SimpleNamespace(draw_groups=38, meshes=[mesh], materials=[lego_int])
+        self.assertEqual(fh4.inner_panes([("InteriorWindows", m_ext, 2, 0, False)]), set())
+        self.assertEqual(fh4.inner_panes([("InteriorWindows", m_int, 2, 0, False)]), {"glassf"})
+        self.assertFalse(fh4.driver_draw("InteriorWindows", "glassfint", mesh, lego_ext, set()))
+        self.assertTrue(fh4.driver_draw("InteriorWindows", "glassfint", mesh, lego_int, set()))
+        self.assertTrue(fh4.driver_draw("Windows", "glassf", mesh, lego_ext, set()))
+
+        # 4. PLY_AtomicPunkBJ_59 Windows/glassc (car_windsheild) -> glassF; other glassc shaders stay body.
+        def run_glassc(shader):
+            m = SimpleNamespace(
+                draw_groups=1,
+                attachment=(0, "glassc_a.modelbin"),
+                skeleton=SimpleNamespace(bones=[SimpleNamespace(name="root", transform=np.eye(4))]),
+                meshes=[
+                    SimpleNamespace(
+                        name="glassC_a",
+                        render_pass=0x1C,
+                        levels_of_detail=2,
+                        material_id=0,
+                        bone_index=0,
+                        skinning_elements_count=0,
+                        morph_weights_count=0,
+                    )
+                ],
+                materials=[material("gls_window", shader)],
+            )
+            sections, cabin = {}, {}
+            scene = SimpleNamespace(part_wheels=SimpleNamespace(models=[]))
+            tri = (np.zeros((3, 3)), [None] * 3, np.arange(3), False)
+            with (
+                patch.object(fh4.parts, "models", return_value=[("Windows", m, 2, 0, False)]),
+                patch.object(fh4.parts, "mesh_data", return_value=tri),
+            ):
+                fh4.read_parts(
+                    None, scene, (0, 1), None, Mock(), sections, cabin, {}, has_clips=False, hidden=(), inputs={}
+                )
+            return sections
+
+        self.assertIn("glassF", run_glassc("car_windsheild"))
+        for other in ("car_window", "int_simpleglass", "car_limotintglass"):
+            secs = run_glassc(other)
+            self.assertNotIn("glassF", secs, other)
+            self.assertIn("body", secs, other)
+
+    def test_blended_banner_d3d11_decoding_and_non_iw_driver_only(self):
+        import struct
+
+        from dsfforza.convert.fh4 import materials as fh4_mat
+        from dsfforza.convert.fh4 import sheets as fh4_sheets
+
+        def make_dx10_dds(fmt: int, w: int, h: int, payload: bytes) -> bytes:
+            hdr = bytearray(148)
+            hdr[0:4] = b"DDS "
+            struct.pack_into("<IIII", hdr, 4, 124, 0x1007, h, w)
+            struct.pack_into("<II", hdr, 76, 32, 0x4)
+            hdr[84:88] = b"DX10"
+            struct.pack_into("<I", hdr, 108, 0x1000)
+            struct.pack_into("<IIII", hdr, 128, fmt, 3, 0, 1)
+            return bytes(hdr) + payload
+
+        # BC4_UNORM (DXGI 80): single 4x4 block with all red = 255 -> (1, 0, 0, 1), NOT greyscale (1, 1, 1, 1)!
+        bc4_full = make_dx10_dds(80, 4, 4, bytes([255, 255, 0, 0, 0, 0, 0, 0]))
+        bc4_zero = make_dx10_dds(80, 4, 4, bytes(8))
+        # DXGI 28 (R8G8B8A8_UNORM, linear RGB like DXGI 98): linear 0.25 -> sRGB ~137.
+        lin_rgba = make_dx10_dds(28, 4, 4, bytes([64, 0, 0, 128]) * 16)
+        # DXGI 29 (R8G8B8A8_UNORM_SRGB, like DXGI 99): sRGB 255 red, alpha 0.
+        srgb_rgba = make_dx10_dds(29, 4, 4, bytes([0, 255, 0, 0]) * 16)
+        # 8x8 mask (DXGI 80, 4 blocks) where top half = 255, bottom half = 0.
+        mask_8x8 = make_dx10_dds(80, 8, 8, bytes([255, 255, 0, 0, 0, 0, 0, 0]) * 2 + bytes(8) * 2)
+
+        blobs = {
+            "bc4_full": bc4_full,
+            "bc4_zero": bc4_zero,
+            "lin_rgba": lin_rgba,
+            "srgb_rgba": srgb_rgba,
+            "mask_8x8": mask_8x8,
+        }
+        ns = {
+            "Texture": SimpleNamespace(
+                from_path=lambda p: SimpleNamespace(buffer=blobs[p]) if p in blobs else None,
+            )
+        }
+
+        def make_banner(
+            diff_path, *, opacity=0.8, use_mask=False, force_cov=True, base=(0.0, 0.0, 0.0, 1.0), mask=None
+        ):
+            m = material("blackglass", fh4_mat.WINDSCREEN_LIVERY)
+            m.banner_flags = 0
+            p = m.params.parameters
+            p[fh4_mat.BANNER_BASE] = SimpleNamespace(value=base)
+            p[fh4_mat.BANNER_OPACITY] = SimpleNamespace(value=opacity)
+            p[fh4_mat.BANNER_USE_MASK] = SimpleNamespace(value=use_mask)
+            p[fh4_mat.BANNER_FORCE_COVERAGE] = SimpleNamespace(value=force_cov)
+            p[fh4_mat.BANNER_DIFFUSE] = SimpleNamespace(path=diff_path)
+            if mask is not None:
+                p[fh4_mat.BANNER_MASK] = SimpleNamespace(path=mask)
+            return m
+
+        # 1. BC4_UNORM all-255 red -> red (255, 0, 0), alpha 1.0 * 0.8 = 204 (not greyscale!).
+        sh = fh4_sheets._bake_banner_sheet(ns, make_banner("bc4_full", opacity=0.8, force_cov=False), {}, {}, {})
+        self.assertIsNotNone(sh)
+        np.testing.assert_array_equal(sh.rgba[0, 0], [255, 0, 0, 204])
+
+        # 2. BC4_UNORM all-zero (like FOR_FocusRSRXG10_16) -> pure black (0, 0, 0), alpha 0.6 -> 153.
+        sh0 = fh4_sheets._bake_banner_sheet(ns, make_banner("bc4_zero", opacity=0.6, force_cov=True), {}, {}, {})
+        np.testing.assert_array_equal(sh0.rgba[0, 0], [0, 0, 0, 153])
+
+        # 3. Linear UNORM (like DXGI 98) encodes linear RGB to sRGB; alpha stays linear.
+        sh_lin = fh4_sheets._bake_banner_sheet(ns, make_banner("lin_rgba", opacity=0.7, force_cov=False), {}, {}, {})
+        self.assertGreater(int(sh_lin.rgba[0, 0, 0]), 120)
+        self.assertEqual(int(sh_lin.rgba[0, 0, 1]), 0)
+        self.assertAlmostEqual(int(sh_lin.rgba[0, 0, 3]), round((128 / 255) * 0.7 * 255), delta=1)
+
+        # 4. use_mask=True with mismatched 4x4 diffuse and 8x8 BC4 mask (like FOR_Phoenix_16 & FiestaWRC).
+        sh_mask = fh4_sheets._bake_banner_sheet(
+            ns,
+            make_banner("srgb_rgba", opacity=0.5, use_mask=True, force_cov=False, mask="mask_8x8"),
+            {},
+            {},
+            {},
+        )
+        self.assertEqual(sh_mask.rgba.shape, (8, 8, 4))
+        np.testing.assert_array_equal(sh_mask.rgba[0, 0], [0, 255, 0, 128])
+        np.testing.assert_array_equal(sh_mask.rgba[7, 0], [0, 255, 0, 0])
+
+        # 5. use_mask=True + force_cov=True with zero mask uses base (not green t17!).
+        sh_fc = fh4_sheets._bake_banner_sheet(
+            ns,
+            make_banner(
+                "srgb_rgba",
+                opacity=0.8,
+                use_mask=True,
+                force_cov=True,
+                base=(0.0, 0.0, 0.0, 1.0),
+                mask="bc4_zero",
+            ),
+            {},
+            {},
+            {},
+        )
+        np.testing.assert_array_equal(sh_fc.rgba[0, 0], [0, 0, 0, 204])
+
+        # 6. Non-InteriorWindows draw (e.g. Pillar/Doors/Gauges) strips exterior lods and stays driver-only.
+        mesh = SimpleNamespace(name="doorCardCustomLF_a", render_pass=0x1C, material_id=0, levels_of_detail=3)
+        mat = make_banner("srgb_rgba", opacity=0.5715, use_mask=True, force_cov=False, mask="mask_8x8")
+        model = SimpleNamespace(draw_groups=3, meshes=[mesh], materials=[mat])
+        self.assertEqual(
+            list(fh4.selected_meshes("Doors", model, 3, set())), [(mesh, "doorcardcustomlf", mat, [], True)]
+        )
+        self.assertEqual(fh4.role("Doors", "doorcardcustomlf", mat), "interior_banner.fh4")
+        # Nonzero banner_flags fails closed even outside InteriorWindows.
+        mat.banner_flags = 0x100
+        self.assertEqual(list(fh4.selected_meshes("Doors", model, 3, set())), [])
 
     def test_constant_banner_mixes_linear_colour_and_rejects_ambiguous_samples(self):
         fields = {
