@@ -979,9 +979,11 @@ cars (`DOD_ViperGTSACR_99`, `for_gt_05`, `MER_SLSAMG_11`, `FOR_SVTRaptor_12`,
      `-X`, `2` side-swinging `±Y`; plus `376` doors on roles `31`/`32`/`54`/`55`),
      positive right-handed rotation (`+θ`) around `hinge +0x10` (`axis`) is
      unconditionally the opening direction for every panel orientation.
-   - `hinge +0x20/+0x24` `(limit, param)` are invariant across all hinge
-     orientations: `(0.5655, 24.0)` on role `4`, `(0.5655, 15.0)` on role `5`,
-     and `(0.0, 0.0)` on doors (`31`/`32`/`54`/`55`).
+   - `hinge +0x20/+0x24` `(limit, param)` share the same modal defaults across
+     every vanilla orientation — `(0.5655, 24.0)` on role `4` (`103/111` `-X`,
+     `20/29` `+X` bonnets) and `(0.5655, 15.0)` on role `5` (`100/107` `+X`,
+     `10/15` `-X`, `2/2` `-Y` boots) — while doors (`31`/`32`/`54`/`55`) are
+     `100%` invariant at `(0.0, 0.0)` (`376/376`).
    - Record `+0x10` bits `16..21` (`FLAG_HINGE_AXIS_MASK`) match
      `upvh.hinge_axis_bit(axis)` on `140 / 140` vanilla bonnets and `124 / 124`
      vanilla boots (`0` mismatches).
@@ -998,12 +1000,13 @@ cars (`DOD_ViperGTSACR_99`, `for_gt_05`, `MER_SLSAMG_11`, `FOR_SVTRaptor_12`,
      (with `r = dp - (dp · omega) * omega`, reducing identically to `p_0` when
      `dp == 0`).
    - **Geometric validity gates (no fitted thresholds):**
+     - Finite relative transform `delta = wt @ inv(w0)` (`np.all(np.isfinite(delta))`),
+       rotation orthogonality `max |R^T R - I| < MAX_ORTHO_ERR` (`1e-2`),
+       non-degenerate half-angle `sin(theta / 2) >= 1e-6`, and finite
+       `p_screw` / `axis`.
      - `MIN_SCREW_SWING_DEG = 15.0`: sits in the empty roster-wide gap
        `[1.1°, 18.4°)` separating sliding/lift-off panels (`<= 1.1°`) from real
        rotating hoods (`>= 18.4°`), trunks (`>= 23.2°`), and doors (`>= 37.3°`).
-     - Rejects near-pure screw translation (`|dp · omega| > 0.5 * theta * L`)
-       and degenerate pivots whose nearest point on the screw line lies more
-       than `2.0 m` from the rest bone origin.
      - For transverse X-axis lids (`|axis[0]| >= 0.99`), slides `p_screw`
        strictly along the rotation line `axis` onto `x = 0` (geometrically
        identical rotation; normalizes off-center artist bone origins such as
@@ -1024,17 +1027,20 @@ cars (`DOD_ViperGTSACR_99`, `for_gt_05`, `MER_SLSAMG_11`, `FOR_SVTRaptor_12`,
        `boneStrutLowerRF`) and case-insensitive bone names (`MCL_MP412C_11`
        `bonedoorRF`, lowercase `bonehood`/`bonetrunk`).
      - Rejects twin-flap split bonnets (`ALF_P3_34`, `BEN_8Litre_31`,
-       `BEN_Blower_31`, `MER_SSK_29`, `MG_TA_38`, `MOR_AeroGT_19`,
-       `MOR_AeroSS_10`, `QUA_Regalia*`) whose single DSF `hooda` combines both
-       left and right halves (e.g. `MG_TA_38`: `6,676` root tris on right half
-       + `4,443` moving tris on left half), and fixed-hood cowl flaps
+       `BEN_Blower_31`, `MG_TA_38`, `MOR_AeroGT_19`, `MOR_AeroSS_10`,
+       `QUA_Regalia*`) whose single DSF `hooda` combines both left and right
+       halves (e.g. `MG_TA_38`: `6,676` root tris on right half + `4,443`
+       moving tris on left half), and fixed-hood cowl flaps
        (`CHE_Chevelle_70`), preventing a 2-half bonnet from swinging one side
-       into the engine bay.
+       into the engine bay. (`MER_SSK_29` returns `{4: 'boneHood',
+       5: 'boneTrunk'}` and extracts a `172.52°` `+Z` hinge, but has no
+       role-4 UPVH record.)
    - **Outward opening guard (`hinge_opens_outward`):** Enforces strictly
      outward/upward `+30°` panel motion against the panel's DSF AABB and
-     rejects centerline-bisecting longitudinal lid axes (`|ax_z| > 0.7` with
-     `lo_x < -0.1 < +0.1 < hi_x`). Both `hierarchy_gen.py` and
-     `hierarchy_patch.py` keep record `+0x10` bits `16..21` synchronized with
+     rejects centerline-bisecting longitudinal lid axes via the threshold-free
+     geometric test `abs(ax[2]) > max(abs(ax[0]), abs(ax[1])) and box.lo[0] <
+     piv[0] < box.hi[0]`. Both `hierarchy_gen.py` and `hierarchy_patch.py`
+     keep record `+0x10` bits `16..21` synchronized with
      `upvh.hinge_axis_bit(ax)`.
 3. **Full 1,480-car BEFORE (`872a2f11`) vs AFTER offline replay (`0` errors,
    `0` UPVH invariant failures, `0` inward-swinging panels):**

@@ -670,7 +670,9 @@ class TwoWayAssignmentAndUpvh(unittest.TestCase):
         plan.swinging = {door_lf}
         plan.report = {}
         # Butterfly hinge > 350 mm from old host hinge (proving MAX_HINGE_MOVE is bypassed for derived hinges).
-        hinge = fh4_doors.DoorHinge((-0.85, 0.60, -1.10), (-0.528, -0.382, -0.758))
+        raw_ax = np.array([-0.528, -0.382, -0.758], dtype=float)
+        unit_ax = tuple(float(v) for v in raw_ax / np.linalg.norm(raw_ax))
+        hinge = fh4_doors.DoorHinge((-0.85, 0.60, -1.10), unit_ax)
         plan.car = SimpleNamespace(scene=SceneInputs([], {}, [], door_hinges={31: hinge}))
         with (
             patch.object(upvh, "parse", return_value=fake_h),
@@ -684,7 +686,7 @@ class TwoWayAssignmentAndUpvh(unittest.TestCase):
         ax = struct.unpack_from("<4f", patched, hinges_off + 0x10)
         lim = struct.unpack_from("<2f", patched, hinges_off + 0x20)
         np.testing.assert_allclose(piv, (0.85, 0.70, 1.30, 1.0), atol=1e-5)
-        np.testing.assert_allclose(ax, (0.528, -0.382, 0.758, 0.0), atol=1e-5)
+        np.testing.assert_allclose(ax, (-unit_ax[0], unit_ax[1], -unit_ax[2], 0.0), atol=1e-5)
         self.assertEqual(lim, (0.0, 0.0))
         self.assertEqual(rep["record 1"]["hinge_source"], "fh4")
 
@@ -1807,6 +1809,27 @@ class LidHingesAndOutwardGuard(unittest.TestCase):
         self.assertEqual(fh4_doors.active_door_hinge(dmg, rec4, (5, 6), box=hood_box), hood_hinge)
         dmg.car.scene.door_hinges = {4: bad_hood}
         self.assertIsNone(fh4_doors.active_door_hinge(dmg, rec4, (5, 6), box=hood_box))
+
+    def test_active_door_hinge_and_zero_norm_quat_fail_closed(self):
+        from unittest.mock import Mock
+
+        # Mock() car/scene whose attributes are truthy non-dict Mock objects -> fail closed cleanly.
+        rec4 = SimpleNamespace(role=4, hinge=0)
+        self.assertIsNone(fh4_doors.active_door_hinge(Mock(), rec4, (5, 6)))
+        dmg_mock_scene = SimpleNamespace(car=SimpleNamespace(scene=Mock()), swinging={(10, 11)})
+        self.assertIsNone(fh4_doors.active_door_hinge(dmg_mock_scene, SimpleNamespace(role=31, hinge=0), (10, 11)))
+
+        # Zero-norm quaternion in a GR2 track raises ValueError/ZeroDivisionError during matrix(t)
+        # -> _world_screw_hinge must return None instead of crashing.
+        b = np.diag([1.0, 1.0, -1.0, 1.0])
+        sk = _make_skeleton("boneDoorLF")
+        bad_track = SimpleNamespace(matrix=lambda _t: (_ for _ in ()).throw(ZeroDivisionError("zero-norm quaternion")))
+        archive = FakeArchive(["scene/car_skeleton.gr2"])
+        with (
+            patch.object(fh4_doors, "_clip_track_names", return_value={"boneDoorLF"}),
+            patch.object(fh4, "motion", return_value=(1.0, bad_track, b)),
+        ):
+            self.assertIsNone(fh4_doors._world_screw_hinge(archive, sk, "doorLF_open", "boneDoorLF"))
 
 
 if __name__ == "__main__":

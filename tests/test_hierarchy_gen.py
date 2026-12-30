@@ -2072,3 +2072,12 @@ class VanillaAndCacheValidation(unittest.TestCase):
         np.testing.assert_allclose(
             struct.unpack_from("<3f", f_hinges[f_by_role[31].hinge], 0x10), (0.0, 0.0, 1.0), atol=1e-5
         )
+
+    def test_detect_fh4_panel_hinges_guards_non_dict_mock_scene(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        place = SimpleNamespace(point=lambda p: (-p[0], p[1], -p[2]))
+        panels = {4: Box((-0.7, 0.3, 0.9), (0.7, 0.6, 2.0))}
+        self.assertEqual(hg._detect_fh4_panel_hinges(Mock(), place, panels), {})
+        self.assertEqual(hg._detect_fh4_panel_hinges(SimpleNamespace(scene=Mock()), place, panels), {})

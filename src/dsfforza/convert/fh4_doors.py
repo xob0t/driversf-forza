@@ -62,11 +62,7 @@ _INVALID_UPVH_INFO = (b"", 0, 0, None)
 #   while every genuinely rotating hood (>= 18.4 deg), trunk (>= 23.2 deg), and door
 #   (>= 37.3 deg) sits above the empty [1.1 deg, 18.4 deg) chasm.
 # - All valid orthogonal rotations have max |R^T R - I| <= 0.00351 (< 1e-2).
-HINGE_SAMPLES = 17
-MIN_SWING_DEG = 1.0
 MIN_SCREW_SWING_DEG = 15.0
-MAX_ORIGIN_DISP_M = 1e-3
-MAX_AXIS_DRIFT_DEG = 0.5
 MAX_ORTHO_ERR = 1e-2
 
 
@@ -257,15 +253,6 @@ def _clip_track_names(archive, clip_name):
     return {data.name(b) for pos in data.refs(animation + 20) for b in data.array(pos + 20, 60)}
 
 
-def _ancestors(skeleton, bone_name):
-    names = set()
-    parent = skeleton.bones[bone_name].parent
-    while parent is not None:
-        names.add(parent)
-        parent = skeleton.bones[parent].parent
-    return names
-
-
 def _axis_angle(rot):
     """Right-handed (unit_axis, angle_deg) of a 3x3 rotation matrix."""
     cos_a = float(np.clip((np.trace(rot) - 1.0) * 0.5, -1.0, 1.0))
@@ -406,10 +393,10 @@ def _world_screw_hinge(
 
     try:
         inv_basis = np.linalg.inv(basis)
-    except np.linalg.LinAlgError:
+        w0 = basis @ _world_art(0.0) @ inv_basis
+        wt = basis @ _world_art(duration) @ inv_basis
+    except (ValueError, ZeroDivisionError, ArithmeticError, np.linalg.LinAlgError):
         return None
-    w0 = basis @ _world_art(0.0) @ inv_basis
-    wt = basis @ _world_art(duration) @ inv_basis
     return _screw_from_poses(w0, wt, center_x=center_x)
 
 
@@ -453,7 +440,7 @@ def hinge_opens_outward(
         if abs(float(ax[2])) > max(abs(float(ax[0])), abs(float(ax[1]))) and box.lo[0] < piv[0] < box.hi[0]:
             return False
         if role == 4:
-            return float(dc[1]) > 0.01 or (float(dc[2]) > 0.05 and float(dc[1]) >= 0.0)
+            return float(dc[1]) > 0.01 or (float(dc[2]) > 0.01 and float(dc[1]) >= 0.0)
         return float(dc[1]) > 0.01 or float(dc[2]) < -0.01
     return True
 
@@ -521,12 +508,14 @@ def _scene_panel_bones(lib, scene) -> tuple[dict[int, str | None], dict[str, str
     return lid_bones, door_skin_bones
 
 
-def _extract_door_hinge(archive, skeleton, bone_name: str, skin_bone: str | None) -> DoorHinge | None:
+def _extract_door_hinge(
+    archive, skeleton, bone_name: str, skin_bone: str | None, *, in_door_bones: bool
+) -> DoorHinge | None:
     side = bone_name[-2:]
     candidates: list[str] = []
-    if skin_bone is not None and _is_descendant_ci(skeleton, skin_bone, bone_name):
+    if skin_bone is not None:
         candidates.append(skin_bone)
-    if bone_name not in candidates:
+    if in_door_bones and bone_name not in candidates:
         candidates.append(bone_name)
     for cand in candidates:
         hinge = _world_screw_hinge(archive, skeleton, f"door{side}_open", cand)
@@ -550,11 +539,15 @@ def door_hinges(archive, door_bones, *, door_skin_bones: dict[str, str] | None =
     rear_axle = _rear_axle_z(archive) if any(b in door_bones for b, _ in REAR_DOOR_ROLES) else None
     hinges = {}
     for bone_name, role in ALL_DOOR_ROLES:
+        in_door_bones = bone_name in door_bones
         skin_bone = skin_map.get(bone_name[-2:])
+        skin_descends = skin_bone is not None and _is_descendant_ci(skeleton, skin_bone, bone_name)
         is_rear = role in _REAR_DSF_SIGN
-        if (is_rear and bone_name not in door_bones) or (not is_rear and bone_name not in door_bones and not skin_bone):
+        if (is_rear and not in_door_bones) or (not is_rear and not in_door_bones and not skin_descends):
             continue
-        hinge = _extract_door_hinge(archive, skeleton, bone_name, skin_bone)
+        hinge = _extract_door_hinge(
+            archive, skeleton, bone_name, skin_bone if skin_descends else None, in_door_bones=in_door_bones
+        )
         if hinge is None:
             continue
         if is_rear and (
@@ -698,9 +691,9 @@ def _rear_sections_on_side(damage, bone: str) -> bool:
 def active_door_hinge(damage, record, pair, *, raw=None, hierarchy=None, box=None) -> DoorHinge | None:
     """Return the FH4 3D DoorHinge for an active UPVH door (31/32/54/55) or lid (4/5) record."""
     scene = getattr(getattr(damage, "car", None), "scene", None)
-    door_hinges_map = getattr(scene, "door_hinges", None) or {}
+    door_hinges_map = getattr(scene, "door_hinges", None)
     hinge_index = getattr(record, "hinge", -1)
-    if not door_hinges_map or hinge_index < 0:
+    if not isinstance(door_hinges_map, dict) or not door_hinges_map or hinge_index < 0:
         return None
     if record.role not in _LID_ROLE_SET and pair not in getattr(damage, "swinging", ()):
         return None

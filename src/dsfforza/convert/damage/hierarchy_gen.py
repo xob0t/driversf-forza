@@ -1741,8 +1741,8 @@ def _detect_fh4_panel_hinges(car, place, panels: dict[int, Box]) -> dict[int, tu
     from dsfforza.convert import fh4_doors
 
     scene = getattr(car, "scene", None)
-    raw_hinges = getattr(scene, "door_hinges", None) or {}
-    if not raw_hinges:
+    raw_hinges = getattr(scene, "door_hinges", None)
+    if not isinstance(raw_hinges, dict) or not raw_hinges:
         return {}
     out: dict[int, tuple[Vec3, Vec3]] = {}
     for role, hinge in raw_hinges.items():
