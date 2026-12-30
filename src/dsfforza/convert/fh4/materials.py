@@ -909,7 +909,13 @@ def _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets, *, model=No
 
 def backing_technique(tech, params):
     # Unassigned housings still reflect, with no UPVH emitter.
-    if tech in ("dsf_trim_art", "chrome") and params.shader_name not in ILLUMINATING_GLASS and backing_pbr(params):
+    # Never promote non-LIGHTS (int_)m_ch* draws (e.g. 17k chassis/engine/door draws).
+    if (
+        tech in ("dsf_trim_art", "chrome")
+        and params.shader_name not in ILLUMINATING_GLASS
+        and params.shader_name not in METAL_EMISSIVE_SHADERS
+        and backing_pbr(params)
+    ):
         return "fh4_reflector"
     return tech
 
@@ -1159,6 +1165,61 @@ def _rad_diffnorm_pbr(shader, fields) -> tuple[bool, float] | None:
     return False, gloss
 
 
+# (int_)m_ch{1,2}normglossalphaemissive CarLightScenario.pc.pso metallic IBL &
+# emission-mask bindings (#1244 PR D, research/fh4-lenses.md):
+# - m_ch1normglossalphaemissive (CBMP @0x764, TXMP @0xa94, PS L152-198, L748, L819-863, L1901-1915)
+# - m_ch2normglossalphaemissive (CBMP @0x764, TXMP @0xa54, PS L160-205, L811-852, L1889-1903)
+# - int_m_ch1normglossalphaemissive (CBMP @0x7c4, TXMP @0xa5c, PS L114-213, L1199-1215)
+# - int_m_ch2normglossalphaemissive (CBMP @0x7c4, TXMP @0x9ec, PS L114-209, L1197-1215)
+# Pure metal (diffuse = 0), F0 = CB0[0][1] * CB0[0][2] (237580586 * 530277512) when
+# mapped/lerp switches are False, scalar gloss = 1391041955 when gloss-lerp switch is False,
+# Karis/Lazarov IBL F_ibl = F0 * (0.25 * gloss + 0.75) at normal incidence.
+# Exterior m_ch{1,2} fail closed when EMISSIVE_ENABLED (200487307) is False (unsupported
+# 3-channel T17[27] TEXCOORD4 branch); interior int_m_ch{1,2} evaluate zero emission cleanly
+# when 200487307 is False (unlit pure metal).
+METAL_EMISSIVE_CH1_SHADERS = frozenset({"m_ch1normglossalphaemissive", "int_m_ch1normglossalphaemissive"})
+METAL_EMISSIVE_CH2_SHADERS = frozenset({"m_ch2normglossalphaemissive", "int_m_ch2normglossalphaemissive"})
+METAL_EMISSIVE_SHADERS = METAL_EMISSIVE_CH1_SHADERS | METAL_EMISSIVE_CH2_SHADERS
+METAL_EMISSIVE_EXTERIOR_SHADERS = frozenset({"m_ch1normglossalphaemissive", "m_ch2normglossalphaemissive"})
+METAL_CH1_GLOSS_LERP = 1510843242  # m_ch1 CB0[0][15].x, int_m_ch1 CB0[0][10].w
+METAL_CH2_GLOSS_LERP = 4121226912  # m_ch2 CB0[0][14].x, int_m_ch2 CB0[0][8].w
+
+
+def _metal_emissive_f0(shader: str, fields) -> tuple[float, float, float] | None:
+    """Validated pure-metal F0 = C1 * C2 for constant-branch (int_)m_ch{1,2}normglossalphaemissive."""
+    if shader not in METAL_EMISSIVE_SHADERS or not isinstance(fields, dict):
+        return None
+    em_en = getattr(fields.get(fh4_lamps.EMISSIVE_ENABLED), "value", None)
+    if shader in METAL_EMISSIVE_EXTERIOR_SHADERS:
+        if em_en is not True:
+            return None  # Unsupported 3-channel T17[27] RGB-mask branch when False.
+    elif not isinstance(em_en, bool):
+        return None
+    ch1 = shader in METAL_EMISSIVE_CH1_SHADERS
+    mapped_key = fh4_emblems.DIFFUSE_MAP if ch1 else fh4_emblems.CH2_DIFFUSE
+    lerp_key = fh4_emblems.LERP if ch1 else fh4_emblems.CH2_LERP
+    if getattr(fields.get(mapped_key), "value", None) is not False:
+        return None
+    if getattr(fields.get(lerp_key), "value", None) is not False:
+        return None
+    c1 = _rad_rgb(fields, fh4_emblems.COLOUR)
+    c2 = _rad_rgb(fields, fh4_emblems.MULTIPLIER)
+    if c1 is None or c2 is None:
+        return None
+    return tuple(a * b for a, b in zip(c1, c2, strict=True))
+
+
+def _metal_emissive_pbr(shader: str, fields) -> tuple[bool, float] | None:
+    """Validated (True, gloss) for (int_)m_ch{1,2}normglossalphaemissive under FORZA_FH4LampBacking."""
+    if _metal_emissive_f0(shader, fields) is None:
+        return None
+    glerp_key = METAL_CH1_GLOSS_LERP if shader in METAL_EMISSIVE_CH1_SHADERS else METAL_CH2_GLOSS_LERP
+    if getattr(fields.get(glerp_key), "value", None) is not False:
+        return None
+    gloss = _unit_num(fields, RAD_DIFFNORM_GLOSS)
+    return (True, gloss) if gloss is not None else None
+
+
 def backing_pbr(params):
     """CarLightScenario material constants, independent of the lamp function."""
     shader = getattr(params, "shader_name", None)
@@ -1171,6 +1232,8 @@ def backing_pbr(params):
         return None  # Offset_MarkerLight is unresolved (#1243).
     if shader in RAD_DIFFNORM_TINTS:
         return _rad_diffnorm_pbr(shader, fields)
+    if shader in METAL_EMISSIVE_SHADERS:
+        return _metal_emissive_pbr(shader, fields)
     if shader in METAL_LIGHTING:
         metal = getattr(fields.get(LIGHTING_IS_METAL), "value", None)
     elif shader in LBK_SCALES or shader in ("lighting_ch1normlitertint", "lighting_flashinglights_001"):
@@ -1200,6 +1263,8 @@ def reflector_f0(shader, params, *, texture_fallback=False):
         if base is None or tint is None:
             return None
         return tuple(b * t for b, t in zip(base, tint, strict=True))
+    if shader in METAL_EMISSIVE_SHADERS:
+        return _metal_emissive_f0(shader, params)
     if shader == "lighting_flashinglights_001" or (
         shader in METAL_LIGHTING and getattr(params.get(LIGHTING_IS_METAL), "value", None) is True
     ):
@@ -2011,7 +2076,7 @@ def _derived_swatch(ns, mat, shader, params):
     return False, None
 
 
-def swatch(ns, mat, *, texture_fallback=False):
+def swatch(ns, mat, *, texture_fallback=False, lamp=False):
     if getattr(mat, "wheel_carpaint", False):
         wp = getattr(mat, "wheel_paint_pbr", None)
         if not isinstance(wp, WheelPaint):
@@ -2026,13 +2091,19 @@ def swatch(ns, mat, *, texture_fallback=False):
     # Cockpit trim samples the sheet, including the black_glass technique.
     if shader == "car_limotintglass":
         return (0, 0, 0)
+    params = mat.params.parameters
+    if lamp and shader in METAL_EMISSIVE_SHADERS:
+        f0 = reflector_f0(shader, params)
+        return srgb_tint_rgb(f0) if f0 is not None else None
     if (rgb := fh4_forzavista.surface_swatch(ns, mat)) is not None:
         return rgb
-    params = mat.params.parameters
     handled, rgb = _derived_swatch(ns, mat, shader, params)
     if handled:
         return rgb
-    if (f0 := reflector_f0(shader, params, texture_fallback=texture_fallback)) is not None:
+    if (
+        shader not in METAL_EMISSIVE_SHADERS
+        and (f0 := reflector_f0(shader, params, texture_fallback=texture_fallback)) is not None
+    ):
         return tuple(round(paint.linear_to_srgb(x) * 255) for x in f0[:3])
     keys = ns.get("ShaderParameterName") if isinstance(ns, dict) else None
     if keys is None:

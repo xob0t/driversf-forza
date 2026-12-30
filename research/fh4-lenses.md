@@ -1705,8 +1705,112 @@ byte-identical `UPVH` light tables on all 8 cars, and keep byte-identical
 | `ACU_RSXTypeS_02` (rear / `lamps=0x1F`) | Warm tail bulbs `(4.95, 3.35, 2.10)` behind red glass + bulb `T10[22]` mask | 1,963 (193) | 1,456 (175) |
 | `LEG_911Turbo_75` / `LEG_F40_19` (controls) | Byte-identical `.dsfcar` / `car.sp` | 0 (0) / 0 (0) | 0 (0) / 0 (0) |
 
-Still open under `#1244`: only PR D (`(int_)m_ch{1,2}normglossalphaemissive`
-metallic IBL & emission masks on active `LIGHTS` draws).
+## Metallic emissive reflectors (`(int_)m_ch{1,2}normglossalphaemissive`) (#1244 PR D, confirmed-static)
+
+Disassembling all four `CarLightScenario.pc.pso` and `.pc.vso` shaders from
+`media/_library/Shaders.zip` (`d3dcompiler_47`) and parsing their `.shaderbin`
+`CBMP` and `TXMP` tables confirms every metallic IBL (`F0` + gloss) and
+`TEXCOORD0`/`TEXCOORD1` emission-mask binding on active `LIGHTS` draws with
+zero new GPCH shaders, zero ASI changes, zero fitted constants, and zero
+per-car exceptions:
+
+### Confirmed-static DXBC bindings (`CarLightScenario.pc.pso` / `.vso`)
+
+| Shader | `CBMP` / `TXMP` (entries) | `F0` & gloss switches (PS lines) | Emission UV, texture, and `200487307` gate (PS lines) | IBL lines |
+| --- | --- | --- | --- | --- |
+| `m_ch1normglossalphaemissive` | `@0x764` (37) / `@0xa94` (17) | `[14].y` `259058124` (`mapped`), `[14].z` `1898331831` (`lerp`), `[15].x` `1510843242` (`glerp`); `F0 = [1]*[2]` (`237580586 * 530277512`), `gloss = [11].x` (`1391041955`) (L152–198, L819–826) | `r13.zw = v0.xy * [8].zw` (`TEXCOORD0 * 763429556`, L748), `T9[19]` (`1156339763`, `S1[1]` wrap, L833), `[15].y` `128760095` RGB vs `T9.r * [3]` (`3272132913`, L834–836); `[15].z` `200487307` True -> indexed `[13].x` (`1227912096`) × `[11].y * [11].z` (L837–843), False -> unsupported 3-channel `T17[27]` (`2582529718`, `TEXCOORD4`, L844–863) | L1901–1915 |
+| `m_ch2normglossalphaemissive` | `@0x764` (34) / `@0xa54` (18) | `[13].y` `1870714593` (`mapped`), `[13].z` `582772019` (`lerp`), `[14].x` `4121226912` (`glerp`); `F0 = [1]*[2]` (`237580586 * 530277512`), `gloss = [9].z` (`1391041955`) (L160–205, L811–818) | `r6.yz = v0.zw * [8].xy` (`TEXCOORD1 * (2964886654, 3436818853)`, L194); `[14].y` `200487307` True -> scalar `T9[19].r` (`1156339763`, `S1[1]` wrap) `* [3]` (`2614023278`) × `[12].x` × `[9].w * [10].x` (L824–832; no RGB-map branch), False -> unsupported 3-channel `T17[27]` (`2582529718`, `TEXCOORD4`, L833–852) | L1889–1903 |
+| `int_m_ch1normglossalphaemissive` | `@0x7c4` (30) / `@0xa5c` (6) | `[10].y` `259058124` (`mapped`), `[10].z` `1898331831` (`lerp`), `[10].w` `1510843242` (`glerp`); `F0 = [1]*[2]` (`237580586 * 530277512`), `gloss = [7].w` (`1391041955`) (L114–170) | `r6.zw = v0.xy * [5].zw` (`TEXCOORD0 * 763429556`, L159), `T6[18]` (`1156339763`, `S1[1]` wrap, L189), `[11].y` `128760095` RGB vs `T6.r * [3]` (`3272132913`, L190–192); `[11].w` `200487307` True -> controller × `[8].z` (L205–210), False -> `mov r3.yzw, l(0,0,0,0)` (unlit pure metal, L211–213) | L1199–1215 |
+| `int_m_ch2normglossalphaemissive` | `@0x7c4` (25) / `@0x9ec` (6) | `[8].y` `1870714593` (`mapped`), `[8].z` `582772019` (`lerp`), `[8].w` `4121226912` (`glerp`); `F0 = [1]*[2]` (`237580586 * 530277512`), `gloss = [6].y` (`1391041955`) (L114–169) | `r3.xy = v0.zw * [5].xy` (`TEXCOORD1 * (2964886654, 3436818853)`, L114), scalar `T7[19].r` (`1156339763`, `S1[1]` wrap, L188) `* [3]` (`2614023278`, L189; no RGB-map branch); `[9].z` `200487307` True -> controller × `[6].z` (L201–206), False -> `mov r4.xyz, l(0,0,0,0)` (unlit pure metal, L207–209) | L1197–1215 |
+
+All four programs have zero diffuse albedo (`D = 0`) and evaluate the identical
+Karis/Lazarov environment reflectance
+`mad r10.xyzw, r0.zzzz/r0.wwww, l(1.041667, 0.475000, 0.018229, 0.250000), l(0, 0, -0.015625, 0.750000)`
+(`F_ibl = F0 * (0.25 * gloss + 0.75)` at normal incidence), matching
+`FORZA_FH4LampBacking` directly.
+
+Key implementation details derived from DXBC and the 759-car census:
+
+- **Strict active-`LIGHTS` scoping (`materials.backing_technique`, `materials.swatch(..., lamp=True)`)**:
+  `backing_technique()` excludes `METAL_EMISSIVE_SHADERS` so the `17,363+`
+  non-lamp chassis/engine/door draws are never promoted to `fh4_reflector`.
+  `swatch(ns, mat, lamp=True)` (called only from `plan_lamps()`) encodes
+  pure-metal `F0 = 237580586 * 530277512` into `Lights` RGB, fixing the
+  `266` active CH1 draws (`206` `int_m_ch1` + `60` `m_ch1`, e.g.
+  `AST_V12Vantages_14`, `AUD_R8Plus_13`, `MAZ_MX5_05`, `JAG_XKRSGT_15`) that
+  previously baked their orange/red/white emission colour `3272132913` as the
+  unlit swatch, while keeping `swatch(ns, mat)` (`lamp=False`) byte-identical
+  on all `229` non-`LIGHTS` CH1 draws across `49` cars.
+- **`EMISSIVE_ENABLED` (`200487307`) and switch guards**:
+  - `backing_pbr()` and `reflector_f0()` require `mapped`, `lerp`, and `glerp`
+    explicitly `False`, valid non-negative finite `C1`/`C2`, finite `gloss` in
+    `[0, 1]`, and `Offset_MarkerLight != 72`.
+  - Exterior `m_ch{1,2}` require `200487307 is True`, failing closed on the
+    unsupported 3-channel `T17[27]` (`TEXCOORD4`) branch when `200487307 == False`
+    (`REN_MeganeR26R_08`, `10` draws). Interior `int_m_ch{1,2}` evaluate zero
+    emission in DXBC when `200487307 == False` (no 3-channel branch) and route
+    cleanly as unlit pure metal (`FOR_EscortRSCosworth_92`, `4` draws), while
+    `_emission_maps()` and `emission_mode()` strictly require `200487307 is True`
+    on all four shaders so unused placeholder masks are never baked.
+- **Native `TEXCOORD1` windowing and DXGI hardware-linear emission masks (`sheets.py`)**:
+  Across all `759` stock player scenes, `100%` (`1,056 / 1,056`) of active
+  `LIGHTS` draws on `(int_)m_ch2normglossalphaemissive` omit `TEXCOORD0` and
+  bind only `TEXCOORD1` (`DXGI 35`). `Sheets.plan_lamps()` fits periodic
+  `GaugeWindow` cells directly on `TEXCOORD1` (`_padded_bounds_ch` /
+  `_surface_window(..., channel=1)` / `_uv_window(..., channel=1)`), stores
+  `lamp_uv_channels[id(mat)] = 1` (preserving the 3-tuple `lamp_cells`
+  contract), samples `T_emit` (`1156339763`) directly on the cell's native UV
+  channel via hardware-linear `_decode_lens_mask_red` + power-of-two box-mip
+  `_downsample_plane` + `S1[1]` `_sample_wrap` (or PR C's `max(T_lin.rgb)`
+  override on `MAZ_MX5_05`'s `10` `128760095=True` `int_m_ch1` RGB-map draws),
+  and maps vertices in `lamp_uv()` from `model.uvs[channel]`. Missing,
+  corrupt, signed (`BC4_SNORM 81`), float (`BC6H_UF16 95`), or invalid split
+  CH2 tiling (`2964886654`, `3436818853`) inputs fail closed cleanly, and
+  unfittable windows fall back to UV-footprint linear mean alpha.
+
+### Stock replay and paired verification
+
+Full 759-car BEFORE (`2ba74e70`) vs AFTER replay on `ocean` (`0` errors before/
+after, `0` `Lights` atlas overlaps, `0` UV OOB, `0` shared-material
+`dsf_trim_art` hijacks, `0` role/technique diffs, `0` banner/dial/passive-lens/
+unresolved diffs, `0` lost existing `Lights` windows, `629` untouched cars
+byte-identical including `REN_MeganeR26R_08`):
+
+| Shader | Changed `LIGHTS` draws | Cars | LOD-1 | New `FORZA_FH4LampBacking` | UV window fitted (ch) | Masked alpha baked | Unlit swatch fixed to `F0` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `m_ch2normglossalphaemissive` | 988 | 107 | 250 | 988 | 988 (`UV1`) | 988 | 0 (already `F0`) |
+| `int_m_ch1normglossalphaemissive` | 206 | 14 | 48 | 206 | 206 (`UV0`) | 206 (`10` RGB) | 206 |
+| `int_m_ch2normglossalphaemissive` | 68 | 8 | 17 | 68 | 64 (`UV1`) | 64 (`4` unlit) | 0 (already `F0`) |
+| `m_ch1normglossalphaemissive` | 60 | 3 | 14 | 60 | 60 (`UV0`) | 60 | 60 |
+| **Total** | **1,322** | **130** | **329** | **1,322** | **1,318** | **1,318** | **266** |
+
+`lamp_cells` increase `22,045 -> 22,377 (+332)`, `backings` `15,268 -> 15,600
+(+332)`, and `emissions` `16,263 -> 16,586 (+323)` across the 759-car roster
+(`100%`, `331 / 331` `EMISSIVE_ENABLED=True` groups fit their native UV0/UV1
+window; `FOR_EscortRSCosworth_92`'s `4` `EMISSIVE_ENABLED=False` `int_m_ch2`
+draws allocate `1` unlit metal cell with uniform alpha `0` and `0` emission
+override).
+
+Eight paired `--host-free` `fh4 fleet` packages (`6` representative changed
+cars spanning all four shaders + `2` untouched controls `MAZ_RX7_97` and
+`REN_MeganeR26R_08`) pass `dsfcar.validate == []` and `upvh lint`
+`0 problem(s)` on all 16 builds; both controls have byte-identical `.dsfcar`
+ZIP members and `0` changed pixels across `UNLIT`, `DAY_LIT`, and `DARK`:
+
+| Car (Shader / End / Mask) | Target (DSF m) | `UNLIT` diff px (max Δ) | `DAY_LIT` diff px (max Δ) | `DARK` diff px (max Δ) |
+| --- | :---: | ---: | ---: | ---: |
+| `AUD_R8Plus_13` (`m_ch1`, front / `0x1F`) | `0.74, -0.22, 2.03` | 1,911 (225) | 1,923 (201) | 1,931 (202) |
+| `AST_V12Vantages_14` (`int_m_ch1`, rear / `0x1F`) | `0.61, 0.02, -1.83` | 1,735 (132) | 2,126 (177) | 2,103 (187) |
+| `MAZ_MX5_05` (`int_m_ch1` RGB + `int_m_ch2`, rear / `0x3F`) | `0.46, 0.05, -1.64` | 766 (228) | 1,216 (222) | 1,106 (211) |
+| `BMW_M5_12` (`m_ch2`, front / `0x07`) | `0.56, -0.07, 2.18` | 973 (61) | 629 (137) | 712 (119) |
+| `AST_DBS_09` (`m_ch2` `30x30`, rear / `0x1F`) | `0.64, -0.02, -2.05` | 1,629 (121) | 1,824 (220) | 1,815 (220) |
+| `MIT_LancerEvoIXMR_06` (`int_m_ch2`, front / `0x1F`) | `0.70, -0.17, 1.97` | 2,313 (104) | 2,356 (172) | 2,448 (173) |
+| `MAZ_RX7_97` / `REN_MeganeR26R_08` (controls) | byte-identical | 0 (0) / 0 (0) | 0 (0) / 0 (0) | 0 (0) / 0 (0) |
+
+All `GO` items in `#1244` are complete (`NO-GO` items documented in `#1244`:
+new RGB-emission GPCH shader for 10 multi-hue cars, absolute lit-gain scaling
+pending runtime capture of `CB2[3][1141].z`, and `Offset_MarkerLight` (`72`)
+under `#1243`).
 
 ## Remaining work
 
