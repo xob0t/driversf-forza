@@ -2069,5 +2069,129 @@ the `pass=0x3c` interior livery / sun-strip program:
   * Verified visually via `car_render` (`physical=True`, `DAY`) DriverEye and
     dash close-up before/after comparisons; no in-game VM run.
 
+## Breakable glass ownership, defroster suppression, and hatch/door frits & livery (confirmed-static + confirmed-runtime)
+
+### 1. Hatch and clamshell `glassR` / `glassRInt` lid ownership
+
+Across the `759` stock FH4 player cars (`out/fh4-stock/all/specifications.json`),
+`190` cars author `Windows/glassR` (and `InteriorWindows/glassRInt`) rigidly on a
+lid bone (`186` descending from `boneTrunk`/`boneHood`, including child bones
+such as `FER_LaFerrari_13` `boneStorageR -> boneTrunk` and `FOR_Bronco_75`
+`Point004 -> boneTrunk`; `14` of those have no `trunk` section, e.g.
+`DOD_ViperGTSACR_99`, and `3` use independent upper-glass bones not descending
+from `boneTrunk`: `JEE_Wrangler_12` `boneLiftWindow`, `GMC_Typhoon_93`
+`boneTrunk002`, `HOL_SandmanHQ_74` `boneTrunk_b`). Matching the vanilla game
+(`42 / 150` vanilla hatchbacks bind `glassR` and kind-1 `glassRInt` to UPVH
+`role 5`), `fh4/lids.py` extends `_lid_bind` with `_window_lid_bind` for rigid
+`Windows`/`InteriorWindows` draws (excluding fixed windscreen sections
+`glassF`/`glassF_fh4` and parts `glassf`/`glassfint`/`glassflivery`/`glassfliveryint`
+and active-aero bones) whose skeleton ancestor is `boneTrunk` or `boneHood`.
+
+`fh4.lid_accessories` matches each `"window"` `LidSection`'s `(bone, transform)`
+against `_lid_owners(body)` — resolving reversed lid bone names such as
+`LAM_LP6704SV_10` (`hooda` on `boneTrunk`, `Windows/glasshood` on `boneTrunk` ->
+`role 4`) while keeping cars without a matching lid section (`DOD_ViperGTSACR_99`,
+`LEG_Chiron_19`, `LEG_Senna_19`) or independent upper glass (`JEE_Wrangler_12`)
+on `role 8` / `chassis (38)`. `fh4_glass.cabin_panes` calls
+`glass_lid_role(body, "glassR")` (requiring all `window` draws in `glassR` to
+agree on a single owning lid role) and writes `damage.bound(pair)` so kind-1
+`glassRInt` tracks the moving hatch/clamshell identically to vanilla.
+
+### 2. Lid-embedded glass (`glassT`, `trunkglass`, `glasshood`, `glassmt`)
+
+Removing the `getattr(self.car, "scene", None) is None` gate on
+`side_glass.bind_lid_glass` in `damage/plan.py` and extending `fh4/lids.py`
+`_lid_bind` for `Trunk` `trunk`/`trunkglass`/`glasstrunk`/`trunkglassint` draws
+on `boneTrunkSpindle` (`KOE_Agera_11`) binds engine-cover and lid-embedded panes
+to `hood (4)` / `trunk (5)` while keeping roof/targa `glassT` (`41` cars) on
+`chassis (38)`.
+
+### 3. Rear-door side glass (`boneDoorLR`/`boneDoorRR`) and FH4 `side_glass.bind_panes`
+
+`fh4/parts.py` routes `Windows` `glasslr`/`glassrr`/`glasslm`/`glassrm`/`glasst`
+to `DRIVER_PANELS[part]`. `fh4_glass.py` extends `DOORS`, `door_panes`, and
+`swinging_panes` with rear doors (`glasslr`/`glasslm` -> `doorlr` role `54`,
+`glassrr`/`glassrm` -> `doorrr` role `55`), gated by
+`fh4_doors._is_rear_side_door` (excluding rear cargo barn doors such as
+`FOR_Transit_65` and `MIN_Traveller_65`) and `fh4_doors._donor_rear_side_hinge`.
+`damage/plan.py` now runs `side_glass.bind_panes(..., skip_subs=frozenset(pane_owners))`
+on FH4 as well, preserving bone-proved door assignments while consolidating
+remaining un-boned cross-panel side-window splits per connected pane.
+
+### 4. Non-glass defroster grid overlay suppression (`327 / 759` FH4 cars; `0` Xbox)
+
+`Driver.exe` 1.04 only hides broken panes in `GLOBAL_Glass` via
+`g_v4PerPanelData[s9.byte1].y`; non-glass shaders (`GLOBAL_Chassis`,
+`FORZA_Decal_*`) ignore the shatter flag, leaving separate defroster overlay
+meshes floating in midair after glass shatters. Vanilla DSF never emits a
+separate non-glass defroster mesh; its `GLOBAL_Glass` rear glass slot already
+renders native breakable defroster lines.
+
+Across all `759` FH4 stock cars, every `ch1_alphablend` draw on
+`Windows`/`InteriorWindows` (`629` draws across `323` cars, all carrying
+`defrostlines_*` opacity maps or defrost slot names `defrost`/`deforst`/
+`deforosline`/`derfrost`) plus the `16` `cutout_heater` (`int_ch1_normdiffuseopacity`,
+pass `0x38`) draws (`4` Mustangs) — `645` draws (`151,950` tris) across `327`
+cars — are non-glass defroster overlays. `fh4/selection.py` (`defroster_overlay`)
+and `fh4/parts.py` (`_view_roles`) suppress them before emission (`0` remaining
+`Windows`/`InteriorWindows` `ch1_alphablend` or `cutout_heater` draws).
+
+Xbox FH1 (`173` cached cars) + FM4 (`555` cached cars) audit: `defrost_lines`
+appears in only `8` carbins (`PEU_205T16_84` `trunk`, `AST_VantageV600_98`
+`headlightL/R`, `HOL_HSVw427_09`/`HOL_HSVGTS_11` `body`, and `4` FM4
+`_cockpit.carbin` `a_pillar` sections) — `0` Xbox cars author `defrost_lines` on
+breakable `glassR`/`glassF`/`glass*`, so `forza_materials.py` and `decals.py`
+remain unchanged.
+
+### 5. Hatch and door `black_glass` frits & window livery
+
+Because `_window_lid_bind` tags all rigid non-light, non-windscreen
+`Windows`/`InteriorWindows` draws descending from `boneTrunk`/`boneHood`
+(including `black_glass` / `int_simplediffuse` / `car_limotintglass` border
+frits and `glassrlivery` decals such as `FOR_14_FiestaGRC_17`'s red rear window
+decal), `fh4.lid_accessories` reassigns them to the same moving `role 5` /
+`role 4` lid panel. Door-boned frits and window livery already receive
+`DoorSection` origins via `fh4_doors.door_origin` and follow `door_owners` /
+`majority_door_subs` (while edge-connected un-boned side frits follow
+`side_glass.bind_panes`). Fixed `glassF` perimeter frits and windscreen banners
+(`glassflivery`, `glassfliveryint`) remain untouched on `chassis (38)` / `role 8`.
+
+### Full 759-car BEFORE (`72acff05`) vs AFTER replay and verification (`ocean`)
+
+| Metric (759 FH4 stock cars, `0` errors before & after) | Before (`72acff05`) | After |
+| --- | ---: | ---: |
+| Hatch/clamshell `glassR` exterior `window` on `role 5` | `0` | `179` cars |
+| Kind-1 `glassRInt` (`glassR_skin_role`) on `role 5` (`0` ext/int mismatches) | `0` | `180` cars |
+| `glassR` `black_glass` frit bound to `role 5` | `0` | `106` cars |
+| Body window-livery / engine-cover glass bound to moving lid (`4`/`5`) | `0` tris | `13,032` tris (`21` cars) |
+| Rear-door side glass (`glassLR`/`RR`/`LM`/`RM`) on roles `54`/`55` | `0` cars (`0` tris) | `92` cars (`21,927` tris) |
+| Proved `door_panes` (`glassLR`/`RR`/`LM`/`RM` added; `0` removed) | front only | `+47` cars |
+| Cross-panel side-window splits (`side_splits`) | `20` (`11` cars) | `4` (`2` cars: `TRI_TR3_62` 2-pane + `AUD_SportQuattro_83` 1-tri) |
+| Non-glass defroster overlay draws (`Windows`/`InteriorWindows`) | `645` (`327` cars) | `0` (`0` cars) |
+| `glassF` (`win` / `skin`) & windscreen banner (`banners_cp`) diffs | baseline | `0` diffs |
+
+* **Xbox parity (`5` cars on `ocean`: `fh1/PEU_205T16_84`, `fm4/AST_VantageV600_98`,
+  `fm4/CHE_CorvetteZR1_09`, `fm4/BMW_M5_12`, `fm4/AUD_RS4_06`)**: `5 / 5`
+  identical BEFORE vs AFTER.
+* **Paired `--host-free` builds (`8` cars, `16 / 16` `.dsfcar` packages on `ocean`)**:
+  `ACU_RSXTypeS_02`, `FOR_14_FiestaGRC_17`, `FOR_SVTRaptor_12`, `MER_SLSAMG_11`,
+  `DOD_ViperGTSACR_99`, `JEE_Wrangler_12`, `AUD_2_SportQuattro_86`, `for_gt_05` —
+  all `16 / 16` pass `dsfcar.validate == []`, `upvh.lint == 0`, and intact
+  `picture.dds`; `AUD_2_SportQuattro_86` produces `0` diffs across all 3 VEHC kinds.
+* **Live `-Remote ocean -Damage -DamagePanels` verification**:
+  * `ACU_RSXTypeS_02` (`id 325`): BEFORE `ocean-20261230-132247` (`observe-57/59/61`)
+    vs AFTER `ocean-20261230-132314` (`observe-54/56/59`) confirms floating orange
+    defroster grid is gone and hatch `glassR` + `black_glass` frit swing up and
+    detach cleanly with `trunk (5)`.
+  * `FOR_14_FiestaGRC_17` (`id 326`): BEFORE `ocean-20261230-133931` (`observe-52/53`)
+    vs AFTER `ocean-20261230-133946` (`observe-51/52/53`) confirms the red rear
+    window livery decal (`glassrlivery`), rear glass (`glassR`), and `black_glass`
+    frit swing up cleanly with `trunk (5)` with zero floating geometry.
+  * `JEE_Wrangler_12` (`id 327`): BEFORE `ocean-20261230-133959` (`observe-54`)
+    vs AFTER `ocean-20261230-134028` (`observe-55`) confirms the floating orange
+    horizontal rear defroster lines vanish after shatter while independent
+    `boneLiftWindow` rear glass stays cleanly on `role 8`.
+
+
 
 

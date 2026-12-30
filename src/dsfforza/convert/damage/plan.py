@@ -725,20 +725,31 @@ class DamagePlan(
                 per_section.setdefault(name, Counter()).update(out[(sid, k)] for sid, k, *_ in picks)
         if mixed_front:
             self._assign_mixed_front(mixed_front, mixed_lamps, lod, sections, out, per_section)
-        if getattr(self.car, "scene", None) is None:
-            from dsfforza.convert.damage import side_glass
+        from dsfforza.convert.damage import side_glass
 
-            side_glass.bind_panes(self, sections, lod, pool_cache, out, per_section, finest=finest)
-            side_glass.bind_lid_glass(self, sections, lod, pool_cache, out, per_section)
+        side_glass.bind_panes(
+            self,
+            sections,
+            lod,
+            pool_cache,
+            out,
+            per_section,
+            finest=finest,
+            skip_subs=frozenset(pane_owners),
+        )
+        side_glass.bind_lid_glass(self, sections, lod, pool_cache, out, per_section)
         # Keep the original body votes for shut lines, door spans and majorities.
         # Only an existing lid can take its rigid accessories (#1161). Never use
         # the skin's fallback role or change the sections that define the hinges.
         if getattr(self.car, "scene", None) is not None:
             from dsfforza.convert import fh4
 
+            sub_sec = {id(sub): s.name for s in sections for sub in s.subsections if sub.lod == lod}
             for sub, role in fh4.lid_accessories(self.car.body, sections, lod):
                 if (pair := self._first((role,))) is not None:
-                    out.reassign_sub(sub, pair, per_section["body"])
+                    sec_name = sub_sec.get(id(sub), "body")
+                    if sec_name in per_section:
+                        out.reassign_sub(sub, pair, per_section[sec_name])
         self._assign[key] = out
         sub_owner = {id(sub): id(section) for section in sections for sub in section.subsections}
         members = out.members_by_owner(sub_owner)
