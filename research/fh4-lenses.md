@@ -1788,7 +1788,7 @@ byte-identical including `REN_MeganeR26R_08`):
 (+332)`, and `emissions` `16,263 -> 16,586 (+323)` across the 759-car roster
 (`100%`, `331 / 331` `EMISSIVE_ENABLED=True` groups fit their native UV0/UV1
 window; `FOR_EscortRSCosworth_92`'s `4` `EMISSIVE_ENABLED=False` `int_m_ch2`
-draws allocate `1` unlit metal cell with uniform alpha `255` and `0` emission
+draws allocate `1` unlit metal cell with uniform alpha `0` and `0` emission
 override).
 
 Eight paired `--host-free` `fh4 fleet` packages (`6` representative changed

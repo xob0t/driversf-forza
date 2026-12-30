@@ -198,7 +198,9 @@ class MetalEmissivePbrTests(unittest.TestCase):
                 self.assertIsNone(materials.emission_mode(shader, off.params.parameters))
 
         # Interior int_m_ch{1,2} with EMISSIVE_ENABLED=False evaluate zero emission (unlit metal IBL),
-        # while _emission_maps and emission_mode strictly fail closed (never bake unused mask).
+        # baking alpha=0 in plan_lamps() so FORZA_FH4LampBacking suppresses default slot glow while
+        # _emission_maps and emission_mode strictly fail closed (never bake unused mask).
+        bc4 = _bc4_dds(200, fmt=80)
         for shader in ("int_m_ch1normglossalphaemissive", "int_m_ch2normglossalphaemissive"):
             with self.subTest(interior_off=shader):
                 off = _metal_mat(shader, em_en=False, em_tex="mask.dds", gloss=0.9875)
@@ -207,6 +209,17 @@ class MetalEmissivePbrTests(unittest.TestCase):
                 self.assertEqual(fh4.swatch(_ns(), off, lamp=True), (196, 197, 196))
                 self.assertEqual(list(sh._emission_maps(shader, off.params.parameters)), [])
                 self.assertIsNone(materials.emission_mode(shader, off.params.parameters))
+                is_ch2 = shader in materials.METAL_EMISSIVE_CH2_SHADERS
+                model, mesh = _quad_model(has_uv0=not is_ch2, has_uv1=is_ch2, mat=off)
+                sheets = fh4.Sheets(_ns({"mask.dds": bc4}))
+                sheets.plan_lamps({id(off): [(model, mesh, off, False, True)]})
+                self.assertEqual(len(sheets.backings), 1)
+                self.assertEqual(sheets.backings[0][4], (True, 0.9875))
+                self.assertEqual(len(sheets.emissions), 0)
+                win, pos, _ = sheets.lamp_cells[id(off)]
+                self.assertIsNone(win)
+                cell_img = sheets.lamp_images[pos]
+                self.assertEqual(cell_img.getpixel((0, 0)), (196, 197, 196, 0))
 
         # Missing or non-bool EMISSIVE_ENABLED fails closed on all four shaders
         for shader in sorted(materials.METAL_EMISSIVE_SHADERS):
@@ -392,9 +405,29 @@ class MetalEmissivePlanLampsAndUvChannelTests(unittest.TestCase):
         )
         sheets = fh4.Sheets(_ns({"m.dds": bc4}))
         sheets.plan_lamps({id(mat): [(model, mesh, mat, False, True)]})
-        win, pos, _ = sheets.lamp_cells[id(mat)]
+        win, pos, size = sheets.lamp_cells[id(mat)]
         self.assertIsNotNone(win)
         self.assertEqual(sheets.lamp_images[pos].getpixel((0, 0))[3], 128)
+        # Fitted (win is not None) CH2 cell falls back to cell centre on empty, missing-ch1, None, or short uv1
+        expected_centre = [tuple((np.asarray(size) / 2 + pos) / materials.SIZE)] * 4
+        u0 = [(0.0, 0.0)] * 4
+        for bad_model, start in (
+            (Obj(uvs=[]), 0),
+            (Obj(uvs=[u0]), 0),
+            (Obj(uvs=[u0, None]), 0),
+            (Obj(uvs=[u0, [(0.1, 0.1), (0.9, 0.9)]]), 0),
+            (Obj(uvs=[u0, [(0.1, 0.1)] * 4]), -1),
+        ):
+            uvs = sheets.lamp_uv(mat, bad_model, start, 4)
+            self.assertEqual(len(uvs), 4)
+            self.assertEqual(uvs, expected_centre)
+        # _uv_window and _draw_hit_mask also guard None uv1 cleanly without TypeError
+        bad_ch1_model = Obj(
+            uvs=[u0, None],
+            process_mesh=model.process_mesh,
+        )
+        self.assertIsNone(sh._uv_window([(bad_ch1_model, mesh)], (8, 8), (1.0, 1.0), (128, 128), channel=1))
+        self.assertIsNone(sh._draw_hit_mask(bad_ch1_model, mesh, 8, 8, (1.0, 1.0), channel=1))
 
         # 2. Extreme UV1 span (overflowing 2048x1024 even at 1 px/unit) falls back cleanly to mean alpha
         mat_big = _metal_mat("m_ch2normglossalphaemissive", em_tex="m.dds", tiling=(1.0, 1.0))
@@ -410,9 +443,6 @@ class MetalEmissivePlanLampsAndUvChannelTests(unittest.TestCase):
         win2, pos2, _ = sheets2.lamp_cells[id(mat_big)]
         self.assertIsNone(win2)
         self.assertEqual(sheets2.lamp_images[pos2].getpixel((0, 0)), (196, 197, 196, 128))
-        # Truncated model.uvs still returns cell centre cleanly without IndexError
-        uvs = sheets2.lamp_uv(mat_big, Obj(uvs=[]), 0, 4)
-        self.assertEqual(len(uvs), 4)
 
     def test_fail_closed_bad_emission_textures_and_bad_ch2_tiling(self):
         good_dds = _bc4_dds(100, fmt=80)

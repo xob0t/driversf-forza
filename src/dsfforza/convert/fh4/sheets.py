@@ -224,9 +224,10 @@ def _uv_window(draws, size, tiling, capacity, *, channel: int = 0):
         if not len(indices):
             continue
         model_uvs = getattr(model, "uvs", None)
-        if not model_uvs or len(model_uvs) <= channel or start < 0 or start + len(xyz) > len(model_uvs[channel]):
+        chan_uvs = model_uvs[channel] if (model_uvs and len(model_uvs) > channel) else None
+        if chan_uvs is None or start < 0 or start + len(xyz) > len(chan_uvs):
             return None
-        uv = np.asarray(model_uvs[channel][start : start + len(xyz)], dtype=float)[indices]
+        uv = np.asarray(chan_uvs[start : start + len(xyz)], dtype=float)[indices]
         if not len(uv) or not np.isfinite(uv).all():
             return None
         uvs.append(uv * (1.0, -1.0) + (0.0, 1.0))
@@ -1015,8 +1016,18 @@ def _mean_plane_alpha(draws, plane: np.ndarray, tiling: tuple[float, float], *, 
     return float(plane[hit].mean()) if (any_decoded and hit.any()) else float(plane.mean())
 
 
-def _lamp_fallback_image(shader: str, rgb, maps, draws, cell_size: tuple[int, int]) -> Image.Image:
+def _lamp_fallback_image(
+    shader: str,
+    rgb,
+    maps,
+    draws,
+    cell_size: tuple[int, int],
+    *,
+    emissive_disabled: bool = False,
+) -> Image.Image:
     """Fallback flat Lights cell when no periodic UV window fits."""
+    if emissive_disabled:
+        return Image.new("RGBA", cell_size, (*rgb, 0))
     if shader in METAL_EMISSIVE_SHADERS and maps:
         mean_a = 1.0
         for item in maps:
@@ -1035,11 +1046,12 @@ def _draw_hit_mask(model, mesh, h: int, w: int, tiling: tuple[float, float], *, 
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, StopIteration, FloatingPointError):
         return None
     uvs = getattr(model, "uvs", None)
-    if not len(indices) or len(indices) % 3 or not uvs or len(uvs) <= channel:
+    chan_uvs = uvs[channel] if (uvs and len(uvs) > channel) else None
+    if not len(indices) or len(indices) % 3 or chan_uvs is None:
         return None
-    if start < 0 or start + len(xyz) > len(uvs[channel]):
+    if start < 0 or start + len(xyz) > len(chan_uvs):
         return None
-    uv = np.asarray(uvs[channel][start : start + len(xyz)], dtype=np.float64)
+    uv = np.asarray(chan_uvs[start : start + len(xyz)], dtype=np.float64)
     if uv.ndim != 2 or uv.shape[1] != 2 or not np.isfinite(uv).all():
         return None
     with np.errstate(over="ignore", invalid="ignore"):
@@ -1883,7 +1895,17 @@ class Sheets:
                 image = _lamp_image(window, rgb, maps, colour_map, draws, b2_alpha=b2_alpha, cell_channel=uv_ch)
             else:
                 window = None
-                image = _lamp_fallback_image(mat.params.shader_name, rgb, maps, draws, (cw, ch))
+                image = _lamp_fallback_image(
+                    mat.params.shader_name,
+                    rgb,
+                    maps,
+                    draws,
+                    (cw, ch),
+                    emissive_disabled=(
+                        mat.params.shader_name in METAL_EMISSIVE_SHADERS
+                        and getattr(mat.params.parameters.get(fh4_lamps.EMISSIVE_ENABLED), "value", None) is False
+                    ),
+                )
             self.lamp_cells[key] = window, (x, y), image.size
             if uv_ch:
                 self.lamp_uv_channels[key] = uv_ch
@@ -2430,9 +2452,10 @@ class Sheets:
     def _cell_uv(cell, model, start, count, *, channel: int = 0):
         window, pos, size = cell
         uvs = getattr(model, "uvs", None)
-        if window is None or not uvs or len(uvs) <= channel:
+        chan_uvs = uvs[channel] if (uvs and len(uvs) > channel) else None
+        if window is None or chan_uvs is None or start < 0 or start + count > len(chan_uvs):
             return [tuple((np.asarray(size) / 2 + pos) / SIZE)] * count
-        uv = np.asarray(uvs[channel][start : start + count], dtype=float)
+        uv = np.asarray(chan_uvs[start : start + count], dtype=float)
         return [tuple(p) for p in (window.pixels(uv) + pos) / SIZE]
 
     def lamp_uv(self, mat, model, start, count):
