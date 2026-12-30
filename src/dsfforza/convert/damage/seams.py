@@ -25,6 +25,36 @@ from dsfforza.convert.damage.seam_cells import _group_seam_cells, _group_seam_ce
 _PIN_NEIGHBORS = tuple(itertools.product((-1, 0, 1), repeat=3))
 _PIN_NEIGHBORS_ARR = np.array(_PIN_NEIGHBORS, dtype=np.int64)
 
+# Fleet median border crush (m) per rigid-panel role pair measured across all 147 crushable
+# vanilla vehicles in out/vanilla/Install/dngvehicles.sp (MODL part 0 mask 4, SEAM_BORDER=0.015;
+# exterior mask 2 agrees on every FREE (> SEAM_STILL=0.03) vs PIN decision; research/damage.md).
+# Wing/front-structure seams ({33,37}, {34,37}) and rear barn-door centre seams ({54,55}) move
+# freely on trim while paint seams stay pinned; all other rigid borders remain pinned.
+HOST_FREE_BORDER_MOTION: dict[frozenset[int], float] = {
+    frozenset((33, 37)): 0.1436,
+    frozenset((34, 37)): 0.1140,
+    frozenset((54, 55)): 0.0766,
+    frozenset((31, 52)): 0.0290,
+    frozenset((32, 53)): 0.0149,
+    frozenset((38, 52)): 0.0127,
+    frozenset((31, 33)): 0.0068,
+    frozenset((38, 53)): 0.0058,
+    frozenset((32, 55)): 0.0057,
+    frozenset((32, 34)): 0.0056,
+    frozenset((31, 54)): 0.0049,
+    frozenset((32, 37)): 0.0045,
+    frozenset((31, 37)): 0.0040,
+    frozenset((34, 38)): 0.0038,
+    frozenset((33, 38)): 0.0034,
+    frozenset((37, 54)): 0.0029,
+    frozenset((38, 54)): 0.0023,
+    frozenset((37, 38)): 0.0021,
+    frozenset((38, 55)): 0.0020,
+    frozenset((37, 55)): 0.0019,
+    frozenset((31, 38)): 0.0010,
+    frozenset((32, 38)): 0.0008,
+}
+
 
 class _SeamsMixin:
     def _collect_seam_users(self, sections, lod: int, assign: dict, *, sub_pair_ks: dict | None = None) -> defaultdict:
@@ -312,7 +342,11 @@ class _SeamsMixin:
         where panels of those roles meet} over the host's rigid panels."""
         if self._host_free_mesh:
             self.report["host_free_mesh"] = True
-            return {}
+            self.report.setdefault(
+                "host_border_motion",
+                {" | ".join(sorted(role_name(r) for r in k)): round(v, 3) for k, v in HOST_FREE_BORDER_MOTION.items()},
+            )
+            return HOST_FREE_BORDER_MOTION
         key = _field_token(f)
         if key in self._motion:
             out = self._motion[key]

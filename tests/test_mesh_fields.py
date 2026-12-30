@@ -609,12 +609,12 @@ class TestFittingAndLoo(unittest.TestCase):
                 places=4,
                 msg=f"DEFAULT_CRUSH_PARAMS.{field_name} drifted from vanilla fleet fit",
             )
-        # Strict LOO must beat Desanne 266 baseline (114.7 mm on 146, 108.9 mm on 48) by > 25%
-        self.assertLess(report.loo_146[0], 88.0)
-        self.assertLess(report.loo_146[1], 99.0)
-        self.assertLess(report.loo_48[0], 81.0)
-        self.assertLess(report.lmfo_146[0], 88.0)
-        self.assertLess(report.holdout_48[0], 81.0)
+        # Strict LOO must beat Desanne 266 baseline (114.7 mm on 146, 108.9 mm on 48) by > 26%
+        self.assertLess(report.loo_146[0], 85.0)
+        self.assertLess(report.loo_146[1], 95.5)
+        self.assertLess(report.loo_48[0], 77.0)
+        self.assertLess(report.lmfo_146[0], 85.0)
+        self.assertLess(report.holdout_48[0], 78.0)
         self.assertEqual(report.uv1_shatter_leaks, 0)
         self.assertGreater(report.uv1_total_nonlit, 700_000)
         self.assertLess(report.uv1_role_mae_48[4][0], 0.025)

@@ -1598,3 +1598,152 @@ Zero fitted constants and zero per-car exceptions:
   `55` on full mask 4 (`52 -> 77`) and mask 8 (`48 -> 55`); `FOR_FocusRS_09`
   recovers masks 4/8/16 (`134/138 -> 137/140`, `99/93 -> 102/95`,
   `18/14 -> 22/18`). No in-game test.
+
+## Host-free crush geometry, tyre clearance, seams, front structure, and role-38 UV1
+
+*December 2026, confirmed-static across all 150 vanilla vehicles
+(`out/vanilla/Install/dngvehicles.sp`), strict held-out LOO on all 146 non-266
+crushable vanilla vehicles (`mesh_fields.run_loo()`), full-roster before/after
+replay across all `757` 4-wheel stock FH4 cars and `721` cached Xbox FH1/FM4
+cars, and paired `--host-free` FH4 package builds.*
+
+### 1. Decodable wheel-cylinder geometric tyre-clearance clamp (`mesh_fields.py`, `plan.py`)
+
+`plan.py` exposes the car's exact rigid tyre cylinders (`wheel_hubs` roles
+`27..30` with `front_tyre` / `rear_tyre` `(radius, width)`) as cylinder AABBs
+on `self._hf_panel_boxes`. In `mesh_fields._clamp_to_wheel_cylinders`, every
+moving non-exempt vertex (`WHEEL_CLAMP_EXEMPT_ROLES = {188, 189, 190, 191, 155,
+156, 27, 28, 29, 30}`) starting outside a tyre cylinder is clamped at the exact
+first ray-cylinder entry fraction `t_enter in [0, 1]` along the shader morph
+segment `p0 + f * (s12 - p0)` (`Vehicles_Functions.hlsl`). Stopping at
+`t_enter` preserves `0.0 mm` distortion on intact geometry (`disp == 0` or
+`p0` already inside a cylinder) and mathematically guarantees `0.0 mm` tyre
+penetration at every shader `fDamage in [0, 1]` and under any `seams.py`
+pinning scale `w in [0, 1]`.
+
+- **Full-roster tyre penetration (signed cylinder depth `min(hw - |x - hx|, r - r_yz)`):**
+  - **FH4 (`757` 4-wheel cars):** `683 / 757` (`>= 50 mm`, `707 >= 5 mm`, med
+    `203.2 mm`, max `398.7 mm`) -> **`0 / 757`** (`0.000 mm` med, `0.000 mm` max).
+  - **Xbox (`721` cars):** `693 / 721` (`>= 50 mm`, `711 >= 5 mm`, med
+    `221.7 mm`, max `341.7 mm`) -> **`0 / 721`** (`0.000 mm` med, `0.000 mm` max).
+
+### 2. LOO-validated `s12` crush upgrades (authored domain, `mesh_fields.py`)
+
+Three roster-wide basis upgrades fitted strictly by per-car median OLS
+(`_sample_basis_slopes` / `fit_crush_params`, solving overlapping same-axis
+supports via exact 2x2 OLS) and validated strictly held-out across all 146
+non-266 crushable vanilla vehicles (`run_loo()`):
+
+- **Bumper cheek `X`-tapering (`front_z`, `front_cheek_z`, `rear_z`,
+  `rear_cheek_z`):** Vanilla `role 35` and `role 36` taper `|dz|` across
+  `|x|/hw` quintiles `[1.005, 0.964, 0.864, 0.760, 0.606]` (front, med cheek/centre
+  `0.628`) and `[1.015, 0.951, 0.801, 0.696, 0.492]` (rear, med `0.522`).
+  Replacing uniform translation with `scale * (1 - xf^2)` (centre) +
+  `scale * xf^2` (cheek), `xf = clip(|pn.x|, 0, 1)`, gives
+  `front_z = -0.27472`, `front_cheek_z = -0.11394`, `rear_z = +0.03192`,
+  `rear_cheek_z = +0.00092`.
+- **Side-impact door inward denting (`door_x` on `31, 32, 54, 55, 52, 53`):**
+  Vanilla doors dent inward in the lower skin belly (`+25.8..+30.2 mm` mean at
+  mid-Z, 25–75% of lower door height) while keeping perimeter edges and window
+  frames near `0`. Basis `-sx * W * sin^3(pi * zf) * sin^2(pi * yf)` below
+  `WAIST_Y_REL = 0.65` vanishes identically with zero slope at hinge (`zf=1`),
+  rear jamb (`zf=0`), sill (`yf=0`), and beltline/glass (`y >= y_waist`);
+  `door_x = +0.01453` (`LOO = [+0.01449..+0.01457]`).
+- **Kinematic lid-tilt `boot_y` projection (`cos_tilt = bl / hypot(bl, bh)`):**
+  Scaling `boot_z` by `boot_len` degraded held-out LOO by `+4.06 mm`
+  (`85.8 -> 89.9 mm`) because vertical tailgates (`bl = 0.06..0.15 m`) still
+  crush forward in `+z` in vanilla (`+109..+329 mm`), so `boot_z` stays
+  length-scaled (`0.02827`). Conversely, upward buckling `boot_y` correlates
+  negatively with `H` (`r = -0.160`) and `bh` (`r = -0.269`); projecting
+  `boot_y` by the hinged lid's horizontal slope cosine `bl / hypot(bl, bh)`
+  strictly improves held-out LOO (`5 boot` `80.2 -> 77.4 mm` on 146,
+  `71.4 -> 70.3 mm` on 48; `boot_y = +0.05695`) and eliminates vertical
+  tailgate/van upward overshoot (`FOR_SVTRaptor_12` `85.0 -> 20.0 mm`,
+  `FOR_TransitSSV_11` `96.3 -> 16.9 mm`, `ARM_GurkhaFF_14` `104.7 -> 32.0 mm`).
+
+| Strict held-out metric (`mesh_fields.run_loo()`) | Baseline (`872a2f11`) | Upgraded `CrushParams` | Upgraded + Wheel Clamp |
+| --- | ---: | ---: | ---: |
+| 146 non-266 vanilla LOO med / mean | `85.8 / 95.7 mm` (`111/146` vs 266) | **`83.9 / 94.0 mm`** (`113/146` vs 266) | **`84.9 / 94.5 mm`** |
+| 146 non-266 vanilla LMFO med / mean | `85.9 / 95.7 mm` | **`84.1 / 94.0 mm`** | — |
+| 48 vanilla/Forza pairs LOO med / mean | `78.5 / 89.8 mm` (`37/48` vs 266) | **`75.6 / 87.8 mm`** (`37/48` vs 266) | **`76.5 / 88.5 mm`** |
+| 48-pair family-disjoint holdout med / mean | `79.3 / 90.3 mm` | **`76.6 / 88.4 mm`** | — |
+| `35` front bumper (146 / 48 med) | `117.1 / 112.6 mm` | **`107.0 / 98.0 mm`** | — |
+| `36` rear bumper (146 / 48 med) | `109.2 / 109.4 mm` | **`99.6 / 95.3 mm`** | — |
+| `5` boot (146 / 48 med) | `80.2 / 71.4 mm` | **`77.4 / 70.3 mm`** | — |
+| `31/32/54/55` doors (146 / 48 med) | `14.1 / 13.4 mm` | **`13.3 / 12.7 mm`** | — |
+| Non-lit `UV1` shatter-tile leaks | `0 / 749,540` | **`0 / 749,540`** | — |
+
+### 3. Host-free `seams.py` border-motion table, `role 37` split, and `role 38/37` front/rear `UV1`
+
+- **`seams.py` (`HOST_FREE_BORDER_MOTION`):** Measuring `_border_motion`
+  (`SEAM_BORDER = 0.015`, `BODY` roles) across all 147 crushable vanilla
+  vehicles in `out/vanilla/Install/dngvehicles.sp` (full mask 4; exterior mask
+  2 agrees on every `FREE` vs `PIN` decision) yields exactly three moving rigid
+  role pairs above `SEAM_STILL = 0.03 m`: `{33, 37}` (`0.1436 m`, `N=109`),
+  `{34, 37}` (`0.1140 m`, `N=109`), and `{54, 55}` (`0.0766 m`, `N=7`); all
+  other 19 measured rigid borders stay `<= 0.0290 m` (`PIN`). Returning
+  `HOST_FREE_BORDER_MOTION` instead of `{}` in host-free mode keeps every body
+  paint seam and still trim seam pinned while freeing under-bonnet
+  wing/front-structure trim seams (`295 / 757` FH4 cars, `26,700` seams;
+  `144 / 721` Xbox cars, `4,170` seams).
+- **`plan_fields.py` (`_split_front_structure_tris`):** Across the 147 vanilla
+  cars with `role 37`, `100.0%` (median and p25) of `role 37` vertices lie
+  below bonnet top `y_fmax` and `89.4%` ahead of `_front_crumple_zone`'s
+  `z_fmin`, giving `22.0%` mean (`16.7%` med) front-25% Z ownership on `role 37`
+  vs `3.6%` mean (`0.1%` med) on `role 38`. Splitting `layout.panel_tris[38]`
+  at `(cz >= z_fmin) & (cy <= y_fmax)` (preserving real per-triangle paint
+  flags, without touching `hierarchy_gen.py`) moves FH4 front-25% Z ownership
+  from `2.9% / 25.3%` (`37/38` mean) to **`24.8% / 3.2%`** (`18.8% / 0.1%` med)
+  and Xbox from `0.7% / 32.2%` to **`18.1% / 14.9%`**.
+- **`mesh_fields.py` (`role 38` & `role 37` front/rear `UV1`):** On vanilla
+  shared paint (`PAINT_MATERIALS`), `40.2%` of low rear-facing `role 38`
+  (`z_rel` p95 `0.064`) maps onto the rear bumper scratch tile (`36`) and
+  `41.0%` of low front-facing `role 37` (`z_rel` p5 `0.947`) maps onto the
+  front bumper scratch tile (`35`). Projecting low (`y_rel <= 0.65`,
+  `|nx| <= 0.4`) front-end (`nz > 0.4`, `z_rel >= 0.70`) and rear-end
+  (`nz < -0.4`, `z_rel <= 0.30`) `role 38/37` faces onto disjoint charts
+  `CHART_CHASSIS_FRONT` (`DECAL_ROLE_TILES[35]`) and `CHART_CHASSIS_REAR`
+  (`DECAL_ROLE_TILES[36]`, both `v <= 0.134 < 0.1963` shatter tile) raises low
+  front/rear scratch coverage from `0 / 743` (`0.0%`) to **`743 / 743`**
+  (`100.0%`) on FH4 and `0 / 714` to **`714 / 714`** on Xbox with **`0`**
+  non-lit lamp-shatter tile leaks across all `1,478` cars.
+
+### 4. Full-roster replay (`872a2f11` vs after, `757` FH4 + `721` Xbox, `0` errors)
+
+| Metric | FH4 Before | FH4 After | Xbox Before | Xbox After |
+| --- | ---: | ---: | ---: | ---: |
+| Tyre poke `>= 50 mm` (cylinder depth) | `683 / 757` (med `203.2`, max `398.7 mm`) | **`0 / 757` (`0.0 mm` max)** | `693 / 721` (med `221.7`, max `341.7 mm`) | **`0 / 721` (`0.0 mm` max)** |
+| Bumper `35` cheek tear (med / p90) | `203.2 / 314.1 mm` | **`121.2 / 212.0 mm`** (`-40.4%`) | `262.5 / 335.7 mm` | **`180.4 / 231.6 mm`** (`-31.3%`) |
+| Door `31/32/54/55` max inward dent (med / p90) | `0.0 / 0.0 mm` | **`26.0 / 30.7 mm`** | `0.0 / 0.0 mm` | **`25.5 / 29.2 mm`** |
+| Front-25% Z `role 37 / 38` mean | `2.9% / 25.3%` | **`24.8% / 3.2%`** | `0.7% / 32.2%` | **`18.1% / 14.9%`** |
+| Cars with unpinned wing/front-struct trim seams | `0 / 757` | **`295 / 757`** (`26,700` seams) | `0 / 721` | **`144 / 721`** (`4,170` seams) |
+| `role 38/37` low front/rear `UV1` covered | `0 / 743` (`0.0%`) | **`743 / 743`** (`100.0%`) | `0 / 714` (`0.0%`) | **`714 / 714`** (`100.0%`) |
+| `UV1` non-lit shatter-tile leaks / errors | `0` / `0` | **`0` / `0`** | `0` / `0` | **`0` / `0`** |
+
+### 5. Confirmed-runtime paired `--host-free` verification (`-Remote ocean`)
+
+Four paired `--host-free` FH4 packages (`ACU_RSXTypeS_02` [320], `for_gt_05`
+[321], `FOR_SVTRaptor_12` [322], `AUD_2_SportQuattro_86` [323]) built before
+(`872a2f11`) and after all pass `upvh lint` (`4/4` before, `4/4` after) and
+`dsfcar.validate` (`8/8`, `0` errors), with bit-identical intact `picture.dds`
+(`4/4`). Live `-Damage -DamageSide -Views front,left -Palette 0` runs on
+`ocean` (`stage=finished`, `crashed=False` on every run):
+
+- **`320` (`ACU_RSXTypeS_02`) & `321` (`for_gt_05`):**
+  `ocean-20261230-113215` (before) vs `ocean-20261230-113230` (after), plus
+  vanilla `227` baseline + `320` in `ocean-20261230-110249-r0` (before) vs
+  `ocean-20261230-110249` (after). Both cars show `0` front-tyre clipping
+  (previously front fenders/bumpers sliced straight into the front tyres in
+  `left` views), visibly tighter front bumper-fender cheek alignment, smooth
+  lower-door inward denting with intact hinge/jamb/beltline seams, and rear
+  `role 38` tail fascia scratches on `for_gt_05`.
+- **`322` (`FOR_SVTRaptor_12`) & `323` (`AUD_2_SportQuattro_86`):**
+  `ocean-20261230-113203` (before) vs `ocean-20261230-113149` (after).
+  `FOR_SVTRaptor_12`'s vertical tailgate sits flush with the pickup bed top rail
+  instead of shooting `85 mm` upward above the bed, with smooth lower-door denting
+  and clear front wheel arch. `AUD_2_SportQuattro_86` shows `0` front-tyre
+  penetration across its widebody front arch, lower-door inward denting, and
+  visible rear `role 38` scratches across its bumperless lower tail fascia and
+  rear corners.
+
+
