@@ -1,5 +1,6 @@
 """FH4 v16 scene paint bindings and solid stock wheel finishes. See research/fh4-paint.md."""
 
+import math
 import os
 
 from dsfforza.convert import fh4_emblems
@@ -44,10 +45,36 @@ def bind(ns):
     model.deserialize = deserialize
 
 
+CARPAINT_SHADERS = ("carpaint_standard", "carpaint_standard_interior")
+PRIMARY_PAINT_MASKS = (1, 4, 8, 16)
+
+
+def _valid_mfr_rgb(rgb):
+    if not isinstance(rgb, (tuple, list)) or len(rgb) < 3:
+        return None
+    if not all(
+        isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c) and 0.0 <= c <= 1.0
+        for c in rgb[:3]
+    ):
+        return None
+    return (round(rgb[0] * 255.0), round(rgb[1] * 255.0), round(rgb[2] * 255.0))
+
+
+def _mfr_finish_rgb(mask, mfr_groups):
+    """Exact seq=0 ManufacturerColors sRGB swatch for a positive bitmask, or None."""
+    if not isinstance(mask, int) or isinstance(mask, bool) or mask <= 0 or not isinstance(mfr_groups, dict):
+        return None
+    for group, rgb in mfr_groups.items():
+        if isinstance(group, int) and not isinstance(group, bool) and (group & mask):
+            return _valid_mfr_rgb(rgb)
+    return None
+
+
 def constant_paint(keys, material):
-    # carpaint_standardCarLightScenario.pc.pso: [15].x selects the unique
-    # base, [14].w the diffuse texture, [14].y the paint group. On the
-    # ordinary solid path [2].rgb is the shared paint input r7.xyz.
+    # carpaint_standardCarLightScenario.pc.pso (CBMP @0x674) and
+    # carpaint_standard_interiorCarLightScenario.pc.pso (CBMP @0x74c):
+    # [15].x selects the unique base, [14].w the diffuse texture, [14].y the
+    # paint group. On the ordinary solid path [2].rgb is the shared paint input.
     fields = material.params.parameters
     switches = (
         keys.UniqueBaseColorSwitchBool,
@@ -55,7 +82,7 @@ def constant_paint(keys, material):
         keys.ColorGroupSwitchBool,
     )
     return (
-        material.params.shader_name == "carpaint_standard"
+        material.params.shader_name in CARPAINT_SHADERS
         and all(k in fields and fields[k].value is False for k in switches)
         and keys.PaintColorColorParam in fields
     )
@@ -68,6 +95,7 @@ def apply(lib, attachment, *, wheel=False):
     if not flags:
         return model
     keys = lib.ns["ShaderParameterName"]
+    mfr_groups = lib.ns.get("manufacturer_groups") if isinstance(lib.ns, dict) else None
     # A separate emblem can sit over the cap. Keep those finishes together
     # until their different lighting is mapped (RX-7, research/fh4-paint.md).
     layered = wheel and any(m.name.lower().startswith("wheel_emblem") for m in model.materials)
@@ -92,10 +120,14 @@ def apply(lib, attachment, *, wheel=False):
                 material.wheel_emblem = fh4_emblems.badge(lib.ns, material)
         if mask is None or not constant_paint(keys, material):
             continue
-        if wheel and mask == 0:
-            material.wheel_paint = material.params.parameters[keys.PaintColorColorParam].value
-        elif not wheel and mask in (1, 4, 8, 16):
+        if wheel:
+            if mask == 0 and material.params.shader_name == "carpaint_standard":
+                material.wheel_paint = material.params.parameters[keys.PaintColorColorParam].value
+            continue
+        if mask in PRIMARY_PAINT_MASKS:
             # ManufacturerColors group 29 contains the body, hood,
             # mirror and wing bits. Preserve the car's selectable paint.
             material.primary_paint = True
+        if (mfr_rgb := _mfr_finish_rgb(mask, mfr_groups)) is not None:
+            material.mfr_paint = mfr_rgb
     return model

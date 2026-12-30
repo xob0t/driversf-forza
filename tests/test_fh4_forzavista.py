@@ -244,15 +244,25 @@ def test_collect_uses_resolved_binding_even_for_similarly_named_paint():
     )
     fields = {k: SimpleNamespace(value=False) for k in range(1, 4)}
     fields[4] = SimpleNamespace(value=(1.0, 0.0, 0.0, 1.0))
-    names = ["ID01_carPaint", "ID21_carPaint", "carpaint|enginebay_a", "carpaint_interior", "hood", "mapped", "unbound"]
+    names = [
+        "ID01_carPaint",
+        "ID21_carPaint",
+        "carpaint|enginebay_a",
+        "carpaint_interior",
+        "carpaint_interior_sec",
+        "hood",
+        "mapped",
+        "unbound",
+    ]
     model.materials = [
         SimpleNamespace(name=name, params=SimpleNamespace(shader_name="carpaint_standard", parameters=fields))
         for name in names
     ]
     model.materials[3].params.shader_name = "carpaint_standard_interior"
-    model.materials[5].params.parameters = fields | {keys.CH1DiffuseTextureSwitchBool: SimpleNamespace(value=True)}
+    model.materials[4].params.shader_name = "carpaint_standard_interior"
+    model.materials[6].params.parameters = fields | {keys.CH1DiffuseTextureSwitchBool: SimpleNamespace(value=True)}
     model.meshes = [SimpleNamespace(**dict(vars(model.meshes[0]), material_id=i)) for i in range(len(names))]
-    attachment = SimpleNamespace(path="bay", paint_flags=dict(zip(names[:-1], [1, 0, 1, 1, 4, 1], strict=True)))
+    attachment = SimpleNamespace(path="bay", paint_flags=dict(zip(names[:-1], [1, 0, 1, 1, 256, 4, 1], strict=True)))
     lib = SimpleNamespace(ns={"ShaderParameterName": keys}, read=Mock(), model=Mock(return_value=model))
     fh4_paint.apply(lib, attachment)
     draws = []
@@ -263,7 +273,7 @@ def test_collect_uses_resolved_binding_even_for_similarly_named_paint():
         patch.object(vista, "swatch", return_value=fixed),
     ):
         vista.collect(lib, [part], draws)
-    assert [d.rgb for d in draws] == [None, fixed, None, fixed, None, fixed, fixed]
+    assert [d.rgb for d in draws] == [None, fixed, None, None, fixed, None, fixed, fixed]
 
 
 def _paint_plan(pair, *, host_free):

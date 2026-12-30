@@ -47,7 +47,7 @@ def read_car(cars, folder, spec, *, layout=None, database=None):
         if scene.ordinal != spec.ordinal:
             raise ValueError("FH4 ordinal disagrees with specifications")
         mfr_data = z.read(member(z, "ManufacturerColors.bin"))
-        colours = palette(mfr_data)
+        colours, ns["manufacturer_groups"] = palette(mfr_data), fh4_calipers.parse_manufacturer_groups(mfr_data)
         has_clips = any(
             n.lower() in ("animations/headlightl_open.gr2", "animations/headlightr_open.gr2") for n in z.namelist()
         )
