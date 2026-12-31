@@ -1839,15 +1839,22 @@ the crushed front bumper/bonnet at `f = 1` (e.g. `AUD_S1_15` `+156.5 mm` nose /
 - **Outer-shell & wheel-cylinder `s12` clamping (`damage/inner_core.clamp_forzavista_crush`):**
   Invoked from `DamagePlan.full_lod` (`mask == 4`) and `DamagePlan.exterior`
   (`mask == 2`) right after `vista.install(...)` on every newly installed
-  `role 37` Forzavista submodel (tracked by submodel object identity so
-  removing `self.coarse` never skips newly appended bay submodels). Reuses
+  `role 37` Forzavista submodel (tracked by monotonic `s.uid` so removing
+  `self.coarse` never skips or aliases newly appended bay submodels). Reuses
   the cached `CoreEnvelope`, `_dense_crushed_shells`, `_crushed_shell_grids`,
   and `mesh_fields._clamp_to_wheel_cylinders` with zero duplicate envelope
-  work. Retracts only `s12` (`p1`) inside the crushed outer shell (`yc1_full`,
-  `zf1_eff`, `x_side`, plus 200-fraction dense containment with a linear margin
-  ramp `0 -> MARGIN_CRUSH` to prevent `1/f` blowup near intact outer skins) and
-  inflated front wheel cylinders, leaving intact `p0` 100% byte-identical and
-  recomputing `s5` damage normal deltas via `_write_normal_deltas`.
+  work, and caches clamped `s12` per `(field_key, raw_p0)` on
+  `dmg._vista_clamp_cache` so `mask == 2` reuses `mask == 4` and only runs
+  dense tightening on the delta vertices whose initial `p1` differs (cutting
+  `AUD_S1_15` `mask 2` clamping from `1,090 ms` to `86 ms`). Retracts only
+  `s12` (`p1`) inside the crushed outer shell (`yc1_full`, `zf1_eff`, `x_side`,
+  plus 100-slice dense containment over `f in {0.01..1.00}` comparing each
+  slice `dense[k]` against `dense[0]` at the **same** `(px(f), py(f), pz(f))`
+  cell with firewall lower bound `z_fw = min(p0.z, env.z_front_firewall)` so
+  stepping across a 5 cm raster boundary cannot trigger `1/f` overshoot) and
+  inflated front wheel cylinders (with float16 rounding back-off along
+  `p1 -> p0`), leaving intact `p0` 100% byte-identical and recomputing `s5`
+  damage normal deltas via `_write_normal_deltas`.
 
 ### 2. Pure-metal high-reflectance SLOD draws routed to DSF Chrome
 
@@ -1866,8 +1873,8 @@ unreflective Forzavista diffuse palette.
 | --- | ---: | --- |
 | Diffuse-bearing shaders (`int_ch2_*`, `int_simplediffuse`, `ch2diff*`) | 16,812 | Dielectrics (`max(D) > 0.02`): `4,599 / 4,721` (`97.4%`) have `F0 <= 0.05`; **0 draws** in the gap `F0 in [0.075, 0.175]` |
 | Low-diffuse conductors on diffuse-bearing shaders | 3,036 | `3,020 / 3,036` (`99.5%`) sit at Forza's exact `0.0048` black diffuse floor (`max(D) <= 0.02`) with metallic `F0` |
-| Pure metal shaders (`ext_simplemetal`, `m_ch1/2normglossalphaemissive`, `int_m_*`) | 4,064 | Zero diffuse term (`D = 0`), metallic `F0` |
-| Clear-coat metal shaders (`int_clc_metalch2normalch1mask`, `clc_metalch2normalch1mask`) | 395 | Zero diffuse term (`D = 0`), metallic `F0` |
+| Pure metal shaders (`ext_simplemetal`, `m_ch1/2normglossalphaemissive`, `int_m_*`) | 4,064 | Zero diffuse term (`D = 0`), metallic `F0` (including `DIFFUSE_MAP`/`LERP` on `m_ch1normglossalphaemissive`) |
+| Clear-coat metal shaders (`int_clc_metalch2normalch1mask`, `clc_metalch2normalch1mask`, `clc_ch2norm_ch1knockoutmask`) | 395 | Decoded linear `(D, F0)` (`clc_metalch2normalch1mask` blends `(1 - w) * [1940513503]` diffuse against `w * ([2475239088] * [2221386404])` metal specular with `w = [2263846833]`, matching `fh4_calipers.py:489-493`) |
 | Physical achromatic bare conductors (`max(D) <= 0.02`, `min(F0) >= 0.50`, `(max(F0) - min(F0)) / max(F0) <= 0.10`) | **3,391** (**557 cars**) | `1,771 / 1,771` (`100%`) at `min(F0) >= 0.65` are neutral aluminium/steel/chrome; tinted conductors (`brass_satin_29` `(0.625, 0.425, 0.21)`, copper, gold, tarnished titanium `(0.503, 0.427, 0.342)`) stay on the coloured palette |
 
 - **Rule (`fh4_forzavista.is_pure_metal_chrome`, `Replacement.install`):**
@@ -1890,14 +1897,17 @@ exterior views (`front3q`, `rear3q`, `side`, `front`, `rear`, `640x360` day,
 `1,152,000` px/car) on both `k0m4` and `k2m2`, only `0.000%–0.032%` of pixels
 differ (`>20` RGB), exclusively where previously chalk-white bay metal turned
 dark metallic chrome through grilles or previously see-through single-sided
-bumper/arch undersides gained dark `TRIM` backing:
+bumper/arch undersides gained dark `TRIM` backing. Every front-bay `role 37`
+vertex stays strictly forward of the firewall (`verts < min(p0.z, z_fw) == 0`,
+`past_rear == 0`), with bounded `max(|p1 - p0|) <= 1.484 m` and `0.00 mm`
+nose/hood protrusion:
 
-| Car | Front bay `role 37` assemblies | Chrome tris added (`k0`/`k2`) | `f=1` nose protrusion (BEF -> AFT) | Clamped `m4` verts |
+| Car | Front bay `role 37` assemblies | Chrome tris added (`m4`) | `f=1` nose / hood protrusion | `min(p1.z)` / `max(\|p1-p0\|)` |
 | --- | --- | ---: | --- | ---: |
-| `AUD_S1_15` | `engine`, `enginebay` (`trunkbay` -> `38`) | `+1,941` | `156.5 -> 0.0 mm` (hood `597.5 -> 0.0 mm`) | `10,937 / 36,962` |
-| `FER_355Berlinetta_94` | `trunkbay` (`enginebay` -> `38`) | `+0` | `0.5 -> 0.0 mm` (hood `191.8 -> 0.0 mm`) | `66 / 66` |
-| `FER_F12_13` | `engine`, `enginebay` (`trunkbay` -> `38`) | `+4,332` | `255.6 -> 0.0 mm` | `6,995 / 29,360` |
-| `for_gt_05` | `trunkbay` | `+11` | `0.0 -> 0.0 mm` (hood `160.2 -> 0.0 mm`) | `663 / 3,489` |
-| `ACU_RSXTypeS_02` | `engine` (`trunkbay` -> `38`) | `+12,989` | `101.8 -> 0.0 mm` | `27,988 / 48,266` |
-| `FOR_14_FiestaGRC_17` | `engine`, `enginebay` (`trunkbay` -> `38`) | `+4,180` | `106.4 -> 0.0 mm` | `5,744 / 57,506` |
-| `FOR_SVTRaptor_12` | `engine`, `enginebay` | `+8,329` | `23.9 -> 0.0 mm` | `9,319 / 44,530` |
+| `AUD_S1_15` | `engine`, `enginebay` (`trunkbay` -> `38`) | `+1,941` | `0.00 / 0.00 mm` (was `156.5 / 597.5 mm`) | `0.913 m` / `1.019 m` |
+| `FER_355Berlinetta_94` | `trunkbay` (`enginebay` -> `38`) | `+0` | `0.00 / 0.00 mm` (was `0.5 / 191.8 mm`) | `1.400 m` / `0.890 m` |
+| `FER_F12_13` | `engine`, `enginebay` (`trunkbay` -> `38`) | `+4,332` | `0.00 / 0.00 mm` (was `255.6 / 572.1 mm`) | `0.453 m` / `1.484 m` |
+| `for_gt_05` | `trunkbay` | `+11` | `0.00 / 0.00 mm` (was `0.0 / 160.2 mm`) | `1.096 m` / `0.866 m` |
+| `ACU_RSXTypeS_02` | `engine` (`trunkbay` -> `38`) | `+12,989` | `0.00 / 0.00 mm` (was `101.8 / 414.5 mm`) | `1.065 m` / `0.917 m` |
+| `FOR_14_FiestaGRC_17` | `engine`, `enginebay` (`trunkbay` -> `38`) | `+4,180` | `0.00 / 0.00 mm` (was `106.4 / 616.3 mm`) | `0.958 m` / `1.066 m` |
+| `FOR_SVTRaptor_12` | `engine`, `enginebay` | `+8,329` | `0.00 / 0.00 mm` (was `23.9 / 775.6 mm`) | `1.243 m` / `1.246 m` |

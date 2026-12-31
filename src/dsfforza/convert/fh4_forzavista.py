@@ -245,16 +245,16 @@ def _vec3_product(fields: dict, a: int, b: int) -> tuple[float, float, float] | 
 
 
 def _metal_prog_f0(ns, shader: str, fields: dict) -> tuple[float, float, float] | None:
-    ch1 = shader == "int_m_ch1normglossalphaemissive"
+    ch1 = shader in ("int_m_ch1normglossalphaemissive", "m_ch1normglossalphaemissive")
     colour = _vec3_value(fields, em.COLOUR)
     multiplier = _vec3_value(fields, em.MULTIPLIER)
-    if shader in _METALS and getattr(fields.get(em.DIFFUSE_MAP if ch1 else em.CH2_DIFFUSE), "value", None) is True:
+    if getattr(fields.get(em.DIFFUSE_MAP if ch1 else em.CH2_DIFFUSE), "value", None) is True:
         avg = _map_average(ns, fields.get(1284940182))
         colour = (float(avg[0]), float(avg[1]), float(avg[2])) if avg is not None and len(avg) >= 3 else None
     if colour is None or multiplier is None:
         return None
     f0_arr = np.multiply(colour, multiplier)
-    if shader in _METALS and getattr(fields.get(em.LERP if ch1 else em.CH2_LERP), "value", None) is True:
+    if getattr(fields.get(em.LERP if ch1 else em.CH2_LERP), "value", None) is True:
         low = _vec3_value(fields, em.FIRST)
         if low is None:
             return None
@@ -266,8 +266,22 @@ def _metal_prog_f0(ns, shader: str, fields: dict) -> tuple[float, float, float] 
     return float(f0_arr[0]), float(f0_arr[1]), float(f0_arr[2])
 
 
-def _clc_metal_f0(ns, shader: str, fields: dict) -> tuple[float, float, float] | None:
-    # Clean clearcoat-metal branch (fh4/materials.py CLC_METAL_SHADERS).
+def _clc_metal_diffuse_f0(
+    ns, shader: str, fields: dict
+) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
+    # Clean clearcoat-metal branches (fh4/materials.py CLC_METAL_SHADERS and
+    # fh4_calipers.py clc_metalch2normalch1mask PS 148-211, 800-829, 1847-1858).
+    if shader == "clc_metalch2normalch1mask":
+        dv = _vec3_value(fields, 1940513503)
+        spec = _vec3_product(fields, 2475239088, 2221386404)
+        w = getattr(fields.get(2263846833), "value", None)
+        if dv is None or spec is None or not isinstance(w, (int, float)) or isinstance(w, bool):
+            return None
+        wf = float(w)
+        if not (0.0 <= wf <= 1.0):
+            return None
+        om = 1.0 - wf
+        return (om * dv[0], om * dv[1], om * dv[2]), (wf * spec[0], wf * spec[1], wf * spec[2])
     if shader == "int_clc_metalch2normalch1mask" and getattr(fields.get(em.EMISSION), "value", None) is not False:
         return None
     if getattr(fields.get(1812199748), "value", None) is not False:
@@ -278,7 +292,7 @@ def _clc_metal_f0(ns, shader: str, fields: dict) -> tuple[float, float, float] |
         tint = (float(avg[0]), float(avg[1]), float(avg[2])) if avg is not None and len(avg) >= 3 else None
     else:
         tint = _vec3_value(fields, 1472405926)
-    return (c0[0] * tint[0], c0[1] * tint[1], c0[2] * tint[2]) if c0 and tint else None
+    return ((0.0, 0.0, 0.0), (c0[0] * tint[0], c0[1] * tint[1], c0[2] * tint[2])) if c0 and tint else None
 
 
 def _pure_metal_diffuse_f0(ns, mat) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
@@ -302,9 +316,8 @@ def _pure_metal_diffuse_f0(ns, mat) -> tuple[tuple[float, float, float], tuple[f
     if shader in _METALS or shader == "m_ch1normglossalphaemissive":
         f0 = _metal_prog_f0(ns, shader, fields)
         return ((0.0, 0.0, 0.0), f0) if f0 else None
-    if shader in ("clc_ch2norm_ch1knockoutmask", "int_clc_metalch2normalch1mask"):
-        f0 = _clc_metal_f0(ns, shader, fields)
-        return ((0.0, 0.0, 0.0), f0) if f0 else None
+    if shader in ("clc_ch2norm_ch1knockoutmask", "int_clc_metalch2normalch1mask", "clc_metalch2normalch1mask"):
+        return _clc_metal_diffuse_f0(ns, shader, fields)
     return None
 
 

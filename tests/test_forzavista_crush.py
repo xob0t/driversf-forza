@@ -365,6 +365,168 @@ class TestForzavistaCrushAndChrome(unittest.TestCase):
         self.assertEqual([s.uid for _, s in captured], [b"vista001", b"vista002"])
         self.assertEqual(excluded_seen, [{b"vista001", b"vista002"}])
 
+    def test_dense_cell_step_at_small_f_respects_firewall_and_no_blowup(self) -> None:
+        # Regression: a discrete 5 cm cell step into a deeper headlamp bucket at small f must
+        # NOT trigger 1/f blowup behind the firewall or unbounded Z retraction.
+        secs, roles = _closed_sedan_sections()
+        wheels = _standard_wheel_boxes()
+        dmg = _make_synthetic_plan(secs, roles, wheels=wheels)
+        env = inner_core._get_env(dmg, with_vista=True)
+        assert env is not None
+
+        # Construct a synthetic dense grid with a sharp 0.35 m step in z_front_inner between
+        # adjacent X cells (simulating stepping into a recessed headlamp bucket at f=0.01).
+        dense = inner_core._dense_crushed_shells(dmg, None, env)
+        z_arr = dense.z_front_inner.copy()
+        # Pick the cell of p0 = (0.20, 0.55, 1.95) and deepen its neighbor cell by 0.35 m at slice 0..100.
+        ix0 = int(np.floor((0.20 - dense.ox) / inner_core.GRID_CELL))
+        iy0 = int(np.floor((0.55 - dense.oy) / inner_core.GRID_CELL))
+        z_arr[:, ix0, iy0] = np.linspace(2.00, 1.75, 101)
+        if ix0 + 1 < dense.nx:
+            z_arr[:, ix0 + 1, iy0] = np.linspace(1.65, 1.45, 101)
+        dense_step = replace(dense, z_front_inner=z_arr)
+
+        p0 = np.array([[0.20, 0.55, 1.95], [0.249, 0.55, 1.95], [0.10, 0.55, 0.80]], dtype=np.float64)
+        # Moving slightly +X pushes vertex 1 across the cell boundary into ix0+1 at f=0.01.
+        p1 = np.array([[0.20, 0.55, 1.70], [0.260, 0.55, 1.70], [0.10, 0.55, 0.80]], dtype=np.float64)
+        bp = np.ones(len(p0), dtype=bool)
+        bn = np.ones(len(p0), dtype=bool)
+
+        out = inner_core._tighten_vista_p1_dense(env, dense_step, p0, p1, bp, bn)
+        z_fw = np.minimum(p0[:, 2], env.z_front_firewall)
+        self.assertTrue(bool((out[:, 2] >= z_fw - 1e-6).all()), f"pulled behind firewall: {out[:, 2]} vs {z_fw}")
+        self.assertLess(float(np.linalg.norm(out - p0, axis=1).max()), 1.5)
+
+    def test_wheel_clearance_f16_and_mask2_cache_reuse(self) -> None:
+        secs, roles = _closed_sedan_sections()
+        wheels = _standard_wheel_boxes()
+        dmg = _make_synthetic_plan(secs, roles, wheels=wheels)
+        env = inner_core._get_env(dmg, with_vista=True)
+        assert env is not None
+        fw = next(w for w in env.wheels if w.hz > env.mid_z)
+
+        # Place vertices just forward of the front wheel cylinder (including one only 2 mm outside
+        # the inflated cylinder, matching FER_F12_13, and one inside the TYRE_CLAMP_PAD halo but
+        # outside the raw tyre, matching ITA_Zerouno_18) whose initial p1 pulls into the tyre.
+        p0_pts = np.array(
+            [
+                [fw.hx, fw.hy, fw.hz + fw.radius + inner_core.TYRE_CLAMP_PAD + 0.002],
+                [fw.hx, fw.hy, fw.hz + fw.radius + 0.5 * inner_core.TYRE_CLAMP_PAD],
+                [fw.hx * 0.5, fw.hy + 0.10, fw.hz + fw.radius + 0.18],
+            ],
+            dtype=np.float64,
+        )
+        p1_into_wheel = np.array(
+            [
+                [fw.hx, fw.hy, fw.hz],
+                [fw.hx, fw.hy, fw.hz],
+                [fw.hx * 0.5, fw.hy + 0.10, fw.hz + 0.05],
+            ],
+            dtype=np.float64,
+        )
+        o9, o5, o12 = LAYOUT[28]
+
+        def _make_builder_sub(p1_override=None):
+            b = Builder(b"\x07\x08\x09\x0a")
+            raw = bytearray(3 * 28)
+            p1_use = p1_into_wheel if p1_override is None else p1_override
+            for i in range(3):
+                off = i * 28
+                struct.pack_into(
+                    "<4h",
+                    raw,
+                    off,
+                    int(round(p0_pts[i, 0] * POSITION_UNITS)),
+                    int(round(p0_pts[i, 1] * POSITION_UNITS)),
+                    int(round(p0_pts[i, 2] * POSITION_UNITS)),
+                    int(round(0.30 * POSITION_UNITS)),
+                )
+                struct.pack_into("<2e", raw, off + 8, 0.5, 0.5)
+                raw[off + o9 : off + o9 + 4] = bytes((0, 1, 0, 1))
+                raw[off + o5 : off + o5 + 4] = bytes((128, 128, 128, 128))
+                struct.pack_into("<3e", raw, off + o12, *p1_use[i])
+            return b, b.add_flat(forza2dsf.TRIM, bytes(raw), [0, 1, 2])
+
+        b4, sub4 = _make_builder_sub()
+        b2, sub2 = _make_builder_sub()
+        p1_partial = p1_into_wheel.copy()
+        p1_partial[2, 2] += 0.05
+        b2_part, sub2_part = _make_builder_sub(p1_partial)
+        with patch.object(
+            inner_core, "_tighten_vista_p1_dense", wraps=inner_core._tighten_vista_p1_dense
+        ) as spy_tighten:
+            inner_core.clamp_forzavista_crush(dmg, b4, [((0, 1), sub4)], mask=4, exterior=False)
+            inner_core.clamp_forzavista_crush(dmg, b2, [((0, 1), sub2)], mask=2, exterior=True)
+            # Identical mask 2 reuses mask 4's cached clamped s12 without re-running dense tightening.
+            self.assertEqual(spy_tighten.call_count, 1)
+            # Partial mask 2 diff only tightens the 1 differing vertex (not all 3).
+            inner_core.clamp_forzavista_crush(dmg, b2_part, [((0, 1), sub2_part)], mask=2, exterior=True)
+            self.assertEqual(spy_tighten.call_count, 2)
+            self.assertEqual(len(spy_tighten.call_args.args[2]), 1)
+
+        # Verify quantized float16 p1 has 0.00 mm penetration into BOTH raw and inflated cylinders.
+        p1_q = np.array(
+            [struct.unpack_from("<3e", b4.buffers[28], i * 28 + o12) for i in range(3)],
+            dtype=np.float64,
+        )
+        p1_q2 = np.array(
+            [struct.unpack_from("<3e", b2.buffers[28], i * 28 + o12) for i in range(3)],
+            dtype=np.float64,
+        )
+        np.testing.assert_array_equal(p1_q, p1_q2)
+        for pad in (0.0, inner_core.TYRE_CLAMP_PAD):
+            rad = fw.radius + pad
+            hw = fw.half_width + pad
+            in0 = (np.abs(p0_pts[:, 0] - fw.hx) < hw) & (
+                (p0_pts[:, 1] - fw.hy) ** 2 + (p0_pts[:, 2] - fw.hz) ** 2 < rad * rad
+            )
+            in_x = np.abs(p1_q[:, 0] - fw.hx) < hw
+            in_r = (p1_q[:, 1] - fw.hy) ** 2 + (p1_q[:, 2] - fw.hz) ** 2 < rad * rad
+            self.assertFalse(bool(((~in0) & in_x & in_r).any()), f"Wheel pen at pad={pad}: {p1_q}")
+
+    def test_clc_metal_and_m_ch1_slod_chrome_paths(self) -> None:
+        # clc_metalch2normalch1mask: pure metal (weight=1.0, neutral F0) -> chrome;
+        # diffuse-dominated (weight=0.0) -> NOT chrome.
+        clc_pure = _mat(
+            "clc_metalch2normalch1mask",
+            {
+                1940513503: (0.4, 0.4, 0.4, 1.0),
+                2475239088: (0.90, 0.91, 0.92, 1.0),
+                2221386404: (1.0, 1.0, 1.0, 1.0),
+                2263846833: 1.0,
+            },
+        )
+        self.assertTrue(vista.is_pure_metal_chrome({}, clc_pure))
+        clc_diff = _mat(
+            "clc_metalch2normalch1mask",
+            {
+                1940513503: (0.4, 0.4, 0.4, 1.0),
+                2475239088: (0.90, 0.91, 0.92, 1.0),
+                2221386404: (1.0, 1.0, 1.0, 1.0),
+                2263846833: 0.0,
+            },
+        )
+        self.assertFalse(vista.is_pure_metal_chrome({}, clc_diff))
+
+        # m_ch1normglossalphaemissive must honor DIFFUSE_MAP and LERP switches (not bypass them).
+        m_ch1_lerp = _mat(
+            "m_ch1normglossalphaemissive",
+            {
+                fh4_emblems.COLOUR: (0.9, 0.9, 0.9, 1.0),
+                fh4_emblems.MULTIPLIER: (1.0, 1.0, 1.0, 1.0),
+                fh4_emblems.DIFFUSE_MAP: False,
+                fh4_emblems.LERP: True,
+                fh4_emblems.FIRST: (0.1, 0.1, 0.1, 1.0),
+                fh4_emblems.GLOSS: SimpleNamespace(path="fake_mask.swatchbin"),
+            },
+        )
+        # Weight 0.25 lerps F0 from 0.1 to 0.9 -> 0.30 (< 0.50), so NOT chrome.
+        with patch.object(vista, "_map_average", return_value=0.25):
+            self.assertFalse(vista.is_pure_metal_chrome({}, m_ch1_lerp))
+        # Weight 0.90 lerps F0 from 0.1 to 0.9 -> 0.82 (>= 0.50), so chrome.
+        with patch.object(vista, "_map_average", return_value=0.90):
+            self.assertTrue(vista.is_pure_metal_chrome({}, m_ch1_lerp))
+
 
 if __name__ == "__main__":
     unittest.main()

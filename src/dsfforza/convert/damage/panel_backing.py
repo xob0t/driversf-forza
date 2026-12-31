@@ -7,16 +7,22 @@ Forza body skins are often single-sided (`D3DCULL_CW`), making detached or lifte
 transparent when viewed from behind.
 
 For each eligible detachable body panel (`BACKING_ROLES`) and opaque structural body/trim
-submodel (`PAINT`/`PAINT_LOD1`, `TRIM`/`TRIM_LOD1`, per-car `chassis`/`gloss_*` art), this
-module detects unbacked triangles via an exact vectorized spatial-hash opposing-triangle check
-and emits reversed-winding (`(i0, i2, i1)`) lockstep back-faces on `TRIM` / `TRIM_LOD1`:
-- Exact byte-identical `(p0, s9, s12)` copied from the outer vertices (zero drift across
-  `f in [0, 1]` crush and zero z-fighting because `D3DCULL_CW` culls the reversed faces from
-  the front side).
-- Normal `-normalize(cross(v1 - v0, v2 - v0))`, `sky = 0.09`, `B == 0` `UV_SUBFRAME` UV0,
-  and recomputed `s5` damage normal deltas via `_write_normal_deltas`.
-- Invoked only for exterior/full detail masks `{2, 4, 8, 16}` (never `kind=1` DriverEye or
-  `mask=1` shadow).
+submodel (`PAINT`/`PAINT_LOD1`, `TRIM`/`TRIM_LOD1`, per-car `chassis`/`gloss<N>` art), this
+module casts an exact geometric inward ray from each candidate triangle's centroid `c_T`
+along `-n_T` against the panel's existing opaque triangles (`t > 1e-4`):
+- If the first triangle `U` hit along `-n_T` opposes `T` (`dot(n_T, n_U) < 0`, pure geometric
+  opposition with zero fitted distance or angle thresholds), `T` already has an interior
+  backing surface (such as `hoodliner`, `trunkliner`, `doorcard`, or a closed 2-sided skin)
+  and is skipped.
+- Otherwise `T` is single-sided and emits a reversed-winding (`(i0, i2, i1)`) lockstep
+  back-face on `TRIM` / `TRIM_LOD1`:
+  - Byte-identical `(p0, s9, s12)` copied from the outer vertices (zero drift across
+    `f in [0, 1]` crush and zero z-fighting because `D3DCULL_CW` culls the reversed faces
+    from the front side).
+  - Normal `-normalize(cross(v1 - v0, v2 - v0))`, `sky = 0.09`, `B == 0` `UV_SUBFRAME` UV0,
+    and recomputed `s5` damage normal deltas via `_write_normal_deltas`.
+  - Invoked only for exterior/full detail masks `{2, 4, 8, 16}` (never `kind=1` DriverEye or
+    `mask=1` shadow).
 """
 
 from __future__ import annotations
@@ -25,10 +31,12 @@ import math
 
 import numpy as np
 
+from dsfforza import _accel
 from dsfforza.convert.damage.core import LAYOUT, POSITION_UNITS
 from dsfforza.convert.damage.inner_core import UV_SUBFRAME
 from dsfforza.convert.damage.normals import _write_normal_deltas
 from dsfforza.convert.dsf_common import PAINT, PAINT_LOD1, TRIM, TRIM_LOD1
+from dsfforza.convert.dsf_materials.gloss import GLOSS_PREFIX
 
 # Detachable exterior body-panel UPVH roles receiving single-sided back-face linings.
 BACKING_ROLES = frozenset({4, 5, 31, 32, 33, 34, 35, 36, 54, 55})
@@ -44,16 +52,9 @@ _BACKING_UV = (
 _BACKING_UV_F16 = np.asarray(_BACKING_UV, dtype="<f2")
 _BACKING_SKY_I16 = int(round(BACKING_SKY * POSITION_UNITS))
 
-# Geometric opposing-triangle backing criteria (metres / cosine).
-_OPPOSE_DOT_MAX = -0.5
-_DEPTH_MIN = -0.005  # -5 mm along -n_T
-_DEPTH_MAX = 0.035  # +35 mm along -n_T
-_LATERAL_MAX = 0.035  # 35 mm perpendicular to n_T
-_LATERAL_MAX2 = _LATERAL_MAX * _LATERAL_MAX
-# Spatial hash cell size > sqrt(0.035^2 + 0.035^2) = 0.0495 m so 3x3x3 lookup is exact.
-_GRID_CELL = 0.05
-_CELL_OFFSETS = tuple((dx, dy, dz) for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1))
-_GRID_BIAS = 512
+# Ray self-intersection offset (0.1 mm, strictly smaller than 1/4096 m = 0.244 mm DSF step).
+_RAY_T_MIN = 1e-4
+_BISECT_ITERS = 20
 
 # 16-bit local vertex index limit per emitted submodel chunk.
 _MAX_CHUNK_VERTS = 0xFFFF
@@ -72,118 +73,183 @@ def _eligible_materials(textures) -> frozenset[bytes]:
     installed = getattr(textures, "installed", None)
     inst_mats = getattr(installed, "materials", None)
     if isinstance(inst_mats, dict):
+        prefix_len = len(GLOSS_PREFIX)
         for key, uid in inst_mats.items():
             if not isinstance(uid, (bytes, bytearray)):
                 continue
-            if key == "chassis" or (isinstance(key, str) and key.startswith("gloss_")):
+            if key == "chassis" or (
+                isinstance(key, str) and key.startswith(GLOSS_PREFIX) and key[prefix_len:].isdigit()
+            ):
                 mats.add(bytes(uid))
     return frozenset(mats)
 
 
-def _pack_cells(ix: np.ndarray, iy: np.ndarray, iz: np.ndarray) -> np.ndarray:
-    return ((ix + _GRID_BIAS) << 20) | ((iy + _GRID_BIAS) << 10) | (iz + _GRID_BIAS)
-
-
-def _match_cell_slots(
-    active_q: np.ndarray,
-    c_starts: np.ndarray,
-    c_counts: np.ndarray,
-    order: np.ndarray,
-    src_cent: np.ndarray,
-    src_nrm: np.ndarray,
-    pool_cent: np.ndarray,
+def _first_hit_opposing_python(
+    origins: np.ndarray,
+    dirs: np.ndarray,
+    pool_tris: np.ndarray,
     pool_nrm: np.ndarray,
-    backed: np.ndarray,
-) -> None:
-    """Vectorized slot sweep marking source triangles backed by an opposing pool triangle."""
-    slot = 0
-    while len(active_q):
-        has_slot = c_counts > slot
-        if not has_slot.any():
+) -> np.ndarray:
+    """Pure-Python vectorized exact first-hit Möller-Trumbore ray test along `dirs` (`t > _RAY_T_MIN`).
+
+    Returns bool `(N,)` where True means the closest hit triangle `U` has `dot(dirs, n_U) > 0`
+    (equivalently `dot(n_T, n_U) < 0` when `dirs = -n_T`).
+    """
+    n_rays = len(origins)
+    if n_rays == 0 or len(pool_tris) == 0:
+        return np.zeros(n_rays, dtype=bool)
+
+    v0 = pool_tris[:, 0]
+    e1 = pool_tris[:, 1] - v0
+    e2 = pool_tris[:, 2] - v0
+    lo = pool_tris.min(axis=1) - 1e-6
+    hi = pool_tris.max(axis=1) + 1e-6
+    best_t = np.full(n_rays, np.inf, dtype=np.float64)
+    best_idx = np.full(n_rays, -1, dtype=np.int64)
+
+    chunk = 64
+    for s in range(0, n_rays, chunk):
+        o = origins[s : s + chunk]
+        d = dirs[s : s + chunk]
+        nz = np.abs(d) > 1e-12
+        inv_d = np.where(nz, 1.0 / np.where(nz, d, 1.0), 1e12)
+        t0 = (lo[None, :, :] - o[:, None, :]) * inv_d[:, None, :]
+        t1 = (hi[None, :, :] - o[:, None, :]) * inv_d[:, None, :]
+        tmin = np.minimum(t0, t1).max(axis=2)
+        tmax = np.maximum(t0, t1).min(axis=2)
+        # Parallel-axis slab guard where |d| <= 1e-12.
+        par_ok = (nz[:, None, :] | ((o[:, None, :] >= lo[None, :, :]) & (o[:, None, :] <= hi[None, :, :]))).all(axis=2)
+        cand = par_ok & (tmax >= np.maximum(tmin, _RAY_T_MIN))
+        ri, ti = np.nonzero(cand)
+        if not len(ri):
+            continue
+        dr = d[ri]
+        or_ = o[ri]
+        pvec = np.cross(dr, e2[ti])
+        det = (e1[ti] * pvec).sum(axis=1)
+        ok = np.abs(det) > 1e-12
+        if not ok.any():
+            continue
+        ri, ti, dr, or_, pvec, det = ri[ok], ti[ok], dr[ok], or_[ok], pvec[ok], det[ok]
+        inv_det = 1.0 / det
+        tvec = or_ - v0[ti]
+        u = (tvec * pvec).sum(axis=1) * inv_det
+        ok2 = (u >= -1e-6) & (u <= 1.0 + 1e-6)
+        if not ok2.any():
+            continue
+        ri, ti, dr, tvec, u, inv_det = ri[ok2], ti[ok2], dr[ok2], tvec[ok2], u[ok2], inv_det[ok2]
+        qvec = np.cross(tvec, e1[ti])
+        v = (dr * qvec).sum(axis=1) * inv_det
+        ok3 = (v >= -1e-6) & (u + v <= 1.0 + 1e-6)
+        if not ok3.any():
+            continue
+        ri, ti, qvec, inv_det = ri[ok3], ti[ok3], qvec[ok3], inv_det[ok3]
+        t = (e2[ti] * qvec).sum(axis=1) * inv_det
+        ok4 = t > _RAY_T_MIN
+        if not ok4.any():
+            continue
+        ri, ti, t = ri[ok4], ti[ok4], t[ok4]
+        order = np.argsort(t, kind="mergesort")
+        ri, ti, t = ri[order], ti[order], t[order]
+        # Because `order` is ascending in `t`, first occurrence per ray is exact closest hit.
+        uniq_r, first_pos = np.unique(ri, return_index=True)
+        best_t[s + uniq_r] = t[first_pos]
+        best_idx[s + uniq_r] = ti[first_pos]
+
+    hit = best_idx >= 0
+    backed = np.zeros(n_rays, dtype=bool)
+    if hit.any():
+        backed[hit] = (dirs[hit] * pool_nrm[best_idx[hit]]).sum(axis=1) > 0.0
+    return backed
+
+
+def _resolve_ambiguous_bvh(
+    bvh_rev,
+    bvh_fwd,
+    origins: np.ndarray,
+    dirs: np.ndarray,
+    pool_tris: np.ndarray,
+    pool_nrm: np.ndarray,
+    diag: float,
+) -> np.ndarray:
+    """Resolve rays hitting both an opposing and a same-facing triangle by bisecting `t_max`
+    in C++ BVH4 (`t_opp < t_same` -> backed), falling back to exact Möller-Trumbore for ties."""
+    n = len(origins)
+    backed = np.zeros(n, dtype=bool)
+    active = np.arange(n, dtype=np.int64)
+    lo = np.full(n, _RAY_T_MIN, dtype=np.float64)
+    hi = np.full(n, diag, dtype=np.float64)
+    for _ in range(_BISECT_ITERS):
+        if not len(active):
             break
-        if not has_slot.all():
-            active_q = active_q[has_slot]
-            c_counts = c_counts[has_slot]
-            c_starts = c_starts[has_slot]
-        u_idx = order[c_starts + slot]
-        nt = src_nrm[active_q]
-        opp = (nt * pool_nrm[u_idx]).sum(axis=1) < _OPPOSE_DOT_MAX
-        if opp.any():
-            aq_opp = active_q[opp]
-            diff = pool_cent[u_idx[opp]] - src_cent[aq_opp]
-            depth = -(diff * nt[opp]).sum(axis=1)
-            in_depth = (depth >= _DEPTH_MIN) & (depth <= _DEPTH_MAX)
-            if in_depth.any():
-                d_ok = diff[in_depth]
-                dep_ok = depth[in_depth]
-                matched = (d_ok * d_ok).sum(axis=1) - dep_ok * dep_ok <= _LATERAL_MAX2
-                if matched.any():
-                    backed[aq_opp[in_depth][matched]] = True
-                    keep_a = ~backed[active_q]
-                    active_q = active_q[keep_a]
-                    c_counts = c_counts[keep_a]
-                    c_starts = c_starts[keep_a]
-        slot += 1
+        mid = 0.5 * (lo[active] + hi[active])
+        o_a = origins[active]
+        d_a = dirs[active]
+        opp_m = _accel.ray_hits_bvh(bvh_rev, o_a, d_a, t_min=_RAY_T_MIN, t_max=mid, two_sided=False, inclusive_max=True)
+        same_m = _accel.ray_hits_bvh(
+            bvh_fwd, o_a, d_a, t_min=_RAY_T_MIN, t_max=mid, two_sided=False, inclusive_max=True
+        )
+        if opp_m is None or same_m is None:
+            backed[active] = _first_hit_opposing_python(o_a, d_a, pool_tris, pool_nrm)
+            return backed
+        opp_wins = opp_m & ~same_m
+        both = opp_m & same_m
+        neither = ~opp_m & ~same_m
+        if opp_wins.any():
+            backed[active[opp_wins]] = True
+        if both.any():
+            hi[active[both]] = mid[both]
+        if neither.any():
+            lo[active[neither]] = mid[neither]
+        active = active[both | neither]
+    if len(active):
+        backed[active] = _first_hit_opposing_python(origins[active], dirs[active], pool_tris, pool_nrm)
+    return backed
 
 
 def _find_unbacked_mask(
     src_cent: np.ndarray,
     src_nrm: np.ndarray,
-    pool_cent: np.ndarray,
+    pool_tris: np.ndarray,
     pool_nrm: np.ndarray,
 ) -> np.ndarray:
-    """Return bool mask `(N_src,)` where True means the triangle has NO opposing triangle
-    within `[-5 mm, +35 mm]` along `-n_T`, `<= 35 mm` laterally, and `dot(n_T, n_U) < -0.5`."""
+    """Return bool mask `(N_src,)` where True means an inward ray from `src_cent` along `-src_nrm`
+    (`t > _RAY_T_MIN`) does NOT hit an opposing triangle (`dot(n_T, n_U) < 0`) first."""
     n_src = len(src_cent)
     if n_src == 0:
         return np.zeros(0, dtype=bool)
-    if len(pool_cent) == 0:
+    if len(pool_tris) == 0:
         return np.ones(n_src, dtype=bool)
 
-    u_keys = _pack_cells(
-        np.floor(pool_cent[:, 0] / _GRID_CELL).astype(np.int64),
-        np.floor(pool_cent[:, 1] / _GRID_CELL).astype(np.int64),
-        np.floor(pool_cent[:, 2] / _GRID_CELL).astype(np.int64),
-    )
-    order = np.argsort(u_keys, kind="mergesort")
-    uniq_keys, starts, counts = np.unique(u_keys[order], return_index=True, return_counts=True)
-    n_uniq = len(uniq_keys)
-    # Exact per-cell normal AABB: if even the minimum possible dot(nt, n_U) over every
-    # triangle U in a cell is >= _OPPOSE_DOT_MAX, no triangle in that cell can oppose T.
-    pn_ord = pool_nrm[order]
-    cell_nmin = np.minimum.reduceat(pn_ord, starts, axis=0)
-    cell_nmax = np.maximum.reduceat(pn_ord, starts, axis=0)
+    dirs = -src_nrm
+    bvh_rev = _accel.body_sky_bvh_create(pool_tris[:, [0, 2, 1]])
+    bvh_fwd = _accel.body_sky_bvh_create(pool_tris) if bvh_rev is not None else None
+    if bvh_rev is not None and bvh_fwd is not None:
+        try:
+            has_opp = _accel.ray_hits_bvh(bvh_rev, src_cent, dirs, t_min=_RAY_T_MIN, two_sided=False)
+            if has_opp is not None:
+                backed = np.zeros(n_src, dtype=bool)
+                cand = np.flatnonzero(has_opp)
+                if len(cand):
+                    has_same = _accel.ray_hits_bvh(
+                        bvh_fwd, src_cent[cand], dirs[cand], t_min=_RAY_T_MIN, two_sided=False
+                    )
+                    if has_same is not None:
+                        backed[cand[~has_same]] = True
+                        amb = cand[has_same]
+                        if len(amb):
+                            diag = float(np.linalg.norm(pool_tris.max(axis=(0, 1)) - pool_tris.min(axis=(0, 1)))) + 1e-2
+                            backed[amb] = _resolve_ambiguous_bvh(
+                                bvh_rev, bvh_fwd, src_cent[amb], dirs[amb], pool_tris, pool_nrm, diag
+                            )
+                        return ~backed
+        finally:
+            bvh_rev.close()
+            bvh_fwd.close()
+    elif bvh_rev is not None:
+        bvh_rev.close()
 
-    q_ix = np.floor(src_cent[:, 0] / _GRID_CELL).astype(np.int64)
-    q_iy = np.floor(src_cent[:, 1] / _GRID_CELL).astype(np.int64)
-    q_iz = np.floor(src_cent[:, 2] / _GRID_CELL).astype(np.int64)
-
-    backed = np.zeros(n_src, dtype=bool)
-    rem = np.arange(n_src, dtype=np.int64)
-    for dx, dy, dz in _CELL_OFFSETS:
-        if not len(rem):
-            break
-        q_keys = _pack_cells(q_ix[rem] + dx, q_iy[rem] + dy, q_iz[rem] + dz)
-        pos = np.searchsorted(uniq_keys, q_keys)
-        safe_pos = np.minimum(pos, n_uniq - 1)
-        hit = (pos < n_uniq) & (uniq_keys[safe_pos] == q_keys)
-        if not hit.any():
-            continue
-        active_c = safe_pos[hit]
-        active_q = rem[hit]
-        nt_h = src_nrm[active_q]
-        min_dot = np.where(nt_h >= 0.0, nt_h * cell_nmin[active_c], nt_h * cell_nmax[active_c]).sum(axis=1)
-        can_opp = min_dot < _OPPOSE_DOT_MAX
-        if not can_opp.any():
-            continue
-        active_c = active_c[can_opp]
-        active_q = active_q[can_opp]
-        _match_cell_slots(
-            active_q, starts[active_c], counts[active_c], order, src_cent, src_nrm, pool_cent, pool_nrm, backed
-        )
-        rem = rem[~backed[rem]]
-
-    return ~backed
+    return ~_first_hit_opposing_python(src_cent, dirs, pool_tris, pool_nrm)
 
 
 def _encode_normals_u8(nrm: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -338,8 +404,8 @@ def _back_one_panel(
     exclude_sub_uids: frozenset[bytes] | set[bytes],
 ) -> tuple[int, int, list]:
     """Process one detachable panel and return `(source_tris, emitted_tris, new_subs)`."""
-    pool_cents: list[np.ndarray] = []
-    pool_nrms: list[np.ndarray] = []
+    pool_tris_l: list[np.ndarray] = []
+    pool_nrms_l: list[np.ndarray] = []
     src_entries: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
     for sub in subs:
         stride = getattr(sub, "stride", None)
@@ -349,19 +415,19 @@ def _back_one_panel(
         decoded = _extract_sub_tris(builder, sub, filter_lit=is_src)
         if decoded is None:
             continue
-        g_tris, _, cents, unit_n, cr = decoded
-        pool_cents.append(cents)
-        pool_nrms.append(unit_n)
+        g_tris, tri_p0, cents, unit_n, cr = decoded
+        pool_tris_l.append(tri_p0)
+        pool_nrms_l.append(unit_n)
         if is_src:
             src_entries.append((stride, g_tris, cents, unit_n, cr))
     if not src_entries:
         return 0, 0, []
 
-    all_pool_c = pool_cents[0] if len(pool_cents) == 1 else np.concatenate(pool_cents, axis=0)
-    all_pool_n = pool_nrms[0] if len(pool_nrms) == 1 else np.concatenate(pool_nrms, axis=0)
+    all_pool_t = pool_tris_l[0] if len(pool_tris_l) == 1 else np.concatenate(pool_tris_l, axis=0)
+    all_pool_n = pool_nrms_l[0] if len(pool_nrms_l) == 1 else np.concatenate(pool_nrms_l, axis=0)
     src_c = src_entries[0][2] if len(src_entries) == 1 else np.concatenate([e[2] for e in src_entries], axis=0)
     src_n = src_entries[0][3] if len(src_entries) == 1 else np.concatenate([e[3] for e in src_entries], axis=0)
-    unbacked = _find_unbacked_mask(src_c, src_n, all_pool_c, all_pool_n)
+    unbacked = _find_unbacked_mask(src_c, src_n, all_pool_t, all_pool_n)
     if not unbacked.any():
         return len(src_c), 0, []
 

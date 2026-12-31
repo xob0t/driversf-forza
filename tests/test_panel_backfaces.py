@@ -167,6 +167,68 @@ class TestPanelBackfaces(unittest.TestCase):
         self.assertEqual(counts["emitted_tris"], 0)
         self.assertEqual(len(panel_subs[(1, 2)]), 2)
 
+        # Deep 80 mm hoodliner with totally different triangulation (1 big quad behind a 4x4 grid of
+        # small outer hood tris) must STILL emit 0 redundant back-faces via exact inward raycast!
+        b_deep = Builder(b"\x11\x22\x33\x45")
+        pts_grid = []
+        idx_grid = []
+        for ix in range(4):
+            for iz in range(4):
+                x0, x1 = -0.4 + 0.2 * ix, -0.4 + 0.2 * (ix + 1)
+                z0, z1 = 1.0 + 0.2 * iz, 1.0 + 0.2 * (iz + 1)
+                base = len(pts_grid)
+                pts_grid.extend([[x0, 0.90, z0], [x0, 0.90, z1], [x1, 0.90, z1], [x1, 0.90, z0]])
+                idx_grid.extend([base, base + 1, base + 2, base, base + 2, base + 3])
+        p0_g = np.asarray(pts_grid, dtype=np.float64)
+        n_g = np.tile(np.array([[0.0, 1.0, 0.0]]), (len(p0_g), 1))
+        outer_g = b_deep.add_flat(PAINT, _pack_stride32_verts(p0_g, p0_g, n_g, s9), idx_grid)
+        # Single giant liner quad 80 mm below at y=0.82 facing -Y.
+        p0_liner = np.array([[-0.5, 0.82, 0.9], [-0.5, 0.82, 1.9], [+0.5, 0.82, 1.9], [+0.5, 0.82, 0.9]])
+        liner_big = b_deep.add_flat(PAINT, _pack_stride32_verts(p0_liner, p0_liner, n_dn, s9), [0, 2, 1, 0, 3, 2])
+        ps_deep = {(1, 2): [outer_g, liner_big]}
+        c_deep = panel_backing.append_panel_backfaces(
+            dmg, b_deep, ps_deep, mask=4, exterior=False, exclude_sub_uids={liner_big.uid}
+        )
+        self.assertEqual(c_deep["emitted_tris"], 0)
+
+    def test_bvh_and_python_raycast_parity_with_same_facing_occluder(self) -> None:
+        # Three parallel slabs at y=0.90 (+Y outer), y=0.85 (+Y same-facing inner sheet), y=0.80 (-Y backing):
+        # First hit from y=0.90 along -Y is y=0.85 (same-facing!) -> NOT backed by an opposing face.
+        # First hit from y=0.85 along -Y is y=0.80 (opposing!) -> BACKED!
+        def quad(y: float, *, flip: bool) -> np.ndarray:
+            v = np.array([[-0.5, y, 0.0], [-0.5, y, 1.0], [0.5, y, 1.0], [0.5, y, 0.0]], dtype=np.float64)
+            idx = np.array([[0, 2, 1], [0, 3, 2]] if flip else [[0, 1, 2], [0, 2, 3]])
+            return v[idx]
+
+        tris = np.concatenate([quad(0.90, flip=False), quad(0.85, flip=False), quad(0.80, flip=True)], axis=0)
+        cr = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+        nrms = cr / np.linalg.norm(cr, axis=1, keepdims=True)
+        cents = tris.mean(axis=1)
+
+        m_bvh = panel_backing._find_unbacked_mask(cents[:4], nrms[:4], tris, nrms)
+        m_py = ~panel_backing._first_hit_opposing_python(cents[:4], -nrms[:4], tris, nrms)
+        np.testing.assert_array_equal(m_bvh, m_py)
+        # y=0.90 hits same-facing y=0.85 first -> unbacked (True); y=0.85 hits opposing y=0.80 first -> backed (False).
+        np.testing.assert_array_equal(m_bvh, [True, True, False, False])
+
+    def test_gloss_prefix_without_underscore_is_eligible(self) -> None:
+        builder = Builder(b"\x41\x42\x43\x44")
+        gloss0 = b"gloss000"
+        gloss_bad = b"glossbad"
+        builder.layout[gloss0] = (32, 5)
+        builder.layout[gloss_bad] = (32, 5)
+        textures = SimpleNamespace(installed=SimpleNamespace(materials={"gloss0": gloss0, "gloss_bad": gloss_bad}))
+        p0 = np.array([[0.0, 0.9, 1.0], [0.0, 0.9, 1.4], [0.4, 0.9, 1.4]])
+        n_up = np.tile(np.array([[0.0, 1.0, 0.0]]), (3, 1))
+        s9 = (1, 2, 0, 1)
+        sub_ok = builder.add_flat(gloss0, _pack_stride32_verts(p0, p0, n_up, s9), [0, 1, 2])
+        sub_bad = builder.add_flat(gloss_bad, _pack_stride32_verts(p0 + 1.0, p0 + 1.0, n_up, s9), [0, 1, 2])
+        dmg = _make_dmg({(1, 2): 4})
+        ps = {(1, 2): [sub_ok, sub_bad]}
+        counts = panel_backing.append_panel_backfaces(dmg, builder, ps, mask=4, exterior=False, textures=textures)
+        self.assertEqual(counts["source_tris"], 1)
+        self.assertEqual(counts["emitted_tris"], 1)
+
     def test_excludes_non_structural_materials_non_backing_roles_and_shadow_or_lit_tris(self) -> None:
         builder = Builder(b"\x21\x22\x23\x24")
         lights_uid = b"lights00"
