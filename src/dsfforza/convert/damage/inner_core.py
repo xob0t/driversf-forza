@@ -24,7 +24,7 @@ import math
 import os
 import struct
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -93,6 +93,10 @@ ARCH_INBOARD_FRONT_MAX = 0.110  # max front inboard steering/suspension wall rec
 ARCH_INBOARD_REAR_MAX = 0.060  # max rear inboard suspension wall recess
 FENDER_WRAP_AREA_MIN = 0.005  # 50 cm^2 minimum fore/aft fender wrap area (rejects open-wheel brackets)
 TRUNK_HORIZONTAL_DZ_MIN = 0.25  # minimum horizontal trunk cover depth (rejects vertical tailgates)
+# Median vertical position of upward-facing TRIM (`GLOBAL_Chassis_Simple`) front-bay
+# triangles under `role 4` hood across 81 vanilla vehicles in `dngvehicles.sp` (mask=4;
+# IQR 0.464..0.771; research/damage.md).
+VANILLA_BAY_MED_FRAC = 0.668
 VALID_MASKS = frozenset({2, 4, 8, 16})
 OUTER_SHELL_ROLES = frozenset({4, 5, 31, 32, 33, 34, 35, 36, 37, 38, 52, 53, 54, 55})
 DET_FRONT_ROLES = frozenset({4, 33, 34, 35})
@@ -229,6 +233,7 @@ class CoreBaseEnvelope:
     trunk_opaque_tris: np.ndarray
     glass_pts: np.ndarray
     lod_occ_tris: dict[int, np.ndarray] = field(default_factory=dict)
+    lod_y_ceil: dict[int, Grid2D] = field(default_factory=dict)
     crushed_cache: dict[tuple[int, float], CrushedShellGrids] = field(default_factory=dict)
     crushed_disp_cache: dict[int, tuple] = field(default_factory=dict)
     dense_crushed_cache: dict[int, _DenseCrushedGrids] = field(default_factory=dict)
@@ -283,6 +288,7 @@ class CoreEnvelope:
     z_nose_cut: float
     z_tail_cut: float
     lod_occ_tris: dict[int, np.ndarray] = field(default_factory=dict)
+    lod_y_ceil: dict[int, Grid2D] = field(default_factory=dict)
     crushed_cache: dict[tuple[int, float], CrushedShellGrids] = field(default_factory=dict)
     crushed_disp_cache: dict[int, tuple] = field(default_factory=dict)
     dense_crushed_cache: dict[int, _DenseCrushedGrids] = field(default_factory=dict)
@@ -300,7 +306,7 @@ class _MeshAccum:
         self.tris: list[tuple[int, int, int]] = []
         self.is_arch: list[bool] = []
         self.is_outward_wall: list[bool] = []
-        self.fallback_of: dict[int, int] = {}
+        self.fallback_of: dict[int, tuple[int, ...]] = {}
         self.underbody_of: dict[int, tuple[int, ...]] = {}
 
     def add_vert(
@@ -1212,6 +1218,26 @@ def _lod_occ_tris(dmg, env: CoreEnvelope, lod: int) -> tuple[int, np.ndarray]:
     return env.finest_lod, env.occ_tris
 
 
+def _lod_y_ceil(env: CoreEnvelope, occ_lod: int, occ_tris: np.ndarray) -> Grid2D:
+    """Return upper-shell ceiling tightened to upward-facing `occ_lod` body triangles."""
+    if occ_lod == env.finest_lod or not len(occ_tris):
+        return env.y_ceil
+    hit = env.lod_y_ceil.get(occ_lod)
+    if hit is not None:
+        return hit
+    yc0 = env.y_ceil
+    nrm, ok = _tri_normals(occ_tris)
+    up_occ = occ_tris[ok & (nrm[:, 1] > 0.25)]
+    if not len(up_occ):
+        env.lod_y_ceil[occ_lod] = yc0
+        return yc0
+    pts = _fast_sample_tris(up_occ, GRID_CELL)
+    raw = _rasterize_max(pts, 0, 2, 1, yc0.o0, yc0.n0, yc0.o1, yc0.n1)
+    tight = Grid2D(yc0.o0, yc0.o1, yc0.cell, yc0.n0, yc0.n1, _tighter_upper(yc0.data, raw.data))
+    env.lod_y_ceil[occ_lod] = tight
+    return tight
+
+
 def _partition_body(dmg, finest: int, assign) -> _PartitionedBody:
     parts = _PartitionedBody()
     dy, dz = float(dmg.place.dy), float(dmg.place.dz)
@@ -1755,6 +1781,7 @@ def build_base_envelope(dmg) -> CoreBaseEnvelope | None:
         trunk_opaque_tris=_concat_tris(parts.trunk_opaque_tris),
         glass_pts=glass_pts,
         lod_occ_tris={finest: occ_tris},
+        lod_y_ceil={finest: y_ceil},
         crush_ez_samples=crush_ez,
     )
 
@@ -1826,6 +1853,7 @@ def build_core_envelope(dmg, *, with_vista: bool, base: CoreBaseEnvelope | None 
         z_nose_cut=base.z_nose_cut,
         z_tail_cut=base.z_tail_cut,
         lod_occ_tris=base.lod_occ_tris,
+        lod_y_ceil=base.lod_y_ceil,
         crushed_cache=base.crushed_cache,
         crushed_disp_cache=base.crushed_disp_cache,
         dense_crushed_cache=base.dense_crushed_cache,
@@ -1970,10 +1998,11 @@ def _sample_front_deck(
         y_deck = _clamp(y_bm - MARGIN_BAY_FLOOR, y_bot, y_top) if math.isfinite(y_bm) else y_bot
         return y_bot, y_top, y_deck, True
     ax = abs(x)
-    # Rest the central non-bay well directly on the car's physical underbody floor
-    # `y_bot` (with inner apron walls rising to `y_top` along the fender sides).
-    well_floor = y_bot
-    apron_edge = x_well + 0.08
+    # Place the central non-bay well floor at vanilla DSF's measured median front-bay elevation
+    # (VANILLA_BAY_MED_FRAC = 0.668 across 81 dngvehicles.sp vehicles), transitioning across
+    # one shell grid cell (`GRID_CELL = 0.05 m`, exposed.BAY_CELL) up to `y_top` at the aprons.
+    well_floor = y_bot + VANILLA_BAY_MED_FRAC * (y_top - y_bot)
+    apron_edge = x_well + GRID_CELL
     if ax <= x_well:
         y_deck = well_floor
     elif ax >= apron_edge:
@@ -1985,8 +2014,8 @@ def _sample_front_deck(
 
 
 def _front_x_knots(xn: float, xp: float, x_well: float, *, fine: bool) -> list[float]:  # noqa: ARG001
-    apron_l = min(xp, x_well + 0.08)
-    apron_r = min(xn, x_well + 0.08)
+    apron_l = min(xp, x_well + GRID_CELL)
+    apron_r = min(xn, x_well + GRID_CELL)
     wl = min(xp * 0.9, x_well)
     wr = min(xn * 0.9, x_well)
     return [-xn, -apron_r, -wr, -0.5 * wr, 0.0, 0.5 * wl, wl, apron_l, xp]
@@ -2054,12 +2083,9 @@ def _emit_underbody_quad(
         SKY_UNDERBODY,
         (0.0, -1.0, 0.0),
     )
-    if len(u_tris) == 2 and len(deck_tris) == 2:
-        mesh.underbody_of[u_tris[0]] = (deck_tris[0],)
-        mesh.underbody_of[u_tris[1]] = (deck_tris[1],)
-    elif len(u_tris) == 2 and len(deck_tris) == 4:
-        mesh.underbody_of[u_tris[0]] = (deck_tris[0], deck_tris[2])
-        mesh.underbody_of[u_tris[1]] = (deck_tris[1], deck_tris[3])
+    if len(u_tris) == 2 and len(deck_tris) >= 2 and len(deck_tris) % 2 == 0:
+        mesh.underbody_of[u_tris[0]] = deck_tris[0::2]
+        mesh.underbody_of[u_tris[1]] = deck_tris[1::2]
     else:
         for ui in u_tris:
             mesh.underbody_of[ui] = deck_tris
@@ -2073,29 +2099,25 @@ def _emit_upper_tray_fallback(
     c01: tuple,
     p_tris: tuple[int, ...],
 ) -> tuple[int, ...]:
-    """Emit upper hood-frame tray fallback at `y_top` (`y_ceil - MARGIN_TOP`) for recessed
-    non-bay cells whose physical `y_bot` floor is visible through an open lower bumper intake."""
+    """Emit conformal upper hood-frame tray fallback at `y_top` (`y_ceil - MARGIN_TOP`) for
+    non-bay cells whose `VANILLA_BAY_MED_FRAC` floor is exposed through an open front grille."""
     if not p_tris:
         return ()
-    if max(c00[2] - c00[3], c10[2] - c10[3], c11[2] - c11[3], c01[2] - c01[3]) <= MARGIN_BOT:
+    corners = (c00, c10, c11, c01)
+    if max(c[2] - c[3] for c in corners) <= MARGIN_BOT:
         return ()
     f_tris = mesh.add_quad(
-        (
-            (c00[0], max(c00[3], c00[2]), c00[4]),
-            (c10[0], max(c10[3], c10[2]), c10[4]),
-            (c11[0], max(c11[3], c11[2]), c11[4]),
-            (c01[0], max(c01[3], c01[2]), c01[4]),
-        ),
+        tuple((c[0], max(c[3], c[2]), c[4]) for c in corners),
         UV_TUB,
         SKY_TUB,
         (0.0, 1.0, 0.0),
     )
     if len(f_tris) == len(p_tris):
         for fi, pi in zip(f_tris, p_tris, strict=True):
-            mesh.fallback_of[fi] = pi
+            mesh.fallback_of[fi] = (pi,)
     else:
         for fi in f_tris:
-            mesh.fallback_of[fi] = p_tris[0]
+            mesh.fallback_of[fi] = p_tris
     return f_tris
 
 
@@ -2133,16 +2155,17 @@ def _emit_front_deck_and_underbody(
                 # quad's footprint so no sloped transition quad ever occludes the engine from +Y.
                 cap_y = bay_y - MARGIN_BAY_FLOOR
                 if max(c00[1], c10[1], c11[1], c01[1]) <= cap_y + 1e-4:
-                    y00 = max(c00[1], min(c00[3], cap_y))
-                    y10 = max(c10[1], min(c10[3], cap_y))
-                    y11 = max(c11[1], min(c11[3], cap_y))
-                    y01 = max(c01[1], min(c01[3], cap_y))
-                    deck_tris = mesh.add_quad(
-                        ((c00[0], y00, c00[4]), (c10[0], y10, c10[4]), (c11[0], y11, c11[4]), (c01[0], y01, c01[4])),
+                    c_cap = tuple(
+                        (c[0], c[1], max(c[1], min(c[2], cap_y)), max(c[1], min(c[3], cap_y)), c[4], c[5])
+                        for c in (c00, c10, c11, c01)
+                    )
+                    p_tris = mesh.add_quad(
+                        tuple((c[0], c[3], c[4]) for c in c_cap),
                         rect,
                         sky,
                         (0.0, 1.0, 0.0),
                     )
+                    deck_tris = p_tris + _emit_upper_tray_fallback(mesh, *c_cap, p_tris)
             else:
                 p_tris = mesh.add_quad(
                     (
@@ -2744,11 +2767,35 @@ def _ray_view_step_single_sided(
             np.maximum.at(best_miss, mt, dots[mt])
 
 
+_DENSE_PROBES_W = np.array(
+    [
+        [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+        [0.50, 0.50, 0.00],
+        [0.00, 0.50, 0.50],
+        [0.50, 0.00, 0.50],
+        [0.94, 0.03, 0.03],
+        [0.03, 0.94, 0.03],
+        [0.03, 0.03, 0.94],
+        [0.60, 0.20, 0.20],
+        [0.20, 0.60, 0.20],
+        [0.20, 0.20, 0.60],
+    ],
+    dtype=np.float64,
+)
+
+
+def _dense_tri_probes(tris: np.ndarray) -> np.ndarray:
+    """10 barycentric interior, edge-midpoint, and near-vertex probes per triangle `(T, 10, 3)`."""
+    return np.einsum("pj,tjk->tpk", _DENSE_PROBES_W, tris)
+
+
 def _ray_hits_bvh_single_sided(
     packed: np.ndarray,
     directions: np.ndarray,
     bvh_occ,
     extra_occ: np.ndarray | None,
+    *,
+    dense_probes: bool = False,
 ) -> np.ndarray | None:
     """Query single-sided (`D3DCULL_CW`) occluder hits via native `BodySkyBvh`."""
     from dsfforza import _accel
@@ -2760,9 +2807,10 @@ def _ray_hits_bvh_single_sided(
     front_ti, front_di = np.nonzero((dots > 1e-3) & ok[:, None])
     if not len(front_ti):
         return raw_miss
-    probes = exposed._ray_probes(packed)
+    probes = _dense_tri_probes(packed) if dense_probes else exposed._ray_probes(packed)
+    n_p = probes.shape[1]
     ray_orig = probes[front_ti].reshape(-1, 3)
-    ray_dir = np.repeat(directions[front_di], 7, axis=0)
+    ray_dir = np.repeat(directions[front_di], n_p, axis=0)
     hits = bvh_occ.ray_hits(ray_orig, ray_dir, t_min=exposed.RAY_EPS, two_sided=False)
     if hits is None:
         return None
@@ -2778,7 +2826,7 @@ def _ray_hits_bvh_single_sided(
         if ex_hits is None:
             return None
         hits[miss_idx] = ex_hits
-    any_miss = (~hits.reshape(-1, 7)).any(axis=1)
+    any_miss = (~hits.reshape(-1, n_p)).any(axis=1)
     if any_miss.any():
         m_ti = front_ti[any_miss]
         m_di = front_di[any_miss]
@@ -2822,6 +2870,7 @@ def _ray_visibility_hits(
     check_corners: bool = False,
     bvh_occ=None,
     extra_occ: np.ndarray | None = None,
+    dense_probes: bool = False,
 ) -> np.ndarray:
     """Return per-triangle `best_miss` (> 0 iff any ray in `directions` sees the triangle unoccluded).
 
@@ -2835,7 +2884,7 @@ def _ray_visibility_hits(
 
     raw_miss: np.ndarray | None = None
     if bvh_occ is not None:
-        raw_miss = _ray_hits_bvh_single_sided(packed, directions, bvh_occ, extra_occ)
+        raw_miss = _ray_hits_bvh_single_sided(packed, directions, bvh_occ, extra_occ, dense_probes=dense_probes)
     else:
         from dsfforza import _accel
 
@@ -2844,7 +2893,7 @@ def _ray_visibility_hits(
         bvh_tmp = _accel.body_sky_bvh_create(occ_tris[:, [0, 2, 1]]) if len(occ_tris) else None
         if bvh_tmp is not None:
             try:
-                raw_miss = _ray_hits_bvh_single_sided(packed, directions, bvh_tmp, extra_occ)
+                raw_miss = _ray_hits_bvh_single_sided(packed, directions, bvh_tmp, extra_occ, dense_probes=dense_probes)
             finally:
                 bvh_tmp.close()
 
@@ -2856,8 +2905,10 @@ def _ray_visibility_hits(
         )
         occ_verts = np.ascontiguousarray(occ_all.reshape(-1, 3), dtype=np.float64)
         nrms, _ = _tri_normals(packed)
-        origins = exposed._ray_probes(packed).reshape(-1, 3)
-        tri_idx = np.repeat(np.arange(n_c, dtype=np.int64), 7)
+        probes = _dense_tri_probes(packed) if dense_probes else exposed._ray_probes(packed)
+        n_p = probes.shape[1]
+        origins = probes.reshape(-1, 3)
+        tri_idx = np.repeat(np.arange(n_c, dtype=np.int64), n_p)
         for d in directions:
             _ray_view_step_single_sided(origins, tri_idx, nrms, d, occ_verts, raw_miss)
 
@@ -2970,7 +3021,13 @@ def _batch_filter_meshes(meshes: list[_MeshAccum], occ_tris: np.ndarray, *, bvh_
         if arch_chunks and len(non_side_dirs):
             packed_a = arch_chunks[0] if len(arch_chunks) == 1 else np.concatenate(arch_chunks, axis=0)
             hits_a = _ray_visibility_hits(
-                packed_a, occ_tris, non_side_dirs, double_sided=False, check_corners=True, bvh_occ=bvh_occ
+                packed_a,
+                occ_tris,
+                non_side_dirs,
+                double_sided=False,
+                check_corners=True,
+                bvh_occ=bvh_occ,
+                dense_probes=True,
             )
             for idx in np.flatnonzero(hits_a > 0.0).tolist():
                 mi, ti = arch_own[idx]
@@ -2987,6 +3044,7 @@ def _batch_filter_meshes(meshes: list[_MeshAccum], occ_tris: np.ndarray, *, bvh_
                 check_corners=True,
                 bvh_occ=bvh_occ,
                 extra_occ=extra_occ,
+                dense_probes=True,
             )
             for idx in np.flatnonzero(hits_na > 0.0).tolist():
                 mi, ti = na_own[idx]
@@ -2996,8 +3054,8 @@ def _batch_filter_meshes(meshes: list[_MeshAccum], occ_tris: np.ndarray, *, bvh_
             bvh_occ.close()
 
     for m, drop_m in zip(meshes, dropped_by_mesh, strict=True):
-        for fi, pi in m.fallback_of.items():
-            if pi not in drop_m:
+        for fi, priors in m.fallback_of.items():
+            if any(pi not in drop_m for pi in priors):
                 drop_m.add(fi)
         for ui, parents in m.underbody_of.items():
             if all(pi in drop_m for pi in parents):
@@ -3055,6 +3113,13 @@ def _tris_disp_full(
 _DENSE_N = 101
 _DENSE_FRACS = np.linspace(0.0, 1.0, _DENSE_N, dtype=np.float64)
 _DENSE_POS_FRACS = _DENSE_FRACS[1:]
+# 201 evaluation fractions = all 101 integer slices (0.00..1.00) + all 100 half-step midpoints
+# (0.005, 0.015, ..., 0.995), queried against bracket-tightened adjacent slices [floor, ceil].
+_DENSE_EVAL_N = 2 * _DENSE_N - 1
+_DENSE_EVAL_FRACS = np.linspace(0.0, 1.0, _DENSE_EVAL_N, dtype=np.float64)
+_DENSE_EVAL_POS_FRACS = _DENSE_EVAL_FRACS[1:]
+_DENSE_EVAL_LO = np.arange(_DENSE_EVAL_N, dtype=np.int64) // 2
+_DENSE_EVAL_HI = (np.arange(_DENSE_EVAL_N, dtype=np.int64) + 1) // 2
 
 
 def _interp_grid(g0: Grid2D, g1: Grid2D, frac: float) -> Grid2D:
@@ -3479,6 +3544,25 @@ def _sample_dense_grid(
     return out
 
 
+def _sample_dense_bracket(
+    stack: np.ndarray,
+    o0: float,
+    n0: int,
+    o1: float,
+    n1: int,
+    f_lo: np.ndarray,
+    f_hi: np.ndarray,
+    a0: np.ndarray,
+    a1: np.ndarray,
+    *,
+    upper: bool,
+) -> np.ndarray:
+    """Bracket-conservative lookup into `(101, n0, n1)` matching `_crushed_shell_grids` at half-steps."""
+    v_lo = _sample_dense_grid(stack, o0, n0, o1, n1, f_lo, a0, a1)
+    v_hi = _sample_dense_grid(stack, o0, n0, o1, n1, f_hi, a0, a1)
+    return _tighter_upper(v_lo, v_hi) if upper else _tighter_lower(v_lo, v_hi)
+
+
 def _validate_quantized_verts_dense(
     env: CoreEnvelope,
     dense: _DenseCrushedGrids,
@@ -3490,28 +3574,59 @@ def _validate_quantized_verts_dense(
     tub_x_lim: float,
     *,
     is_front: bool,
+    lod_y_ceil: Grid2D | None = None,
 ) -> np.ndarray:
-    """Validate quantized `(p0_q, p1_q)` across all 101 fractions `f = 0.00, 0.01, ..., 1.00`."""
+    """Validate quantized `(p0_q, p1_q)` across all 201 fractions (`0.000, 0.005, ..., 1.000`)."""
     if not len(p0_q):
         return np.ones(0, dtype=bool)
-    f_idx = np.arange(_DENSE_N, dtype=np.int64)
-    f_col = _DENSE_FRACS[:, None, None]
+    f_col = _DENSE_EVAL_FRACS[:, None, None]
     pf = (1.0 - f_col) * p0_q[None, :, :] + f_col * p1_q[None, :, :]
     px, py, pz = pf[:, :, 0], pf[:, :, 1], pf[:, :, 2]
 
-    yc = _sample_dense_grid(dense.y_ceil, dense.ox, dense.nx, dense.oz, dense.nz, f_idx, px, pz)
+    yc = _sample_dense_bracket(
+        dense.y_ceil, dense.ox, dense.nx, dense.oz, dense.nz, _DENSE_EVAL_LO, _DENSE_EVAL_HI, px, pz, upper=True
+    )
     ok = ~(np.isfinite(yc) & (py > yc - 0.001))
-    xp = _sample_dense_grid(dense.x_side_pos, dense.oy, dense.ny, dense.oz, dense.nz, f_idx, py, pz)
+    if lod_y_ceil is not None:
+        yc_l = lod_y_ceil.sample_arr(p0_q[:, 0], p0_q[:, 2])
+        ok[0] &= ~(np.isfinite(yc_l) & (p0_q[:, 1] > yc_l - 0.001))
+    xp = _sample_dense_bracket(
+        dense.x_side_pos, dense.oy, dense.ny, dense.oz, dense.nz, _DENSE_EVAL_LO, _DENSE_EVAL_HI, py, pz, upper=True
+    )
     ok &= ~(bounded_p[None, :] & np.isfinite(xp) & (px > xp - 0.001))
-    xn = _sample_dense_grid(dense.x_side_neg, dense.oy, dense.ny, dense.oz, dense.nz, f_idx, py, pz)
+    xn = _sample_dense_bracket(
+        dense.x_side_neg, dense.oy, dense.ny, dense.oz, dense.nz, _DENSE_EVAL_LO, _DENSE_EVAL_HI, py, pz, upper=False
+    )
     ok &= ~(bounded_n[None, :] & np.isfinite(xn) & (px < xn + 0.001))
     inb = np.abs(px) < tub_x_lim
     if is_front:
-        zf = _sample_dense_grid(dense.z_front_inner, dense.ox, dense.nx, dense.oy, dense.ny, f_idx, px, py)
+        zf = _sample_dense_bracket(
+            dense.z_front_inner,
+            dense.ox,
+            dense.nx,
+            dense.oy,
+            dense.ny,
+            _DENSE_EVAL_LO,
+            _DENSE_EVAL_HI,
+            px,
+            py,
+            upper=True,
+        )
         ok &= ~(np.isfinite(zf) & (pz > zf - 0.001))
         ok &= ~(inb & (pz < env.z_front_firewall - 0.002))
     else:
-        zr = _sample_dense_grid(dense.z_rear_inner, dense.ox, dense.nx, dense.oy, dense.ny, f_idx, px, py)
+        zr = _sample_dense_bracket(
+            dense.z_rear_inner,
+            dense.ox,
+            dense.nx,
+            dense.oy,
+            dense.ny,
+            _DENSE_EVAL_LO,
+            _DENSE_EVAL_HI,
+            px,
+            py,
+            upper=False,
+        )
         ok &= ~(np.isfinite(zr) & (pz < zr + 0.001))
         ok &= ~(inb & (pz > env.z_rear_bulkhead + 0.002))
     for hx, hy, hz, rad, hw in real_cyls:
@@ -3532,15 +3647,16 @@ def _tighten_p1_once_dense(
     *,
     is_front: bool,
 ) -> tuple[np.ndarray, bool]:
-    """One simultaneous tightening pass over all 100 positive fractions `f = 0.01..1.00`."""
-    f_idx = np.arange(1, _DENSE_N, dtype=np.int64)
-    f_col = _DENSE_POS_FRACS[:, None]
+    """One simultaneous tightening pass over all 200 positive fractions (`0.005..1.000`)."""
+    f_lo = _DENSE_EVAL_LO[1:]
+    f_hi = _DENSE_EVAL_HI[1:]
+    f_col = _DENSE_EVAL_POS_FRACS[:, None]
     pf = (1.0 - f_col[:, :, None]) * p0_safe[None, :, :] + f_col[:, :, None] * p1[None, :, :]
     px, py, pz = pf[:, :, 0], pf[:, :, 1], pf[:, :, 2]
     cand = p1.copy()
     changed = False
 
-    yc = _sample_dense_grid(dense.y_ceil, dense.ox, dense.nx, dense.oz, dense.nz, f_idx, px, pz)
+    yc = _sample_dense_bracket(dense.y_ceil, dense.ox, dense.nx, dense.oz, dense.nz, f_lo, f_hi, px, pz, upper=True)
     bad_y = np.isfinite(yc) & (py > yc - MARGIN_CRUSH)
     if bad_y.any():
         req_y = np.where(bad_y, p0_safe[None, :, 1] + ((yc - MARGIN_CRUSH) - p0_safe[None, :, 1]) / f_col, np.inf)
@@ -3549,7 +3665,7 @@ def _tighten_p1_once_dense(
         cand[upd, 1] = np.minimum(cand[upd, 1], np.maximum(y_floor_min, min_y[upd]))
         changed = True
 
-    xp = _sample_dense_grid(dense.x_side_pos, dense.oy, dense.ny, dense.oz, dense.nz, f_idx, py, pz)
+    xp = _sample_dense_bracket(dense.x_side_pos, dense.oy, dense.ny, dense.oz, dense.nz, f_lo, f_hi, py, pz, upper=True)
     bad_xp = bounded_p[None, :] & np.isfinite(xp) & (px > xp - MARGIN_CRUSH)
     if bad_xp.any():
         req_xp = np.where(bad_xp, p0_safe[None, :, 0] + ((xp - MARGIN_CRUSH) - p0_safe[None, :, 0]) / f_col, np.inf)
@@ -3558,7 +3674,9 @@ def _tighten_p1_once_dense(
         cand[upd, 0] = np.minimum(cand[upd, 0], np.maximum(0.0, min_xp[upd]))
         changed = True
 
-    xn = _sample_dense_grid(dense.x_side_neg, dense.oy, dense.ny, dense.oz, dense.nz, f_idx, py, pz)
+    xn = _sample_dense_bracket(
+        dense.x_side_neg, dense.oy, dense.ny, dense.oz, dense.nz, f_lo, f_hi, py, pz, upper=False
+    )
     bad_xn = bounded_n[None, :] & np.isfinite(xn) & (px < xn + MARGIN_CRUSH)
     if bad_xn.any():
         req_xn = np.where(bad_xn, p0_safe[None, :, 0] + ((xn + MARGIN_CRUSH) - p0_safe[None, :, 0]) / f_col, -np.inf)
@@ -3568,7 +3686,9 @@ def _tighten_p1_once_dense(
         changed = True
 
     if is_front:
-        zf = _sample_dense_grid(dense.z_front_inner, dense.ox, dense.nx, dense.oy, dense.ny, f_idx, px, py)
+        zf = _sample_dense_bracket(
+            dense.z_front_inner, dense.ox, dense.nx, dense.oy, dense.ny, f_lo, f_hi, px, py, upper=True
+        )
         bad_z = np.isfinite(zf) & (pz > zf - MARGIN_CRUSH)
         if bad_z.any():
             req_z = np.where(bad_z, p0_safe[None, :, 2] + ((zf - MARGIN_CRUSH) - p0_safe[None, :, 2]) / f_col, np.inf)
@@ -3577,7 +3697,9 @@ def _tighten_p1_once_dense(
             cand[upd, 2] = np.minimum(cand[upd, 2], np.maximum(env.z_front_firewall, min_z[upd]))
             changed = True
     else:
-        zr = _sample_dense_grid(dense.z_rear_inner, dense.ox, dense.nx, dense.oy, dense.ny, f_idx, px, py)
+        zr = _sample_dense_bracket(
+            dense.z_rear_inner, dense.ox, dense.nx, dense.oy, dense.ny, f_lo, f_hi, px, py, upper=False
+        )
         bad_z = np.isfinite(zr) & (pz < zr + MARGIN_CRUSH)
         if bad_z.any():
             req_z = np.where(bad_z, p0_safe[None, :, 2] + ((zr + MARGIN_CRUSH) - p0_safe[None, :, 2]) / f_col, -np.inf)
@@ -3589,8 +3711,8 @@ def _tighten_p1_once_dense(
 
 
 def _real_wheel_cyls(env: CoreEnvelope) -> list[tuple[float, float, float, float, float]]:
-    # 4 mm radial / 3 mm axial buffer above the real tyre cylinder ensures 0.00 mm
-    # full-triangle penetration into the real tyre cylinder for every continuous f in [0, 1].
+    # Guard margin above each real tyre cylinder (4 mm radial / 3 mm axial), enforced by the
+    # 101-fraction full-triangle (surface + edges + vertices) cylinder clearance test.
     return [(w.hx, w.hy, w.hz, w.radius + 0.004, w.half_width + 0.003) for w in env.wheels]
 
 
@@ -3605,11 +3727,11 @@ def _tighten_and_validate_fracs(
     *,
     is_front: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Tighten `p1` and validate quantized `(p0_q, p1_q)` across all 101 fractions `f = 0.00..1.00`.
+    """Tighten `p1` and validate quantized `(p0_q, p1_q)` across all 201 fractions `0.000, 0.005, ..., 1.000`.
 
     Checks ceiling `y_ceil`, front/rear Z, lateral `x_side_pos/neg`, cabin bulkheads, and rigid
-    tyre cylinders across 101 dense fractions without `inf` holes, guaranteeing 0.00 mm
-    poke-through and 0.00 mm tyre penetration.
+    tyre cylinders across all 101 integer slices and 100 half-step midpoints without `inf` holes,
+    guaranteeing 0.00 mm vertex poke-through and 0.00 mm tyre penetration.
     """
     real_cyls = _real_wheel_cyls(env)
     y_floor_min = _car_floor_lo(env)
@@ -3845,6 +3967,67 @@ def _tri_cross(pts: np.ndarray, a: int, b: int, c: int) -> np.ndarray:
     return np.cross(pts[b] - pts[a], pts[c] - pts[a])
 
 
+def _tri_winding_ok_continuous(
+    p0_q: np.ndarray,
+    p1_q: np.ndarray,
+    vs: tuple[int, int, int],
+    cr0: np.ndarray,
+) -> bool:
+    """Exact closed-form quadratic test proving `dot(c(f), c0) > 0` and `||c(f)|| > 0` for all real `f in [0, 1]`."""
+    a, b, c = vs
+    a0 = p0_q[b] - p0_q[a]
+    b0 = p0_q[c] - p0_q[a]
+    a1 = p1_q[b] - p1_q[a]
+    b1 = p1_q[c] - p1_q[a]
+    cr1 = np.cross(a1, b1)
+    if 0.5 * float(np.linalg.norm(cr1)) <= 1e-10:
+        return False
+    da = a1 - a0
+    db = b1 - b0
+    c1 = np.cross(a0, db) + np.cross(da, b0)
+    c2 = np.cross(da, db)
+    q_c = float(np.dot(cr0, cr0))
+    if q_c <= 4e-20:
+        return False
+    q_b = float(np.dot(c1, cr0))
+    q_a = float(np.dot(c2, cr0))
+    q_min = min(q_c, q_a + q_b + q_c)
+    if q_a > 1e-24:
+        f_star = -q_b / (2.0 * q_a)
+        if 0.0 < f_star < 1.0:
+            q_min = min(q_min, q_a * f_star * f_star + q_b * f_star + q_c)
+    return q_min > 1e-6 * q_c
+
+
+def _tris_winding_bad_continuous(
+    p0_q: np.ndarray,
+    p1_q: np.ndarray,
+    t_surv: np.ndarray,
+    cr0_arr: np.ndarray,
+) -> np.ndarray:
+    """Vectorized analytic check: True for any triangle collapsing or flipping at any real `f in [0, 1]`."""
+    a0 = p0_q[t_surv[:, 1]] - p0_q[t_surv[:, 0]]
+    b0 = p0_q[t_surv[:, 2]] - p0_q[t_surv[:, 0]]
+    a1 = p1_q[t_surv[:, 1]] - p1_q[t_surv[:, 0]]
+    b1 = p1_q[t_surv[:, 2]] - p1_q[t_surv[:, 0]]
+    cr1 = np.cross(a1, b1)
+    ln1 = np.sqrt((cr1 * cr1).sum(axis=1))
+    da = a1 - a0
+    db = b1 - b0
+    c1 = np.cross(a0, db) + np.cross(da, b0)
+    c2 = np.cross(da, db)
+    q_c = (cr0_arr * cr0_arr).sum(axis=1)
+    q_b = (c1 * cr0_arr).sum(axis=1)
+    q_a = (c2 * cr0_arr).sum(axis=1)
+    q_min = np.minimum(q_c, q_a + q_b + q_c)
+    has_int = q_a > 1e-24
+    f_star = np.where(has_int, -q_b / np.where(has_int, 2.0 * q_a, 1.0), -1.0)
+    in_int = has_int & (f_star > 0.0) & (f_star < 1.0)
+    q_star = q_a * f_star * f_star + q_b * f_star + q_c
+    q_min = np.where(in_int, np.minimum(q_min, q_star), q_min)
+    return (0.5 * ln1 <= 1e-10) | (q_c <= 4e-20) | (q_min <= 1e-6 * q_c)
+
+
 def _try_pull_tri_p1(
     vs: tuple[int, int, int],
     inc: set[int],
@@ -3868,11 +4051,9 @@ def _try_pull_tri_p1(
         saved_q = p1_q[v_list].copy()
         p1_q[v_list] = cand_q
         ok_inc = all(
-            0.5 * float(np.linalg.norm(ncr1)) > 1e-10
-            and float(np.dot(ncr1, cr0_list[nti])) > 0.0
+            _tri_winding_ok_continuous(p0_q, p1_q, surv[nti], cr0_list[nti])
             and not _tri_hits_cyls_motion(p0_q, p1_q, surv[nti], real_cyls)
             for nti in inc
-            for ncr1 in (_tri_cross(p1_q, *surv[nti]),)
         )
         if ok_inc:
             p1_out[v_list] = cand_raw
@@ -3890,7 +4071,11 @@ def _drop_post_clamp_leaks(
     occ_tris: np.ndarray | None,
     bvh_occ=None,
 ) -> None:
-    """Drop any final quantized triangle exposed by `p0 -> p0_q` clamping or arch cleanup."""
+    """Drop any final quantized triangle exposed by `p0 -> p0_q` clamping or coarse-LOD chord sag.
+
+    Uses 10 barycentric interior/edge/corner probes per triangle across all 31 directions
+    (including exact zenith `+Y`) against the actual mask LOD's single-sided occluders.
+    """
     if occ_tris is None or not len(occ_tris):
         return
     all_dirs = _intact_ray_directions()
@@ -3899,7 +4084,13 @@ def _drop_post_clamp_leaks(
     if arch_idx and len(non_side_dirs):
         a_tris = p0_q[np.asarray([surv[i] for i in arch_idx], dtype=np.int64)]
         hits_a = _ray_visibility_hits(
-            a_tris, occ_tris, non_side_dirs, double_sided=False, check_corners=True, bvh_occ=bvh_occ
+            a_tris,
+            occ_tris,
+            non_side_dirs,
+            double_sided=False,
+            check_corners=True,
+            bvh_occ=bvh_occ,
+            dense_probes=True,
         )
         for k in np.flatnonzero(hits_a > 0.0).tolist():
             alive[arch_idx[k]] = False
@@ -3909,7 +4100,14 @@ def _drop_post_clamp_leaks(
         extra_occ = p0_q[np.asarray([surv[i] for i in keep_a_idx], dtype=np.int64)] if keep_a_idx else None
         na_tris = p0_q[np.asarray([surv[i] for i in na_idx], dtype=np.int64)]
         hits_na = _ray_visibility_hits(
-            na_tris, occ_tris, all_dirs, double_sided=False, check_corners=True, bvh_occ=bvh_occ, extra_occ=extra_occ
+            na_tris,
+            occ_tris,
+            all_dirs,
+            double_sided=False,
+            check_corners=True,
+            bvh_occ=bvh_occ,
+            extra_occ=extra_occ,
+            dense_probes=True,
         )
         for k in np.flatnonzero(hits_na > 0.0).tolist():
             alive[na_idx[k]] = False
@@ -3991,9 +4189,7 @@ def _clean_quantized_tris(
 
     t_surv = np.asarray(surv, dtype=np.int64)
     cr0_arr = np.asarray(cr0_list, dtype=np.float64)
-    cr1_arr = np.cross(p1_q[t_surv[:, 1]] - p1_q[t_surv[:, 0]], p1_q[t_surv[:, 2]] - p1_q[t_surv[:, 0]])
-    ln1_arr = np.sqrt((cr1_arr * cr1_arr).sum(axis=1))
-    bad_idx = set(np.flatnonzero((0.5 * ln1_arr <= 1e-10) | ((cr1_arr * cr0_arr).sum(axis=1) <= 0.0)).tolist())
+    bad_idx = set(np.flatnonzero(_tris_winding_bad_continuous(p0_q, p1_q, t_surv, cr0_arr)).tolist())
     if cyls:
         for ti, vs in enumerate(surv):
             if ti not in bad_idx and _tri_hits_cyls_motion(p0_q, p1_q, vs, cyls):
@@ -4010,8 +4206,7 @@ def _clean_quantized_tris(
             if not alive[ti]:
                 continue
             vs = surv[ti]
-            cr1 = _tri_cross(p1_q, *vs)
-            still_flip = 0.5 * float(np.linalg.norm(cr1)) <= 1e-10 or float(np.dot(cr1, cr0_list[ti])) <= 0.0
+            still_flip = not _tri_winding_ok_continuous(p0_q, p1_q, vs, cr0_list[ti])
             still_cyl = bool(cyls) and _tri_hits_cyls_motion(p0_q, p1_q, vs, cyls)
             if not still_flip and not still_cyl:
                 continue
@@ -4044,17 +4239,27 @@ def _prepare_core_data(
     is_front: bool,
     occ_tris: np.ndarray | None = None,
     bvh_occ=None,
+    lod_y_ceil: Grid2D | None = None,
 ) -> _PreparedCoreData | None:
     if not mesh.tris:
         return None
     p0 = np.asarray(mesh.pos, dtype=np.float64)
     n0 = np.asarray(mesh.nrm, dtype=np.float64)
+    if lod_y_ceil is not None:
+        yc_l = lod_y_ceil.sample_arr(p0[:, 0], p0[:, 2])
+        ok_yc = np.isfinite(yc_l)
+        if ok_yc.any():
+            p0 = p0.copy()
+            p0[ok_yc, 1] = np.minimum(p0[ok_yc, 1], yc_l[ok_yc] - MARGIN_TOP)
     p0_safe, p1, valid_v = compute_clamped_crush(dmg, damage_field, env, p0, n0, pair, is_front=is_front)
 
     real_cyls = _real_wheel_cyls(env)
     enc_in_x = [_wheel_inboard_x(w) for wi, w in enumerate(env.wheels) if env.enclosed[wi][0]]
     tub_x_lim = (min(enc_in_x) - 0.02) if enc_in_x else 0.40
     p0_q_all = np.clip(np.rint(p0_safe * POSITION_UNITS), -32768.0, 32767.0).astype(np.float64) / POSITION_UNITS
+    if lod_y_ceil is not None:
+        yc_q = lod_y_ceil.sample_arr(p0_q_all[:, 0], p0_q_all[:, 2])
+        valid_v = valid_v & ~(np.isfinite(yc_q) & (p0_q_all[:, 1] > yc_q - 0.001))
     bp_s, bn_s = _side_bounded_masks(env, p0_safe)
     bp_q, bn_q = _side_bounded_masks(env, p0_q_all)
     bounded_p = bp_s | bp_q
@@ -4072,6 +4277,7 @@ def _prepare_core_data(
             real_cyls,
             tub_x_lim,
             is_front=is_front,
+            lod_y_ceil=lod_y_ceil,
         )
 
     p1, kept_tris = _clean_quantized_tris(
@@ -4194,7 +4400,9 @@ def _get_filtered_meshes(
     hit = mesh_cache.get(mkey)
     if hit is not None:
         return occ_lod, hit[0], hit[1]
-    f_m, r_m = _build_unfiltered_pair(env, fine=fine)
+    lod_yc = _lod_y_ceil(env, occ_lod, occ_tris)
+    env_build = replace(env, y_ceil=lod_yc) if lod_yc is not env.y_ceil else env
+    f_m, r_m = _build_unfiltered_pair(env_build, fine=fine)
     ff, rf = _batch_filter_meshes([f_m, r_m], occ_tris, bvh_occ=bvh_occ)
     mesh_cache[mkey] = (ff, rf)
     return occ_lod, ff, rf
@@ -4241,6 +4449,8 @@ def append_inner_core(
             dmg._inner_core_emit_cache = emit_cache
 
     occ_lod, occ_tris = _lod_occ_tris(dmg, env, lod)
+    lod_yc = _lod_y_ceil(env, occ_lod, occ_tris)
+    lod_yc_arg = lod_yc if lod_yc is not env.y_ceil else None
     ekey = (with_vista, fine, occ_lod, field_key, front_pair, rear_pair)
     prepared_pair = emit_cache.get(ekey)
     if prepared_pair is None:
@@ -4252,10 +4462,26 @@ def append_inner_core(
                 dmg, env, with_vista=with_vista, fine=fine, lod=lod, bvh_occ=bvh_occ
             )
             prep_f = _prepare_core_data(
-                dmg, damage_field, env, front_mesh, front_pair, is_front=True, occ_tris=occ_tris, bvh_occ=bvh_occ
+                dmg,
+                damage_field,
+                env,
+                front_mesh,
+                front_pair,
+                is_front=True,
+                occ_tris=occ_tris,
+                bvh_occ=bvh_occ,
+                lod_y_ceil=lod_yc_arg,
             )
             prep_r = _prepare_core_data(
-                dmg, damage_field, env, rear_mesh, rear_pair, is_front=False, occ_tris=occ_tris, bvh_occ=bvh_occ
+                dmg,
+                damage_field,
+                env,
+                rear_mesh,
+                rear_pair,
+                is_front=False,
+                occ_tris=occ_tris,
+                bvh_occ=bvh_occ,
+                lod_y_ceil=lod_yc_arg,
             )
         finally:
             if bvh_occ is not None:

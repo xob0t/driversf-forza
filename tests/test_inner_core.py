@@ -543,12 +543,13 @@ class TestInnerCore(unittest.TestCase):
         yf = env.y_floor.get(0.0, 1.35)
         self.assertTrue(math.isfinite(yf))
         self.assertLess(yf, 0.20)
-        # Front deck rests directly on physical y_bot inside the central well and rises to y_top on aprons
+        # Front deck sits at vanilla dngvehicles.sp median bay elevation inside the well and rises to y_top on aprons
         sample = inner_core._sample_front_deck(env, 0.0, 1.35, 0.45)
         self.assertIsNotNone(sample)
         assert sample is not None
         self.assertFalse(sample[3])
-        self.assertAlmostEqual(sample[2], sample[0], places=6)
+        expected_well = sample[0] + inner_core.VANILLA_BAY_MED_FRAC * (sample[1] - sample[0])
+        self.assertAlmostEqual(sample[2], expected_well, places=6)
         self.assertGreater(sample[1], sample[0] + 0.50)
         apron_sample = inner_core._sample_front_deck(env, 0.60, 1.35, 0.45)
         self.assertIsNotNone(apron_sample)
@@ -1062,6 +1063,182 @@ class TestInnerCore(unittest.TestCase):
         secs, roles = _closed_sedan_sections()
         dmg = _make_synthetic_plan(secs, roles, wheels=_standard_wheel_boxes())
         self.assertEqual(inner_core.append_inner_core(dmg, m_builder, {}, mask=4, lod=1), {})
+
+    def test_analytic_quadratic_winding_catches_midpoint_collapse(self) -> None:
+        # Reproduce an endpoint-positive triangle that collapses to zero area near f ~ 0.31
+        # and flips sign in the interior (like 343_Warthog_15 m4 tri 50 at f = 0.309859):
+        # At f = 0: e1 = (1, 0, 0), e2 = (0, 0, 1) -> c0 = (0, -1, 0)
+        # At f = 1: e1 = (-2.2, 0, 0), e2 = (0, 0, -2.2) -> c1 = (0, -4.84, 0) (SAME sign as c0!)
+        # Yet at f = 1 / 3.2 = 0.3125, BOTH edges hit zero simultaneously -> area collapses!
+        # Slightly offset e2's zero to f = 0.45 so q(f) goes strictly NEGATIVE between 0.31 and 0.45!
+        p0 = np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [0.4, 0.0, 0.0],
+                [0.0, 0.0, 0.4],
+                # Second identical triangle where check_verts_fn forbids pulling -> must be dropped
+                [1.0, 0.0, 0.0],
+                [1.4, 0.0, 0.0],
+                [1.0, 0.0, 0.4],
+            ],
+            dtype=np.float64,
+        )
+        p1 = np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [-0.88, 0.0, 0.0],  # e1_x = 0.4 - 1.28 f -> zero at f = 0.3125
+                [0.0, 0.0, -0.48],  # e2_z = 0.4 - 0.88 f -> zero at f = 0.4545
+                [1.0, 0.0, 0.0],
+                [0.12, 0.0, 0.0],
+                [1.0, 0.0, -0.48],
+            ],
+            dtype=np.float64,
+        )
+        n0 = np.tile(np.array([0.0, -1.0, 0.0]), (6, 1))
+        t_arr = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int64)
+        cr0 = np.cross(p0[t_arr[:, 1]] - p0[t_arr[:, 0]], p0[t_arr[:, 2]] - p0[t_arr[:, 0]])
+        cr1 = np.cross(p1[t_arr[:, 1]] - p1[t_arr[:, 0]], p1[t_arr[:, 2]] - p1[t_arr[:, 0]])
+        # Sanity: BOTH endpoints have strictly positive dot(cr1, cr0)!
+        self.assertTrue(bool(((cr1 * cr0).sum(axis=1) > 0.0).all()))
+        # Analytic quadratic detector must flag BOTH triangles!
+        bad = inner_core._tris_winding_bad_continuous(p0, p1, t_arr, cr0)
+        self.assertTrue(bool(bad.all()))
+
+        # Allow pull on tri 0 (v < 3), reject pull on tri 1 (v >= 3)
+        p1_out, kept = inner_core._clean_quantized_tris(
+            p0,
+            p1,
+            n0,
+            np.ones(6, dtype=bool),
+            [(0, 1, 2), (3, 4, 5)],
+            check_verts_fn=lambda v_idx, _q: v_idx < 3,
+        )
+        self.assertEqual(kept, [(0, 1, 2)])
+        p0_q = np.clip(np.rint(p0 * inner_core.POSITION_UNITS), -32768.0, 32767.0) / inner_core.POSITION_UNITS
+        p1_q = p1_out.astype("<f2").astype(np.float64)
+        # Surviving triangle must have strictly positive q(f) for EVERY f in [0, 1]
+        self.assertTrue(inner_core._tri_winding_ok_continuous(p0_q, p1_q, (0, 1, 2), cr0[0]))
+
+    def test_coarse_lod_y_ceil_and_interior_overhead_leak_rejection(self) -> None:
+        # Roof at lod=1 sits at y = 0.80, while coarse lod=4 roof sags to y = 0.60.
+        secs, roles = _closed_sedan_sections()
+        coarse_hood = _box_section("hood_lod4", (-0.75, 0.56, 0.65), (0.75, 0.60, 2.05), lod=4, subdiv=4)
+        secs.append(coarse_hood)
+        roles["hood_lod4"] = 4
+        dmg = _make_synthetic_plan(secs, roles, wheels=_standard_wheel_boxes())
+        env = inner_core.build_core_envelope(dmg, with_vista=False)
+        self.assertIsNotNone(env)
+        assert env is not None
+        occ_lod, occ4 = inner_core._lod_occ_tris(dmg, env, 4)
+        self.assertEqual(occ_lod, 4)
+        yc4 = inner_core._lod_y_ceil(env, occ_lod, occ4)
+        # Coarse lod=4 ceiling must tighten from ~0.88 down to ~0.60!
+        self.assertGreater(env.y_ceil.get(0.0, 1.35), 0.80)
+        self.assertLessEqual(yc4.get(0.0, 1.35), 0.61)
+
+        # Direct test of _drop_post_clamp_leaks catching an interior protrusion above a sloped
+        # coarse occluder even when triangle vertices sit below the occluder!
+        # Sloped roof occluder: flat peak at y=0.50 on x in [-0.5, 0.5], but dipped to y=0.40 at x=0
+        # modeled by two front-facing (+Y) occluder tris forming a V-trough at x=0 (y=0.40) to x=+/-0.5 (y=0.50).
+        occ_v = np.array(
+            [
+                [[-0.5, 0.50, -0.5], [-0.5, 0.50, 0.5], [0.0, 0.40, 0.5]],
+                [[-0.5, 0.50, -0.5], [0.0, 0.40, 0.5], [0.0, 0.40, -0.5]],
+                [[0.0, 0.40, -0.5], [0.0, 0.40, 0.5], [0.5, 0.50, 0.5]],
+                [[0.0, 0.40, -0.5], [0.5, 0.50, 0.5], [0.5, 0.50, -0.5]],
+            ],
+            dtype=np.float64,
+        )
+        # Candidate triangle at y = 0.45 spanning x in [-0.4, +0.4]: vertices at x=+/-0.4 are BELOW
+        # the roof (y_roof=0.48), while its centroid/interior at x=0 is 50 mm ABOVE y_roof=0.40!
+        p0_q = np.array([[-0.4, 0.45, -0.2], [-0.4, 0.45, 0.2], [0.4, 0.45, 0.0]], dtype=np.float64)
+        alive = [True]
+        inner_core._drop_post_clamp_leaks(p0_q, [(0, 1, 2)], [0], alive, [False], occ_v)
+        self.assertEqual(alive, [False])
+
+    def test_half_step_vertex_cell_crossing_containment(self) -> None:
+        # Reproduce a vertex that passes at f = 0.05 and f = 0.06 across a 0.05 m XZ cell boundary
+        # while violating _crushed_shell_grids(..., 0.055) due to the bracket min(slice[5], slice[6]).
+        secs, roles = _closed_sedan_sections()
+        dmg = _make_synthetic_plan(secs, roles, wheels=_standard_wheel_boxes())
+        env = inner_core.build_core_envelope(dmg, with_vista=False)
+        self.assertIsNotNone(env)
+        assert env is not None
+        dense = inner_core._dense_crushed_shells(dmg, None, env)
+        # Construct a synthetic ceiling cliff at slice 6 in cell A while slice 5 is high and cell B is high.
+        ix = int(math.floor((0.0 - dense.ox) / inner_core.GRID_CELL))
+        iz_a = int(math.floor((1.20 - dense.oz) / inner_core.GRID_CELL))
+        iz_b = iz_a + 1
+        yc_mod = dense.y_ceil.copy()
+        yc_mod[:, ix, iz_a] = 0.80
+        yc_mod[:, ix, iz_b] = 0.80
+        yc_mod[6:, ix, iz_a] = 0.50  # cliff drops 300 mm in cell A starting at slice 6
+        dense_mod = inner_core._DenseCrushedGrids(
+            dense.ox,
+            dense.nx,
+            dense.oy,
+            dense.ny,
+            dense.oz,
+            dense.nz,
+            yc_mod,
+            dense.z_front_inner,
+            dense.z_rear_inner,
+            dense.x_side_pos,
+            dense.x_side_neg,
+        )
+        # Vertex moves in +Z so at f=0.050 it's in cell A (z=z_edge-0.005), at f=0.055 still in cell A
+        # (z=z_edge-0.001), and at f=0.060 crosses into cell B (z=z_edge+0.003). At y=0.65:
+        # - slice[5][A] = 0.80 (OK), slice[6][B] = 0.80 (OK),
+        # - bracket min(slice[5][A], slice[6][A]) at f=0.055 = 0.50 -> 150 mm violation!
+        z_edge = dense.oz + (iz_a + 1) * inner_core.GRID_CELL
+        z0 = z_edge - 0.045
+        z1 = (
+            z0 + 0.80
+        )  # dz/df = 0.80 -> at 0.05: z_edge-0.005 (A); at 0.055: z_edge-0.001 (A); at 0.06: z_edge+0.003 (B)
+        p0 = np.array([[0.0, 0.65, z0]], dtype=np.float64)
+        p1 = np.array([[0.0, 0.65, z1]], dtype=np.float64)
+        bp = np.zeros(1, dtype=bool)
+        bn = np.zeros(1, dtype=bool)
+        ok_before = inner_core._validate_quantized_verts_dense(env, dense_mod, p0, p1, bp, bn, [], 0.40, is_front=True)
+        self.assertFalse(bool(ok_before[0]))
+        p1_tight, changed = inner_core._tighten_p1_once_dense(
+            env, dense_mod, p0, p1, bp, bn, inner_core._car_floor_lo(env), is_front=True
+        )
+        self.assertTrue(changed)
+        # Because the 150 mm cliff at f=0.055 cannot be cleared without dropping p1 below y_floor_min,
+        # the dense validator must still reject the vertex (so its triangle is dropped -> 0.00 mm violation).
+        ok_after = inner_core._validate_quantized_verts_dense(
+            env, dense_mod, p0, p1_tight, bp, bn, [], 0.40, is_front=True
+        )
+        self.assertFalse(bool(ok_after[0]))
+        # With a reachable cliff at f=0.055 (0.648 vs 0.650), tightening pulls p1 down so it passes.
+        yc_mod2 = dense.y_ceil.copy()
+        yc_mod2[:, ix, iz_a] = 0.80
+        yc_mod2[:, ix, iz_b] = 0.80
+        yc_mod2[6:, ix, iz_a] = 0.648
+        dense_mod2 = inner_core._DenseCrushedGrids(
+            dense.ox,
+            dense.nx,
+            dense.oy,
+            dense.ny,
+            dense.oz,
+            dense.nz,
+            yc_mod2,
+            dense.z_front_inner,
+            dense.z_rear_inner,
+            dense.x_side_pos,
+            dense.x_side_neg,
+        )
+        p1_tight2, changed2 = inner_core._tighten_p1_once_dense(
+            env, dense_mod2, p0, p1, bp, bn, inner_core._car_floor_lo(env), is_front=True
+        )
+        self.assertTrue(changed2)
+        y_055 = float((1.0 - 0.055) * p0[0, 1] + 0.055 * p1_tight2[0, 1])
+        self.assertLessEqual(y_055, 0.648 - inner_core.MARGIN_CRUSH + 1e-6)
+        ok_after2 = inner_core._validate_quantized_verts_dense(
+            env, dense_mod2, p0, p1_tight2, bp, bn, [], 0.40, is_front=True
+        )
+        self.assertTrue(bool(ok_after2[0]))
 
 
 if __name__ == "__main__":
