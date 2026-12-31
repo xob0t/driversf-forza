@@ -96,7 +96,6 @@ from .materials import (
     backing_pbr,
     backing_technique,
     blended_banner,
-    cabin_pure_metal_chrome,
     constant_transmission,
     emission_mode,
     gauge_art,
@@ -1485,7 +1484,6 @@ class Sheets:
         self.label_art = {}
         self.surfaces = {}
         self.surface_solids = {}
-        self.chrome_draws = set()
         self.rotors = {}
         self._rotor_uvs = {}
         self.private_gauge = None
@@ -1543,8 +1541,6 @@ class Sheets:
                     other_gayge = True
                 if opacity := heater_mask(part, mat):
                     paths["heater_mask"].add((opacity.path.casefold(), swatch(self.ns, mat)))
-                if section_name(kind, part) in ("interior", "steering_wheel") and cabin_pure_metal_chrome(mat):
-                    self.chrome_draws.add((id(model), id(mesh)))
                 self._collect_art(model, mesh, mat, driver, name, interior_labels, paths, surfaces, label_cache)
         # A material is promoted for all of its draws or none. Keep legacy
         # allocations when even one of their draws is outside the candidate set.
@@ -2759,16 +2755,6 @@ class Sheets:
             pixels = window.pixels(uv)
             if fallback is None or ((pixels >= 1) & (pixels + 1 <= window.size)).all():
                 return [tuple(p) for p in (pixels + pos) / SIZE]
-        if (
-            not heater
-            and not lamp_lens
-            and model is not None
-            and mesh is not None
-            and (id(model), id(mesh)) in self.chrome_draws
-        ):
-            # Outside TILING_LIMIT (1.05) so CockpitBinding routes cabin chrome to
-            # GLOBAL_LOD_Chrome (forza2dsf.CHROME at CHROME_UV) without a diffuse swatch.
-            return [(2.0, 2.0)] * count
         if fallback is not None:
             return self._solid_fallback(fallback, count)
         name = "heater_mask" if heater else mat.name.lower().split("|")[0]

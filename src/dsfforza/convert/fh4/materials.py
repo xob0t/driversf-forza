@@ -1055,8 +1055,6 @@ def _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets, *, model=No
         )
     ):
         tech = "detail_glass_fh4"
-    if tech == "interior" and cabin_transmissive_glass(kind, part, mat, mesh.render_pass):
-        tech = "glass"
     if not tech and driver:
         # Keep exterior draws (lods) untouched so damage panels and fh4_backing stay intact.
         tech = cockpit_backfacing_role(kind, part, mesh, mat, sheets=sheets)
@@ -1080,7 +1078,7 @@ def backing_technique(tech, params):
 
 def fallback_role(kind, part, mat):
     if section_name(kind, part) in ("interior", "steering_wheel"):
-        return "chrome" if cabin_pure_metal_chrome(mat) else "interior"
+        return "interior"
     if getattr(mat, "primary_paint", False) is True:
         return "body_fh4"
     # car_limotintglass writes only the opaque reflection target. Reuse the
@@ -2282,20 +2280,6 @@ NDOP_METAL_MULT = 1559741323
 NDOP_OPACITY_TILING = 1334899531
 _OPACITY_SWITCHES = (fh4_emblems.USE_OPACITY, 3417561480)
 
-# Pure-metal (D = 0) CarLightScenario shaders whose neutral high-F0 glossy cabin
-# instances route to DSF GLOBAL_LOD_Chrome instead of chalk-white diffuse _Interior
-# (GPCH 169, spec=0.03; research/fh4-paint.md).
-CABIN_CHROME_SHADERS = METAL_EMISSIVE_SHADERS | frozenset({"ext_simplemetal"})
-_CH2_USE_OPACITY = 2680666280  # m_ch2 CB0[0][15].x, int_m_ch2 CB0[0][10].y
-_CABIN_CHROME_F0_MIN = 0.50  # bare white conductors (Cr 0.55, Fe/steel 0.56, Al 0.92, Ag 0.95)
-_CABIN_CHROME_CHROMA_MAX = 0.10  # achromatic linear F0 spread (Al/Cr 1.2%, Ag 5.9% vs Au/Cu 44-66%)
-_CABIN_CHROME_GLOSS_MIN = 0.50  # specular regime (roughness = 1 - gloss <= 0.5)
-
-# Cabin transmissive glass (render_pass 0x1c / 0x3c, non-emissive, opacity < 1.0)
-# outside the gauge-pod / gauge-cluster deduplication routes (research/fh4-paint.md).
-_GAUGE_COVER_PARTS = frozenset({("Gauges", "glassgaugecluster"), ("Dash", "glassgaugepod")})
-CABIN_GLASS_SHADERS = EDGE_GLASS | PASSIVE_GLASS
-
 # lod1interiorCarLightScenario.pc.pso (CBMP @0x5fc, TXMP @0x614, PS L104-108; research/fh4-paint.md):
 # T5[16] (2165207588 DIFFUSE): D = 0.6 * t16.rgb * (1 - t16.a),
 # F0 = clamp(t16.a, 0.005, (0.549585, 0.556114, 0.554256)), R = D * (1 - F0) + F0.
@@ -2320,7 +2304,8 @@ def _opacity_texel00(ns, path: str) -> int | None:
 def art_opacity_state(mat, sheets=None) -> str:
     """Classify an ART[OPACITY] material as 'cutout', 'opaque', or 'transparent'.
 
-    Honors USE_OPACITY=False (PS forces opacity=1.0 -> 'opaque') and
+    Honors USE_OPACITY=False (PS forces opacity=1.0 -> 'opaque') and, when
+    USE_DIFFUSE_NORM (94634471) is not True (PS L112-118 skips T5[16] when True),
     OPACITY_TILING=(0, 0) (all UVs sample texel (0, 0): >=128 -> 'opaque',
     <128 -> 'transparent').
     """
@@ -2329,7 +2314,9 @@ def art_opacity_state(mat, sheets=None) -> str:
         return "cutout"
     if any(getattr(params.get(sw), "value", None) is False for sw in _OPACITY_SWITCHES):
         return "opaque"
-    if valid_tiling_vec(params, NDOP_OPACITY_TILING) == (0.0, 0.0):
+    if getattr(params.get(RAD_DIFFNORM_USE_MAP), "value", None) is not True and valid_tiling_vec(
+        params, NDOP_OPACITY_TILING
+    ) == (0.0, 0.0):
         path = getattr(params.get(OPACITY), "path", None)
         ns = getattr(sheets, "ns", None) if sheets is not None else None
         t00 = _opacity_texel00(ns, path) if isinstance(path, str) and path else None
@@ -2337,69 +2324,6 @@ def art_opacity_state(mat, sheets=None) -> str:
             return "opaque"
         return "opaque" if t00 >= 128 else "transparent"
     return "cutout"
-
-
-def cabin_pure_metal_chrome(mat) -> bool:
-    """True for unmapped constant-F0 glossy neutral pure-metal (D = 0) cabin materials."""
-    mat_params = getattr(mat, "params", None)
-    shader = getattr(mat_params, "shader_name", None)
-    params = getattr(mat_params, "parameters", None)
-    if shader not in CABIN_CHROME_SHADERS or not isinstance(params, dict):
-        return False
-    if shader == "ext_simplemetal":
-        c0 = _rad_rgb(params, fh4_emblems.COLOUR)
-        c1 = _rad_rgb(params, LIGHTING_METAL_F0)
-        gloss = _unit_num(params, CH2_GLOSS_SCALAR)
-        if c0 is None or c1 is None or gloss is None:
-            return False
-        f0 = tuple(a * b for a, b in zip(c0, c1, strict=True))
-    else:
-        if getattr(params.get(fh4_emblems.EMISSION), "value", None) is not False:
-            return False
-        ch1 = shader in METAL_EMISSIVE_CH1_SHADERS
-        op_key = fh4_emblems.USE_OPACITY if ch1 else _CH2_USE_OPACITY
-        if getattr(params.get(op_key), "value", None) is not False:
-            return False
-        mapped_key = fh4_emblems.DIFFUSE_MAP if ch1 else fh4_emblems.CH2_DIFFUSE
-        lerp_key = fh4_emblems.LERP if ch1 else fh4_emblems.CH2_LERP
-        if getattr(params.get(mapped_key), "value", None) is not False:
-            return False
-        if getattr(params.get(lerp_key), "value", None) is not False:
-            return False
-        c1 = _rad_rgb(params, fh4_emblems.COLOUR)
-        c2 = _rad_rgb(params, fh4_emblems.MULTIPLIER)
-        gloss = _unit_num(params, RAD_DIFFNORM_GLOSS)
-        if c1 is None or c2 is None or gloss is None:
-            return False
-        f0 = tuple(a * b for a, b in zip(c1, c2, strict=True))
-    lo, hi = min(f0), max(f0)
-    return (
-        lo >= _CABIN_CHROME_F0_MIN
-        and hi > 0.0
-        and (hi - lo) / hi <= _CABIN_CHROME_CHROMA_MAX
-        and gloss >= _CABIN_CHROME_GLOSS_MIN
-    )
-
-
-def cabin_transmissive_glass(kind, part, mat, render_pass) -> bool:
-    """True for non-emissive transmissive cabin glass outside gauge-cover deduplication."""
-    kind = part_type(kind)
-    if render_pass not in (0x1C, 0x3C) or (kind, part) in _GAUGE_COVER_PARTS:
-        return False
-    if clear_simple_gauge_glass(mat, render_pass):
-        return False
-    mat_params = getattr(mat, "params", None)
-    shader = getattr(mat_params, "shader_name", None)
-    fields = getattr(mat_params, "parameters", None)
-    if shader not in CABIN_GLASS_SHADERS or not isinstance(fields, dict):
-        return False
-    if getattr(fields.get(fh4_lamps.EMISSIVE_ENABLED), "value", None) is True:
-        return False
-    if shader in PASSIVE_GLASS and any(
-        k in fields for k in (fh4_lamps.EMISSIVE_OFFSET, fh4_lamps.LIGHT_OFFSET, fh4_lamps.EMISSIVE_OFFSET_ALT)
-    ):
-        return False
-    return _valid_lens_opacity(shader, fields)
 
 
 def _ndop_swatch(ns, shader, params):
