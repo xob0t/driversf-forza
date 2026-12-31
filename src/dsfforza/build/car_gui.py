@@ -155,26 +155,35 @@ def _image(data: bytes, kind: str):
     return image
 
 
+_BADGE_GAME_PRIORITY = {"FH4": 0, "FH1": 1, "FM4": 2}
+
+
 def _maker_groups(cars: list[dict], makes: dict) -> tuple[dict[int, str], dict[str, Path]]:
     """Normalize declared groups before assigning string IDs, including old packages.
 
-    In ID order, take the first badge for the canonical spelling in preference to
-    an alias's text badge (e.g. FM4 "POR"). Keep the latter if it's all we have.
+    Prefer canonical spelling over alias spelling (e.g. "PORSCHE" over FM4 "POR"),
+    then newer source generation (FH4 > FH1 > FM4 > other), breaking ties by ID order.
     """
     g = _gui()
-    groups, badges, fallback = {}, {}, {}
+    groups: dict[int, str] = {}
+    best: dict[str, tuple[tuple[int, int, int], Path]] = {}
     for car in cars:
         names = car["manifest"]["names"]
         declared = names["maker_group"].upper()
         group = g.dsf_make(declared, names["model"])
         groups[car["id"]] = group
-        if group in makes or group in badges:
+        if group in makes:
             continue
-        paths = badges if declared == group else fallback
         path = Path(car["folder"]) / "badge.png"
-        if group not in paths and path.is_file():
-            paths[group] = path
-    return groups, fallback | badges
+        if not path.is_file():
+            continue
+        source = car["manifest"].get("source")
+        game = (source.get("game") if isinstance(source, dict) else None) or ""
+        rank = (0 if declared == group else 1, _BADGE_GAME_PRIORITY.get(str(game).upper(), 3), car["id"])
+        prev = best.get(group)
+        if prev is None or rank < prev[0]:
+            best[group] = (rank, path)
+    return groups, {group: path for group, (_, path) in best.items()}
 
 
 def _plan_entries(

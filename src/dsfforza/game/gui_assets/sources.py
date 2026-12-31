@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import json
+import zipfile
 from pathlib import Path
 
 from dsfforza import _accel
-from dsfforza.game.game_data import EMBLEM_SOURCES, emblem_cache_path
+from dsfforza.game.game_data import (
+    EMBLEM_SOURCES,
+    XBOX_LOGO_DLC_KEYS,
+    XBOX_LOGO_FOLDERS,
+    emblem_cache_path,
+    xbox_logos_cache_path,
+)
 
 from .image import Image
 
@@ -33,7 +41,8 @@ def _forza_ui_cache_key(iso: Path | None, fallback: Path | None, packs: list) ->
     k_packs = fm4_dlc._pack_ui_key(packs) if packs else ()
     if k_packs is None:
         return None
-    return (k_iso, k_fb, k_packs)
+    k_cache = _file_stat_key(xbox_logos_cache_path())
+    return (k_iso, k_fb, k_packs, k_cache)
 
 
 # --- Forza images -------------------------------------------------------------------
@@ -91,7 +100,7 @@ def read_xds_rgba(data: bytes) -> tuple[int, int, bytearray]:
     return w, h, xds.decode_rgba(blocks, w, h, fourcc)
 
 
-LOGO_FOLDERS = ("Manufacturer_Logos_LG", "Manufacturer_Logos", "Manufacturer_Logos_I")
+LOGO_FOLDERS = XBOX_LOGO_FOLDERS
 LOGO_ALIASES = {
     "mercedes-benz": "Mercedes",
     "srt": "VIP",
@@ -118,6 +127,8 @@ class ForzaUI:
         self.fallback_path, self.fallback = fallback, None
         # The FM4 DLC packs' UI textures (fm4_dlc.PackUI), indexed on first need; none when not given
         self.pack_list, self.packs = list(packs or []), None
+        # Cached Xbox maker logos archive (out/db/xbox_logos.zip), opened lazily on first fallback
+        self._logo_cache = None
         self._cache_key = _forza_ui_cache_key(iso, fallback, self.pack_list)
 
     @classmethod
@@ -182,6 +193,44 @@ class ForzaUI:
         data = self.packs.read(name) if self.packs else None
         return read_xds_rgba(data) if data else None
 
+    def _open_logo_cache(self):
+        if self._logo_cache is None:
+            path = xbox_logos_cache_path()
+            if not path.is_file():
+                self._logo_cache = False
+            else:
+                try:
+                    z = zipfile.ZipFile(path, "r")
+                    names = {info.filename.replace("\\", "/").lower(): info for info in z.infolist()}
+                    dlc_keys: dict[str, str] = {}
+                    if XBOX_LOGO_DLC_KEYS in names:
+                        raw = json.loads(z.read(names[XBOX_LOGO_DLC_KEYS]).decode("utf-8"))
+                        if isinstance(raw, dict):
+                            dlc_keys = {str(k).lower(): str(v) for k, v in raw.items() if k and v}
+                    self._logo_cache = (z, names, dlc_keys)
+                except (OSError, ValueError, zipfile.BadZipFile):
+                    self._logo_cache = False
+        return self._logo_cache or None
+
+    def _read_cached_logo(self, make: str, key: str) -> tuple[int, int, bytearray] | None:
+        cache = self._open_logo_cache()
+        if cache is None:
+            return None
+        z, names, dlc_keys = cache
+        for folder in LOGO_FOLDERS:
+            info = names.get(f"ui4/logos/{folder.lower()}/l_man_{key.lower()}_logo.xds")
+            if info is not None:
+                return read_xds_rgba(z.read(info))
+        icon = dlc_keys.get(make.lower())
+        keys = [key] + ([icon] if icon and icon.lower() != key.lower() else [])
+        for k in keys:
+            for folder in LOGO_FOLDERS:
+                tail = f"ui4/logos/{folder.lower()}/l_man_{k.lower()}_logo.xds"
+                info = names.get(f"dlc/{tail}") or names.get(tail)
+                if info is not None:
+                    return read_xds_rgba(z.read(info))
+        return None
+
     def logo(self, make: str):
         key = LOGO_ALIASES.get(make.lower(), make).replace(" ", "").replace("-", "")
         names = [f"UI4/Logos/{f}/L_MAN_{key}_Logo.xds" for f in LOGO_FOLDERS]
@@ -200,13 +249,16 @@ class ForzaUI:
                 found = self._read_pack(name)
                 if found:
                     return found
-        return None
+        return self._read_cached_logo(make, key)
 
     def close(self) -> None:
         if self.image is not None:
             self.image.close()
         if self.fallback is not None:
             self.fallback[0].close()
+        if self._logo_cache:
+            self._logo_cache[0].close()
+            self._logo_cache = None
 
 
 def forza_car_image(ui: ForzaUI, car_id: int) -> Image | None:

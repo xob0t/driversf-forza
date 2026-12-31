@@ -2118,6 +2118,43 @@ KEY_COMMANDS = {
 }
 
 
+_INSTALL_GAME_ORDER = {"FH4": 0, "FH1": 1, "FM4": 2}
+
+
+def _package_game(path: Path) -> str:
+    """Source game of a .dsfcar package for batch ID ordering (FH4 > FH1 > FM4 > other)."""
+    parts = path.stem.split(".", 2)
+    if len(parts) == 3 and parts[0].lower() == "forza":
+        game = parts[1].upper()
+        if game in _INSTALL_GAME_ORDER:
+            return game
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(path) as zf:
+            raw = json.loads(zf.read(dsfcar.MANIFEST).decode("utf-8"))
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+    source = raw.get("source")
+    if isinstance(source, dict) and isinstance(source.get("game"), str) and source["game"].strip():
+        return source["game"].strip().upper()
+    key = raw.get("key")
+    if isinstance(key, str):
+        kparts = key.split(".", 2)
+        if len(kparts) == 3 and kparts[0].lower() == "forza":
+            return kparts[1].upper()
+    return ""
+
+
+def order_install_packages(paths: list[Path]) -> list[Path]:
+    """Order batch-installed packages so newly allocated IDs place FH4 before FH1 before FM4
+    before other games (DSF's garage walks model IDs ascending), preserving relative order
+    within each game. Existing reserved keys keep their IDs unchanged in allocate()."""
+    return sorted(paths, key=lambda p: _INSTALL_GAME_ORDER.get(_package_game(p), len(_INSTALL_GAME_ORDER)))
+
+
 def package_paths(paths: list[Path]) -> list[Path]:
     """The .dsfcar files to install: each file as given, each folder's *.dsfcar (sorted).
     install.ps1 passes a build's packages folder, as 573 file paths are longer than a
@@ -2180,7 +2217,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.cmd in ("install", "seed", *KEY_COMMANDS):  # the commands that make the GUI copies
         m.require_gui_data()
     if args.cmd == "install":
-        paths = package_paths(args.packages)
+        paths = order_install_packages(package_paths(args.packages))
         # The plugin first, for every package: a refusal then writes nothing.
         m.require_plugin({r for p in paths for r in dsfcar.requires_of(p)}, "install")
         with m.batch():
