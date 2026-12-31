@@ -185,7 +185,7 @@ class DamagePlan(
         self._mirror_plan_report: dict = {}
         self._inner_core_base_env: object | None = None
         self._inner_core_env_cache: dict[bool, object] = {}
-        self._inner_core_mesh_cache: dict[tuple[bool, bool], object] = {}
+        self._inner_core_mesh_cache: dict[tuple[bool, bool, int], object] = {}
         self._inner_core_emit_cache: dict[tuple, object] = {}
 
     def _host_free_layout_with_front_struct(self, layout):

@@ -6,6 +6,7 @@ import math
 import struct
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -542,12 +543,17 @@ class TestInnerCore(unittest.TestCase):
         yf = env.y_floor.get(0.0, 1.35)
         self.assertTrue(math.isfinite(yf))
         self.assertLess(yf, 0.20)
-        # Front deck must emit a full closed tub across the hood cavity
+        # Front deck rests directly on physical y_bot inside the central well and rises to y_top on aprons
         sample = inner_core._sample_front_deck(env, 0.0, 1.35, 0.45)
         self.assertIsNotNone(sample)
         assert sample is not None
         self.assertFalse(sample[3])
-        self.assertGreater(sample[2], sample[0] + 0.10)
+        self.assertAlmostEqual(sample[2], sample[0], places=6)
+        self.assertGreater(sample[1], sample[0] + 0.50)
+        apron_sample = inner_core._sample_front_deck(env, 0.60, 1.35, 0.45)
+        self.assertIsNotNone(apron_sample)
+        assert apron_sample is not None
+        self.assertAlmostEqual(apron_sample[2], apron_sample[1], places=6)
         front_mesh = inner_core._build_front_core(env, fine=True)
         self.assertGreater(len(front_mesh.tris), 40)
 
@@ -808,6 +814,254 @@ class TestInnerCore(unittest.TestCase):
             mesh.underbody_of[ui] = d_tris
         filtered = inner_core._filter_visible_tris(mesh, occ_tris)
         self.assertEqual(len(filtered.tris), 0)
+
+    def test_full_triangle_tyre_cylinder_rejection_when_all_vertices_outside(self) -> None:
+        # Wheel cylinder centered at (0.76, 0.34, 1.35), radius=0.34, half_width=0.12 (x in [0.64, 0.88]).
+        cyl = (0.76, 0.34, 1.35, 0.34, 0.12)
+        # Triangle 0: all 3 vertices sit strictly OUTSIDE the cylinder (x < 0.64 or z > 1.75),
+        # yet the edge between v0=(0.76, 0.34, 1.75) and v1=(0.76, 0.34, 0.95) passes straight
+        # through the cylinder center (y=0.34, z=1.35) -> distance = 0.0!
+        # Triangle 1: all 3 vertices sit outside AND all 3 edges miss the cylinder circle,
+        # yet the triangle interior passes straight through the cylinder axis -> distance = 0.0!
+        # Triangle 2: strictly clear at f=0, but slices through the cylinder at f=0.5 during crush!
+        # Triangle 3: strictly clear across all f in [0, 1].
+        p0 = np.array(
+            [
+                # Tri 0 (edge slices cylinder at f=0)
+                [0.76, 0.34, 1.75],
+                [0.76, 0.34, 0.95],
+                [0.76, 0.85, 1.35],
+                # Tri 1 (interior slices cylinder at f=0; vertices & edges outside r=0.34)
+                [0.76, -0.30, 1.35],
+                [0.76, 0.85, 0.60],
+                [0.76, 0.85, 2.10],
+                # Tri 2 (clear at f=0 at z=1.80..1.90, crushes into z=1.20..1.80 slicing cylinder at f=1)
+                [0.76, 0.34, 1.80],
+                [0.76, 0.34, 1.90],
+                [0.76, 0.60, 1.85],
+                # Tri 3 (strictly clear everywhere: x=0.20 well inboard of x_lo=0.64)
+                [0.20, 0.20, 1.20],
+                [0.20, 0.20, 1.50],
+                [0.20, 0.50, 1.35],
+            ],
+            dtype=np.float64,
+        )
+        p1 = p0.copy()
+        p1[6, 2] = 0.95  # tri 2 edge crosses cylinder during crush
+        # Verify all 3 vertices of tri 0, tri 1, tri 2 are strictly outside the cylinder at f=0 and f=1
+        for arr in (p0, p1):
+            for v in arr:
+                in_x = abs(v[0] - cyl[0]) < cyl[4]
+                in_r = math.hypot(v[1] - cyl[1], v[2] - cyl[2]) < cyl[3]
+                self.assertFalse(in_x and in_r)
+        # Direct exact distance check on tri 0 (edge) and tri 1 (interior)
+        self.assertLess(
+            inner_core._tri_x_slab_yz_d2(tuple(p0[0]), tuple(p0[1]), tuple(p0[2]), 0.64, 0.88, 0.34, 1.35),
+            1e-9,
+        )
+        self.assertLess(
+            inner_core._tri_x_slab_yz_d2(tuple(p0[3]), tuple(p0[4]), tuple(p0[5]), 0.64, 0.88, 0.34, 1.35),
+            1e-9,
+        )
+
+        # Build normals matching each triangle's actual winding
+        tris = [(0, 1, 2), (3, 4, 5), (6, 7, 8), (9, 10, 11)]
+        n0 = np.zeros_like(p0)
+        for a, b, c in tris:
+            cr = np.cross(p0[b] - p0[a], p0[c] - p0[a])
+            n0[[a, b, c]] = cr / np.linalg.norm(cr)
+        valid_v = np.ones(len(p0), dtype=bool)
+        # Reject pull on tri 2 so it must be dropped too
+        _, kept = inner_core._clean_quantized_tris(
+            p0,
+            p1,
+            n0,
+            valid_v,
+            tris,
+            check_verts_fn=lambda v_idx, _q: np.zeros(len(v_idx), dtype=bool),
+            real_cyls=[cyl],
+        )
+        self.assertEqual(kept, [(9, 10, 11)])
+        # Now allow pull on tri 2 -> tri 2 is retracted to stay tyre-clear across all 101 fractions!
+        p1_pulled, kept_pull = inner_core._clean_quantized_tris(
+            p0,
+            p1,
+            n0,
+            valid_v,
+            tris,
+            check_verts_fn=lambda v_idx, _q: np.ones(len(v_idx), dtype=bool),
+            real_cyls=[cyl],
+        )
+        self.assertEqual(kept_pull, [(6, 7, 8), (9, 10, 11)])
+        p0_q = np.clip(np.rint(p0 * POSITION_UNITS), -32768.0, 32767.0).astype(np.float64) / POSITION_UNITS
+        p1_q = p1_pulled.astype("<f2").astype(np.float64)
+        self.assertFalse(inner_core._tri_hits_cyls_motion(p0_q, p1_q, (6, 7, 8), [cyl]))
+
+    def test_continuous_101_fraction_envelope_and_no_vacated_inf_holes(self) -> None:
+        secs, roles = _closed_sedan_sections()
+        dmg = _make_synthetic_plan(secs, roles, wheels=_standard_wheel_boxes())
+        env = inner_core.build_core_envelope(dmg, with_vista=False)
+        self.assertIsNotNone(env)
+        assert env is not None
+        dense = inner_core._dense_crushed_shells(dmg, None, env)
+        # Every cell finite at f=0 must remain finite at ALL 101 fractions including f=1.0 (zero inf holes)
+        for g0, stack in (
+            (env.y_ceil.data, dense.y_ceil),
+            (env.z_front_inner.data, dense.z_front_inner),
+            (env.z_rear_inner.data, dense.z_rear_inner),
+            (env.x_side_pos.data, dense.x_side_pos),
+            (env.x_side_neg.data, dense.x_side_neg),
+        ):
+            fin0 = np.isfinite(g0)
+            self.assertTrue(bool(np.isfinite(stack[:, fin0]).all()), "Vacated cell turned non-finite at f > 0")
+
+        # Encoded closed-sedan inner core must have 0.00 mm violation across all 101 fractions f=0.00..1.00
+        b = Builder(b"\x01\x02\x03\x0a")
+        ps: dict[tuple, list] = {}
+        inner_core.append_inner_core(dmg, b, ps, mask=4, lod=1, vista=None, exterior=False)
+        for pair, subs in ps.items():
+            is_front = pair == (0, 1)
+            for s in subs:
+                p0, p1, _, _, _ = _decode_stride28_sub(b, s)
+                bp, bn = inner_core._side_bounded_masks(env, p0)
+                for k in range(101):
+                    f = k / 100.0
+                    pf = (1.0 - f) * p0 + f * p1
+                    sh = env if k == 0 else inner_core._crushed_shell_grids(dmg, None, env, f)
+                    yc = sh.y_ceil.sample_arr(pf[:, 0], pf[:, 2])
+                    m = np.isfinite(yc)
+                    if m.any():
+                        self.assertLessEqual(float((pf[m, 1] - yc[m]).max()), 0.0)
+                    xp = sh.x_side_pos.sample_arr(pf[:, 1], pf[:, 2])
+                    mp = bp & np.isfinite(xp)
+                    if mp.any():
+                        self.assertLessEqual(float((pf[mp, 0] - xp[mp]).max()), 0.0)
+                    xn = sh.x_side_neg.sample_arr(pf[:, 1], pf[:, 2])
+                    mn = bn & np.isfinite(xn)
+                    if mn.any():
+                        self.assertLessEqual(float((xn[mn] - pf[mn, 0]).max()), 0.0)
+                    if is_front:
+                        zf = sh.z_front_inner.sample_arr(pf[:, 0], pf[:, 1])
+                        mz = np.isfinite(zf)
+                        if mz.any():
+                            self.assertLessEqual(float((pf[mz, 2] - zf[mz]).max()), 0.0)
+                    else:
+                        zr = sh.z_rear_inner.sample_arr(pf[:, 0], pf[:, 1])
+                        mz = np.isfinite(zr)
+                        if mz.any():
+                            self.assertLessEqual(float((zr[mz] - pf[mz, 2]).max()), 0.0)
+
+    def test_single_sided_occluder_winding_per_lod_occluders_and_no_cross_lod_interference(self) -> None:
+        # 1. Single-sided D3DCULL_CW occluder test: reversing occluder winding changes visibility
+        # on BOTH native BodySkyBvh and pure-Python fallback.
+        cand = np.array([[[0.0, 0.0, 0.0], [0.0, 0.0, 0.4], [0.4, 0.0, 0.0]]], dtype=np.float64)  # normal +Y
+        # Front-facing occluder above cand (normal +Y, facing camera at +Y) covering cand completely
+        occ_front = np.array([[[-1.0, 0.5, -1.0], [-1.0, 0.5, 2.0], [2.0, 0.5, -1.0]]], dtype=np.float64)
+        # Reversed (back-facing) occluder (normal -Y, culled by D3DCULL_CW from +Y)
+        occ_back = occ_front[:, [0, 2, 1]]
+        up_dir = np.array([[0.0, 1.0, 0.0]], dtype=np.float64)
+
+        # Native path (if loaded)
+        self.assertEqual(float(inner_core._ray_visibility_hits(cand, occ_front, up_dir)[0]), 0.0)
+        self.assertGreater(float(inner_core._ray_visibility_hits(cand, occ_back, up_dir)[0]), 0.9)
+        # Pure-Python fallback (force body_sky_bvh_create -> None)
+        with patch("dsfforza._accel.body_sky_bvh_create", return_value=None):
+            self.assertEqual(float(inner_core._ray_visibility_hits(cand, occ_front, up_dir)[0]), 0.0)
+            self.assertGreater(float(inner_core._ray_visibility_hits(cand, occ_back, up_dir)[0]), 0.9)
+
+        # 2. Per-LOD occluders: m8 (lod=2) must use lod=2 body occluders, NOT lod=1!
+        secs_1, roles = _closed_sedan_sections()
+        open_top_lod2 = _box_section(
+            "body_l2", (-0.95, 0.12, -2.25), (0.95, 0.92, 2.25), lod=2, subdiv=4, open_top=True
+        )
+        secs_multi = [*secs_1, open_top_lod2]
+        roles_multi = {**roles, "body_l2": 38}
+        dmg = _make_synthetic_plan(secs_multi, roles_multi, wheels=_standard_wheel_boxes())
+        env = inner_core.build_core_envelope(dmg, with_vista=False)
+        self.assertIsNotNone(env)
+        assert env is not None
+        lod_res, occ_lod2 = inner_core._lod_occ_tris(dmg, env, 2)
+        self.assertEqual(lod_res, 2)
+        self.assertGreater(len(occ_lod2), 0)
+        self.assertNotEqual(len(occ_lod2), len(env.occ_tris))
+
+        # 3. Fine/coarse non-interference: fine filtered count via _get_filtered_meshes matches
+        # independent single-LOD _batch_filter_meshes identically.
+        _, f_cached, r_cached = inner_core._get_filtered_meshes(dmg, env, with_vista=False, fine=True, lod=1)
+        f_raw, r_raw = inner_core._build_unfiltered_pair(env, fine=True)
+        f_indep, r_indep = inner_core._batch_filter_meshes([f_raw, r_raw], env.occ_tris)
+        self.assertEqual(len(f_cached.tris), len(f_indep.tris))
+        self.assertEqual(len(r_cached.tris), len(r_indep.tris))
+
+    def test_underbody_parent_coupling_survives_compaction_and_quantized_cleanup(self) -> None:
+        mesh = inner_core._MeshAccum()
+        # Quad A: +Y deck at y=0.50 (kept by ray filter, then dropped by quantized cleanup via valid_v=False)
+        deck_a = mesh.add_quad(
+            ((-0.2, 0.50, 0.0), (0.2, 0.50, 0.0), (0.2, 0.50, 0.4), (-0.2, 0.50, 0.4)),
+            inner_core.UV_TUB,
+            inner_core.SKY_TUB,
+            (0.0, 1.0, 0.0),
+        )
+        # Quad B: +Y deck at y=0.50 (survives both ray filter and quantized cleanup)
+        deck_b = mesh.add_quad(
+            ((0.4, 0.50, 0.0), (0.8, 0.50, 0.0), (0.8, 0.50, 0.4), (0.4, 0.50, 0.4)),
+            inner_core.UV_TUB,
+            inner_core.SKY_TUB,
+            (0.0, 1.0, 0.0),
+        )
+        # Coupled -Y underbody quads at y=0.20 (both valid at quantized cleanup)
+        inner_core._emit_underbody_quad(
+            mesh,
+            (-0.2, 0.20, 0.50, 0.50, 0.0),
+            (0.2, 0.20, 0.50, 0.50, 0.0),
+            (0.2, 0.20, 0.50, 0.50, 0.4),
+            (-0.2, 0.20, 0.50, 0.50, 0.4),
+            deck_a,
+        )
+        inner_core._emit_underbody_quad(
+            mesh,
+            (0.4, 0.20, 0.50, 0.50, 0.0),
+            (0.8, 0.20, 0.50, 0.50, 0.0),
+            (0.8, 0.20, 0.50, 0.50, 0.4),
+            (0.4, 0.20, 0.50, 0.50, 0.4),
+            deck_b,
+        )
+        # Extra dummy tri 8 dropped during _compact_mesh so compaction actually runs and remaps indices
+        extra = mesh.add_quad(
+            ((-0.9, 0.50, 0.0), (-0.7, 0.50, 0.0), (-0.7, 0.50, 0.2), (-0.9, 0.50, 0.2)),
+            inner_core.UV_TUB,
+            inner_core.SKY_TUB,
+            (0.0, 1.0, 0.0),
+        )
+        compacted = inner_core._compact_mesh(mesh, set(extra))
+        # Parent links must survive compaction!
+        self.assertEqual(len(compacted.underbody_of), 4)
+
+        p0 = np.asarray(compacted.pos, dtype=np.float64)
+        n0 = np.asarray(compacted.nrm, dtype=np.float64)
+        valid_v = np.ones(len(p0), dtype=bool)
+        # Invalidate one vertex of deck_a's first tri only -> deck_a[0] drops, deck_a[1] survives!
+        # Wait: invalidate all vertices of deck_a (x <= 0.25 and y > 0.4) -> both deck_a tris drop!
+        valid_v[(p0[:, 0] < 0.25) & (p0[:, 1] > 0.40)] = False
+        _, kept = inner_core._clean_quantized_tris(
+            p0, p0.copy(), n0, valid_v, compacted.tris, underbody_of=compacted.underbody_of
+        )
+        # Only Quad B's 2 deck tris + 2 underbody tris survive; 0 orphaned underbody tris from Quad A!
+        self.assertEqual(len(kept), 4)
+        kept_xs = [p0[v, 0] for tri in kept for v in tri]
+        self.assertGreaterEqual(min(kept_xs), 0.39)
+
+    def test_bare_mock_safety(self) -> None:
+        m_dmg = Mock()
+        m_builder = Mock()
+        self.assertEqual(inner_core.extract_wheels(m_dmg), ())
+        self.assertIsNone(inner_core.build_base_envelope(m_dmg))
+        self.assertIsNone(inner_core.build_core_envelope(m_dmg, with_vista=False))
+        self.assertEqual(inner_core.append_inner_core(m_dmg, m_builder, {}, mask=4, lod=1), {})
+        # Also test real dmg with bare Mock() builder
+        secs, roles = _closed_sedan_sections()
+        dmg = _make_synthetic_plan(secs, roles, wheels=_standard_wheel_boxes())
+        self.assertEqual(inner_core.append_inner_core(dmg, m_builder, {}, mask=4, lod=1), {})
 
 
 if __name__ == "__main__":
