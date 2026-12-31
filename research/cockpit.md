@@ -1,6 +1,6 @@
 # Cockpit view: interior entry, steering wheel, gauges, head camera
 
-Updated: 2026-12-26
+Updated: 2026-12-31
 
 How DSF draws the cockpit view, where Forza keeps the same data, and what
 `src/dsfforza/convert/cockpit/` (`--cockpit` in `forza2dsf.py`, on by default in
@@ -3985,4 +3985,94 @@ occluded, p90 `93.8%`, `9/22` with `0` visible upper shards `el > +2 deg`).
 - **Runtime overhead (`n = 28` full windscreens on loaded `ocean`, `nice -n 19`):**
   `_ray_trim_cells` median `19.0 ms/car` (`min 10.4 ms`, `p90 23.0 ms`,
   `max 30.3 ms`); total 20-car FH4 fleet wall time `2m37s -> 2m34s`.
+
+## DriverEye cowl / windshield-base visibility culling (confirmed-static)
+
+DriverEye (`kind=1`, seen on `AUD_S1_15` where road asphalt showed between the
+dash cowl and windshield base) lost visible cowl and wiper-tray geometry during
+`cockpit.visibility.visible_triangles()` due to four confirmed-static bugs
+(zero C++ ABI changes, zero fitted constants, zero per-car exceptions):
+
+1. **Alpha-cutout techniques writing depth (`_NON_OCCLUDING_LOD0`):** Only
+   `z_gauge_emissive_alpha` and `interior_banner.fh4` were excluded from the
+   occlusion depth buffer. Expanding `_NON_OCCLUDING_LOD0` to all
+   `forza_materials.ALPHA_TESTED` cutout techniques (`cockpit_badge`, `badge`,
+   `badge2`, `emblem`, `stripe_badge`, `brake_badge`, `grille1_alpha`,
+   `grille2_alpha`, `z_gauge_emissive_alpha`, ...), `forza_materials.CABIN_BADGES`
+   (`cockpit_badge.fh4`), `fh4_emboss.EMBOSS_CUTOUT` (`cockpit_badge_emboss.fh4`),
+   `badge.fh4`, `defrost_lines`, and `gauge_emissive_alpha` (with optional
+   `cockpit_` prefix stripped) prevents alpha-0 cutout holes from deleting
+   solid cowl/cabin surfaces behind them.
+2. **Per-eye D3D9 `D3DCULL_CW` back-face culling:** Neither `_raster()` nor
+   `dsff_visible_triangles_eye` culled back-facing triangles, so invisible
+   single-sided back-faces wrote depth and culled front-facing cowl geometry
+   behind them. Across FH4 (`AUD_S1_15`: `99.99%` of `83,693` tris), FH1
+   (`ALF_8C_08`: `99.97%` of `74,020`), and FM4 (`ACU_NSX_97`: `99.98%` of
+   `73,095`; `FER_355Berlinetta_94`: `99.97%` of `61,386`),
+   `face_n = cross(p1 - p0, p2 - p0)` aligns with the outward vertex normal
+   (`dot(face_n, vertex_normal) > 0`), preserved by `Placement`'s proper
+   180° Y rotation. Under D3D9 `D3DCULL_CW` (`Driver.exe 0x00BBC491`, Forza
+   `D3DRS_CULLMODE = 2`), a triangle is back-facing (or edge-on) from `eye` iff
+   `dot(face_n, p0 - eye) >= 0`. Precomputing `face_n` once and passing
+   `skip_eye = glass | back_facing` to both `_accel.visible_triangles_eye` and
+   `_screen_parts` skips back-faces per eye with bit-for-bit native/Python
+   parity while keeping any triangle front-facing from at least one eye.
+3. **Detachable bonnet panels excluded from occluding stationary geometry
+   (`_DETACHABLE_OCCLUDER_SECTIONS`):** Crushable/detachable exterior bonnet
+   panels (`hooda`, `hood`, `hooda_vent`; 155 FH1 + 542 FM4 + FH4 cockpit
+   carbins) deform, lift, or detach in-game. `visible_triangles()` now runs
+   stationary sections without detachable bonnet panels in the depth buffer
+   (Pass 1), then tests detachable bonnet panels against Pass-1 winning
+   stationary occluders (bit-identical per-pixel stationary depth buffer) and
+   themselves (Pass 2), so stationary cowl/engine-bay geometry behind the hood
+   is never culled while unseen underside hood triangles still cull normally.
+4. **Combined sway/collision-spring + speed-advance eye corners
+   (`cull_offsets`):** `Driver.exe` 1.04 simultaneously sums vertical G-force
+   sway (`+dy = +0.07 m`, `0x005b84c2`) / collision-spring bounce
+   (`+p461 = +0.125 m` on `150/150` vanilla hosts, `0x005b6c20`) with forward
+   speed advance (`-p542` Forza Z, `0x005b6660`). When `vo3d_data` sets
+   `p542 > 0`, `cull_offsets()` appends `(0.0, dy, -p542)` and
+   `(0.0, p461, -p542)` (leaving the 12-eye no-host `CULL_OFFSETS` unchanged).
+
+**Verification (`ocean`, BEFORE `25df22a2` vs AFTER, `nice -n 19`):**
+
+- **54-car FH4 + Xbox dense cowl ray-cast sweep** (`39` FH4 + `15` Xbox
+  non-stub cockpits; `91 x 51` ray fan across `az in [-45, +45] deg`,
+  `el in [-20, +5] deg` at `cf.eye`, `+0.07y`, `-0.20z`, `+0.12y - 0.15z`,
+  single-sided `D3DCULL_CW` intact and `NO_HOOD`):
+  - `AUD_S1_15`: `138 -> 0` intact (`14/26/27/71 -> 0/0/0/0`), `137 -> 0`
+    `NO_HOOD` (`14/26/27/70 -> 0/0/0/0`), `tris 46,481 -> 43,852 (-2,629)`.
+  - `NIS_SilviaSpecR_00`: `628 -> 0` intact, `633 -> 0` `NO_HOOD`,
+    `tris 55,009 -> 49,791 (-5,218)`.
+  - `LEX_ISF_09`: `27 -> 0` intact, `18 -> 0` `NO_HOOD`,
+    `tris 50,032 -> 44,424 (-5,608)`.
+  - `FER_F12_13`: `128 -> 0` intact, `259 -> 0` `NO_HOOD`,
+    `tris 57,550 -> 49,324 (-8,226)`.
+  - `FOR_14_FiestaGRC_17`: `14 -> 1` intact, `1 -> 0` `NO_HOOD`,
+    `tris 54,942 -> 44,399 (-10,543)`.
+  - Xbox: `fm4/ACU_NSX_97` `19 -> 0` intact / `220 -> 0` `NO_HOOD` (`-2,728`
+    tris), `fm4/FER_355Berlinetta_94` `23 -> 0` / `103 -> 0` (`-4,159` tris),
+    `fh1/ALF_8C_08` `97 -> 8` / `113 -> 18` (`-4,823` tris), `fh1/PON_GTOJudge_69`
+    `10 -> 0` / `1,720 -> 0` (`-5,083` tris).
+  - **54-car totals:** `cf.eye` intact `238 -> 0` (`-100.0%`, `9 -> 0` cars),
+    `cf.eye` `NO_HOOD` `915 -> 0` (`-100.0%`, `25 -> 0` cars), `-0.20z` intact
+    `238 -> 0` (`-100.0%`, `11 -> 0` cars), `+0.07y` intact `299 -> 3`
+    (`-99.0%`), 4-eye sum intact `3,454 -> 19` (`-99.4%`, `51 -> 9` cars),
+    4-eye sum `NO_HOOD` `11,531 -> 25` (`-99.8%`, `52 -> 7` cars).
+  - **Triangles & runtime:** kept triangles dropped by median `-4,694`
+    tris/car (`min -18,855`, `max +107`, total `-289,121` across 54 cars);
+    `visible_triangles()` runtime median `416.0 -> 438.9 ms` (`+22.9 ms/car`,
+    total `21.13 s -> 23.37 s`).
+- **5 paired `--host-free` BEFORE (`25df22a2`) vs AFTER package builds:**
+  `5/5` pass `dsfcar.validate == []`, `5/5` have `kind=0` 100% byte-identical,
+  `3/3` FH4 cars (`AUD_S1_15` `k1 48,216 -> 45,587`, MDXN `0x692000 -> 0x67d000`;
+  `LEX_ISF_09` `50,883 -> 45,245`, MDXN `0x4f4800 -> 0x4c9000`;
+  `NIS_SilviaSpecR_00` `56,317 -> 51,090`, MDXN `0xa40800 -> 0xa74800`) have
+  `kind=2` 100% byte-identical, and the `2` Xbox cars (`fh1/ALF_8C_08`
+  `k1 52,412 -> 47,336`, MDXN `0x886800 -> 0x890800`; `fm4/ACU_NSX_97`
+  `k1 50,624 -> 47,802`, MDXN `0x704000 -> 0x6f1800`) keep `k2.NONR`, `k2`
+  triangle count (`73,491` / `74,697`), `k2.MDXN` size, and all exterior DRSP
+  chunks byte-identical (updating only the single `ChaseCabin` stride-28 `VXCK`
+  UV coordinates shared with kind-1's repacked `_Interior` atlas).
+
 

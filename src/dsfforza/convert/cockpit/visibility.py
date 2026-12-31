@@ -351,23 +351,28 @@ NEAR_PLANE = 0.01  # m, cube-face near plane for the visibility pass
 #   (p442/446/447/449/450) are 0 on 150/150 vanilla hosts.
 GFORCE_SWAY_MAX = 0.10
 GFORCE_SWAY_Y_SCALE = 0.7
+COLLISION_SPRING_Y_DEFAULT = 0.125  # Driver.exe 0x005b6c20 VO3D p461 (0.125 m on 150/150 vanilla hosts)
 SPEED_PULLBACK_DEFAULT = 0.20
 SPEED_PULLBACK_MAX = 0.275  # 150-host max of max(p542, p583) (host 286)
 
 
 def cull_offsets(vo3d_data: bytes | None = None) -> list[tuple[float, float, float]]:
     """Forza-space eye samples in metres. Keep the sway and rearward samples,
-    and when the host is known add the parked full-right eye (p583) plus the
-    steady-state driving forward eye (p542) when it extends past sway and p583."""
+    and when the host is known add the parked full-right eye (p583), the
+    steady-state driving forward eye (p542) when it extends past sway and p583,
+    and the combined vertical sway (+dy) / collision-spring (+p461) + forward
+    speed-advance (-p542) corners that Driver.exe sums simultaneously."""
     pullback = SPEED_PULLBACK_MAX
     p542 = 0.0
     p583 = 0.0
+    p461 = 0.0
     if vo3d_data is not None:
         from dsfforza.formats.vo3d import VO3D
 
         v = VO3D.parse(vo3d_data)
         p542 = float(v.get(542))
         p583 = float(v.get(583))
+        p461 = float(v.get(461))
         if p542 > 0.0 or p583 > 0.0:
             pullback = max(0.0, p542, p583)
     dy = round(GFORCE_SWAY_MAX * GFORCE_SWAY_Y_SCALE, 6)
@@ -401,6 +406,12 @@ def cull_offsets(vo3d_data: bytes | None = None) -> list[tuple[float, float, flo
     p542_r = round(p542, 6)
     if p542_r > max(GFORCE_SWAY_MAX, p583_r):
         offsets.append((0.0, 0.0, -p542_r))
+    # Combined vertical sway (+dy, 0x005b84c2) / collision spring (+p461, 0x005b6c20)
+    # with forward speed advance (-p542, 0x005b6660): Driver.exe sums these simultaneously.
+    if p542_r > 0.0:
+        for corner in ((0.0, dy, -p542_r), (0.0, round(p461, 6), -p542_r)):
+            if corner[1] > 0.0 and corner not in offsets:
+                offsets.append(corner)
     return offsets
 
 
@@ -765,22 +776,46 @@ def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16
     return covered, bbox
 
 
-_NON_OCCLUDING_LOD0 = frozenset({"z_gauge_emissive_alpha", "interior_banner.fh4"})
+# Confirmed-static (FH1/FM4 shaders_v16.fxobj, FH4 CarLightScenario, decals.py):
+# alpha-tested badges, emblems, perforated grilles, gauge overlays, and translucent
+# windscreen banners have alpha-0 holes and must never write into the occlusion depth
+# buffer and cull solid cowl/cabin geometry behind them.
+_NON_OCCLUDING_LOD0 = frozenset(
+    {
+        *(t.lower() for t in fm.ALPHA_TESTED),
+        fm.CABIN_BADGES,
+        "cockpit_badge_emboss.fh4",  # fh4_emboss.EMBOSS_CUTOUT (avoid fh4_emboss -> fh4 -> cockpit import cycle)
+        "badge.fh4",
+        "defrost_lines",
+        "gauge_emissive_alpha",
+        "interior_banner.fh4",
+    }
+)
+# Confirmed-static (FH1/FM4/FH4 cockpit carbins + damage/host.py section_rule):
+# crushable/detachable exterior bonnet panels deform, lift, or detach in-game, so they
+# must never occlude stationary cowl/engine-bay/interior geometry behind them.
+_DETACHABLE_OCCLUDER_SECTIONS = frozenset({"hooda", "hood", "hooda_vent"})
 
 
 def _non_occluding(material: str, want_lod: int) -> bool:
-    """True for glass, alpha-cutout gauge overlays, and translucent banners that must not occlude solid surfaces behind them."""
+    """True for glass, alpha-cutout overlays/badges/grilles, and translucent banners that must not occlude solid surfaces behind them."""
     role = fm.classify_cockpit(material)[0] if want_lod == 0 else fm.classify(material)[0]
-    return role == fm.GLASS or (want_lod == 0 and fm.technique_source(material).lower() in _NON_OCCLUDING_LOD0)
+    if role == fm.GLASS:
+        return True
+    if want_lod != 0:
+        return False
+    source = fm.technique_source(material).lower()
+    return source in _NON_OCCLUDING_LOD0 or source.removeprefix("cockpit_") in _NON_OCCLUDING_LOD0
 
 
 def _visibility_blocks(sections: list[carbin.Section], lods: list[int] | tuple[int, ...] | None):
-    """Collect per-subsection triangle coordinates, global vertex IDs and non-occluding mask."""
-    blocks, points, vertex_ids, glass = [], [], [], []
+    """Collect per-subsection triangle coordinates, global vertex IDs, non-occluding mask, and detachable-hood mask."""
+    blocks, points, vertex_ids, glass, detachable = [], [], [], [], []
     vertex_base = 0
     for si, s in enumerate(sections):
         want_lod = 0 if lods is None else lods[si]
         vpool = s.lod0_vertices if want_lod == 0 else s.lod_vertices
+        is_detachable = s.name.lower() in _DETACHABLE_OCCLUDER_SECTIONS
         pool = None
         for ui, sub in enumerate(s.subsections):
             if sub.lod != want_lod:
@@ -792,8 +827,48 @@ def _visibility_blocks(sections: list[carbin.Section], lods: list[int] | tuple[i
             points.append(pool[t])
             vertex_ids.append(t + vertex_base)
             glass.append(np.full(len(t), _non_occluding(sub.material, want_lod)))
+            detachable.append(np.full(len(t), is_detachable, dtype=bool))
         vertex_base += len(vpool)
-    return blocks, points, vertex_ids, glass, vertex_base
+    return blocks, points, vertex_ids, glass, detachable, vertex_base
+
+
+def _raster_eye(
+    rx: np.ndarray,
+    ry: np.ndarray,
+    rz: np.ndarray,
+    skip: np.ndarray,
+    resolution: int,
+    tiny_slack: float,
+    seen: np.ndarray,
+) -> None:
+    """Run one eye's 6-face cube-map visibility pass (native `_accel` or pure-Python fallback)."""
+    from dsfforza import _accel
+
+    if _accel.visible_triangles_eye(rx, ry, rz, skip, resolution, NEAR_PLANE, tiny_slack, seen):
+        return
+    half = resolution / 2
+    rel_xyz = (rx, ry, rz)
+    n_tris = len(rx)
+    for axis, sign in CUBE_FACES:
+        ids = np.full(resolution * resolution, -1, dtype=np.int64)
+        depth = np.zeros(resolution * resolution)  # 1 / z, larger is nearer
+        parts, owner = _screen_parts(rel_xyz, axis, sign, half, skip, frustum_cull=True)
+        covered, bbox = _raster(parts, owner, resolution, depth, ids)
+        seen[ids[ids >= 0]] = True
+        # A triangle that covered no pixel centre: the pixel under the centroid of
+        # its last part whose pixel box isn't empty, at that part's nearest 1 / z.
+        cx = np.trunc((parts[:, 0, 0] + parts[:, 1, 0] + parts[:, 2, 0]) / 3)
+        cy = np.trunc((parts[:, 0, 1] + parts[:, 1, 1] + parts[:, 2, 1]) / 3)
+        best = bbox & (cx >= 0) & (cx < resolution) & (cy >= 0) & (cy < resolution)
+        hit = np.zeros(n_tris, dtype=bool)
+        hit[owner[covered]] = True
+        n = owner[best]  # ascending: parts are ordered by triangle
+        k = (cy[best] * resolution + cx[best]).astype(np.int64)
+        w = parts[best, :, 2].max(axis=1)
+        last = np.ones(len(n), dtype=bool)  # each triangle's last such part
+        last[:-1] = n[1:] != n[:-1]
+        n, k, w = n[last], k[last], w[last]
+        seen[n[~hit[n] & (w >= depth[k] * (1 - tiny_slack))]] = True
 
 
 def visible_triangles(
@@ -809,29 +884,41 @@ def visible_triangles(
 ) -> dict[tuple[int, int], set[int]]:
     """Triangles of the LOD-0 (or per-section `lods[si]`) subsections that are seen
     from any of `eyes`:
-    an ID buffer per cube-map face (no back-face culling), plus every
-    triangle with a vertex within `near_keep` of an eye, plus one ring of
-    neighbours (triangles sharing a vertex with a visible one) so slivers
-    along visible surfaces stay. Glass (fm role glass) neither occludes nor
-    is culled. Triangles crossing a face's near plane are clipped, not
-    skipped (large dash and floor triangles next to the head, the IS F's and M3's);
-    triangles too small to cover a pixel
-    centre count as seen when they are within `tiny_slack` (relative depth)
-    of what the pixel shows. Returns {(section index, subsection index):
-    kept triangle indices}. Forza space."""
-    import numpy as np
-
-    blocks, points, vertex_ids, glass, vertex_base = _visibility_blocks(sections, lods)
+    an ID buffer per cube-map face with exact per-eye D3D9 `D3DCULL_CW` back-face
+    culling, plus every triangle with a vertex within `near_keep` of an eye, plus
+    one ring of neighbours (triangles sharing a vertex with a visible one) so
+    slivers along visible surfaces stay. Glass and alpha-cutout overlays neither
+    occlude nor are culled; detachable/crushable bonnet panels (`hooda`/`hood`/
+    `hooda_vent`) never occlude stationary geometry while remaining culled against
+    stationary cabin occluders. Triangles crossing a face's near plane are clipped,
+    not skipped (large dash and floor triangles next to the head, the IS F's and
+    M3's); triangles too small to cover a pixel centre count as seen when they are
+    within `tiny_slack` (relative depth) of what the pixel shows. Returns
+    {(section index, subsection index): kept triangle indices}. Forza space."""
+    blocks, points, vertex_ids, glass, detachable, vertex_base = _visibility_blocks(sections, lods)
     if not blocks:
         return {}
-    points, vertex_ids, glass = np.concatenate(points), np.concatenate(vertex_ids), np.concatenate(glass)
+    points = np.concatenate(points)
+    vertex_ids = np.concatenate(vertex_ids)
+    glass = np.concatenate(glass)
+    detachable = np.concatenate(detachable)
+    has_detachable = bool(detachable.any())
     pts_x = np.ascontiguousarray(points[..., 0])
     pts_y = np.ascontiguousarray(points[..., 1])
     pts_z = np.ascontiguousarray(points[..., 2])
+    # Confirmed-static (D3D9 D3DCULL_CW, Driver.exe 0x00BBC491 / Forza D3DRS_CULLMODE=2):
+    # Forza triangles are CCW front-facing so cross(p1 - p0, p2 - p0) aligns with the
+    # outward vertex normal (>99.97% across FH1/FM4/FH4), preserved by Placement's proper
+    # 180-deg Y rotation. A triangle is back-facing (or edge-on) from an eye iff
+    # dot(face_n, p0 - eye) >= 0; skipping it per eye prevents invisible back-faces from
+    # writing depth and culling front-facing cowl/cabin geometry behind them.
+    face_n = np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0])
+    fn_x = np.ascontiguousarray(face_n[:, 0])
+    fn_y = np.ascontiguousarray(face_n[:, 1])
+    fn_z = np.ascontiguousarray(face_n[:, 2])
+    n_tris = len(points)
     seen = glass.copy()
-    half = resolution / 2
     near_sq = near_keep * near_keep
-    from dsfforza import _accel
 
     for eye in eyes:
         ex, ey, ez = float(eye[0]), float(eye[1]), float(eye[2])
@@ -839,29 +926,29 @@ def visible_triangles(
         ry = pts_y - ey
         rz = pts_z - ez
         seen[(rx * rx + ry * ry + rz * rz).min(axis=1) < near_sq] = True
-        if _accel.visible_triangles_eye(rx, ry, rz, glass, resolution, NEAR_PLANE, tiny_slack, seen):
-            continue
-        rel_xyz = (rx, ry, rz)
-        for axis, sign in CUBE_FACES:
-            ids = np.full(resolution * resolution, -1, dtype=np.int64)
-            depth = np.zeros(resolution * resolution)  # 1 / z, larger is nearer
-            parts, owner = _screen_parts(rel_xyz, axis, sign, half, glass, frustum_cull=True)
-            covered, bbox = _raster(parts, owner, resolution, depth, ids)
-            seen[ids[ids >= 0]] = True
-            # A triangle that covered no pixel centre: the pixel under the centroid of
-            # its last part whose pixel box isn't empty, at that part's nearest 1 / z.
-            cx = np.trunc((parts[:, 0, 0] + parts[:, 1, 0] + parts[:, 2, 0]) / 3)
-            cy = np.trunc((parts[:, 0, 1] + parts[:, 1, 1] + parts[:, 2, 1]) / 3)
-            best = bbox & (cx >= 0) & (cx < resolution) & (cy >= 0) & (cy < resolution)
-            hit = np.zeros(len(points), dtype=bool)
-            hit[owner[covered]] = True
-            n = owner[best]  # ascending: parts are ordered by triangle
-            k = (cy[best] * resolution + cx[best]).astype(np.int64)
-            w = parts[best, :, 2].max(axis=1)
-            last = np.ones(len(n), dtype=bool)  # each triangle's last such part
-            last[:-1] = n[1:] != n[:-1]
-            n, k, w = n[last], k[last], w[last]
-            seen[n[~hit[n] & (w >= depth[k] * (1 - tiny_slack))]] = True
+        back_facing = (fn_x * rx[:, 0] + fn_y * ry[:, 0] + fn_z * rz[:, 0]) >= 0.0
+        skip_eye = glass | back_facing
+        if has_detachable:
+            seen_stat = np.zeros(n_tris, dtype=bool)
+            _raster_eye(rx, ry, rz, skip_eye | detachable, resolution, tiny_slack, seen_stat)
+            seen |= seen_stat
+            # Pass 2: test detachable bonnet triangles against Pass-1 winning stationary
+            # occluders (bit-identical stationary depth buffer) plus themselves.
+            active = np.flatnonzero(seen_stat | (detachable & ~skip_eye))
+            if len(active):
+                seen_det = np.zeros(len(active), dtype=bool)
+                _raster_eye(
+                    np.ascontiguousarray(rx[active]),
+                    np.ascontiguousarray(ry[active]),
+                    np.ascontiguousarray(rz[active]),
+                    skip_eye[active],
+                    resolution,
+                    tiny_slack,
+                    seen_det,
+                )
+                seen[active[seen_det & detachable[active]]] = True
+        else:
+            _raster_eye(rx, ry, rz, skip_eye, resolution, tiny_slack, seen)
     near = np.zeros(vertex_base, dtype=bool)
     near[vertex_ids[seen & ~glass].ravel()] = True
     keep = seen | near[vertex_ids].any(axis=1)

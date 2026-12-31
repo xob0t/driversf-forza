@@ -875,7 +875,7 @@ class DialAlphaCutouts(unittest.TestCase):
             (1.0,) * 3,
             [],
             back_verts,
-            [carbin.SubSection("interior", 0, 4, xform, [0, 1, 2, 0, 2, 3])],
+            [carbin.SubSection("interior", 0, 4, xform, [0, 2, 1, 0, 3, 2])],
         )
         # Sanity: an opaque card at z=0.8 occludes the backplate at z=1.0.
         opaque_front = carbin.Section(
@@ -885,7 +885,7 @@ class DialAlphaCutouts(unittest.TestCase):
             (1.0,) * 3,
             [],
             front_verts,
-            [carbin.SubSection("interior", 0, 4, xform, [0, 1, 2, 0, 2, 3])],
+            [carbin.SubSection("interior", 0, 4, xform, [0, 2, 1, 0, 3, 2])],
         )
         self.assertNotIn((0, 0), visibility.visible_triangles([back, opaque_front], eyes, resolution=64))
 
@@ -897,7 +897,7 @@ class DialAlphaCutouts(unittest.TestCase):
             (1.0,) * 3,
             [],
             front_verts,
-            [carbin.SubSection("z_gauge_emissive_alpha", 0, 4, xform, [0, 1, 2, 0, 2, 3])],
+            [carbin.SubSection("z_gauge_emissive_alpha", 0, 4, xform, [0, 2, 1, 0, 3, 2])],
         )
         kept = visibility.visible_triangles([back, alpha_front], eyes, resolution=64)
         self.assertEqual(kept[(0, 0)], {0, 1})
