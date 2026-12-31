@@ -1954,12 +1954,12 @@ def test_cull_for_chase_keeps_the_whole_cabin():
         kw = {"lod0_vertices": verts} if lod == 0 else {"lod_vertices": verts}
         return carbin.Section(name, (0, 0, 0), (0, 0, 0), (0, 0, 0), subsections=[sub], **kw)
 
-    seat = quad("seatL", "leather", [(-0.3, 0.3, -1.0), (0.3, 0.3, -1.0), (0.3, 0.9, -1.0), (-0.3, 0.9, -1.0)], 0)
+    seat = quad("seatL", "leather", [(-0.3, 0.3, -1.0), (-0.3, 0.9, -1.0), (0.3, 0.9, -1.0), (0.3, 0.3, -1.0)], 0)
     box = [
-        quad("body", "body", [(-1, -1, 0), (1, -1, 0), (1, 3, 0), (-1, 3, 0)], 1),  # rear wall
-        quad("doorL", "body", [(-1, -1, -2), (-1, -1, 0), (-1, 3, 0), (-1, 3, -2)], 1),
-        quad("doorR", "body", [(1, -1, -2), (1, -1, 0), (1, 3, 0), (1, 3, -2)], 1),
-        quad("roof", "body", [(-1, 3, -2), (1, 3, -2), (1, 3, 0), (-1, 3, 0)], 1),
+        quad("body", "body", [(-1, -1, 0), (1, -1, 0), (1, 3, 0), (-1, 3, 0)], 1),  # rear wall (+Z outward)
+        quad("doorL", "body", [(-1, -1, -2), (-1, -1, 0), (-1, 3, 0), (-1, 3, -2)], 1),  # left wall (-X outward)
+        quad("doorR", "body", [(1, -1, -2), (1, 3, -2), (1, 3, 0), (1, -1, 0)], 1),  # right wall (+X outward)
+        quad("roof", "body", [(-1, 3, -2), (-1, 3, 0), (1, 3, 0), (1, 3, -2)], 1),  # roof (+Y outward)
     ]
     c = chase.ChaseCabin(Placement(dy=-0.6, dz=0.0), box, 1)
     whole, ring, rear = chase.cull_for_chase(c, {"seatL": seat}, resolution=64)
@@ -2620,7 +2620,8 @@ def test_parked_right_look_uses_only_p583_and_keeps_previous_samples():
         return visibility.cull_offsets(patch_vo3d(VO3D(1, {}).build(), {542: 0.10, 583: advance}))
 
     original = offsets(0.0)
-    assert len(original) == 12
+    assert len(original) == 14
+    assert (0.0, 0.07, -0.10) in original and (0.0, 0.125, -0.10) in original
     assert offsets(0.10) == original  # already sampled by sway, including float32 rounding
     assert offsets(0.15) == [
         *original[:7],
@@ -2630,10 +2631,13 @@ def test_parked_right_look_uses_only_p583_and_keeps_previous_samples():
         (0.0, 0.07, 0.15),
         (0.0, -0.07, 0.15),
         (0.0, 0.0, -0.15),
+        (0.0, 0.07, -0.10),
+        (0.0, 0.125, -0.10),
     ]
     clio = visibility.cull_offsets(patch_vo3d(VO3D(1, {}).build(), {542: 0.175, 583: 0.20}))
-    assert clio[-1] == (0.0, 0.0, -0.20)
-    assert len(clio) == 13 and (0.0, 0.0, 0.30) in clio
+    assert (0.0, 0.0, -0.20) in clio
+    assert (0.0, 0.07, -0.175) in clio and (0.0, 0.125, -0.175) in clio
+    assert len(clio) == 15 and (0.0, 0.0, 0.30) in clio
     assert visibility.cull_offsets() == visibility.CULL_OFFSETS
 
 
@@ -2644,23 +2648,27 @@ def test_steady_state_speed_forward_eye_uses_p542_past_sway_and_p583():
     def offsets(p542, p583):
         return visibility.cull_offsets(patch_vo3d(VO3D(1, {}).build(), {542: p542, 583: p583}))
 
-    # p542 <= max(0.100, p583): unchanged (including float32 rounding of 0.10 and p542 == p583)
-    assert len(offsets(0.10, 0.0)) == 12
-    assert len(offsets(0.10, 0.10)) == 12
+    # p542 <= max(0.100, p583): no extra neutral -p542 eye, plus combined (+dy/+p461, -p542) corners
+    assert len(offsets(0.10, 0.0)) == 14
+    assert len(offsets(0.10, 0.10)) == 14
     clio = offsets(0.175, 0.20)  # host 179
-    assert len(clio) == 13 and clio[-1] == (0.0, 0.0, -0.20) and (0.0, 0.0, -0.175) not in clio
+    assert len(clio) == 15 and (0.0, 0.0, -0.20) in clio and (0.0, 0.0, -0.175) not in clio
+    assert (0.0, 0.07, -0.175) in clio and (0.0, 0.125, -0.175) in clio
     ipace = offsets(0.20, 0.20)  # host 250
-    assert len(ipace) == 13 and ipace[-1] == (0.0, 0.0, -0.20)
+    assert len(ipace) == 15 and (0.0, 0.0, -0.20) in ipace
+    assert (0.0, 0.07, -0.20) in ipace and (0.0, 0.125, -0.20) in ipace
 
-    # p542 > max(0.100, p583): 12 -> 13 eyes when p583 <= 0.10 (host 134 LP700-4 / F50)
+    # p542 > max(0.100, p583): 14 -> 15 eyes when p583 <= 0.10 (host 134 LP700-4 / F50)
     lp700 = offsets(0.15, 0.10)
-    assert len(lp700) == 13 and lp700[-1] == (0.0, 0.0, -0.15)
+    assert len(lp700) == 15 and (0.0, 0.0, -0.15) in lp700
+    assert (0.0, 0.07, -0.15) in lp700 and (0.0, 0.125, -0.15) in lp700
     assert (0.0, 0.0, -0.10) in lp700 and (0.0, 0.0, 0.25) in lp700
 
-    # p542 > max(0.100, p583): 13 -> 14 eyes when p583 > 0.10 (host 135 DBS, host 286)
+    # p542 > max(0.100, p583): 15 -> 16 eyes when p583 > 0.10 (host 135 DBS, host 286)
     dbs = offsets(0.175, 0.15)
-    assert len(dbs) == 14
-    assert dbs[-2] == (0.0, 0.0, -0.15) and dbs[-1] == (0.0, 0.0, -0.175)
+    assert len(dbs) == 16
+    assert (0.0, 0.0, -0.15) in dbs and (0.0, 0.0, -0.175) in dbs
+    assert (0.0, 0.07, -0.175) in dbs and (0.0, 0.125, -0.175) in dbs
     assert (0.0, 0.0, 0.275) in dbs
 
     # No-host preview set remains 12 eyes
@@ -2677,7 +2685,7 @@ def test_steady_state_speed_forward_eye_reveals_occluded_forward_trim():
     # x=seat+0.55 at z = -0.15 + (-0.16) * (0.55 / 0.25) = -0.502; from z=-0.175 it reaches
     # z = -0.175 + (-0.135) * (0.55 / 0.25) = -0.472, clearing the trim at z in [-0.495, -0.478].
     def panel(name, x, z0, z1):
-        return _quad_section(name, [(x, -0.3, z0), (x, 0.3, z0), (x, 0.3, z1), (x, -0.3, z1)])
+        return _quad_section(name, [(x, -0.3, z0), (x, -0.3, z1), (x, 0.3, z1), (x, 0.3, z0)])
 
     place = Placement(dy=-0.4, dz=0.05)
     for seat in (-0.35, 0.35):
@@ -2686,8 +2694,10 @@ def test_steady_state_speed_forward_eye_reveals_occluded_forward_trim():
         params = cockpit.camera_params(eye, eye[0])
         data = patch_vo3d(VO3D(1, {}).build(), {**params, 542: 0.175, 583: 0.15})
         eyes = [(seat + x, y, z) for x, y, z in visibility.cull_offsets(data)]
-        assert place.point(eyes[-1]) == (eye[0], eye[1], eye[2] + 0.175)
-        old = visibility.visible_triangles(sections, eyes[:-1], resolution=64)
+        fwd_eye = (seat, 0.0, -0.175)
+        assert fwd_eye in eyes and place.point(fwd_eye) == (eye[0], eye[1], eye[2] + 0.175)
+        without_fwd = [e for e in eyes if e[2] > -0.175 + 1e-6]
+        old = visibility.visible_triangles(sections, without_fwd, resolution=64)
         new = visibility.visible_triangles(sections, eyes, resolution=64)
         assert old == {(0, 0): {0, 1}}
         assert new == {**old, (1, 0): {0, 1}}
@@ -2698,21 +2708,23 @@ def test_parked_right_look_reveals_trim_from_either_seat_without_losing_other_fa
     from dsfforza.convert.dsf_common import Placement
     from dsfforza.formats.vo3d import VO3D, patch_vo3d
 
-    # Right-side trim behind the forward edge of a pillar. From z=-0.10,
-    # rays cross the pillar at z >= -0.285. From z=-0.20 they clear its edge.
+    # Right-side trim behind the forward edge of a pillar. From z=-0.175,
+    # rays cross the pillar at z >= -0.445. From z=-0.20 they clear its edge to z=-0.42.
     def panel(name, x, z0, z1):
-        return _quad_section(name, [(x, -0.3, z0), (x, 0.3, z0), (x, 0.3, z1), (x, -0.3, z1)])
+        return _quad_section(name, [(x, -0.3, z0), (x, -0.3, z1), (x, 0.3, z1), (x, 0.3, z0)])
 
     place = Placement(dy=-0.4, dz=0.05)
     for seat in (-0.35, 0.35):
-        sections = [panel("pillar", seat + 0.3, -0.31, 0.4), panel("trim", seat + 0.6, -0.47, -0.44)]
+        sections = [panel("pillar", seat + 0.3, -0.31, 0.4), panel("trim", seat + 0.6, -0.44, -0.425)]
         eye = place.point((seat, 0.0, 0.0))
         params = cockpit.camera_params(eye, eye[0])
         assert params[433] == 0 and params[434] == params[431] and params[435] < 0
         data = patch_vo3d(VO3D(1, {}).build(), {**params, 542: 0.175, 583: 0.20})
         eyes = [(seat + x, y, z) for x, y, z in visibility.cull_offsets(data)]
-        assert place.point(eyes[-1]) == (eye[0], eye[1], eye[2] + 0.20)
-        old = visibility.visible_triangles(sections, eyes[:-1], resolution=64)
+        right_eye = (seat, 0.0, -0.20)
+        assert right_eye in eyes and place.point(right_eye) == (eye[0], eye[1], eye[2] + 0.20)
+        without_right = [e for e in eyes if e[2] > -0.20 + 1e-6]
+        old = visibility.visible_triangles(sections, without_right, resolution=64)
         new = visibility.visible_triangles(sections, eyes, resolution=64)
         assert old == {(0, 0): {0, 1}}
         assert new == {**old, (1, 0): {0, 1}}
@@ -4178,7 +4190,7 @@ def test_visible_triangles_animated_keeps_raised_and_mid_sweep_pods():
     def _v(p):
         return carbin.Vertex(p, (0.5, 0.5), (0.0, 0.0), (0.0, 1.0, 0.0))
 
-    # Bonnet plane at y = 0.0, z in [-2.5, -0.5], x in [-1.0, 1.0] (driver eye at (0, 0.4, 0)).
+    # Stationary nose/cowl plane at y = 0.0, z in [-2.5, -0.5], x in [-1.0, 1.0] (driver eye at (0, 0.4, 0)).
     bonnet_v = [
         _v((-1.0, 0.0, -0.5)),
         _v((1.0, 0.0, -0.5)),
@@ -4186,7 +4198,7 @@ def test_visible_triangles_animated_keeps_raised_and_mid_sweep_pods():
         _v((-1.0, 0.0, -2.5)),
     ]
     bonnet = carbin.Section(
-        "hooda",
+        "body",
         (0, 0, 0),
         (0, 0, 0),
         (0, 0, 0),
@@ -4414,9 +4426,9 @@ def test_swap_classifier_and_cull_swap_up_isolate_down_and_main_atlases():
     def _v(p):
         return carbin.Vertex(p, (0.5, 0.5), (0.0, 0.0), (0.0, 1.0, 0.0))
 
-    # Bonnet at y = 0.0, z in [-2.5, -0.5]
+    # Stationary nose plane at y = 0.0, z in [-2.5, -0.5]
     hood = carbin.Section(
-        "hooda",
+        "body",
         (0, 0, 0),
         (0, 0, 0),
         (0, 0, 0),
@@ -6067,9 +6079,9 @@ def test_shell_resident_popup_panel_resolve_cull_and_open_sky():
     def _v(p, n=(0.0, 1.0, 0.0)):
         return carbin.Vertex(p, (0.5, 0.5), (0.0, 0.0), n)
 
-    # Bonnet cowl blocking the eye from seeing below y = 0.45 at z = -1.8.
+    # Stationary cowl/nose deck blocking the eye from seeing below y = 0.45 at z = -1.8.
     hood = carbin.Section(
-        "hooda",
+        "body",
         (0, 0, 0),
         (0, 0, 0),
         (0, 0, 0),
@@ -6081,7 +6093,7 @@ def test_shell_resident_popup_panel_resolve_cull_and_open_sky():
         ],
         subsections=[carbin.SubSection("body", 1, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2, 0, 2, 3])],
     )
-    # Pod tucked below the hood at rest (y = 0.30, z = -1.85), swinging above y = 0.45 when rotated +54 deg about +X.
+    # Pod tucked below the deck at rest (y = 0.30, z = -1.85), swinging above y = 0.45 when rotated +54 deg about +X.
     pod = carbin.Section(
         "headlightLdown",
         (0, 0, 0),
@@ -6095,13 +6107,13 @@ def test_shell_resident_popup_panel_resolve_cull_and_open_sky():
         subsections=[carbin.SubSection("body", 1, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2])],
     )
     eyes = [(0.0, 0.52, -0.4)]
-    # Without sweep poses, the tucked pod is occluded by the hood and culled away.
+    # Without sweep poses, the tucked pod is occluded by the deck and culled away.
     rest_only = ci._cull_shell([hood, pod], 1, [], set(), frozenset(), eyes, 128)
-    assert [s.name for s in rest_only] == ["hooda"]
+    assert [s.name for s in rest_only] == ["body"]
     # With POPUP_CULL_FRACS sweep poses, the raised pod survives culling!
     poses = {"headlightLdown": tuple(popup_forza_matrix(cf.popup_panels[0], place, f) for f in POPUP_CULL_FRACS)}
     swept = ci._cull_shell([hood, pod], 1, [], set(), frozenset(), eyes, 128, shell_popup_poses=poses)
-    assert [s.name for s in swept] == ["hooda", "headlightLdown"]
+    assert [s.name for s in swept] == ["body", "headlightLdown"]
 
     # Open-pose sky AO merge at lod=1 lifts an occluded stowed pod's sky visibility.
     # Solid bonnet slab (y = 0.42 entry face + y = 0.44 exit face) occludes the stowed pod (y = 0.30).

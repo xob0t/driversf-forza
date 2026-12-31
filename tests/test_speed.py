@@ -289,26 +289,41 @@ def test_nearest_pairs_match_nearest_pair():
 
 
 def _visible_reference(sections, eyes, resolution=256, near_keep=0.25, tiny_slack=0.03):
-    """The original per-pixel loops of cockpit.visible_triangles."""
-    from dsfforza.convert import forza_materials as fm
+    """The original per-pixel loops of cockpit.visible_triangles (with D3DCULL_CW back-face culling)."""
+    from dsfforza.convert.cockpit.visibility import _non_occluding
 
     tris, glass = [], set()
     for si, s in enumerate(sections):
         for ui, sub in enumerate(s.subsections):
             if sub.lod != 0:
                 continue
-            is_glass = fm.classify_cockpit(sub.material)[0] == fm.GLASS or fm.technique_source(
-                sub.material
-            ).lower() in ("z_gauge_emissive_alpha", "interior_banner.fh4")
+            is_glass = _non_occluding(sub.material, 0)
             pool = s.lod0_vertices
             for k, t in enumerate(sub.triangles()):
                 if is_glass:
                     glass.add(len(tris))
                 tris.append(((si, ui), k, tuple(pool[i].position for i in t), tuple((si, i) for i in t)))
+    face_n = []
+    for t in tris:
+        p0, p1, p2 = t[2]
+        e1 = (p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2])
+        e2 = (p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2])
+        face_n.append(
+            (
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            )
+        )
     seen = set(glass)
     half = resolution / 2
     for eye in eyes:
         rel = [tuple(tuple(p[a] - eye[a] for a in range(3)) for p in t[2]) for t in tris]
+        back = {
+            n
+            for n, r in enumerate(rel)
+            if (face_n[n][0] * r[0][0] + face_n[n][1] * r[0][1] + face_n[n][2] * r[0][2]) >= 0.0
+        }
         for n, r in enumerate(rel):
             if min(x * x + y * y + z * z for x, y, z in r) < near_keep * near_keep:
                 seen.add(n)
@@ -317,7 +332,7 @@ def _visible_reference(sections, eyes, resolution=256, near_keep=0.25, tiny_slac
             depth = [0.0] * (resolution * resolution)
             tiny = []
             for n, r in enumerate(rel):
-                if n in glass:
+                if n in glass or n in back:
                     continue
                 covered, best = False, None
                 for pts in cockpit._face_parts(r, axis, sign, half):
