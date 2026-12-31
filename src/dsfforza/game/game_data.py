@@ -12,6 +12,7 @@ things that came from earlier research steps on the developer's machine:
 - out/db/fh1_gamedb.slt, out/db/fm4_gamedb.slt and out/cache/<game>/gamedb.slt:
   each game's Media/db/gamedb.slt from its disc.
 - out/db/{fh1,fm4}_emblem.xds: the original garage title marks for cache-only builds.
+- out/db/xbox_logos.zip: Xbox manufacturer logo XDS textures and FM4 DLC icon keys for cache-only builds.
 
     uv run dsff game_data prepare --game "<game folder>" [--iso a.iso ...]
     uv run dsff game_data vehiclestats "<game>/media/ScriptsLuaScripts.fchunk" out/vs.lua
@@ -24,8 +25,11 @@ tools find dngvehicles.sp, gui.sp, Fonts.fchunk and global.fchunk there
 from __future__ import annotations
 
 import argparse
+import io
+import json
 import struct
 import sys
+import zipfile
 from contextlib import closing
 from pathlib import Path
 
@@ -274,10 +278,27 @@ EMBLEM_SOURCES = {
     "FM4": ("Media/UI/Textures.zip", "UI4/Logos/Forza/FM4_Logo.xds"),
     "FH1": ("media/ui/textures/Horizon.zip", "E3/E3LargeLogo.xds"),
 }
+XBOX_LOGO_FOLDERS = ("Manufacturer_Logos_LG", "Manufacturer_Logos", "Manufacturer_Logos_I")
+XBOX_LOGO_SOURCES = (
+    ("FH1", "media/ui/Textures.zip"),
+    ("FM4", "Media/UI/Textures.zip"),
+)
+XBOX_LOGO_DLC_KEYS = "dlc_keys.json"
+_XBOX_LOGO_DIRS = frozenset(f"ui4/logos/{folder.lower()}" for folder in XBOX_LOGO_FOLDERS)
 
 
 def emblem_cache_path(game: str) -> Path:
     return REPO / "out" / "db" / f"{game.lower()}_emblem.xds"
+
+
+def xbox_logos_cache_path() -> Path:
+    return REPO / "out" / "db" / "xbox_logos.zip"
+
+
+def _is_xbox_logo(name: str) -> bool:
+    low = name.replace("\\", "/").lower()
+    parent, sep, leaf = low.rpartition("/")
+    return bool(sep) and parent in _XBOX_LOGO_DIRS and leaf.startswith("l_man_") and leaf.endswith("_logo.xds")
 
 
 def _disc_emblem(iso: Path, archive: str, member: str) -> bytes:
@@ -288,6 +309,72 @@ def _disc_emblem(iso: Path, archive: str, member: str) -> bytes:
         ui = ForzaZip(stream)
         names = {entry.filename.lower(): entry for entry in ui.entries()}
         return ui.read(names[member.lower()])
+
+
+def _collect_disc_logos(iso: Path, archive: str, prefix: str, logos: dict[str, bytes]) -> None:
+    from dsfforza.formats.forzazip import ForzaZip
+    from dsfforza.formats.xiso import XIso
+
+    with closing(XIso(iso)) as image, image.open(image.find(archive)) as stream:
+        ui = ForzaZip(stream)
+        for entry in ui.entries():
+            if not _is_xbox_logo(entry.filename):
+                continue
+            low = entry.filename.replace("\\", "/").lower()
+            key = f"{prefix}/{low}"
+            if key not in logos:
+                logos[key] = ui.read(entry)
+
+
+def _write_xbox_logos_zip(target: Path, logos: dict[str, bytes], dlc_keys: dict[str, str]) -> None:
+    from dsfforza.build import _fs
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in sorted(logos.items()):
+            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            zf.writestr(info, data)
+        keys_info = zipfile.ZipInfo(XBOX_LOGO_DLC_KEYS, date_time=(1980, 1, 1, 0, 0, 0))
+        keys_info.compress_type = zipfile.ZIP_DEFLATED
+        zf.writestr(keys_info, json.dumps(dlc_keys, sort_keys=True).encode("utf-8"))
+    _fs.write_atomic(target, buf.getvalue(), keep_if_locked=True)
+
+
+def _prepare_logos(isos: list[Path], log, *, force: bool) -> dict[str, Path]:
+    from dsfforza.build import fm4_dlc, forza_roster
+
+    target = xbox_logos_cache_path()
+    discs = forza_roster.game_discs(isos)
+    has_discs = any(discs.get(game) for game, _ in XBOX_LOGO_SOURCES)
+    if has_discs and (force or not target.is_file()):
+        logos: dict[str, bytes] = {}
+        for game, archive in XBOX_LOGO_SOURCES:
+            iso = discs.get(game)
+            if not iso:
+                continue
+            try:
+                _collect_disc_logos(iso, archive, game.lower(), logos)
+            except (KeyError, OSError, ValueError):
+                log(f"warning: missing {game} logo archive {archive} on {iso.name}")
+        dlc_keys: dict[str, str] = {}
+        packs = fm4_dlc.packages(REPO / "assets")
+        if packs:
+            pack_ui = fm4_dlc.PackUI.cached(packs)
+            dlc_keys = dict(pack_ui.keys)
+            for name in sorted(pack_ui.files):
+                if not _is_xbox_logo(name):
+                    continue
+                low = name.replace("\\", "/").lower()
+                dest = f"dlc/{low}"
+                if dest not in logos:
+                    data = pack_ui.read(name)
+                    if data is not None:
+                        logos[dest] = data
+        if logos:
+            _write_xbox_logos_zip(target, logos, dlc_keys)
+            log(f"wrote {target} ({len(logos)} logos, {len(dlc_keys)} DLC keys)")
+    return {"xbox logos": target} if target.is_file() else {}
 
 
 def _prepare_emblems(isos: list[Path], log, *, force: bool) -> dict[str, Path]:
@@ -333,6 +420,7 @@ def prepare(game: Path, isos: list[Path], log=print, force: bool = False) -> dic
         log(f"wrote {target} from {package.name}")
         done[f"vehiclestats ({variant})"] = target
     done.update(_prepare_emblems(isos, log, force=force))
+    done.update(_prepare_logos(isos, log, force=force))
     for name in ("FH1", "FM4"):
         cached = port_car.extract_gamedb(isos, name, REPO / "out" / "cache")
         if cached is None:

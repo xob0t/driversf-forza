@@ -222,6 +222,62 @@ class PlanTest(unittest.TestCase):
         self.assertIn("ModelGlyph", hud[12])
         self.assertIn(hud[12]["ModelGlyph"], glyphs)
 
+    def test_maker_badge_prefers_canonical_then_newer_game_then_id(self):
+        def make_car(cid: int, media: str, maker_group: str, game: str | None, *, with_badge: bool = True) -> dict:
+            folder = self.tmp / f"{cid}_{media}"
+            folder.mkdir()
+            if with_badge:
+                (folder / "badge.png").write_bytes(xds.png_bytes(4, 3, bytearray([cid % 256] * 48)))
+            source = {"media": media}
+            if game is not None:
+                source["game"] = game
+            return {
+                "id": cid,
+                "key": f"forza.{(game or 'other').lower()}.{media}",
+                "manifest": {
+                    "names": {"maker_group": maker_group, "model": f"M{cid}", "family": None},
+                    "source": source,
+                },
+                "folder": folder,
+            }
+
+        cars = [
+            # Mixed canonical BMW: FM4 (id 10), FH1 (id 20), FH4 (id 950) -> FH4 wins despite highest ID
+            make_car(10, "BMW_FM4", "BMW", "FM4"),
+            make_car(20, "BMW_FH1", "BMW", "FH1"),
+            make_car(950, "BMW_FH4", "BMW", "FH4"),
+            # Mixed canonical SAAB: FM4 (id 11), FH1 (id 30) -> FH1 beats FM4
+            make_car(11, "SAAB_FM4", "SAAB", "FM4"),
+            make_car(30, "SAAB_FH1", "SAAB", "FH1"),
+            # Canonical FM4 (id 50) beats alias FH4 ("POR", id 900)
+            make_car(50, "POR_FM4", "PORSCHE", "FM4"),
+            make_car(900, "POR_FH4_ALIAS", "POR", "FH4"),
+            # Alias FH4 ("VW", id 920) beats alias FM4 ("VW", id 12) when no canonical badge exists
+            make_car(12, "VW_FM4_ALIAS", "VW", "FM4"),
+            make_car(920, "VW_FH4_ALIAS", "VW", "FH4"),
+            # Missing badge.png on FH4 falls back to FH1
+            make_car(930, "HON_FH4_NO_BADGE", "HONDA", "FH4", with_badge=False),
+            make_car(40, "HON_FH1", "HONDA", "FH1"),
+            # Same game + canonical breaks ties by lowest ID
+            make_car(960, "FER_FH4_HI", "FERRARI", "FH4"),
+            make_car(940, "FER_FH4_LO", "FERRARI", "FH4"),
+            # Vanilla maker still mapped in groups without emitting a badge
+            make_car(15, "NIS_FM4", "NISSAN", "FM4"),
+        ]
+        groups, badges = car_gui._maker_groups(cars, self.makes)
+        self.assertEqual(groups[10], "BMW")
+        self.assertEqual(groups[950], "BMW")
+        self.assertEqual(groups[900], "PORSCHE")
+        self.assertEqual(groups[920], "VOLKSWAGEN")
+        self.assertEqual(groups[15], "NISSAN")
+        self.assertNotIn("NISSAN", badges)
+        self.assertEqual(badges["BMW"], self.tmp / "950_BMW_FH4" / "badge.png")
+        self.assertEqual(badges["SAAB"], self.tmp / "30_SAAB_FH1" / "badge.png")
+        self.assertEqual(badges["PORSCHE"], self.tmp / "50_POR_FM4" / "badge.png")
+        self.assertEqual(badges["VOLKSWAGEN"], self.tmp / "920_VW_FH4_ALIAS" / "badge.png")
+        self.assertEqual(badges["HONDA"], self.tmp / "40_HON_FH1" / "badge.png")
+        self.assertEqual(badges["FERRARI"], self.tmp / "940_FER_FH4_LO" / "badge.png")
+
     def test_hud_lua_and_clear(self):
         game = self.tmp / "game"
         (game / car_gui.GENERATED).mkdir(parents=True)

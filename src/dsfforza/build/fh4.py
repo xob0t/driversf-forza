@@ -14,6 +14,7 @@ import sqlite3
 import struct
 import sys
 import zipfile
+import zlib
 from dataclasses import asdict, dataclass
 from functools import cached_property, lru_cache
 from pathlib import Path
@@ -341,15 +342,52 @@ def emblem(cars):
     return gui.picture_dds(gui.forza_emblem_tile(logo), template())
 
 
+def _identity(row):
+    """Canonical (make, year, model) identity when a row carries all three fields, else None."""
+    make, year, model = row.get("make"), row.get("year"), row.get("model")
+    if (
+        not isinstance(make, str)
+        or not isinstance(model, str)
+        or type(year) is not int
+        or not make.strip()
+        or not model.strip()
+    ):
+        return None
+    norm_model = " ".join(model.split()).casefold()
+    norm_make = gui.dsf_make(" ".join(make.split()), norm_model).casefold()
+    return (norm_make, year, norm_model)
+
+
+def _package_names(path: Path) -> dict:
+    """Read (make, year, model) from a .dsfcar manifest when present; empty dict for stubs."""
+    try:
+        with zipfile.ZipFile(path) as zf:
+            raw = json.loads(zf.read(dsfcar.MANIFEST).decode("utf-8"))
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile, zlib.error):
+        return {}
+    names = raw.get("names") if isinstance(raw, dict) else None
+    if not isinstance(names, dict):
+        return {}
+    return {k: names[k] for k in ("make", "year", "model") if names.get(k) is not None}
+
+
 def preferred(base, additions):
-    """Keep unrelated package keys. Replace every same-media edition with one FH4 entry."""
+    """Keep unrelated package keys. Replace every same-media or exact (make, year, model)
+    edition with the supplied FH4 entries."""
     media = set()
+    identities = set()
     for row in additions:
         name = row["media"].casefold()
         if row["game"] != "FH4" or name in media:
             raise ValueError(f"Expected one FH4 package per media name: {name}")
         media.add(name)
-    return [row for row in base if row["media"].casefold() not in media] + additions
+        if (ident := _identity(row)) is not None:
+            identities.add(ident)
+    return [
+        row
+        for row in base
+        if row["media"].casefold() not in media and ((ident := _identity(row)) is None or ident not in identities)
+    ] + additions
 
 
 def roster_plan(rows, old_ids, available):
@@ -410,9 +448,22 @@ def stage(base, packages, out, *, roster_state=None):
             raise ValueError("FH4 packages use inconsistent game emblems")
         if data["key"] != dsfcar.key_of("FH4", source["media"]) or dsfcar.EMBLEM not in images:
             raise ValueError(f"Expected an FH4 car with game emblem: {path}")
-        additions.append({"game": source["game"], "media": source["media"], "name": data["names"]["display"]})
+        names = data["names"]
+        additions.append(
+            {
+                "game": source["game"],
+                "media": source["media"],
+                "name": names["display"],
+                "make": names["make"],
+                "year": names.get("year"),
+                "model": names["model"],
+            }
+        )
         sources[data["key"]] = path
-    selected = preferred(manifest["cars"], additions)
+    base_rows = [
+        {**row, **_package_names(sources[dsfcar.key_of(row["game"], row["media"])])} for row in manifest["cars"]
+    ]
+    selected = preferred(base_rows, additions)
     if roster_state:
         from dsfforza.build import car_manager
 

@@ -85,14 +85,18 @@ def test_paint_mixes_by_view_angle():
 def test_forza_ui_without_the_fh1_disc():
     """A build from FM4 discs only (install.ps1 -Iso <FM4 disc>): the GUI step looked for
     assets/Forza.Horizon.XBOX360.iso by name and failed, so the cars got no hud.lua and
-    showed another car's nameplate (issue #98). Without the discs: no logos, text badges."""
-    ui = g.ForzaUI.of([])
-    assert ui.logo("Ford") is None and ui.thumbnail(1) is None
-    assert g.forza_emblem_logo(ui).w > 0  # a text badge
-    ui.close()
-    ui = g.ForzaUI(None, REPO / "no such.iso")
-    assert ui.logo("Renault") is None
-    ui.close()
+    showed another car's nameplate (issue #98). Without discs or cached logos: no logos, text badges."""
+    from unittest import mock
+
+    missing = REPO / "out" / "db" / "__missing_xbox_logos__.zip"
+    with mock.patch.object(g.sources, "xbox_logos_cache_path", return_value=missing):
+        ui = g.ForzaUI.of([])
+        assert ui.logo("Ford") is None and ui.thumbnail(1) is None
+        assert g.forza_emblem_logo(ui).w > 0  # a text badge
+        ui.close()
+        ui = g.ForzaUI(None, REPO / "no such.iso")
+        assert ui.logo("Renault") is None
+        ui.close()
 
 
 def test_stock_nameplate_normalized_fallback():

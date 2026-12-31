@@ -347,6 +347,40 @@ class Native(unittest.TestCase):
         with self.assertRaises(ValueError):
             command.preferred(old, new + new)
 
+    def test_preferred_drops_exact_make_year_model_duplicates_only(self):
+        base = [
+            {"game": "FH1", "media": "FIA_595_68", "make": "ABARTH", "year": 1968, "model": "595 ESSEESSE"},
+            {"game": "FH1", "media": "FOR_ShelbyGT500_13", "make": "FORD", "year": 2013, "model": "SHELBY GT500"},
+            {"game": "FH1", "media": "AUS_MiniCooperS_65", "make": "MINI", "year": 1965, "model": "COOPER S"},
+            {"game": "FH1", "media": "AUS_ShowCaseMiniCooperS_65", "make": "MINI", "year": 1965, "model": "COOPER S"},
+            {"game": "FH1", "media": "VW_IECorrado_95", "make": "VOLKSWAGEN", "year": 1995, "model": "CORRADO VR6"},
+            {"game": "FM4", "media": "POR_Alias_12", "make": "POR", "year": 2012, "model": "911 GT2 RS"},
+            # Distinct trims / years / makes must stay.
+            {"game": "FH1", "media": "PEU_ShowCase205T16_84", "make": "PEUGEOT", "year": 1984, "model": "205 TURBO 16"},
+            {"game": "FM4", "media": "FIA_595_69", "make": "ABARTH", "year": 1969, "model": "595 ESSEESSE"},
+        ]
+        additions = [
+            {"game": "FH4", "media": "FIA_595SS_68", "make": "Abarth", "year": 1968, "model": "595 esseesse"},
+            {"game": "FH4", "media": "FOR_MustangGT500_13", "make": "Ford", "year": 2013, "model": "Shelby GT500"},
+            {"game": "FH4", "media": "MIN_CooperS_65", "make": "MINI", "year": 1965, "model": "Cooper S"},
+            {"game": "FH4", "media": "VW_Corrado_95", "make": "Volkswagen", "year": 1995, "model": "Corrado VR6"},
+            {"game": "FH4", "media": "POR_911GT2RS_12", "make": "Porsche", "year": 2012, "model": "911 GT2 RS"},
+            {
+                "game": "FH4",
+                "media": "PEU_205T16_HE_84",
+                "make": "Peugeot",
+                "year": 1984,
+                "model": "205 Turbo 16 Forza Edition",
+            },
+            # Two distinct FH4 media editions sharing (make, year, model) stay intact.
+            {"game": "FH4", "media": "AUS_FX4_64", "make": "Austin", "year": 1964, "model": "FX4 Taxi"},
+            {"game": "FH4", "media": "AUS_FX4_Stories_64", "make": "Austin", "year": 1964, "model": "FX4 Taxi"},
+        ]
+        selected = command.preferred(base, additions)
+        self.assertEqual(
+            [r["media"] for r in selected], ["PEU_ShowCase205T16_84", "FIA_595_69"] + [r["media"] for r in additions]
+        )
+
     def test_repeat_preserves_edges_and_gradient(self):
         xyz = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], float)
         normals = np.tile([0, 0, 1.0], (3, 1))

@@ -254,6 +254,61 @@ class FleetTests(unittest.TestCase):
         self.assertTrue(car_compression.is_compressed(sp))
         self.assertIn(car_compression.CAPABILITY, manifest["requires"])
 
+    def test_stage_deduplicates_exact_make_year_model_from_base_packages(self):
+        import json
+        import zipfile
+
+        from dsfforza.build import install_ops
+
+        spec_595 = replace(SPEC, media="FIA_595SS_68", make="Abarth", model="595 esseesse", year=1968)
+        built = self.root / "built-595"
+        fh4.build_package(self.cars, built, spec_595, merged_archive=False)
+        (pkg,) = (built / "packages").glob("*.dsfcar")
+
+        base = self.root / "base-595"
+        (base / "packages").mkdir(parents=True)
+        for media, make, model, year in (
+            ("FIA_595_68", "ABARTH", "595 ESSEESSE", None),  # null year in car.json must not clobber manifest year
+            ("KEEP_Car_99", "ABARTH", "595 ESSEESSE", 1969),
+        ):
+            with zipfile.ZipFile(base / "packages" / f"forza.fh1.{media}.dsfcar", "w") as zf:
+                zf.writestr(
+                    dsfcar.MANIFEST,
+                    json.dumps({"names": {"make": make, "model": model, "year": year}}),
+                )
+        (base / "dngvehicles.json").write_text(
+            json.dumps(
+                {
+                    "cars": [
+                        {"game": "FH1", "media": "FIA_595_68", "name": "Fiat 595 (1968)", "year": 1968},
+                        {"game": "FH1", "media": "KEEP_Car_99", "name": "Fiat 595 (1969)", "year": 1969},
+                    ],
+                    "vanilla_sha256": install_ops.VANILLA_ARCHIVE_SHA256,
+                }
+            ),
+            encoding="utf-8",
+        )
+        staged = self.root / "staged-595"
+        fh4.stage(base, [pkg], staged)
+        manifest = json.loads((staged / "dngvehicles.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            [(r["game"], r["media"]) for r in manifest["cars"]],
+            [("FH1", "KEEP_Car_99"), ("FH4", "FIA_595SS_68")],
+        )
+
+        # Missing names.year on an FH4 addition package must not crash stage().
+        data, car_sp, imgs = dsfcar.read(pkg)
+        data["names"].pop("year", None)
+        no_year_pkg = self.root / "no-year" / pkg.name
+        dsfcar.write(no_year_pkg, data, car_sp, imgs)
+        staged_no_year = self.root / "staged-no-year"
+        fh4.stage(base, [no_year_pkg], staged_no_year)
+        manifest_ny = json.loads((staged_no_year / "dngvehicles.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            [(r["game"], r["media"]) for r in manifest_ny["cars"]],
+            [("FH1", "FIA_595_68"), ("FH1", "KEEP_Car_99"), ("FH4", "FIA_595SS_68")],
+        )
+
     def test_worker_reuses_vanilla_across_lint_failure(self):
         from dsfforza.convert import trim_art
         from dsfforza.convert.forza2dsf import wheels

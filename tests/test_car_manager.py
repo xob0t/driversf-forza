@@ -326,6 +326,66 @@ class ManagerTest(unittest.TestCase):
         state = json.loads((self.game / car_manager.CARS_DIR / car_manager.STATE).read_text())
         self.assertTrue(state["cars"]["forza.fh1.CAR_A_10"]["enabled"])
 
+    def test_batch_install_orders_fh4_before_fh1_before_fm4_preserving_reservations(self):
+        """Fresh batch installs allocate lower IDs to FH4, then FH1, then FM4, then other
+        games (preserving relative order within each game), while existing reservations keep
+        their IDs untouched."""
+
+        def write_game_pkg(folder: Path, game: str, media: str, filename: str | None = None) -> Path:
+            key = dsfcar.key_of(game, media)
+            sp = car_sp(self.tmp / f"{game}_{media}.sp")
+            m = manifest(key=key, version=1)
+            m["source"] = {"pipeline": "test", "game": game, "media": media}
+            images = {dsfcar.PICTURE: dds(), dsfcar.BADGE: png(58, 58), dsfcar.PLATE: png(98, 34)}
+            return dsfcar.write(folder / (filename or f"{key}{dsfcar.SUFFIX}"), m, sp, images)
+
+        # Pre-reserve an existing FM4 car on ID 3 (then remove it so ID 3 stays reserved).
+        reserved_pkg = write_game_pkg(self.tmp, "FM4", "OLD_FM4_99")
+        m = self.manager()
+        old_key = m.install(reserved_pkg)
+        self.assertEqual(m.state["ids"][old_key], 3)
+        m.remove(old_key)
+
+        folder = self.tmp / "mixed_pkgs"
+        folder.mkdir()
+        # Alphabetically forza.fh1.* sorts before forza.fh4.* and forza.fm4.*
+        write_game_pkg(folder, "FM4", "OLD_FM4_99")
+        write_game_pkg(folder, "FM4", "FM4_A_10")
+        write_game_pkg(folder, "FM4", "FM4_B_10")
+        write_game_pkg(folder, "FH1", "FH1_A_10")
+        write_game_pkg(folder, "FH1", "FH1_B_10")
+        write_game_pkg(folder, "FH4", "FH4_A_10")
+        write_game_pkg(folder, "FH4", "FH4_B_10")
+        write_game_pkg(folder, "OTHER", "OTH_A_10", filename="custom_other.dsfcar")
+
+        car_manager.main(["--game", str(self.game), "install", str(folder)])
+        state = self.state_on_disk()
+        ids = state["ids"]
+        # Existing reservation kept ID 3 untouched.
+        self.assertEqual(ids["forza.fm4.OLD_FM4_99"], 3)
+        # Newly allocated IDs (free after archive {1,2,4,62} and reserved {3}: 5, 6, 7, 8, 9, 10, 11)
+        self.assertEqual(
+            [
+                ids["forza.fh4.FH4_A_10"],
+                ids["forza.fh4.FH4_B_10"],
+                ids["forza.fh1.FH1_A_10"],
+                ids["forza.fh1.FH1_B_10"],
+                ids["forza.fm4.FM4_A_10"],
+                ids["forza.fm4.FM4_B_10"],
+                ids["forza.other.OTH_A_10"],
+            ],
+            [5, 6, 7, 8, 9, 10, 11],
+        )
+        # Arbitrarily named FH4 package (not matching forza.<game>.*) still reads car.json.
+        loose_fh4 = write_game_pkg(self.tmp, "FH4", "LOOSE_FH4_20", filename="zzz_renamed.dsfcar")
+        loose_fm4 = write_game_pkg(self.tmp, "FM4", "LOOSE_FM4_20", filename="aaa_renamed.dsfcar")
+        corrupt = self.tmp / "corrupt.dsfcar"
+        corrupt.write_bytes(b"not a zip")
+        self.assertEqual(
+            car_manager.order_install_packages([corrupt, loose_fm4, loose_fh4]),
+            [loose_fh4, loose_fm4, corrupt],
+        )
+
     def test_install_from_a_folder(self):
         """A folder stands for every .dsfcar in it (install.ps1 passes the build's packages
         folder: a roster's paths don't fit on one Windows command line)."""

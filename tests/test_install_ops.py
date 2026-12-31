@@ -621,6 +621,33 @@ class InstallOpsTest(unittest.TestCase):
         self.assertEqual(hook_path.read_bytes(), b"MZ replaced by felony rework")
         self.assertTrue(any("WARNING" in line and "VC++ x86" in line for line in logs), logs)
 
+    def test_install_build_assigns_fh4_before_fh1_before_fm4(self):
+        build = self.tmp / "mixed-build"
+        (build / "packages").mkdir(parents=True)
+        specs = [("FM4", "CAR_FM4_10"), ("FH1", "CAR_FH1_10"), ("FH4", "CAR_FH4_10")]
+        cars = []
+        for idx, (game, name) in enumerate(specs):
+            key = dsfcar.key_of(game, name)
+            car_manifest = manifest(key=key)
+            car_manifest["source"] = {"pipeline": "test", "game": game, "media": name}
+            sp = car_sp(self.tmp / f"{game}_{name}.sp")
+            images = {dsfcar.PICTURE: dds(), dsfcar.BADGE: png(58, 58), dsfcar.PLATE: png(98, 34)}
+            dsfcar.write(build / "packages" / f"{key}{dsfcar.SUFFIX}", car_manifest, sp, images)
+            cars.append({"media": name, "game": game, "spool_id": 700 + idx})
+        (build / "dngvehicles.json").write_text(json.dumps({"cars": cars}), encoding="utf-8")
+        (build / "batch-report.json").write_text(json.dumps({"timings_s": {"packages": len(cars)}}), encoding="utf-8")
+
+        install_ops.install_build(self._opts(build=build), log=lambda _: None)
+        state = json.loads((self.game / car_manager.CARS_DIR / car_manager.STATE).read_text(encoding="utf-8"))
+        self.assertEqual(
+            [
+                state["ids"]["forza.fh4.CAR_FH4_10"],
+                state["ids"]["forza.fh1.CAR_FH1_10"],
+                state["ids"]["forza.fm4.CAR_FM4_10"],
+            ],
+            [3, 5, 6],
+        )
+
     def test_force_reinstall_preserves_disabled_overlapping_keys_only(self):
         """#938: forced reinstall preserves disabled flags for overlapping keys, drops omitted
         cars' disabled state, and keeps explicit uninstall semantics separate."""

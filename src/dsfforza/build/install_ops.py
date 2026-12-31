@@ -848,6 +848,7 @@ def _install_car_packages(
 ) -> None:
     from dsfforza.build import car_manager
 
+    package_files = car_manager.order_install_packages(package_files)
     folders = sorted({p.parent for p in package_files})
     if len(folders) != 1:
         raise InstallError(f"the car packages are in more than one folder: {', '.join(map(str, folders))}")
@@ -1702,6 +1703,9 @@ def install_build(
 
     # Everything that can refuse the install runs before the game folder changes.
     package_files, _ = check_build_packages(opts.build)
+    from dsfforza.build import car_manager
+
+    package_files = car_manager.order_install_packages(package_files)
     compact = _compact_tool(game) if opts.compress_cars else None
     roster_ids = None
     if opts.roster_ids is not None:
