@@ -91,10 +91,12 @@ from .materials import (
     _sample_wrap,
     _slot_role,
     _valid_lens_opacity,
+    art_opacity_state,
     atlas_uv,
     backing_pbr,
     backing_technique,
     blended_banner,
+    cabin_pure_metal_chrome,
     constant_transmission,
     emission_mode,
     gauge_art,
@@ -1483,6 +1485,7 @@ class Sheets:
         self.label_art = {}
         self.surfaces = {}
         self.surface_solids = {}
+        self.chrome_draws = set()
         self.rotors = {}
         self._rotor_uvs = {}
         self.private_gauge = None
@@ -1539,7 +1542,9 @@ class Sheets:
                 if name == "gayge_001" and (slot_name == "gayge_001" or not (driver and (cluster or aux))):
                     other_gayge = True
                 if opacity := heater_mask(part, mat):
-                    paths["heater_mask"].add(opacity.path.casefold())
+                    paths["heater_mask"].add((opacity.path.casefold(), swatch(self.ns, mat)))
+                if section_name(kind, part) in ("interior", "steering_wheel") and cabin_pure_metal_chrome(mat):
+                    self.chrome_draws.add((id(model), id(mesh)))
                 self._collect_art(model, mesh, mat, driver, name, interior_labels, paths, surfaces, label_cache)
         # A material is promoted for all of its draws or none. Keep legacy
         # allocations when even one of their draws is outside the candidate set.
@@ -2122,7 +2127,11 @@ class Sheets:
         if self._collect_interior_label(model, mesh, mat, driver, name, labels, paths, cache):
             return
         if name in ART and (param := mat.params.parameters.get(ART[name][0])):
-            paths[name].add(param.path.casefold())
+            if ART[name][0] == OPACITY:
+                if art_opacity_state(mat, self) == "cutout":
+                    paths[name].add((param.path.casefold(), swatch(self.ns, mat)))
+            else:
+                paths[name].add((param.path.casefold(), None))
         elif name != "gayge_001" and (binding := fh4_forzavista.driving_binding(mat)):
             surfaces[binding].append((model, mesh, mat))
 
@@ -2141,7 +2150,7 @@ class Sheets:
         if name in ART and ART[name][0] == OPACITY and OPACITY in mat.params.parameters:
             # Active t17 replaces inactive t16 (OPACITY) on named ART slots.
             art_key = key if tiling == (1.0, 1.0) else f"{key}@{tiling[0]:g}x{tiling[1]:g}"
-            paths[name].add(art_key)
+            paths[name].add((art_key, None))
             self.label_art[id(mat)] = (art_key, Image.fromarray(rgba), tiling, None, None)
         labels.append((model, mesh, mat, driver, name, key, tiling, rgba))
         return True
@@ -2191,7 +2200,7 @@ class Sheets:
         """Bake periodic LinearWrap windows for named ART label slots inside an ALIGN moat."""
         for (name, art_key, tiling), group in art_groups.items():
             _, ax, ay, aw, ah = ART[name]
-            slot = self.paths.setdefault((name, art_key), sum(n == name for n, _ in self.paths))
+            slot = self.paths.setdefault((name, art_key, None), sum(n == name for n, _, _ in self.paths))
             total = self.counts[name] or 1
             if slot >= total:
                 continue
@@ -2305,7 +2314,7 @@ class Sheets:
                 window = joint_gauge_window(draws, image.size, (w, h))
                 if window is not None:
                     self.images[x, y] = window.repeat(image)
-                    paths[name].add(path.casefold())
+                    paths[name].add((path.casefold(), None))
                     for _, mesh in draws:
                         self.shift_patterns[id(mesh)] = (window, (x, y))
                     break
@@ -2466,7 +2475,7 @@ class Sheets:
             for _, _, mat in draws:
                 self.printed_gauges[id(mat)] = mat
                 self.printed_gauge_placements[id(mat)] = window, pos
-        paths["gayge_001"] = {chosen_path.casefold()}
+        paths["gayge_001"] = {(chosen_path.casefold(), None)}
 
     def _shared_gauges(self, primary, secondary, image, chosen_path, window, capacity, cache):
         group = list(primary)
@@ -2543,7 +2552,7 @@ class Sheets:
                 if window is not None:
                     pos = inset[:2]
                     self.images[pos] = window.repeat(image)
-                    paths["gayge_001"] = {key}
+                    paths["gayge_001"] = {(key, None)}
                     gayge_free = False
                     for model, mesh in admitted:
                         self.dial_alpha_cells[id(model), id(mesh)] = (window, pos)
@@ -2689,8 +2698,11 @@ class Sheets:
             return [tuple(p) for p in (window.pixels(uv) + pos) / SIZE]
         if label is None and key not in params:
             return None
+        if label is None and key == OPACITY and not heater and art_opacity_state(mat, self) != "cutout":
+            return None
         path = label[0] if label is not None else params[key].path.casefold()
-        slot = self.paths.setdefault((name, path), sum(n == name for n, _ in self.paths))
+        colour = swatch(self.ns, mat) if (label is None and key == OPACITY) else None
+        slot = self.paths.setdefault((name, path, colour), sum(n == name for n, _, _ in self.paths))
         total = self.counts[name] or 1
         if slot >= total:
             raise ValueError(f"Multiple textures in FH4 sheet slot {name}")
@@ -2708,7 +2720,6 @@ class Sheets:
                 src = self.texture(params[key].path)
                 im = src.convert("RGBA")
                 if key == OPACITY:
-                    colour = swatch(self.ns, mat) if heater else None
                     im = Image.new("RGBA", src.size, colour or "white")
                     im.putalpha(src.convert("L"))
             self.images[x, y] = im.resize((w, h), Image.Resampling.LANCZOS)
@@ -2748,6 +2759,16 @@ class Sheets:
             pixels = window.pixels(uv)
             if fallback is None or ((pixels >= 1) & (pixels + 1 <= window.size)).all():
                 return [tuple(p) for p in (pixels + pos) / SIZE]
+        if (
+            not heater
+            and not lamp_lens
+            and model is not None
+            and mesh is not None
+            and (id(model), id(mesh)) in self.chrome_draws
+        ):
+            # Outside TILING_LIMIT (1.05) so CockpitBinding routes cabin chrome to
+            # GLOBAL_LOD_Chrome (forza2dsf.CHROME at CHROME_UV) without a diffuse swatch.
+            return [(2.0, 2.0)] * count
         if fallback is not None:
             return self._solid_fallback(fallback, count)
         name = "heater_mask" if heater else mat.name.lower().split("|")[0]

@@ -1711,3 +1711,150 @@ Paired `--host-free` builds on `ocean` (`81e21c64` vs after) passed
   hood/side stripes), `HON_CivicGRC_H4_16` (clean alpha-weighted cutout rally
   decals), plus unchanged controls `POR_914_70` and `HON_CivicTypeR_18`
   (`changed_kinds=[]`).
+
+## Cabin white-material fixes: `int_ch1_normdiffuseopacity` / `ART[OPACITY]`, pure-metal chrome trim, cabin transmissive glass, and `lod1interior` (Part of #1240, confirmed-static)
+
+Disassembled `int_ch1_normdiffuseopacityCarLightScenario.pc.pso`,
+`w_int_ch1_normdiffuseopacityCarLightScenario.pc.pso`, and
+`lod1interiorCarLightScenario.pc.pso` from Steam `media/_library/Shaders.zip`
+(`tools/re/gpch.py`, `d3dcompiler_47`) and matched their `CBMP`/`TXMP` tables
+across all 759 stock FH4 player scenes.
+
+### 1. `int_ch1_normdiffuseopacity` & `ART[OPACITY]` cutouts (`materials.py`, `sheets.py`)
+
+`int_ch1_normdiffuseopacity` (`CBMP @0x74c`, 15 entries; `TXMP @0x898`, 3 entries)
+and `w_int_ch1_normdiffuseopacity` (`CBMP @0x77c`, `TXMP @0x8f4`, PS L110–127,
+L170–178):
+
+| Register / Slot | Hash (dec) | Type | Role in `CarLightScenario.pc.pso` |
+| --- | ---: | ---: | --- |
+| `CB0[0][0].xyz` | `4111874494` | 1 (Color) | `DIFFUSE_COLOR` (used when `[7].x` is `False` and `[7].y` is `False`) |
+| `CB0[0][1].xyz` | `2395847380` (`2475239088` on `w_`) | 1 (Color) | Metallic base factor when `[7].y` (`IS_METAL`) is `True` |
+| `CB0[0][2].xyz` | `1559741323` | 0 (Vector) | Metallic F0 multiplier (`F0 = [1] * [2]`, `D = 0` when `IS_METAL` is `True`) |
+| `CB0[0][3].xyz` | `707099360` | 1 (Color) | Dielectric F0 when `IS_METAL` is `False` |
+| `CB0[0][4].zw` | `1334899531` | 0 (Vector) | `OPACITY_TILING` (`UV0 * [4].zw` for `T5[16]`) |
+| `CB0[0][7].x` | `94634471` | 3 (Bool) | `USE_DIFFUSE_NORM`: `True` selects `T6[17]` (`3165326196`) RGBA |
+| `CB0[0][7].y` | `2560295535` | 3 (Bool) | `IS_METAL`: `True` sets `D = 0, F0 = [1] * [2]`; `False` uses dielectric `D` + `[3]` |
+| `CB0[0][8].y` (`[8].z` on `w_`) | `2797540840` | 3 (Bool) | `USE_OPACITY`: `False` forces opacity `= 1.0` |
+| `T5[16].r` | `1770825295` | 6 (Texture) | `OPACITY_MAP` sampled at `UV0 * [4].zw` |
+
+* **`_ndop_swatch`**: When `[7].x` (`USE_DIFFUSE_NORM`) is `False`, evaluates
+  exact normal-incidence `reflectance(D, F0)` from `[1] * [2]` with `D = 0` when
+  `IS_METAL` is `True`, or `D = [0], F0 = [3]` when `IS_METAL` is `False`.
+* **Active cutout gating (`art_opacity_state` / `_art_slot_role`)**: Only
+  routes `ART[OPACITY]` slots to `"cockpit_badge"` when opacity is genuinely
+  active (`USE_OPACITY` / `3417561480` is not `False`, and when `OPACITY_TILING == (0, 0)`
+  samples texel `(0, 0)` of `OPACITY_MAP`: opaque `>= 128` falls through to
+  opaque `interior` / `dsf_trim_art`; transparent `< 128` suppresses with `None`).
+  Fixes `55` non-cutout draws on `31` cars (including `AUD_S1_15` `dashPad_a_LODS0`
+  and `centerStackStructure_a_LODS0`, whose `OPACITY_TILING = (0, 0)` sampled
+  solid opaque texel `255` as white cutout panels).
+* **Colour tinting & key separation (`Sheets._art_uv`, `Sheets.plan`)**: Every
+  `OPACITY` slot in `_art_uv()` now tints its RGB with `swatch(self.ns, mat)`
+  (falling back to `"white"` only when `swatch` is `None`), instead of hardcoding
+  `"white"` for all non-heater slots. `Sheets.paths` and `Sheets.plan` slot
+  counting key `ART[OPACITY]` entries by `(name, path, colour)` so distinct
+  swatches sharing one opacity texture (e.g. `AUD_S1_15` `symbols_embossed`
+  `(203, 203, 203)` vs `(57, 57, 57)`) get separate atlas cells without
+  overwriting each other (`62` cars gain split colour cells; peak `Sheets.cells`
+  `67 -> 70`, `0` overflows).
+
+### 2. Pure-metal cabin trim to DSF `GLOBAL_LOD_Chrome` (`materials.py`, `sheets.py`)
+
+Pure-metal (`D = 0` in DXBC) shaders (`int_m_ch{1,2}normglossalphaemissive`,
+`m_ch{1,2}normglossalphaemissive`, `ext_simplemetal`) with constant unmapped
+`F0` (`MAP=False`, `LERP=False`, `EMISSION=False`, opacity off) previously
+routed to diffuse `_Interior` (`GPCH 169`, `spec = 0.03`), rendering bright
+aluminum trim such as `AUD_S1_15` `aluminum_alpha_gloss` (`F0 = (0.913, 0.921, 0.925)`,
+`4,461` tris across 13 draws) as flat chalk-white `(245, 246, 246)`.
+
+* **Physical / DXBC criterion (`cabin_pure_metal_chrome`)**: In `interior` and
+  `steering_wheel` sections only, require shader in `CABIN_CHROME_SHADERS`,
+  `EMISSION=False`, opacity off (`2797540840` on CH1, `2680666280` on CH2),
+  constant unmapped `F0` (`MAP=False`, `LERP=False`, `F0 = CB0[0][1] * CB0[0][2]`),
+  bare white-metal reflectance `min(F0) >= 0.50` (conductors Cr `0.55`, Fe/steel
+  `0.56`, Al `0.92`, Ag `0.95`; excludes dark/anodized black/charcoal metals),
+  achromatic spread `max(F0) - min(F0) <= 0.10` (Al/Cr `0.012`, Ag `0.059`;
+  excludes gold/copper/brass `0.44–0.66`), and specular gloss `>= 0.50`
+  (`roughness <= 0.5`, excluding matte brushed/sandblasted metals).
+* **DriverEye `GLOBAL_LOD_Chrome` binding**: In `cockpit/interior.py`
+  (`CockpitBinding.material`), cabin sections emit `forza2dsf.CHROME`
+  (`GLOBAL_LOD_Chrome` at `CHROME_UV`) only when `fm.resolve` returns
+  `kind == fm.TRIM` (UV0 outside `TILING_LIMIT = 1.05`). `Sheets.plan` records
+  these cabin draws in `self.chrome_draws` and `Sheets.uv` returns `[(2.0, 2.0)] * count`
+  so both `CockpitBinding` and `ChaseBinding` bind `GLOBAL_LOD_Chrome` without
+  allocating an unused diffuse swatch. Affects `131` cars (`322` draws, `72,454` tris;
+  `0` mismatches between `chrome_draws` and `_mesh_role` across all `759` cars).
+
+### 3. Cabin transmissive glass to transparent `GLASS` (`materials.py`)
+
+Non-emissive cabin transmissive glass (`EDGE_GLASS | PASSIVE_GLASS`,
+`render_pass in (0x1C, 0x3C)`, `opacity < 1.0`, outside gauge-cover deduplication
+parts `Gauges/glassgaugecluster`, `Dash/glassgaugepod`, and
+`clear_simple_gauge_glass`) previously fell through `fallback_role()` to opaque
+white `(255, 255, 255)` `"interior"` on `534` cars (`AUD_S1_15`
+`centerstackbezels_a` `gls_ch2custom_001`, `overheadconsole_a` `gls_edge` /
+`gls_bump_colored`, `dashstructurebezels_a` `gls_frosted_illuminated`).
+
+* `_mesh_role` routes these `cabin_transmissive_glass` draws from `"interior"`
+  to `"glass"`. Because `"glass"` is in `glass.LAMP_MATERIALS`,
+  `glass.slot_for` assigns `interior/lamp/{side}`, which `InteriorGlass`
+  excludes from windshield/door donor crack overlays and `_behind_eye`,
+  rendering cleanly as transparent `GLOBAL_Glass_LOD5`.
+
+### 4. `lod1interior` DXBC reflectance decode (`materials.py`)
+
+`lod1interiorCarLightScenario.pc.pso` (`CBMP @0x5fc`, 1 entry; `TXMP @0x614`, 2
+entries; PS L104–108) samples `T5[16]` (`2165207588` `DIFFUSE`) and computes:
+
+```text
+D  = 0.6 * t16.rgb * (1 - t16.a)
+F0 = clamp(t16.a, 0.005, (0.549585, 0.556114, 0.554256))
+R  = D * (1 - F0) + F0
+```
+
+`_lod1_interior_swatch` decodes `T5[16]` directly (cached per car and texture
+path; handles DXGI 99 `BC7_UNORM_SRGB`, DXGI 98 `BC7_UNORM`, DXGI 72
+`BC1_UNORM_SRGB`, DXGI 71 `BC1_UNORM`, DXGI 77 `BC3_UNORM`, DXGI 28
+`R8G8B8A8_UNORM`, failing closed on missing or unreadable textures) and computes
+the linear area mean of `R`. Resolves `6,193 / 6,197` draws (`1,258,552` tris)
+across `753 / 759` stock player cars (the remaining `4` draws / `584` tris have
+missing texture paths in their Forza archives and fail closed).
+
+### 5. 759-car audit and paired `--host-free` verification (`25df22a2` vs after)
+
+Replayed all `759` stock FH4 player scenes on `ocean` (`nice -n 19`, `0` errors,
+`0` atlas overflows, peak `Sheets.cells` `67 -> 70`, unresolved `(car, slot, shader)`
+pairs `2,444 -> 1,281`, `755` cars improved, `4` LEGO cars untouched):
+
+| Fix | Before (`25df22a2`) | After |
+| --- | ---: | ---: |
+| 2A `ART[OPACITY]` active cutouts tinted by `swatch()` | 0 (all hardcoded `"white"`) | 342 cars (1,262 draws, 76,442 tris); 62 cars split colour keys |
+| 2A `USE_OPACITY=False` / `OPACITY_TILING=(0,0)` non-badge | 0 | 31 cars (55 draws, 4,840 tris) |
+| 2A `int_ch1_normdiffuseopacity` exact DXBC reflectance | 0 | 753 cars |
+| 2B `D=0` cabin pure-metal -> `GLOBAL_LOD_Chrome` | 0 | 131 cars (322 draws, 72,454 tris) |
+| 2C Cabin transmissive glass -> `"glass"` (`GLOBAL_Glass_LOD5`) | 27 cars (34 draws, 2,134 tris) | 537 cars (1,398 draws, 91,650 tris; +534 cars changed) |
+| 2D `lod1interior` `T5[16]` DXBC decode | 0 resolved (6,197 unresolved / 1,259,136 tris) | 753 cars (6,193 draws, 1,258,552 tris; 4 missing-path fail-closed) |
+
+Paired `--host-free` fleet builds on `ocean` (`25df22a2` vs after) for `AUD_S1_15`,
+`FER_355Berlinetta_94`, `FOR_14_FiestaGRC_17`, `ACU_RSXTypeS_02`, `POR_914_70`,
+and unchanged negative control `LEG_F40_19` passed `dsfcar.validate == []` on all
+`12` packages:
+
+* `LEG_F40_19` (negative control): `changed_vehc_entries=[]`, identical unpacked
+  `car.sp` (`15,462,400 B`), `0` changed pixels (`max_d = 0`) across `driver_dash`,
+  `ext_front3q`, and `full_lod2_front3q`.
+* `AUD_S1_15`: interior `GLOBAL_LOD_Chrome` `0 -> 4,384` tris,
+  `GLOBAL_Glass_LOD5` `2,383 -> 3,005` tris, `cockpit_badge` `265 -> 234` tris.
+  ClearDay physical renders confirm `driver_console` `10,321` px (`max_d = 212`),
+  `cabin_wide` `7,457` px (`max_d = 185`), `driver_dash` `3,292` px (`max_d = 226`),
+  `ext_front3q` `229` px (`max_d = 130`), and `full_lod2_front3q` `4,533` px
+  (`max_d = 168`) — removing the white dashboard-top cutout bar, converting the
+  chalk-white aluminum air-vent rings to reflective chrome, and replacing the
+  white LOD2 interior with dark charcoal.
+* `POR_914_70`: `driver_dash` `7,137` px (`max_d = 165` — hardcoded white
+  seatbelts fixed to charcoal), `full_lod2_front3q` `7,765` px (`max_d = 223`).
+* `ACU_RSXTypeS_02` (`full_lod2_front3q` `7,757` px, `max_d = 182`),
+  `FER_355Berlinetta_94` (`full_lod2_front3q` `3,947` px, `max_d = 221`), and
+  `FOR_14_FiestaGRC_17` (`full_lod2_front3q` `3,813` px, `max_d = 154`) all
+  eliminate bright white LOD2 cabins cleanly.
