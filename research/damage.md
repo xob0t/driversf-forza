@@ -2271,3 +2271,135 @@ All 7 mechanical `UV0` rectangles used by `src/dsfforza/convert/damage/inner_cor
     **`14 / 14`** benchmark cars and **`0`** cargo-bed cells on
     `FOR_SVTRaptor_12`.
 - **10 paired BEFORE (`81e21c64`) vs AFTER builds (`7` FH4 incl. `HEN_Velociraptor6x6_18`, `2` Xbox `--host-free`, `1` Xbox `--legacy-host`):** All `20 / 20` packages pass `dsfcar.validate == []` and `upvh` lint (`0` problems), with `10 / 10` byte-identical `kind=1` DriverEye entries (`k1_eq=True`), `0` added `mask=1` shadow triangles, and `0` real-game (`D3DCULL_CW`) front/rear intact leaks on `FER_F12_13`, `for_gt_05`, `ACU_RSXTypeS_02`, `FOR_SVTRaptor_12`, `ARI_Atom_13` (`0 px` at `480 px/m` overhead and `400 px/m` `2°` front on `m4` and `m8`), `ACU_NSX_97`, and `ALF_8C_08` rear (`render_compare diff`: `ACU_NSX_97` `added side day 26%; trims side day 20%; trims front3q day 2%`, `ALF_8C_08 (leg)` `added side day 23%; trims side day 12%; added rear3q day 4%`, `ALF_8C_08 (hf)` `added side day 47%; trims side day 38%` plus `0 px` front-facing rear).
+
+## Front engine-bay crush routing/clamping and detachable panel back-face linings
+
+**Confirmed-static** across `7` paired FH4 `--host-free` builds, `2` paired
+Xbox `--host-free` builds (`fh1/AUD_R8GT_11`, `fm4/ALF_BreraTi_09`), and a
+`60`-car FH4 build + crush + timing survey on `ocean` (baseline `25df22a2`).
+
+### 1. Front driving `engine*` routing (`damage/host.py`) and Forzavista front-bay `s12` clamping (`damage/inner_core.py`, `damage/geometry.py`)
+
+- **Driving `engine*` sections (`host.section_rule`):** Routed to
+  `("majority", (37, 38))` so front-half driving engine blocks bind to
+  `FRONT_STRUCTURE` (`role 37`, fallback `38` if absent) and crush on frontal
+  impact while mid/rear-engine sections stay on chassis (`role 38`).
+- **Forzavista front-bay `s12` clamping (`inner_core.clamp_forzavista_crush`):**
+  See [front bay crush routing and SLOD chrome](fh4-forzavista.md) for the
+  `role 37`/`38` Z-centroid split and pure-metal SLOD chrome routing. Right
+  after `vista.install(...)` in `DamagePlan.full_lod` (`mask == 4`) and
+  `DamagePlan.exterior` (`mask == 2`), `clamp_forzavista_crush` clamps every
+  newly installed `role 37` Forzavista submodel (tracked by monotonic `s.uid`,
+  never `len()` slice or `id()`, so removing `self.coarse` never skips or
+  aliases newly allocated submodels) against the cached `CoreEnvelope` /
+  `_dense_crushed_shells` / `_crushed_shell_grids` bounds (`yc1_full`,
+  `zf1_eff`, `x_side`, two-stage coarse-20 -> exact-100 slice dense
+  containment over `f in {0.01..1.00}` comparing each slice `dense[k]` against
+  `dense[0]` at the **same** `(px(f), py(f), pz(f))` cell and enforcing
+  `z >= min(p0.z, env.z_front_firewall)` to eliminate discrete 5 cm cell-step
+  `1/f` overshoot) and both raw and inflated front wheel cylinders
+  (`mesh_fields._clamp_to_wheel_cylinders` plus float16 rounding back-off
+  along `p1 -> p0`), leaving intact `p0` byte-identical and recomputing `s5`
+  damage normal deltas via `_write_normal_deltas`. Clamped `s12` results are
+  cached per `(field_key, raw_p0)` on `dmg._vista_clamp_cache` so `mask 2`
+  reuses `mask 4` and only runs dense tightening on the delta vertices whose
+  initial `p1` differs (cutting `AUD_S1_15` `mask 2` clamping from `1,090 ms`
+  to `86.2 ms`).
+- **Front tyre clearance & firewall containment:** `0.00 mm` newly entered
+  raw and inflated front wheel-cylinder penetration at `f = 1` (after float16
+  quantization), `0` vertices behind `min(p0.z, env.z_front_firewall)`, `0`
+  vertices past rear bumper, and bounded `max(|p1 - p0|) <= 1.484 m` across
+  all `7 / 7` paired FH4 cars (`AUD_S1_15`, `FER_355Berlinetta_94`,
+  `FER_F12_13`, `for_gt_05`, `ACU_RSXTypeS_02`, `FOR_14_FiestaGRC_17`,
+  `FOR_SVTRaptor_12`).
+
+### 2. Single-sided detachable body-panel back-face linings (`damage/panel_backing.py`, `damage/geometry.py`)
+
+Vanilla DSF (`dngvehicles.sp` hosts `266`, `227`, `189`, `139`, `251`, `150`)
+explicitly authors inward-facing `GLOBAL_Chassis_Simple` (`TRIM`, stride 28,
+`sky = 0.09`, verified `B == 0` dark mechanical `UV0` on `00122b73d1fa1227`)
+linings on detachable exterior panels (`roles {4, 5, 31..36, 54, 55}`). Forza
+body skins are frequently single-sided under `D3DCULL_CW`, making detached or
+lifted panels transparent when viewed from behind.
+
+- **Scope & hook points (`geometry.py`):** `append_panel_backfaces` runs right
+  before `DamagePlan._merge(...)` in `full_lod` (`mask in {4, 8, 16}`) and
+  `exterior` (`mask == 2`), never touching `kind = 1` DriverEye or `mask = 1`
+  shadow entries.
+- **Eligible panels & materials:** Restricted strictly to
+  `BACKING_ROLES = frozenset({4, 5, 31, 32, 33, 34, 35, 36, 54, 55})` and
+  opaque (`flag == 5`) structural body/trim materials (`PAINT`/`PAINT_LOD1`,
+  `TRIM`/`TRIM_LOD1`, per-car `chassis`/`gloss<N>` via `GLOSS_PREFIX`),
+  strictly excluding glass, lamps/emissive (`s9[2] > 0`), badges/decals/liveries,
+  reflectors, mirrors, plates, wheels, chrome trim strips, `fh4_backing`,
+  `vista`, and `inner_core` from emitting (while keeping `vista` liners and
+  `fh4_backing` in each panel's opposing-triangle pool so already-lined
+  hoods/trunks emit `0` redundant back-faces).
+- **Exact geometric unbacked detection (`_find_unbacked_mask`):** Zero-fit
+  inward ray-surface test casting from each candidate outer triangle centroid
+  `c_T` along `-n_T` (`t > 1e-4` against the panel's existing opaque triangles,
+  accelerated via C++ BVH4 `body_sky_bvh_create`/`ray_hits_bvh` with 20-step
+  `t_max` bisection for ambiguous rays and exact vectorized Möller-Trumbore
+  fallback). Skips `T` whenever the closest hit triangle `U` faces the
+  opposite way (`dot(n_T, n_U) < 0` — pure geometric opposition, zero fitted
+  distance or angle constants), eliminating `13–19.5%` double-emission behind
+  deep `hoodliner`/`trunkliner` panels (`AUD_S1_15` `0 / 21` hood & `0 / 39`
+  trunk; `FOR_14_FiestaGRC_17` `0 / 103` hood & `0 / 82` trunk).
+- **Lockstep reversed-winding encoding (`_emit_backing_chunks`):** Reverses
+  winding to `(i0, i2, i1)` with vertex normals `-normalize(cross(v1 - v0, v2 - v0))`
+  so back-faces are 100% hardware back-face culled (`D3DCULL_CW`) from the
+  front side (zero z-fighting), copies exact `(p0, s9, s12)` from outer
+  vertices onto `TRIM` / `TRIM_LOD1` (stride 28, `sky = 0.09`, `UV_SUBFRAME`
+  centre), recomputes `s5` damage normal deltas via `_write_normal_deltas`,
+  chunks at `<= 65,535` vertices per submodel, and appends to `panel_subs[pair]`
+  so both detachable per-panel MODL parts and merged `part 0` include the
+  lining.
+
+### Paired verification (`7` FH4 + `2` Xbox `--host-free` builds, baseline `25df22a2`)
+
+All `18 / 18` packages pass `dsfcar.validate == []`, keep `kind = 1` DriverEye
+byte-identical, and add `0` `mask = 1` shadow triangles. On Xbox,
+`render_compare diff` reports **`2 changed (0 drawn differently, 2 alike),
+0 unchanged`**. Detached-panel same-frame single-sided backside coverage
+(`mask 4`, excluding `GLASS`) and inward-ray `role 4/5` double-emission behind
+existing liners:
+
+| Car | `dMDXN` `k0` / `k2` (B) | Back-face cov (`m4`, BEF -> AFT) | Emitted `m4` tris | Double-emit behind liner (`r4` / `r5`) |
+| --- | ---: | --- | ---: | --- |
+| `AUD_S1_15` (FH4) | `+129,024` / `+497,664` | `37.0% -> 92.6%` | `1,057` | `0 / 21` (`0%`) / `0 / 39` (`0%`) |
+| `FER_355Berlinetta_94` (FH4) | `+71,680` / `+202,752` | `66.2% -> 97.1%` | `446` | `0 / 0` / `0 / 11` (`0%`) |
+| `FER_F12_13` (FH4) | `+153,600` / `+714,752` | `47.9% -> 95.8%` | `1,089` | `0 / 13` (`0%`) / `0 / 3` (`0%`) |
+| `for_gt_05` (FH4) | `+225,280` / `+575,488` | `54.7% -> 95.2%` | `2,171` | `0 / 343` (`0%`) / `2 / 296` (`0.7%`) |
+| `ACU_RSXTypeS_02` (FH4) | `+292,864` / `+698,368` | `32.7% -> 96.8%` | `1,580` | `0 / 10` (`0%`) / `0 / 44` (`0%`) |
+| `FOR_14_FiestaGRC_17` (FH4) | `+172,032` / `+583,680` | `50.0% -> 99.1%` | `1,297` | `0 / 103` (`0%`) / `0 / 82` (`0%`) |
+| `FOR_SVTRaptor_12` (FH4) | `+387,072` / `+811,008` | `36.0% -> 96.6%` | `2,762` | `0 / 105` (`0%`) / `0 / 46` (`0%`) |
+| `fh1/AUD_R8GT_11` (Xbox) | `+22,528` / `+22,528` | `86.0% -> 97.1%` | — | `0 / 0` / `0 / 6` (`0%`) |
+| `fm4/ALF_BreraTi_09` (Xbox) | `+24,576` / `+71,680` | `82.5% -> 97.1%` | — | `0 / 5` (`0%`) / `0 / 0` |
+
+### 60-car FH4 build, crush, tyre clearance, and timing survey (`ocean`, `16` workers, `110.4 s`)
+
+Built `60` diverse stock `--host-free` FH4 player cars (the `7` named targets
+plus `53` evenly spaced across all `707` stock player cars) end to end:
+
+- **Validation & lint:** `60 / 60` OK (`0` errors, `upvh lint: ok`).
+- **Front Forzavista `f = 1` containment (`51 / 60` cars with front bays):**
+  - `verts < min(p0.z, env.z_front_firewall)`: **`0 / 51`** cars (`0` verts).
+  - `past_rear` (`p1.z < rear_bumper_z`): **`0 / 51`** cars (`0` verts).
+  - `f = 1` nose protrusion: **`0 / 51`** cars (`max = 0.00 mm`).
+  - `max(|p1 - p0|)`: median `1.067 m`, `p90 = 1.281 m`, max `1.597 m`.
+- **Front tyre cylinder clearance at `f = 1` (after float16 quantization):**
+  **`0 / 51`** cars newly enter either the raw or inflated (`+TYRE_CLAMP_PAD`)
+  front wheel cylinder (`0.00 mm` raw and `0.00 mm` inflated across all `51`
+  front-vista cars; `FIA_DinoCoupe_69` and `ITA_Zerouno_18` halo vertices
+  between raw and inflated cylinders also stop at `0.00 mm` raw penetration).
+- **Panel backing (`m4`):** `60 / 60` cars emit back-faces (`m4` median
+  `894` tris, max `2,762` tris — down `52%` from the `1,880`-tri centroid
+  filter).
+- **Wall-clock timing (`ocean`, 16 workers):** `clamp_forzavista_crush`
+  `mask 4` (including the cached cold `CoreEnvelope` + `_dense_crushed_shells`
+  build reused by `append_inner_core`) median `1,241.3 ms/car` (`p90 = 2,146.5 ms`,
+  `max = 2,780.2 ms`), `mask 2` (delta-cached from `mask 4`) median
+  **`113.3 ms/car`** (`p90 = 348.9 ms`, `max = 784.4 ms`);
+  `append_panel_backfaces` (`m4 + m8 + m16 + m2` combined) median
+  **`278.6 ms/car`** (`p90 = 715.9 ms`, `max = 2,383.1 ms` — `3.9×` faster
+  than the `1,082.6 ms` spatial-hash pass).

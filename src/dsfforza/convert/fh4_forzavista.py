@@ -34,6 +34,19 @@ BONES = {
 }
 # Separate keys so a mounting foot alone never replaces a driving bay.
 _LIDS = {"hoodliner": ("boneHood", "hoodmount"), "trunkliner": ("boneTrunk", "trunkmount")}
+# Rigid bay and mount assemblies whose Z centroid decides front structure (37) vs chassis (38).
+_BAY_ASSEMBLIES = frozenset({"engine", "enginebay", "trunkbay", "hoodmount", "trunkmount"})
+# Physical conductor vs dielectric bounds confirmed across all 759 FH4 player cars
+# (26,824 fixed SLOD draws; research/fh4-forzavista.md):
+# - Pure bare metals have D == 0 (metal/CLC shaders) or Forza's 0.0048 black diffuse floor
+#   (3,020 / 3,036 low-diffuse high-F0 draws on dielectric-capable shaders), <= 0.02.
+# - Physical PBR bare conductors (Fe 0.56, Cr 0.55, Ti 0.54, Ni 0.66, Al 0.91, Ag 0.97)
+#   satisfy min(F0) >= 0.50 (above all dielectrics F0 <= 0.08 and dark gunmetals).
+# - DSF GLOBAL_LOD_Chrome / GLOBAL_Chassis_Chrome is achromatic (SSIC grey ramp), so
+#   restrict to neutral conductors ((max - min) / max <= 0.10) to keep brass/copper/gold colored.
+_PURE_METAL_DIFFUSE_MAX = 0.02
+_PURE_METAL_F0_MIN = 0.50
+_PURE_METAL_CHROMA_MAX = 0.10
 
 
 @dataclass
@@ -49,15 +62,16 @@ class Draw:
     positions: np.ndarray
     normals: np.ndarray
     indices: np.ndarray
-    rgb: tuple[int, int, int] | None  # None without artwork uses selectable body paint.
+    rgb: tuple[int, int, int] | None  # None without artwork uses selectable body paint or shared chrome.
     bundled_bay: bool = False
     uv: np.ndarray | None = None
     tile: np.ndarray | None = None
     repeat: bool = False
+    chrome: bool = False
 
     @property
     def primary_paint(self):
-        return self.rgb is None and self.uv is None
+        return self.rgb is None and self.uv is None and not self.chrome
 
 
 @dataclass
@@ -216,6 +230,113 @@ def swatch(ns, mat):
                 return reflectance(diffuse, product(em.COLOUR, em.MULTIPLIER))
     # Same constant colour and unresolved-material policy as Sheets.uv.
     return fh4.swatch(ns, mat) or (255, 255, 255)
+
+
+def _vec3_value(fields: dict, key: int) -> tuple[float, float, float] | None:
+    val = getattr(fields.get(key), "value", None)
+    if not val or len(val) < 3:
+        return None
+    return float(val[0]), float(val[1]), float(val[2])
+
+
+def _vec3_product(fields: dict, a: int, b: int) -> tuple[float, float, float] | None:
+    va, vb = _vec3_value(fields, a), _vec3_value(fields, b)
+    return (va[0] * vb[0], va[1] * vb[1], va[2] * vb[2]) if va and vb else None
+
+
+def _metal_prog_f0(ns, shader: str, fields: dict) -> tuple[float, float, float] | None:
+    ch1 = shader in ("int_m_ch1normglossalphaemissive", "m_ch1normglossalphaemissive")
+    colour = _vec3_value(fields, em.COLOUR)
+    multiplier = _vec3_value(fields, em.MULTIPLIER)
+    if getattr(fields.get(em.DIFFUSE_MAP if ch1 else em.CH2_DIFFUSE), "value", None) is True:
+        avg = _map_average(ns, fields.get(1284940182))
+        colour = (float(avg[0]), float(avg[1]), float(avg[2])) if avg is not None and len(avg) >= 3 else None
+    if colour is None or multiplier is None:
+        return None
+    f0_arr = np.multiply(colour, multiplier)
+    if getattr(fields.get(em.LERP if ch1 else em.CH2_LERP), "value", None) is True:
+        low = _vec3_value(fields, em.FIRST)
+        if low is None:
+            return None
+        if not np.array_equal(low, f0_arr):
+            weight = _map_average(ns, fields.get(em.GLOSS), mask=True)
+            if weight is None:
+                return None
+            f0_arr = np.asarray(low) + weight * (f0_arr - np.asarray(low))
+    return float(f0_arr[0]), float(f0_arr[1]), float(f0_arr[2])
+
+
+def _clc_metal_diffuse_f0(
+    ns, shader: str, fields: dict
+) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
+    # Clean clearcoat-metal branches (fh4/materials.py CLC_METAL_SHADERS and
+    # fh4_calipers.py clc_metalch2normalch1mask PS 148-211, 800-829, 1847-1858).
+    if shader == "clc_metalch2normalch1mask":
+        dv = _vec3_value(fields, 1940513503)
+        spec = _vec3_product(fields, 2475239088, 2221386404)
+        w = getattr(fields.get(2263846833), "value", None)
+        if dv is None or spec is None or not isinstance(w, (int, float)) or isinstance(w, bool):
+            return None
+        wf = float(w)
+        if not (0.0 <= wf <= 1.0):
+            return None
+        om = 1.0 - wf
+        return (om * dv[0], om * dv[1], om * dv[2]), (wf * spec[0], wf * spec[1], wf * spec[2])
+    if shader == "int_clc_metalch2normalch1mask" and getattr(fields.get(em.EMISSION), "value", None) is not False:
+        return None
+    if getattr(fields.get(1812199748), "value", None) is not False:
+        return None
+    c0 = _vec3_value(fields, 2475239088)
+    if shader == "int_clc_metalch2normalch1mask" and getattr(fields.get(1312426078), "value", None) is True:
+        avg = _map_average(ns, fields.get(3878017450))
+        tint = (float(avg[0]), float(avg[1]), float(avg[2])) if avg is not None and len(avg) >= 3 else None
+    else:
+        tint = _vec3_value(fields, 1472405926)
+    return ((0.0, 0.0, 0.0), (c0[0] * tint[0], c0[1] * tint[1], c0[2] * tint[2])) if c0 and tint else None
+
+
+def _pure_metal_diffuse_f0(ns, mat) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
+    """Decode linear `(diffuse, F0)` for SLOD shaders with statically verified PBR inputs."""
+    params = getattr(mat, "params", None)
+    shader = getattr(params, "shader_name", None)
+    fields = getattr(params, "parameters", None)
+    if not shader or not isinstance(fields, dict):
+        return None
+    if shader in _INTERIOR:
+        d_key, f_key, scale = _INTERIOR[shader]
+        dv = _vec3_value(fields, d_key)
+        f0 = _vec3_product(fields, f_key, scale) if scale else _vec3_value(fields, f_key)
+        return (dv, f0) if dv and f0 else None
+    if shader == "ch2diffnormglossalphaemissive":
+        dv, f0 = _vec3_value(fields, 4015836681), _vec3_product(fields, em.COLOUR, em.MULTIPLIER)
+        return (dv, f0) if dv and f0 else None
+    if shader == "ext_simplemetal":
+        f0 = _vec3_product(fields, em.COLOUR, 2475239088)
+        return ((0.0, 0.0, 0.0), f0) if f0 else None
+    if shader in _METALS or shader == "m_ch1normglossalphaemissive":
+        f0 = _metal_prog_f0(ns, shader, fields)
+        return ((0.0, 0.0, 0.0), f0) if f0 else None
+    if shader in ("clc_ch2norm_ch1knockoutmask", "int_clc_metalch2normalch1mask", "clc_metalch2normalch1mask"):
+        return _clc_metal_diffuse_f0(ns, shader, fields)
+    return None
+
+
+def is_pure_metal_chrome(ns, mat) -> bool:
+    """True when `mat` is a neutral high-reflectance bare conductor that should draw on
+    DSF's shared chrome (`GLOBAL_LOD_Chrome` / `GLOBAL_Chassis_Chrome`) instead of baking
+    its specular `F0` as bright chalk-white on the flat diffuse palette."""
+    res = _pure_metal_diffuse_f0(ns, mat)
+    if res is None:
+        return False
+    diffuse, f0 = res
+    if not all(math.isfinite(x) for x in (*diffuse, *f0)):
+        return False
+    if max(diffuse) > _PURE_METAL_DIFFUSE_MAX:
+        return False
+    lo_f0, hi_f0 = min(f0), max(f0)
+    if lo_f0 < _PURE_METAL_F0_MIN or hi_f0 <= 0.0:
+        return False
+    return (hi_f0 - lo_f0) <= _PURE_METAL_CHROMA_MAX * hi_f0
 
 
 # CarLightScenario PS inputs, indexed by CBMP/TXMP hash. The artwork
@@ -1224,6 +1345,15 @@ def _collect_preserved(lib, parts, draws, replaced, collected_meshes, collected_
                 draws.append(_Preserved(assembly, xyz[used], nrm[used], local, lid_bone=lid_bone))
 
 
+def _draw_surface(ns, mat) -> tuple[tuple[int, int, int] | None, bool]:
+    """Resolve `(rgb, is_chrome)` for a non-artwork opaque SLOD draw."""
+    if getattr(mat, "primary_paint", False):
+        return None, False
+    if is_pure_metal_chrome(ns, mat):
+        return None, True
+    return swatch(ns, mat), False
+
+
 def collect(lib, parts, draws):
     from dsfforza.convert import fh4
 
@@ -1259,8 +1389,8 @@ def collect(lib, parts, draws):
         used, local = np.unique(indices, return_inverse=True)
         # fh4_paint.apply already checked the complete slot, group 29 bit and
         # constant carpaint_standard switches. Even a named carpaint can be fixed.
-        rgb = None if getattr(mat, "primary_paint", False) else swatch(lib.ns, mat)
-        draws.append(Draw(name, xyz[used], nrm[used], local, rgb, bundled_bay))
+        rgb, is_chrome = _draw_surface(lib.ns, mat)
+        draws.append(Draw(name, xyz[used], nrm[used], local, rgb, bundled_bay, chrome=is_chrome))
 
     # Artwork must never take ownership or evict a driving bay by itself.
     for name, model, mesh in candidates(parts, render_pass=ART_PASS, strut_owner=resolve):
@@ -1650,7 +1780,8 @@ class Replacement:
 
     def install(self, damage, builder, panels, textures):
         from dsfforza.convert.damage.tree import compact
-        from dsfforza.convert.dsf_common import PAINT, PAINT_LOD1
+        from dsfforza.convert.dsf_common import CHROME, CHROME_LOD1, PAINT, PAINT_LOD1
+        from dsfforza.convert.forza2dsf.materials import CHROME_UV
 
         # DSF still draws part 0 after panel removal. Replace the coarse
         # ranges before merging so both paths use the same s9-bound vertices.
@@ -1659,26 +1790,36 @@ class Replacement:
         compact(builder, [s for s in builder.subs if s.uid not in self.coarse])
         fixed = [d for d in self.draws if d.rgb is not None]
         live = [d for d in self.draws if d.primary_paint]
+        chrome = [d for d in self.draws if d.chrome]
         material, art, size, art_size = self._materials(damage, builder, textures, fixed)
         cells = self.cells.copy()
         if live:
             # Same plain UV0 as the outer skin. _finish supplies UV1, s9,
             # s12 and damage normals before the panel and part 0 share indices.
             cells[None] = textures.paint_uv
+        chrome_cells = {None: CHROME_UV}
         report = {"texture_bytes": size + art_size, "artwork_bytes": art_size, "parts": {}}
-        groups = [(fixed, material), (live, PAINT_LOD1 if self.exterior else PAINT), *art]
+        groups = [
+            (fixed, material, cells),
+            (live, PAINT_LOD1 if self.exterior else PAINT, cells),
+            (chrome, CHROME_LOD1 if self.exterior else CHROME, chrome_cells),
+            *((mapped, uid, cells) for mapped, uid in art),
+        ]
         damage_field = damage.ext_field if self.exterior else damage.full_field
         for name, pair in self.owners.items():
             draws = []
-            for group, uid in groups:
+            for group, uid, group_cells in groups:
                 selected = [d for d in group if d.assembly == name]
                 draws.extend(selected)
                 for batch in batches(selected):
-                    panels.setdefault(pair, []).append(_emit(builder, damage, uid, cells, batch, pair, damage_field))
+                    panels.setdefault(pair, []).append(
+                        _emit(builder, damage, uid, group_cells, batch, pair, damage_field)
+                    )
             report["parts"][name] = {
                 "pair": pair,
                 "triangles": sum(d.indices.size // 3 for d in draws),
                 "paint_triangles": sum(d.indices.size // 3 for d in draws if d.primary_paint),
+                "chrome_triangles": sum(d.indices.size // 3 for d in draws if d.chrome),
                 "artwork_triangles": sum(d.indices.size // 3 for d in draws if d.uv is not None),
                 "vertices": sum(len(d.positions) for d in draws),
             }
@@ -1693,6 +1834,28 @@ def merged_count(parts, textures):
     )
 
 
+def _bay_owner_pair(damage, draws: list[Draw], name: str):
+    """Route front-half bay/mount assemblies (`z_cent > mid_z` in DSF `+Z` forward space)
+    to `role 37` (`FRONT_STRUCTURE`, fallback `damage.chassis` if absent), keeping rear-half
+    bays on `damage.chassis` (`role 38`)."""
+    place = getattr(damage, "place", None)
+    box = getattr(damage, "forza_box", None)
+    points_fn = getattr(place, "points_array", None)
+    centre = getattr(box, "centre", None)
+    if callable(points_fn) and isinstance(centre, (tuple, list)) and len(centre) >= 3:
+        pts_chunks = [d.positions for d in draws if d.assembly == name and len(d.positions)]
+        if pts_chunks:
+            pts = pts_chunks[0] if len(pts_chunks) == 1 else np.vstack(pts_chunks)
+            placed = points_fn(pts)
+            if len(placed) and float(placed[:, 2].mean()) > float(centre[2]):
+                first_fn = getattr(damage, "_first", None)
+                front = first_fn((37,)) if callable(first_fn) else None
+                panels = getattr(damage, "panels", None)
+                if front is not None and isinstance(panels, dict) and front in panels and panels[front].part:
+                    return front
+    return damage.chassis
+
+
 def replacement(damage, mask, textures, *, full=None):
     if mask == 2 and textures is not None and full is not None:
         # Kind 2 has a merged body, no separate lid draws. Its s9 still
@@ -1704,8 +1867,10 @@ def replacement(damage, mask, textures, *, full=None):
     draws = [d for d in items if isinstance(d, Draw)]
     owners = {}
     for name in dict.fromkeys(d.assembly for d in draws):
-        role = 38 if name in ("hoodmount", "trunkmount") else BONES[name][1]
-        pair = damage.chassis if role == 38 else damage._first((role,))
+        if name in _BAY_ASSEMBLIES:
+            pair = _bay_owner_pair(damage, draws, name)
+        else:
+            pair = damage._first((BONES[name][1],))
         if pair is not None and damage.panels[pair].part:
             owners[name] = pair
     if not owners:
