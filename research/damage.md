@@ -2100,7 +2100,7 @@ All 7 mechanical `UV0` rectangles used by `src/dsfforza/convert/damage/inner_cor
   never falling back to an unpatched `--legacy-host` donor truck's UPVH hubs.
   All attribute reads guard against non-numeric/mock objects so bare
   `unittest.mock.Mock()` callers stay safe.
-- **Conformal `0.05 m` shell grids, vanilla-measured front-bay elevation, per-LOD `y_ceil`, and `front_struct_fh4` separation:**
+- **Conformal `0.05 m` shell grids, physical front-axle bay elevation, per-LOD `y_ceil`, and `front_struct_fh4` separation:**
   Finest-LOD placed outer-shell triangles (`roles {4, 5, 31..38, 52..55}`)
   rasterize `y_ceil` (1-cell open-boundary eroded), `y_canopy` (`outer ∪ glass`
   with 1-cell seam close), `z_front_inner` (clamped `0.020 m` behind front lamp
@@ -2117,19 +2117,19 @@ All 7 mechanical `UV0` rectangles used by `src/dsfforza/convert/damage/inner_cor
   `engine`/`enginebay`/`trunkbay` meshes (when `with_vista=True`) mark
   `has_bay`. Any front deck quad overlapping `has_bay` cells is capped strictly
   below `min(y_bay_min) - 0.015 m` (`0 / 33,615` = `0.00%` `+Y` V12 occlusion
-  on `FER_F12_13`). Non-bay front bay cells use the vanilla DSF median upward
-  `TRIM` front-bay height measured across **81 vanilla vehicles** in
-  `dngvehicles.sp` (`mask=4`, upward `TRIM` under `role 4` hood: median
-  `VANILLA_BAY_MED_FRAC = 0.668` of `[y_bot, y_hood]`, IQR `0.464..0.771`;
-  `p25` median `0.514`, IQR `0.342..0.667`; `hood - median = 0.200 m`),
-  transitioning across one shell grid cell (`GRID_CELL = 0.05 m`,
-  `exposed.BAY_CELL`) up to `y_top` along the inner aprons; if a cell at
-  `VANILLA_BAY_MED_FRAC` is exposed through an open front grille, a single
-  conformal upper-tray fallback sits directly at `y_top = y_ceil - MARGIN_TOP`
-  (capped at `min(y_bay_min) - 0.015 m` where `has_bay` overlaps), paired with
-  a full-height (`y_bot..y_top`) front radiator bulkhead and dark
-  `UV_SUBFRAME` + `SKY_ARCH_LINER (0.18)` inboard wheel-well walls down to
-  `y_floor`. Rear boot tubs rest directly on `y_bot`.
+  on `FER_F12_13`). Non-bay front bay cells use the car's own physical **front
+  axle hub height** `clamp(h_y_front, y_bot, y_top)` (`_front_axle_hub_y`,
+  falling back to `y_bot` when no front wheels exist — zero vanilla-distribution
+  calibration or arbitrary height fractions), bounded laterally by the car's
+  own front wheel-well inboard wall `x_well = min(_wheel_inboard_x(w))` and
+  rising linearly to `y_top` across the car's own outboard fender width
+  `[x_well, x_outer]` (zero fixed apron-width constant); if a cell at
+  `h_y_front` is exposed through an open front grille, a single conformal
+  upper-tray fallback sits directly at `y_top = y_ceil - MARGIN_TOP` (capped at
+  `min(y_bay_min) - 0.015 m` where `has_bay` overlaps), paired with a
+  full-height (`y_bot..y_top`) front radiator bulkhead and dark `UV_SUBFRAME` +
+  `SKY_ARCH_LINER (0.18)` inboard wheel-well walls down to `y_floor`. Rear boot
+  tubs rest directly on `y_bot`.
 - **5-condition physical `is_wheel_enclosed` invariant:** A wheel cylinder emits
   a curved arch drum (`theta in [0, π]`, clamped per station to local
   `x_side(y, z) - 0.030 m` and `y_floor(x, z) + 0.020 m`) iff all five physical
@@ -2141,7 +2141,7 @@ All 7 mechanical `UV0` rectangles used by `src/dsfforza/convert/damage/inner_cor
   `trunk (5)` with horizontal span `dz >= 0.25 m`, `not has_bay`, and no glass
   engine cover above it (`0` cargo-bed triangles on `FOR_SVTRaptor_12`; mid-engine
   bays on `FER_355Berlinetta_94` and `for_gt_05` stay open from above).
-- **Single-sided (`D3DCULL_CW`) per-LOD dense-probe intact ray filter & underbody coupling:**
+- **Single-sided (`D3DCULL_CW`) per-LOD intact ray filter, exact `f = 0` triangle-interior vs `occ_tris` clearance, and underbody coupling:**
   Because DSF renders body panels and `GLOBAL_Chassis_Simple` single-sided
   (`D3DCULL_CW`), **both** candidates and occluders enforce front-facing
   single-sided hits (`dot(d, n_occ) > 1e-12`): the native fast path builds one
@@ -2153,10 +2153,23 @@ All 7 mechanical `UV0` rectangles used by `src/dsfforza/convert/damage/inner_cor
   (centroid, 3 edge midpoints, 3 near-vertex corners, and 3 mid-centroid
   interior points) across all 31 directions (including exact zenith `(0, 1, 0)`)
   against the actual mask `occ_lod` occluders, excluding translucent lamp
-  covers (`detail_glass_*`, `lights_gls_*`, `glass*`/`window*`). Underbody `-Y`
-  triangles use identical diagonal ordering as their parent `+Y` deck quad and
-  carry `underbody_of` parent links through both `_compact_mesh` and
-  `_clean_quantized_tris` (`_drop_orphaned_underbody`), guaranteeing `0`
+  covers (`detail_glass_*`, `lights_gls_*`, `glass*`/`window*`). To catch
+  curved-hood interior penetrations between sparse probes (such as `FER_F12_13`
+  `m8` `lod=4` `3.34 mm` hood bow), `_drop_post_clamp_leaks` additionally runs
+  two exact geometric checks on quantized `p0_q` against `occ_tris`:
+  1. `_drop_exact_overhead_penetrations`: computes the exact 2D convex polygon
+     intersection `proj_xz(C) ∩ proj_xz(O)` between every upward-facing core
+     triangle and every AABB-overlapping exterior top-surface occluder; because
+     `y_C(x, z) - y_O(x, z)` is affine on that convex polygon, its exact global
+     maximum occurs at a polygon vertex, eliminating overhead hood penetration
+     with zero sampling blind spots (`0 px / 0.00 mm` at `480 px/m`).
+  2. `_drop_exact_3d_piercings`: vectorized plane-crossing filter + exact 3D
+     Möller interval triangle-triangle intersection (`_tri_tri_pierce_mid`),
+     dropping any core triangle whose `D3DCULL_CW` front-facing side visibly
+     pierces an exterior `occ_tris` triangle.
+  Underbody `-Y` triangles use identical diagonal ordering as their parent `+Y`
+  deck quad and carry `underbody_of` parent links through both `_compact_mesh`
+  and `_clean_quantized_tris` (`_drop_orphaned_underbody`), guaranteeing `0`
   orphaned underbody triangles.
 - **Analytic continuous winding, `201`-fraction bracketed crush containment, and `101`-fraction full-triangle tyre clearance:**
   - **Analytic continuous winding (proven for all real `f in [0, 1]`):** For
@@ -2176,8 +2189,9 @@ All 7 mechanical `UV0` rectangles used by `src/dsfforza/convert/damage/inner_cor
     `_tighten_p1_once_dense` and `_validate_quantized_verts_dense` evaluate
     quantized `(p0_q, p1_q)` vertices across all **201 fractions** (all 101
     integer steps plus all 100 half-step midpoints `0.005..0.995`) against
-    bracket-tightened adjacent slices `min(slice[floor], slice[ceil])`
-    (`_sample_dense_bracket`), eliminating half-step cell-crossing spikes (such
+    bracket-tightened adjacent slices (`min(slice[floor], slice[ceil])` for
+    upper bounds and `max(slice[floor], slice[ceil])` for lower bounds,
+    `_sample_dense_bracket`), eliminating half-step cell-crossing spikes (such
     as `FOR_SVTRaptor_12` `m8/m16` at `f = 0.055`). (Note: this is a discrete
     201-fraction vertex guarantee against conservative raster grids, not a
     continuous triangle-interior proof against non-convex raster steps.)
@@ -2190,53 +2204,58 @@ All 7 mechanical `UV0` rectangles used by `src/dsfforza/convert/damage/inner_cor
 
 ### Verification (`1,480`-car sweep, detached-panel coverage, native vs pure-Python performance, and `10` paired builds)
 
-- **Detached-panel single-sided (`D3DCULL_CW`) orthographic hood coverage & `FER_F12_13` V12 occlusion (`ocean`, real `port_car.FULL_LADDER` LODs `4:3, 8:4, 16:5` and packaged `car.sp` `part 0` buffers):**
-  - `FER_355Berlinetta_94`: packaged `car.sp` `part 0` `m4` `57.2% total (45.5% TRIM)`, `m8` `55.6% total (43.5% TRIM)` (pre-pack body-only `m4 = 48.1% IC / 60.3%`, `m8 = 36.7% IC / 50.4%`, excluding wheel parts).
-  - `FER_F12_13`: packaged `car.sp` `part 0` `m4` `97.6% total (22.6% TRIM)`, `m8` `99.4% total (44.1% TRIM)`, with **`0 / 33,615 (0.00%)`** Forzavista V12 `+Y` occlusion.
-  - `for_gt_05`: packaged `car.sp` `part 0` `m4` `98.6% total (18.4% TRIM)`, `m8` `45.1% total (36.4% TRIM)` (up from `17.3%` prior, exceeding the `42.1%` baseline without arbitrary offsets). Fine (`m4 / lod=3`) filtering gives identical triangle counts independently vs after `m8` (`76` front + `79` rear = `155` pre-clamp; `45` front + `47` rear = `92` final encoded triangles).
-  - `ARI_Atom_13`: packaged `car.sp` `part 0` `m4` (`41` `TRIM` tris, `3` nose upward) and `m8` (`21` `TRIM` tris, `1` nose upward) both have **`0` overhead `+Y` leaks**.
-- **Per-LOD intact occlusion (`ocean`, real `port_car.FULL_LADDER` LODs `4:3, 8:4, 16:5`):**
-  - `ARI_Atom_13`: `m4 (lod=3)` (`14` tris), `m8 (lod=4)` (`10` tris), `m16 (lod=5)` (`11` tris) — **`0` visible core pixels / `0` visible triangles** across all 9 views (`front, rear, front3qL, front3qR, rear3qL, rear3qR, left, right, top`) in `320x240` single-sided `D3DCULL_CW` BVH checks, and **`0` overhead `+Y` leaks** across dense 400-probe-per-triangle interior tests (`1,200` probes on `m4`, `0` upward tris on `m8`, `400` probes on `m16`).
-  - `343_Warthog_15`, `ARI_Atom_13`, `FER_355Berlinetta_94`, `for_gt_05`, `FER_F12_13`, `FOR_SVTRaptor_12`, `ACU_RSXTypeS_02`, `fh1/ALF_8C_08`: **`0`** analytic continuous winding reversals across all real `f in [0, 1]`, **`0.00 / 0.00 / 0.00 mm`** ceiling / Z / lateral-X vertex violation across all `201` fractions (including all `100` half-step midpoints `0.005..0.995`), **`0.00 mm`** 101-fraction full-triangle tyre penetration, and **`0`** exact parent-link orphaned `-Y` underbody triangles.
-- **Wall-clock performance (`ocean`, cold across all 4 masks `{4, 8, 16, 2}` at real `port_car` LODs `{4:3, 8:4, 16:5}`):**
+- **Detached-panel single-sided (`D3DCULL_CW`) orthographic hood coverage, `480 px/m` intact hood clearance, & `FER_F12_13` V12 occlusion (`ocean`, `port_car.FULL_LADDER` LODs `4:3, 8:4, 16:5` + `--host-free`, packaged `car.sp` `part 0`):**
+  - `FER_355Berlinetta_94`: `m4` `53.1% total (42.3% TRIM)`, `m8` `58.8% total (44.4% TRIM)` (excluding wheel parts); `0 px (0.00 mm)` intact hood penetration at `480 px/m` on both `m4` and `m8`.
+  - `FER_F12_13`: `m4` `98.4% total (26.4% TRIM)`, `m8` `99.4% total (38.0% TRIM)`, **`0 / 33,615 (0.00%)`** Forzavista V12 `+Y` occlusion, and **`0 px (0.00 mm)`** intact hood penetration at `480 px/m` on both `m4` and `m8` (eliminating the prior `30 px` / `3.34 mm` `m8` hood bow).
+  - `for_gt_05`: `m4` `98.6% total (25.7% TRIM)`, `m8` `26.5% total (17.7% TRIM)`, **`0 px (0.00 mm)`** intact hood penetration at `480 px/m` on both `m4` and `m8`. Fine (`m4 / lod=3`, `--host-free`, `with_vista=True`) filtering gives identical triangle counts independently vs after `m8` (`70` front + `89` rear = `159` pre-clamp; `53` front + `33` rear = `86` final encoded inner-core triangles).
+  - `ARI_Atom_13`: under `port_car.FULL_LADDER` + `--host-free`, inner-core encodes `m4 (lod=3) = 5` tris, `m8 (lod=4) = 0` tris, `m16 (lod=5) = 0` tris (packaged `car.sp` `part 0` `role 37/38` `TRIM` including `exposed.py`: `m4 = 13`, `m8 = 3`). On `m8`, **`0` visible core pixels** across all nine `320x240` views, **`0 px (0.00 mm)`** at `480 px/m` overhead, and **`0 px`** at `400 px/m` `2°` elevation front view on packaged `car.sp`; on `m4`, **`0 px (0.00 mm)`** at `480 px/m` overhead and **`0 px`** at `400 px/m` `2°` elevation front view (`1` grazing pixel on `front3qR` at `320x240` against `occ_tris` alone, which excludes interior/wheels/suspension).
+- **Per-LOD intact & crush invariants (`ocean`, `port_car.FULL_LADDER` LODs `4:3, 8:4, 16:5` + `--host-free`):**
+  - `343_Warthog_15`, `ARI_Atom_13`, `FER_355Berlinetta_94`, `for_gt_05`, `FER_F12_13`, `FOR_SVTRaptor_12`, `ACU_RSXTypeS_02`, `fh1/ALF_8C_08`, `HEN_Velociraptor6x6_18`, `MER_G63AMG6x6_14`: **`0`** analytic continuous winding reversals across all real `f in [0, 1]`, **`0.00 / 0.00 / 0.00 mm`** ceiling / Z / lateral-X vertex violation across all `201` fractions (including all `100` half-step midpoints `0.005..0.995`), **`0.00 mm`** 101-fraction full-triangle tyre penetration, and **`0`** exact parent-link orphaned `-Y` underbody triangles.
+- **Wall-clock performance (`ocean`, cold across all 4 masks `{4, 8, 16, 2}` at `port_car.FULL_LADDER` LODs `{4:3, 8:4, 16:5}`):**
   Measured separately with native `_accel` (`BodySkyBvh` loaded) vs pure-Python
-  fallback (`DSFFORZA_NO_ACCEL=1`, `_accel.load() is None` asserted):
-  - **With native `_accel` (`BodySkyBvh`):** `508.5–831.5 ms/car` on 4-wheel
-    cars (`ACU_RSXTypeS_02` `508.5 ms`, `ARI_Atom_13` `589.9 ms`, `for_gt_05`
-    `599.6 ms`, `fh1/ALF_8C_08` `646.4 ms`, `FER_355Berlinetta_94` `696.1 ms`,
-    `FER_F12_13` `700.6 ms`, `FOR_SVTRaptor_12` `780.5 ms`, `343_Warthog_15`
-    `831.5 ms`).
-  - **Pure-Python fallback (`DSFFORZA_NO_ACCEL=1`):** `2,025.2–3,525.1 ms/car`
-    across all 4 masks (`ACU_RSXTypeS_02` `2,025.2 ms`, `FER_355Berlinetta_94`
-    `3,525.1 ms`).
-- **Full `1,480`-car roster sweep (`ocean`, `nice -n 19`, 24 workers, `353.0 s`, real `port_car.FULL_LADDER` LODs):**
+  fallback (`DSFFORZA_NO_ACCEL=1`, `_accel.load() is None` asserted,
+  `OPENBLAS_NUM_THREADS=1`):
+  - **With native `_accel` (`BodySkyBvh`):** `665.9–2,080.4 ms/car` on 4-wheel
+    cars (`fh1/ALF_8C_08` `665.9 ms`, `ACU_RSXTypeS_02` `1,235.8 ms`,
+    `FER_F12_13` `1,325.0 ms`, `ARI_Atom_13` `1,415.5 ms`,
+    `FER_355Berlinetta_94` `1,486.4 ms`, `for_gt_05` `1,589.0 ms`,
+    `343_Warthog_15` `1,685.7 ms`, `FOR_SVTRaptor_12` `2,080.4 ms`), of which
+    the exact `f = 0` overhead polygon + 3D piercing checks take `8.8–55.8 ms`
+    total across all 4 masks (`ARI_Atom_13` `8.8 ms`, `ACU_RSXTypeS_02`
+    `12.2 ms`, `for_gt_05` `21.4 ms`, `FER_F12_13` `31.5 ms`,
+    `FER_355Berlinetta_94` `49.6 ms`, `FOR_SVTRaptor_12` `53.8 ms`,
+    `343_Warthog_15` `55.8 ms`).
+  - **Pure-Python fallback (`DSFFORZA_NO_ACCEL=1`):** `8,878.4–9,804.8 ms/car`
+    across all 4 masks (`ACU_RSXTypeS_02` `8,878.4 ms`,
+    `FER_355Berlinetta_94` `9,804.8 ms`).
+- **Full `1,480`-car roster sweep (`ocean`, `nice -n 19`, 24 workers, `368.3 s`, real `port_car.FULL_LADDER` LODs):**
   All `1,480 / 1,480` player cars evaluated (`759` stock FH4 **including both
   6-wheelers** `HEN_Velociraptor6x6_18` and `MER_G63AMG6x6_14` + `721` cached
-  Xbox FH1/FM4; `24` non-player FH4 traffic zips skipped), **`0` errors**:
-  - **FH4 (`759` cars):** `m4` median `217` tris (`p90 = 346`, `max = 457`),
-    `m8` median `171` (`max = 359`), **`q_bad = 0`**,
+  Xbox FH1/FM4; `24` non-player FH4 traffic zips skipped), **`0` car errors**:
+  - **FH4 (`759` cars):** `m4` median `166` tris (`p90 = 259`, `max = 364`),
+    `m8` median `123` (`max = 298`), **`q_bad = 0`**,
     **`analytic_rev = 0`** (analytic quadratic continuous winding across all
-    real `f in [0, 1]`), **`orphan_u = 0`**, **`ray_leaks = 0`**,
+    real `f in [0, 1]`), **`orphan_u = 0`**,
     **`0 / 759`** full-triangle (surface + edges + vertices) tyre penetration
     across `101` fractions (`max = 0.00 mm`), **`0 / 759`** ceiling /
     front-rear Z / lateral X vertex poke-through across all `201` fractions
     (`101` integer steps + `100` half-step midpoints `0.005..0.995`,
     `max = 0.00 / 0.00 / 0.00 mm`).
-  - **Xbox (`721` cars):** `m4` median `310` tris (`p90 = 387`, `max = 504`),
-    `m8` median `205` (`max = 363`), **`q_bad = 0`**,
-    **`analytic_rev = 0`**, **`orphan_u = 0`**, **`ray_leaks = 0`**,
+  - **Xbox (`721` cars):** `m4` median `219` tris (`p90 = 292`, `max = 434`),
+    `m8` median `137` (`max = 280`), **`q_bad = 0`**,
+    **`analytic_rev = 0`**, **`orphan_u = 0`**,
     **`0 / 721`** full-triangle tyre penetration across `101` fractions
     (`max = 0.00 mm`), **`0 / 721`** ceiling / front-rear Z / lateral X
     vertex poke-through across all `201` fractions
     (`max = 0.00 / 0.00 / 0.00 mm`).
-  - **6-wheelers:** `HEN_Velociraptor6x6_18` (`6` real hubs, `m4 = 246`,
-    `m8 = 239`, `enc = [True]*6`, `0.00 mm` 101-fraction full-triangle tyre &
-    201-fraction shell envelope, `q_bad = 0`, `analytic_rev = 0`,
-    `orphan_u = 0`, `ray_leaks = 0`) and `MER_G63AMG6x6_14` (`6` real hubs,
-    `m4 = 239`, `m8 = 235`, `enc = [True]*6`, `0.00 mm` 101-fraction
+  - **6-wheelers:** `HEN_Velociraptor6x6_18` (`6` real hubs, `m4 = 157`,
+    `m8 = 157`, `m16 = 180`, `enc = [True]*6`, `0.00 mm` 101-fraction
     full-triangle tyre & 201-fraction shell envelope, `q_bad = 0`,
-    `analytic_rev = 0`, `orphan_u = 0`, `ray_leaks = 0`).
-  - **Open-wheel / non-enclosed axles:** `94 / 1,480` cars (`73` FH4 + `21`
+    `analytic_rev = 0`, `orphan_u = 0`) and `MER_G63AMG6x6_14` (`6` real hubs,
+    `m4 = 263`, `m8 = 212`, `m16 = 171`, `enc = [True]*6`, `0.00 mm`
+    101-fraction full-triangle tyre & 201-fraction shell envelope, `q_bad = 0`,
+    `analytic_rev = 0`, `orphan_u = 0`).
+  - **Open-wheel / non-enclosed axles:** `92 / 1,480` cars (`71` FH4 + `21`
     Xbox) cleanly identified as non-enclosed on one or both axles, matching
     **`14 / 14`** benchmark cars and **`0`** cargo-bed cells on
     `FOR_SVTRaptor_12`.

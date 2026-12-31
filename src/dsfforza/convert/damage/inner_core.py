@@ -93,10 +93,6 @@ ARCH_INBOARD_FRONT_MAX = 0.110  # max front inboard steering/suspension wall rec
 ARCH_INBOARD_REAR_MAX = 0.060  # max rear inboard suspension wall recess
 FENDER_WRAP_AREA_MIN = 0.005  # 50 cm^2 minimum fore/aft fender wrap area (rejects open-wheel brackets)
 TRUNK_HORIZONTAL_DZ_MIN = 0.25  # minimum horizontal trunk cover depth (rejects vertical tailgates)
-# Median vertical position of upward-facing TRIM (`GLOBAL_Chassis_Simple`) front-bay
-# triangles under `role 4` hood across 81 vanilla vehicles in `dngvehicles.sp` (mask=4;
-# IQR 0.464..0.771; research/damage.md).
-VANILLA_BAY_MED_FRAC = 0.668
 VALID_MASKS = frozenset({2, 4, 8, 16})
 OUTER_SHELL_ROLES = frozenset({4, 5, 31, 32, 33, 34, 35, 36, 37, 38, 52, 53, 54, 55})
 DET_FRONT_ROLES = frozenset({4, 33, 34, 35})
@@ -1940,16 +1936,26 @@ def _row_x_bounds(
 
 
 def _front_column_params(env: CoreEnvelope) -> tuple[float, float, float]:
-    """Return `(z_back, z_front_max, x_well_abs)` for the front core."""
+    """Return `(z_back, z_front_max, x_well_abs)` derived strictly from car geometry."""
     z_back = env.z_front_firewall
     z_front_max = float(env.box.hi[2]) - MARGIN_NOSE
     enc_front = [w for wi, w in enumerate(env.wheels) if w.is_front and env.enclosed[wi][0]]
     if enc_front:
-        x_well = max(0.08, min(_wheel_inboard_x(w) for w in enc_front) - 0.05)
+        # Physical front wheel-well inboard wall directly defines the lateral bay-well boundary.
+        x_well = max(0.04, min(_wheel_inboard_x(w) for w in enc_front))
     else:
-        half_w = 0.5 * float(env.box.size[0])
-        x_well = max(0.08, 0.55 * (half_w - MARGIN_SIDE))
+        front_ws = [w for w in env.wheels if w.is_front]
+        if front_ws:
+            x_well = max(0.04, min(abs(w.hx) - w.half_width - TYRE_CLAMP_PAD for w in front_ws))
+        else:
+            x_well = max(0.04, 0.5 * float(env.box.size[0]) - MARGIN_SIDE)
     return z_back, z_front_max, x_well
+
+
+def _front_axle_hub_y(env: CoreEnvelope) -> float | None:
+    """Mean front axle hub Y in DSF car space (physical frame-rail / frunk floor datum)."""
+    front_ws = [w for w in env.wheels if w.is_front]
+    return (sum(w.hy for w in front_ws) / len(front_ws)) if front_ws else None
 
 
 def _car_floor_lo(env: CoreEnvelope) -> float:
@@ -1981,6 +1987,7 @@ def _sample_front_deck(
     x: float,
     z: float,
     x_well: float,
+    x_outer_abs: float | None = None,
 ) -> tuple[float, float, float, bool] | None:
     """Return `(y_bot, y_top, y_deck, is_bay_carved)` at `(x, z)` or None if outside eroded shell."""
     yc = env.y_ceil.get(x, z)
@@ -1998,27 +2005,27 @@ def _sample_front_deck(
         y_deck = _clamp(y_bm - MARGIN_BAY_FLOOR, y_bot, y_top) if math.isfinite(y_bm) else y_bot
         return y_bot, y_top, y_deck, True
     ax = abs(x)
-    # Place the central non-bay well floor at vanilla DSF's measured median front-bay elevation
-    # (VANILLA_BAY_MED_FRAC = 0.668 across 81 dngvehicles.sp vehicles), transitioning across
-    # one shell grid cell (`GRID_CELL = 0.05 m`, exposed.BAY_CELL) up to `y_top` at the aprons.
-    well_floor = y_bot + VANILLA_BAY_MED_FRAC * (y_top - y_bot)
-    apron_edge = x_well + GRID_CELL
-    if ax <= x_well:
+    # Physical front chassis datum: car's own front axle hub Y clamped to [y_bot, y_top]
+    # (falls back to y_bot when no front wheels exist); outboard of the front wheel-well
+    # inboard wall `x_well`, the apron rises across the car's own outboard fender width to `y_top`.
+    hub_y = _front_axle_hub_y(env)
+    well_floor = _clamp(hub_y, y_bot, y_top) if hub_y is not None else y_bot
+    if ax <= x_well + 1e-6:
         y_deck = well_floor
-    elif ax >= apron_edge:
+    elif x_outer_abs is None or x_outer_abs <= x_well + 1e-6 or ax >= x_outer_abs - 1e-6:
         y_deck = y_top
     else:
-        t = (ax - x_well) / (apron_edge - x_well)
+        t = (ax - x_well) / (x_outer_abs - x_well)
         y_deck = well_floor + t * (y_top - well_floor)
     return y_bot, y_top, y_deck, False
 
 
 def _front_x_knots(xn: float, xp: float, x_well: float, *, fine: bool) -> list[float]:  # noqa: ARG001
-    apron_l = min(xp, x_well + GRID_CELL)
-    apron_r = min(xn, x_well + GRID_CELL)
-    wl = min(xp * 0.9, x_well)
-    wr = min(xn * 0.9, x_well)
-    return [-xn, -apron_r, -wr, -0.5 * wr, 0.0, 0.5 * wl, wl, apron_l, xp]
+    wl = min(xp, x_well)
+    wr = min(xn, x_well)
+    mid_l = 0.5 * (wl + xp)
+    mid_r = 0.5 * (wr + xn)
+    return [-xn, -mid_r, -wr, -0.5 * wr, 0.0, 0.5 * wl, wl, mid_l, xp]
 
 
 def _sample_front_grid_rows(
@@ -2038,22 +2045,25 @@ def _sample_front_grid_rows(
         xn, xp = _row_x_bounds(env, z_nom, y_mid_ref, front=True, half_w=half_w)
         row: list[tuple[float, float, float, float, float, bool] | None] = []
         for x in _front_x_knots(xn, xp, x_well, fine=fine):
+            x_out = xp if x >= 0.0 else xn
             z_lim = _front_z_limit(env, x, y_mid_ref, z_front_max)
             z_pt = min(z_nom, z_lim) if k == nz_segs else min(z_nom, z_lim - 0.01)
-            sample = _sample_front_deck(env, x, z_pt, x_well) if z_pt >= z_back else None
+            sample = _sample_front_deck(env, x, z_pt, x_well, x_out) if z_pt >= z_back else None
             x_use = x
             if sample is not None:
                 z_lim2 = _front_z_limit(env, x_use, sample[2], z_front_max)
                 if z_pt > z_lim2:
                     z_pt = z_lim2
-                    sample = _sample_front_deck(env, x_use, z_pt, x_well) if z_pt >= z_back else None
+                    sample = _sample_front_deck(env, x_use, z_pt, x_well, x_out) if z_pt >= z_back else None
             if sample is not None and abs(x_use) > 0.02:
                 # Conform upper outer edge to tapered fenders / aerobridges (e.g. FER_F12_13).
                 sx = 1.0 if x_use > 0.0 else -1.0
                 top_lim = _side_x_limit(env, sample[1], z_pt, sx, abs(x_use))
                 if top_lim < abs(x_use):
                     x_use = sx * max(0.02, top_lim)
-                    sample = _sample_front_deck(env, x_use, z_pt, x_well) if z_pt >= z_back else None
+                    sample = (
+                        _sample_front_deck(env, x_use, z_pt, x_well, min(x_out, top_lim)) if z_pt >= z_back else None
+                    )
             row.append((x_use, sample[0], sample[1], sample[2], z_pt, sample[3]) if sample is not None else None)
         grid_rows.append(row)
     return grid_rows
@@ -2100,7 +2110,7 @@ def _emit_upper_tray_fallback(
     p_tris: tuple[int, ...],
 ) -> tuple[int, ...]:
     """Emit conformal upper hood-frame tray fallback at `y_top` (`y_ceil - MARGIN_TOP`) for
-    non-bay cells whose `VANILLA_BAY_MED_FRAC` floor is exposed through an open front grille."""
+    non-bay cells whose front-axle-height floor is exposed through an open front grille."""
     if not p_tris:
         return ()
     corners = (c00, c10, c11, c01)
@@ -4062,6 +4072,369 @@ def _try_pull_tri_p1(
     return False
 
 
+def _clip_poly_2d_xz(
+    tri_c: np.ndarray,
+    tri_o: np.ndarray,
+) -> list[tuple[float, float]]:
+    """Exact 2D convex polygon intersection of `tri_c` and `tri_o` projected onto `(x, z)`."""
+    ox0, oz0 = float(tri_o[0, 0]), float(tri_o[0, 2])
+    ox1, oz1 = float(tri_o[1, 0]), float(tri_o[1, 2])
+    ox2, oz2 = float(tri_o[2, 0]), float(tri_o[2, 2])
+    area2 = (ox1 - ox0) * (oz2 - oz0) - (oz1 - oz0) * (ox2 - ox0)
+    if abs(area2) < 1e-14:
+        return []
+    sign = 1.0 if area2 > 0.0 else -1.0
+    poly = [
+        (float(tri_c[0, 0]), float(tri_c[0, 2])),
+        (float(tri_c[1, 0]), float(tri_c[1, 2])),
+        (float(tri_c[2, 0]), float(tri_c[2, 2])),
+    ]
+    edges = ((ox0, oz0, ox1, oz1), (ox1, oz1, ox2, oz2), (ox2, oz2, ox0, oz0))
+    for ax, az, bx, bz in edges:
+        if not poly:
+            return []
+        ex, ez = bx - ax, bz - az
+        out: list[tuple[float, float]] = []
+        px, pz = poly[-1]
+        p_val = sign * (ex * (pz - az) - ez * (px - ax))
+        for cx, cz in poly:
+            c_val = sign * (ex * (cz - az) - ez * (cx - ax))
+            if (c_val >= -1e-12) != (p_val >= -1e-12):
+                denom = p_val - c_val
+                t = p_val / denom if abs(denom) > 1e-18 else 0.0
+                out.append((px + t * (cx - px), pz + t * (cz - pz)))
+            if c_val >= -1e-12:
+                out.append((cx, cz))
+            px, pz, p_val = cx, cz, c_val
+        poly = out
+    return poly
+
+
+def _plane_y_at_xz(v0: np.ndarray, nrm: np.ndarray, x: float, z: float) -> float:
+    return float(v0[1] - (nrm[0] * (x - v0[0]) + nrm[2] * (z - v0[2])) / nrm[1])
+
+
+def _plane_cross_seg(tri: np.ndarray, d_vals: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return the two intersection points where a triangle's edges cross a zero-level plane."""
+    pts: list[np.ndarray] = []
+    for i in range(3):
+        j = (i + 1) % 3
+        di, dj = float(d_vals[i]), float(d_vals[j])
+        if abs(di) <= 1e-12:
+            pts.append(tri[i])
+        elif (di > 0.0) != (dj > 0.0):
+            t = di / (di - dj)
+            pts.append(tri[i] + t * (tri[j] - tri[i]))
+    if len(pts) < 2:
+        return None
+    if len(pts) > 2:
+        # Pick the two most separated points along the intersection line.
+        best_d2 = -1.0
+        best_pair = (pts[0], pts[1])
+        for a in range(len(pts)):
+            for b in range(a + 1, len(pts)):
+                diff = pts[b] - pts[a]
+                d2 = float(diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2])
+                if d2 > best_d2:
+                    best_d2 = d2
+                    best_pair = (pts[a], pts[b])
+        return best_pair
+    return pts[0], pts[1]
+
+
+def _tri_tri_pierce_mid(
+    tri_c: np.ndarray,
+    tri_o: np.ndarray,
+    n_c: np.ndarray,
+    n_o: np.ndarray,
+) -> np.ndarray | None:
+    """Return 3D midpoint of `tri_c ∩ tri_o` iff `tri_c` pierces `tri_o` onto its `+n_o` side."""
+    dc = (tri_c - tri_o[0]) @ n_o
+    if float(dc.max()) <= 1e-4 or float(dc.min()) >= -1e-4:
+        return None
+    do = (tri_o - tri_c[0]) @ n_c
+    if float(do.max()) <= 1e-7 or float(do.min()) >= -1e-7:
+        return None
+    ldir = np.cross(n_c, n_o)
+    l2 = float(ldir[0] * ldir[0] + ldir[1] * ldir[1] + ldir[2] * ldir[2])
+    if l2 < 1e-18:
+        return None
+    seg_c = _plane_cross_seg(tri_c, dc)
+    seg_o = _plane_cross_seg(tri_o, do)
+    if seg_c is None or seg_o is None:
+        return None
+    ta, tb = float(np.dot(seg_c[0], ldir)), float(np.dot(seg_c[1], ldir))
+    ua, ub = float(np.dot(seg_o[0], ldir)), float(np.dot(seg_o[1], ldir))
+    c_lo, c_hi = (ta, tb) if ta <= tb else (tb, ta)
+    o_lo, o_hi = (ua, ub) if ua <= ub else (ub, ua)
+    lo, hi = max(c_lo, o_lo), min(c_hi, o_hi)
+    if hi < lo - 1e-7 * math.sqrt(l2):
+        return None
+    t_mid = 0.5 * (lo + hi)
+    denom = tb - ta
+    alpha = _clamp((t_mid - ta) / denom, 0.0, 1.0) if abs(denom) > 1e-18 else 0.5
+    return seg_c[0] + alpha * (seg_c[1] - seg_c[0])
+
+
+def _ray_unoccluded_points(
+    origins: np.ndarray,
+    directions: np.ndarray,
+    occ_tris: np.ndarray,
+    bvh_occ=None,
+) -> np.ndarray:
+    """Return bool mask `(M,)` where True means the single-sided (`D3DCULL_CW`) ray misses `occ_tris`."""
+    m = len(origins)
+    if m == 0:
+        return np.zeros(0, dtype=bool)
+    if bvh_occ is not None:
+        hits = bvh_occ.ray_hits(origins, directions, t_min=1e-4, two_sided=False)
+        if hits is not None:
+            return ~hits
+    # Pure-Python fallback: exact Möller-Trumbore against front-facing occ_tris (dot(n_o, d) > 0).
+    v0 = occ_tris[:, 0]
+    e1 = occ_tris[:, 1] - v0
+    e2 = occ_tris[:, 2] - v0
+    n_raw = np.cross(e1, e2)
+    o_min = occ_tris.min(axis=1)
+    o_max = occ_tris.max(axis=1)
+    unocc = np.ones(m, dtype=bool)
+    for i in range(m):
+        orig = origins[i]
+        d = directions[i]
+        front = (n_raw @ d) > 1e-12
+        if not front.any():
+            continue
+        # Quick half-space prune along ray direction: at least one vertex must sit ahead of orig.
+        ahead = ((occ_tris - orig) @ d).max(axis=1) > 1e-4
+        cand = np.flatnonzero(front & ahead)
+        if not len(cand):
+            continue
+        # Ray-AABB slab filter for remaining candidates (exact for zero-component axes).
+        tmin = np.full(len(cand), 1e-4, dtype=np.float64)
+        tmax = np.full(len(cand), np.inf, dtype=np.float64)
+        slab_ok = np.ones(len(cand), dtype=bool)
+        for ax in range(3):
+            da = float(d[ax])
+            lo_a = o_min[cand, ax] - float(orig[ax])
+            hi_a = o_max[cand, ax] - float(orig[ax])
+            if abs(da) <= 1e-12:
+                slab_ok &= (lo_a <= 1e-7) & (hi_a >= -1e-7)
+            else:
+                inv_a = 1.0 / da
+                t_a = lo_a * inv_a
+                t_b = hi_a * inv_a
+                tmin = np.maximum(tmin, np.minimum(t_a, t_b))
+                tmax = np.minimum(tmax, np.maximum(t_a, t_b))
+        cand = cand[slab_ok & (tmax >= tmin)]
+        if not len(cand):
+            continue
+        hvec = np.cross(d, e2[cand])
+        det = np.einsum("ij,ij->i", e1[cand], hvec)
+        ok = np.abs(det) > 1e-12
+        if not ok.any():
+            continue
+        cand, hvec, det = cand[ok], hvec[ok], det[ok]
+        inv_det = 1.0 / det
+        tvec = orig - v0[cand]
+        u = np.einsum("ij,ij->i", tvec, hvec) * inv_det
+        ok_u = (u >= -1e-6) & (u <= 1.0 + 1e-6)
+        if not ok_u.any():
+            continue
+        cand, tvec, u, inv_det = cand[ok_u], tvec[ok_u], u[ok_u], inv_det[ok_u]
+        qvec = np.cross(tvec, e1[cand])
+        v = (qvec @ d) * inv_det
+        ok_v = (v >= -1e-6) & (u + v <= 1.0 + 1e-6)
+        if not ok_v.any():
+            continue
+        t_hit = np.einsum("ij,ij->i", e2[cand[ok_v]], qvec[ok_v]) * inv_det[ok_v]
+        if (t_hit > 1e-4).any():
+            unocc[i] = False
+    return unocc
+
+
+def _max_xz_overlap_protrusion(
+    tc: np.ndarray,
+    to: np.ndarray,
+    nc: np.ndarray,
+    no: np.ndarray,
+) -> tuple[float, tuple[float, float, float]] | None:
+    """Return `(max_dy, (x, y_c + 2e-4, z))` over convex `proj_xz(tc) ∩ proj_xz(to)` or None."""
+    poly = _clip_poly_2d_xz(tc, to)
+    if len(poly) < 3:
+        return None
+    vc0, vo0 = tc[0], to[0]
+    best_dy = -math.inf
+    best_pt: tuple[float, float, float] | None = None
+    for vx, vz in poly:
+        yc = _plane_y_at_xz(vc0, nc, vx, vz)
+        dy = yc - _plane_y_at_xz(vo0, no, vx, vz)
+        if dy > best_dy:
+            best_dy = dy
+            best_pt = (vx, yc + 2e-4, vz)
+    return (best_dy, best_pt) if best_pt is not None else None
+
+
+def _drop_exact_overhead_penetrations(
+    p0_q: np.ndarray,
+    surv: list[tuple[int, int, int]],
+    alive: list[bool],
+    occ_tris: np.ndarray,
+    nrm_o: np.ndarray,
+    ok_o: np.ndarray,
+    bvh_occ=None,
+) -> None:
+    """Drop any upward-facing core triangle whose continuous `(x, z)` interior protrudes above an exterior roof/hood triangle."""
+    c_idx = [i for i, keep in enumerate(alive) if keep]
+    if not c_idx:
+        return
+    c_tris = p0_q[np.asarray([surv[i] for i in c_idx], dtype=np.int64)]
+    c_nrm, c_ok = _tri_normals(c_tris)
+    up_c = np.flatnonzero(c_ok & (c_nrm[:, 1] > 1e-4))
+    if not len(up_c):
+        return
+    c_sub, cn_sub = c_tris[up_c], c_nrm[up_c]
+    c_lo, c_hi = c_sub.min(axis=1), c_sub.max(axis=1)
+    o_lo, o_hi = occ_tris.min(axis=1), occ_tris.max(axis=1)
+    up_mask = (
+        ok_o
+        & (nrm_o[:, 1] > 0.25)
+        & (o_hi[:, 0] >= float(c_lo[:, 0].min()))
+        & (o_lo[:, 0] <= float(c_hi[:, 0].max()))
+        & (o_hi[:, 2] >= float(c_lo[:, 2].min()))
+        & (o_lo[:, 2] <= float(c_hi[:, 2].max()))
+        & (o_lo[:, 1] <= float(c_hi[:, 1].max()) + 1e-4)
+    )
+    if not up_mask.any():
+        return
+    up_occ, up_nrm = occ_tris[up_mask], nrm_o[up_mask]
+    uo_lo, uo_hi = o_lo[up_mask], o_hi[up_mask]
+    ov = (
+        (c_hi[:, None, 0] >= uo_lo[None, :, 0])
+        & (c_lo[:, None, 0] <= uo_hi[None, :, 0])
+        & (c_hi[:, None, 2] >= uo_lo[None, :, 2])
+        & (c_lo[:, None, 2] <= uo_hi[None, :, 2])
+        & (c_hi[:, None, 1] >= uo_lo[None, :, 1] - 1e-4)
+    )
+    pair_c, pair_o = np.nonzero(ov)
+    if not len(pair_c):
+        return
+    used_o = np.unique(pair_o)
+    w4 = np.array([[1 / 3, 1 / 3, 1 / 3], [0.8, 0.1, 0.1], [0.1, 0.8, 0.1], [0.1, 0.1, 0.8]], dtype=np.float64)
+    o_probes = np.einsum("pj,tjk->tpk", w4, up_occ[used_o]).reshape(-1, 3) + np.array([0.0, 1e-3, 0.0])
+    up_dir_all = np.tile(np.array([[0.0, 1.0, 0.0]]), (len(o_probes), 1))
+    ext_used = _ray_unoccluded_points(o_probes, up_dir_all, occ_tris, bvh_occ).reshape(len(used_o), 4).any(axis=1)
+    if not ext_used.any():
+        return
+    ext_flag = np.zeros(len(up_occ), dtype=bool)
+    ext_flag[used_o[ext_used]] = True
+
+    probe_owners: list[int] = []
+    probe_pts: list[tuple[float, float, float]] = []
+    for ci_l, oi in zip(pair_c.tolist(), pair_o.tolist(), strict=True):
+        if not ext_flag[oi]:
+            continue
+        res = _max_xz_overlap_protrusion(c_sub[ci_l], up_occ[oi], cn_sub[ci_l], up_nrm[oi])
+        if res is not None and res[0] >= -1e-4:
+            probe_owners.append(c_idx[int(up_c[ci_l])])
+            probe_pts.append(res[1])
+    if not probe_pts:
+        return
+    pts_arr = np.asarray(probe_pts, dtype=np.float64)
+    unocc = _ray_unoccluded_points(pts_arr, np.tile(np.array([[0.0, 1.0, 0.0]]), (len(pts_arr), 1)), occ_tris, bvh_occ)
+    for k in np.flatnonzero(unocc).tolist():
+        alive[probe_owners[k]] = False
+
+
+def _drop_exact_3d_piercings(
+    p0_q: np.ndarray,
+    surv: list[tuple[int, int, int]],
+    surv_orig: list[int],
+    alive: list[bool],
+    is_arch: list[bool] | None,
+    occ_tris: np.ndarray,
+    nrm_o: np.ndarray,
+    ok_o: np.ndarray,
+    bvh_occ=None,
+) -> None:
+    """Drop any core triangle whose front-facing (`D3DCULL_CW`) side visibly pierces an exterior `occ_tris` triangle in 3D."""
+    c_idx = [i for i, keep in enumerate(alive) if keep]
+    if not c_idx or not ok_o.any():
+        return
+    c_tris = p0_q[np.asarray([surv[i] for i in c_idx], dtype=np.int64)]
+    c_nrm, c_ok = _tri_normals(c_tris)
+    c_lo = c_tris.min(axis=1) - 1e-4
+    c_hi = c_tris.max(axis=1) + 1e-4
+    g_lo = c_lo.min(axis=0)
+    g_hi = c_hi.max(axis=0)
+
+    o_lo_all = occ_tris.min(axis=1)
+    o_hi_all = occ_tris.max(axis=1)
+    o_mask = ok_o & (o_hi_all >= g_lo).all(axis=1) & (o_lo_all <= g_hi).all(axis=1)
+    if not o_mask.any():
+        return
+    o_sub = occ_tris[o_mask]
+    on_sub = nrm_o[o_mask]
+    o_lo = o_lo_all[o_mask]
+    o_hi = o_hi_all[o_mask]
+
+    probe_owners: list[int] = []
+    probe_pts: list[np.ndarray] = []
+    probe_dirs: list[np.ndarray] = []
+    for s in range(0, len(c_idx), 64):
+        e = min(len(c_idx), s + 64)
+        ov = (
+            (c_hi[s:e, None, 0] >= o_lo[None, :, 0])
+            & (c_lo[s:e, None, 0] <= o_hi[None, :, 0])
+            & (c_hi[s:e, None, 1] >= o_lo[None, :, 1])
+            & (c_lo[s:e, None, 1] <= o_hi[None, :, 1])
+            & (c_hi[s:e, None, 2] >= o_lo[None, :, 2])
+            & (c_lo[s:e, None, 2] <= o_hi[None, :, 2])
+        )
+        pc, po = np.nonzero(ov)
+        if not len(pc):
+            continue
+        ci_all = s + pc
+        ok_p = c_ok[ci_all]
+        if not ok_p.any():
+            continue
+        ci_all, po = ci_all[ok_p], po[ok_p]
+        # Vectorized plane-crossing filter eliminates >97% of AABB pairs before exact segment test.
+        c_p = c_tris[ci_all]
+        o_p = o_sub[po]
+        nc_p = c_nrm[ci_all]
+        no_p = on_sub[po]
+        dc = np.einsum("kij,kj->ki", c_p - o_p[:, 0:1, :], no_p)
+        do = np.einsum("kij,kj->ki", o_p - c_p[:, 0:1, :], nc_p)
+        cross = (dc.max(axis=1) > 1e-4) & (dc.min(axis=1) < -1e-4) & (do.max(axis=1) > 1e-7) & (do.min(axis=1) < -1e-7)
+        for k in np.flatnonzero(cross).tolist():
+            ci_l = int(ci_all[k])
+            oi = int(po[k])
+            nc = c_nrm[ci_l]
+            no = on_sub[oi]
+            s_mid = _tri_tri_pierce_mid(c_tris[ci_l], o_sub[oi], nc, no)
+            if s_mid is None:
+                continue
+            owner = c_idx[ci_l]
+            arch = is_arch is not None and is_arch[surv_orig[owner]]
+            # Only test front-facing (D3DCULL_CW) visibility of C from its protruding side.
+            test_dir = no if float(np.dot(nc, no)) > 0.05 else nc
+            if arch and abs(float(test_dir[0])) >= 0.15:
+                continue
+            probe_owners.append(owner)
+            probe_pts.append(s_mid + 1e-3 * no)
+            probe_dirs.append(test_dir)
+    if not probe_pts:
+        return
+    unocc = _ray_unoccluded_points(
+        np.asarray(probe_pts, dtype=np.float64),
+        np.asarray(probe_dirs, dtype=np.float64),
+        occ_tris,
+        bvh_occ,
+    )
+    for k in np.flatnonzero(unocc).tolist():
+        alive[probe_owners[k]] = False
+
+
 def _drop_post_clamp_leaks(
     p0_q: np.ndarray,
     surv: list[tuple[int, int, int]],
@@ -4073,8 +4446,9 @@ def _drop_post_clamp_leaks(
 ) -> None:
     """Drop any final quantized triangle exposed by `p0 -> p0_q` clamping or coarse-LOD chord sag.
 
-    Uses 10 barycentric interior/edge/corner probes per triangle across all 31 directions
-    (including exact zenith `+Y`) against the actual mask LOD's single-sided occluders.
+    Combines 10-probe directional ray checks across all 31 directions with exact continuous
+    `(x, z)` roof/hood polygon-overlap penetration and 3D triangle-triangle piercing tests
+    against the actual mask LOD's single-sided occluders.
     """
     if occ_tris is None or not len(occ_tris):
         return
@@ -4111,6 +4485,9 @@ def _drop_post_clamp_leaks(
         )
         for k in np.flatnonzero(hits_na > 0.0).tolist():
             alive[na_idx[k]] = False
+    nrm_o, ok_o = _tri_normals(occ_tris)
+    _drop_exact_overhead_penetrations(p0_q, surv, alive, occ_tris, nrm_o, ok_o, bvh_occ)
+    _drop_exact_3d_piercings(p0_q, surv, surv_orig, alive, is_arch, occ_tris, nrm_o, ok_o, bvh_occ)
 
 
 def _drop_orphaned_underbody(

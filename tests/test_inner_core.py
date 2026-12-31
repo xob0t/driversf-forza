@@ -543,15 +543,18 @@ class TestInnerCore(unittest.TestCase):
         yf = env.y_floor.get(0.0, 1.35)
         self.assertTrue(math.isfinite(yf))
         self.assertLess(yf, 0.20)
-        # Front deck sits at vanilla dngvehicles.sp median bay elevation inside the well and rises to y_top on aprons
-        sample = inner_core._sample_front_deck(env, 0.0, 1.35, 0.45)
+        # Front deck sits at the car's own front axle hub height inside the well and rises to y_top outboard
+        sample = inner_core._sample_front_deck(env, 0.0, 1.35, 0.45, 0.70)
         self.assertIsNotNone(sample)
         assert sample is not None
         self.assertFalse(sample[3])
-        expected_well = sample[0] + inner_core.VANILLA_BAY_MED_FRAC * (sample[1] - sample[0])
+        hub_y = inner_core._front_axle_hub_y(env)
+        self.assertIsNotNone(hub_y)
+        assert hub_y is not None
+        expected_well = inner_core._clamp(hub_y, sample[0], sample[1])
         self.assertAlmostEqual(sample[2], expected_well, places=6)
         self.assertGreater(sample[1], sample[0] + 0.50)
-        apron_sample = inner_core._sample_front_deck(env, 0.60, 1.35, 0.45)
+        apron_sample = inner_core._sample_front_deck(env, 0.70, 1.35, 0.45, 0.70)
         self.assertIsNotNone(apron_sample)
         assert apron_sample is not None
         self.assertAlmostEqual(apron_sample[2], apron_sample[1], places=6)
@@ -1239,6 +1242,93 @@ class TestInnerCore(unittest.TestCase):
             env, dense_mod2, p0, p1_tight2, bp, bn, [], 0.40, is_front=True
         )
         self.assertTrue(bool(ok_after2[0]))
+
+    def test_exact_curved_hood_3mm_interior_penetration_rejected(self) -> None:
+        # Reproduce FER_F12_13 m8 (lod=4): a wide flat core triangle at y = 0.007944 m sits
+        # below a curved/dipped intact hood mesh at all 3 vertices AND all 10 barycentric
+        # probes, yet protrudes 3.34 mm above a small local dip (y_hood = 0.004609 m) inside
+        # its interior (e.g. near barycentric (0.45, 0.12, 0.43), missed by sparse probes!).
+        y_core = 0.007944
+        y_dip = 0.004609  # 3.335 mm below y_core
+        y_hi = 0.035  # surrounding hood sits well above y_core
+        # Core triangle 0: flat at y_core covering (x in [0, 1], z in [0, 1]).
+        # Core triangle 1: strictly below the hood everywhere (y = -0.05) above an upward-facing floor pan.
+        p0_q = np.array(
+            [
+                [0.0, y_core, 0.0],
+                [0.0, y_core, 1.0],
+                [1.0, y_core, 0.0],
+                [0.0, -0.05, 0.0],
+                [0.0, -0.05, 1.0],
+                [1.0, -0.05, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        # Small localized dip centered at (x=0.36, z=0.44) — strictly between all 10 _DENSE_PROBES_W
+        # points on tri 0 — surrounded by hood tris at y_hi, PLUS an upward-facing floor pan at y=-0.30.
+        dx, dz, rad = 0.36, 0.44, 0.05
+        ring = [
+            (dx - rad, y_hi, dz - rad),
+            (dx - rad, y_hi, dz + rad),
+            (dx + rad, y_hi, dz + rad),
+            (dx + rad, y_hi, dz - rad),
+        ]
+        ctr = (dx, y_dip, dz)
+        # Outer hood canopy covering [-0.5, 1.5]^2 around the small square hole, plus 4 dipped fan tris
+        hood_tris = [
+            # 4 upward-facing (+Y) dipped fan tris inside [dx-rad, dx+rad] x [dz-rad, dz+rad]
+            [ring[0], ring[1], ctr],
+            [ring[1], ring[2], ctr],
+            [ring[2], ring[3], ctr],
+            [ring[3], ring[0], ctr],
+            # 4 outer strips closing [-0.5, 1.5] x [-0.5, 1.5] at y = y_hi around the hole
+            [(-0.5, y_hi, -0.5), (-0.5, y_hi, 1.5), (dx - rad, y_hi, 1.5)],
+            [(-0.5, y_hi, -0.5), (dx - rad, y_hi, 1.5), (dx - rad, y_hi, -0.5)],
+            [(dx + rad, y_hi, -0.5), (dx + rad, y_hi, 1.5), (1.5, y_hi, 1.5)],
+            [(dx + rad, y_hi, -0.5), (1.5, y_hi, 1.5), (1.5, y_hi, -0.5)],
+            [(dx - rad, y_hi, -0.5), (dx - rad, y_hi, dz - rad), (dx + rad, y_hi, dz - rad)],
+            [(dx - rad, y_hi, -0.5), (dx + rad, y_hi, dz - rad), (dx + rad, y_hi, -0.5)],
+            [(dx - rad, y_hi, dz + rad), (dx - rad, y_hi, 1.5), (dx + rad, y_hi, 1.5)],
+            [(dx - rad, y_hi, dz + rad), (dx + rad, y_hi, 1.5), (dx + rad, y_hi, dz + rad)],
+            # Upward-facing underbody floor pan at y = -0.30 (must NOT cause tri 1 at y=-0.05 to be dropped!)
+            [(-0.5, -0.30, -0.5), (-0.5, -0.30, 1.5), (1.5, -0.30, 1.5)],
+            [(-0.5, -0.30, -0.5), (1.5, -0.30, 1.5), (1.5, -0.30, -0.5)],
+        ]
+        # Enclose the 4 vertical sides with outward-facing (D3DCULL_CW) normals
+        for a, b in (
+            ((-0.5, -0.5), (-0.5, 1.5)),
+            ((-0.5, 1.5), (1.5, 1.5)),
+            ((1.5, 1.5), (1.5, -0.5)),
+            ((1.5, -0.5), (-0.5, -0.5)),
+        ):
+            hood_tris.append([(a[0], -0.30, a[1]), (b[0], y_hi, b[1]), (a[0], y_hi, a[1])])
+            hood_tris.append([(a[0], -0.30, a[1]), (b[0], -0.30, b[1]), (b[0], y_hi, b[1])])
+        occ_tris = np.asarray(hood_tris, dtype=np.float64)
+        # Verify sparse 10-probe overhead check alone misses tri 0's 3.34 mm interior penetration!
+        tri0 = p0_q[np.array([[0, 1, 2]])]
+        hits10 = inner_core._ray_visibility_hits(
+            tri0, occ_tris, np.array([[0.0, 1.0, 0.0]], dtype=np.float64), dense_probes=True
+        )
+        self.assertEqual(float(hits10[0]), 0.0)
+
+        # Exact _drop_post_clamp_leaks MUST drop penetrating tri 0 and keep safe tri 1 (native AND pure-Python)!
+        from dsfforza import _accel
+
+        bvh = _accel.body_sky_bvh_create(occ_tris[:, [0, 2, 1]])
+        try:
+            alive_native = [True, True]
+            inner_core._drop_post_clamp_leaks(
+                p0_q, [(0, 1, 2), (3, 4, 5)], [0, 1], alive_native, [False, False], occ_tris, bvh_occ=bvh
+            )
+            self.assertEqual(alive_native, [False, True])
+        finally:
+            if bvh is not None:
+                bvh.close()
+        alive_py = [True, True]
+        inner_core._drop_post_clamp_leaks(
+            p0_q, [(0, 1, 2), (3, 4, 5)], [0, 1], alive_py, [False, False], occ_tris, bvh_occ=None
+        )
+        self.assertEqual(alive_py, [False, True])
 
 
 if __name__ == "__main__":
