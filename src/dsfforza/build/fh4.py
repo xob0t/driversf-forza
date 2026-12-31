@@ -14,6 +14,7 @@ import sqlite3
 import struct
 import sys
 import zipfile
+import zlib
 from dataclasses import asdict, dataclass
 from functools import cached_property, lru_cache
 from pathlib import Path
@@ -362,12 +363,12 @@ def _package_names(path: Path) -> dict:
     try:
         with zipfile.ZipFile(path) as zf:
             raw = json.loads(zf.read(dsfcar.MANIFEST).decode("utf-8"))
-    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile, zlib.error):
         return {}
     names = raw.get("names") if isinstance(raw, dict) else None
     if not isinstance(names, dict):
         return {}
-    return {k: names[k] for k in ("make", "year", "model") if k in names}
+    return {k: names[k] for k in ("make", "year", "model") if names.get(k) is not None}
 
 
 def preferred(base, additions):
@@ -454,7 +455,7 @@ def stage(base, packages, out, *, roster_state=None):
                 "media": source["media"],
                 "name": names["display"],
                 "make": names["make"],
-                "year": names["year"],
+                "year": names.get("year"),
                 "model": names["model"],
             }
         )

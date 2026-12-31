@@ -117,12 +117,15 @@ class GameEmblems(unittest.TestCase):
         discs = {"FH1": self.root / "fh1.iso", "FM4": self.root / "fm4.iso"}
         fh1_entries = {
             "UI4/Logos/Manufacturer_Logos_LG/L_MAN_Ford_Logo.xds": solid_xds(10),
+            "UI4/Logos/Manufacturer_Logos/L_MAN_Saab_Logo.xds": solid_xds(15),
             "UI4/Logos/Manufacturer_Logos_LG/L_MAN_Mercedes_Logo.xds": solid_xds(40),
             "UI4/Logos/Manufacturer_Logos_LG/L_MAN_AUS_Logo.xds": solid_xds(50),
+            "UI4/Logos/Manufacturer_Logos_LG/L_MAN_DISC_Logo.xds": solid_xds(55),
             "UI4/Logos/Manufacturer_Logos_kinect/L_MAN_Ford_Logo.xds": solid_xds(99),
         }
         fm4_entries = {
             "UI4/Logos/Manufacturer_Logos_LG/L_MAN_Ford_Logo.xds": solid_xds(20),
+            "UI4/Logos/Manufacturer_Logos_LG/L_MAN_Saab_Logo.xds": solid_xds(25),
             "UI4/Logos/Manufacturer_Logos/L_MAN_Renault_Logo.xds": solid_xds(30),
             "UI4/Logos/Forza/FM4_Logo.xds": solid_xds(88),
         }
@@ -133,7 +136,7 @@ class GameEmblems(unittest.TestCase):
 
         class FakePackUI:
             def __init__(self):
-                self.keys = {"austin-healey": "AUS", "noble": "NOB"}
+                self.keys = {"austin-healey": "AUS", "noble": "NOB", "onlydisc": "DISC"}
                 self.files = {k: ("p", "z", k) for k in dlc_payloads}
 
             @staticmethod
@@ -164,9 +167,11 @@ class GameEmblems(unittest.TestCase):
         return done["xbox logos"]
 
     def test_prepare_and_read_xbox_logos_without_discs(self):
-        """game_data.prepare caches Xbox manufacturer logos + DLC keys into out/db/xbox_logos.zip
-        (precedence FH1 > FM4 > DLC, preserving colliding DLC pack logos like Austin-Healey), and
-        ForzaUI(None, None, []) decodes and caches them offline with stat-key invalidation."""
+        """game_data.prepare caches per-tier Xbox logos (fh1/, fm4/, dlc/) + dlc_keys.json, and
+        ForzaUI(None, None, []) enforces tier precedence, strict DLC lookup, DSFF_FM4_DLC=0, and
+        stat-key cache invalidation."""
+        import os
+
         from dsfforza.build import fm4_dlc
         from dsfforza.game.gui_assets import sources
 
@@ -174,7 +179,9 @@ class GameEmblems(unittest.TestCase):
         self.assertEqual(cache_zip, game_data.xbox_logos_cache_path())
         with zipfile.ZipFile(cache_zip) as zf:
             names = set(zf.namelist())
-        self.assertNotIn("ui4/logos/manufacturer_logos_kinect/l_man_ford_logo.xds", names)
+        self.assertNotIn("fh1/ui4/logos/manufacturer_logos_kinect/l_man_ford_logo.xds", names)
+        self.assertIn("fh1/ui4/logos/manufacturer_logos/l_man_saab_logo.xds", names)
+        self.assertIn("fm4/ui4/logos/manufacturer_logos_lg/l_man_saab_logo.xds", names)
         self.assertIn("dlc/ui4/logos/manufacturer_logos_lg/l_man_aus_logo.xds", names)
         self.assertIn(game_data.XBOX_LOGO_DLC_KEYS, names)
 
@@ -182,15 +189,18 @@ class GameEmblems(unittest.TestCase):
         with (
             patch.object(xiso, "XIso", side_effect=AssertionError("unexpected disc read")),
             patch.object(fm4_dlc, "packages", return_value=[]),
+            patch.dict(os.environ, {}, clear=False),
         ):
+            os.environ.pop(fm4_dlc.ENV, None)
             ui = sources.ForzaUI(None, None, [])
             try:
-                self.assertIsNotNone(ui._cache_key)
                 self.assertEqual(sources.logo_image(ui, "Ford").px[0], 10)  # FH1 beats FM4
+                self.assertEqual(sources.logo_image(ui, "Saab").px[0], 15)  # FH1 non-LG beats FM4 LG
                 self.assertEqual(sources.logo_image(ui, "Renault").px[0], 30)  # FM4-only logo
                 self.assertEqual(sources.logo_image(ui, "Mercedes-Benz").px[0], 40)  # LOGO_ALIASES
-                self.assertEqual(sources.logo_image(ui, "Austin-Healey").px[0], 60)  # DLC key beats FH1 AUS
+                self.assertEqual(sources.logo_image(ui, "Austin-Healey").px[0], 60)  # DLC key stays in dlc/
                 self.assertEqual(sources.logo_image(ui, "Noble").px[0], 70)  # DLC-only logo
+                self.assertIsNone(sources.logo_image(ui, "OnlyDisc"))  # DLC key must not match fh1/
                 self.assertIsNone(sources.logo_image(ui, "UnknownMaker"))
                 hit, cached_img = sources.cached_logo_image([], "Renault")
                 self.assertTrue(hit)
@@ -199,20 +209,30 @@ class GameEmblems(unittest.TestCase):
                 ui.close()
                 self.assertIsNone(ui._logo_cache)
 
-            # Replacing xbox_logos.zip invalidates _LOGO_IMAGE_CACHE via stat key.
+            # Disabling FM4 DLC skips dlc/ tier and invalidates _LOGO_IMAGE_CACHE.
+            os.environ[fm4_dlc.ENV] = "0"
+            self.assertFalse(sources.cached_logo_image([], "Noble")[0])
+            ui_nodlc = sources.ForzaUI(None, None, [])
+            try:
+                self.assertIsNone(sources.logo_image(ui_nodlc, "Austin-Healey"))
+                self.assertIsNone(sources.logo_image(ui_nodlc, "Noble"))
+                self.assertEqual(sources.logo_image(ui_nodlc, "Renault").px[0], 30)
+            finally:
+                ui_nodlc.close()
+
+            # Replacing xbox_logos.zip invalidates _LOGO_IMAGE_CACHE; deleting returns None cleanly.
             game_data._write_xbox_logos_zip(
                 cache_zip,
-                {"ui4/logos/manufacturer_logos/l_man_renault_logo.xds": solid_xds(211)},
+                {"fm4/ui4/logos/manufacturer_logos/l_man_renault_logo.xds": solid_xds(211)},
                 {},
             )
-            self.assertEqual(sources.cached_logo_image([], "Renault")[0], False)
+            self.assertFalse(sources.cached_logo_image([], "Renault")[0])
             ui2 = sources.ForzaUI(None, None, [])
             try:
                 self.assertEqual(sources.logo_image(ui2, "Renault").px[0], 211)
             finally:
                 ui2.close()
 
-            # Deleting xbox_logos.zip returns None cleanly (existing disc-less behavior).
             cache_zip.unlink()
             ui3 = sources.ForzaUI(None, None, [])
             try:
@@ -220,6 +240,67 @@ class GameEmblems(unittest.TestCase):
                 self.assertIsNone(sources.logo_image(ui3, "Renault"))
             finally:
                 ui3.close()
+
+    def test_xbox_logos_corrupt_members_close_safety_and_discless_prepare(self):
+        """Corrupt cached XDS members degrade to None, bad dlc_keys.json closes its ZipFile,
+        ForzaUI.close() closes every handle despite exceptions, and prepare(game, []) never
+        writes or overwrites xbox_logos.zip with a DLC-only archive."""
+        from dsfforza.build import fm4_dlc
+        from dsfforza.game.gui_assets import sources
+
+        self.enterContext(patch.object(game_data, "vehiclestats_text", return_value="stats"))
+        cache_zip = game_data.xbox_logos_cache_path()
+
+        # prepare(game, []) must not write a DLC-only xbox_logos.zip even when packs exist.
+        with (
+            patch.object(fm4_dlc, "packages", return_value=[object()]),
+            patch.object(fm4_dlc.PackUI, "cached", side_effect=AssertionError("must not read packs without discs")),
+        ):
+            done = game_data.prepare(self.root, [], log=Mock(), force=True)
+        self.assertNotIn("xbox logos", done)
+        self.assertFalse(cache_zip.exists())
+
+        # Corrupt FH1 XDS degrades cleanly to FM4 fallback; wholly corrupt member returns None.
+        game_data._write_xbox_logos_zip(
+            cache_zip,
+            {
+                "fh1/ui4/logos/manufacturer_logos_lg/l_man_ford_logo.xds": b"truncated",
+                "fm4/ui4/logos/manufacturer_logos_lg/l_man_ford_logo.xds": solid_xds(123),
+                "fh1/ui4/logos/manufacturer_logos_lg/l_man_broken_logo.xds": b"bad-xds",
+            },
+            {},
+        )
+        ui = sources.ForzaUI(None, None, [])
+        try:
+            self.assertEqual(ui.logo("Ford")[2][0], 123)
+            self.assertIsNone(ui.logo("Broken"))
+        finally:
+            ui.close()
+
+        # Corrupt dlc_keys.json closes the ZipFile and marks _logo_cache False.
+        with zipfile.ZipFile(cache_zip, "w") as zf:
+            zf.writestr(game_data.XBOX_LOGO_DLC_KEYS, b"{not json")
+        ui_bad = sources.ForzaUI(None, None, [])
+        self.assertIsNone(ui_bad.logo("Ford"))
+        self.assertIs(ui_bad._logo_cache, False)
+        cache_zip.unlink()  # succeeds on Windows only if the ZipFile handle was closed
+
+        # ForzaUI.close() closes fallback and logo_cache even when image.close() raises.
+        img_handle = Mock()
+        img_handle.close.side_effect = OSError("boom")
+        fb_handle, zip_handle = Mock(), Mock()
+        ui_close = sources.ForzaUI(None, None, [])
+        ui_close.image = img_handle
+        ui_close.fallback = (fb_handle, None, {})
+        ui_close._logo_cache = (zip_handle, {}, {})
+        with self.assertRaises(OSError):
+            ui_close.close()
+        fb_handle.close.assert_called_once()
+        zip_handle.close.assert_called_once()
+        self.assertIsNone(ui_close.image)
+        self.assertIsNone(ui_close.fallback)
+        self.assertIsNone(ui_close._logo_cache)
+        ui_close.close()  # repeated close is a no-op
 
     @unittest.skipUnless(shutil.which("powershell.exe"), "requires Windows PowerShell")
     def test_worktree_seeds_missing_emblems_before_prepare(self):

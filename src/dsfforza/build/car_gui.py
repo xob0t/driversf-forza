@@ -179,7 +179,7 @@ def _maker_groups(cars: list[dict], makes: dict) -> tuple[dict[int, str], dict[s
             continue
         source = car["manifest"].get("source")
         game = (source.get("game") if isinstance(source, dict) else None) or ""
-        rank = (0 if declared == group else 1, _BADGE_GAME_PRIORITY.get(str(game).upper(), 3), car["id"])
+        rank = (0 if declared == group else 1, _BADGE_GAME_PRIORITY.get(str(game).strip().upper(), 3), car["id"])
         prev = best.get(group)
         if prev is None or rank < prev[0]:
             best[group] = (rank, path)

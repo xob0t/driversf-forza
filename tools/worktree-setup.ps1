@@ -130,9 +130,9 @@ foreach ($rel in $links) {
 }
 if ($Unlink) { return }
 
-# Without discs, game_data prepare cannot extract these marks from the car cache.
+# Without discs, game_data prepare cannot extract these marks/logos from the car cache.
 # Seed only missing files before checking for uv. Keep each worktree's copies independent.
-foreach ($name in 'fm4_emblem.xds', 'fh1_emblem.xds') {
+foreach ($name in 'fm4_emblem.xds', 'fh1_emblem.xds', 'xbox_logos.zip') {
     $rel = "out\db\$name"
     $source = Join-Path $main $rel
     $target = Join-Path $here $rel

@@ -2133,7 +2133,7 @@ def _package_game(path: Path) -> str:
     try:
         with zipfile.ZipFile(path) as zf:
             raw = json.loads(zf.read(dsfcar.MANIFEST).decode("utf-8"))
-    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile, zlib.error):
         return ""
     if not isinstance(raw, dict):
         return ""

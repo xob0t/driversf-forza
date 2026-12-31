@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import zipfile
+import zlib
 from pathlib import Path
 
 from dsfforza import _accel
@@ -42,7 +43,7 @@ def _forza_ui_cache_key(iso: Path | None, fallback: Path | None, packs: list) ->
     if k_packs is None:
         return None
     k_cache = _file_stat_key(xbox_logos_cache_path())
-    return (k_iso, k_fb, k_packs, k_cache)
+    return (k_iso, k_fb, k_packs, k_cache, fm4_dlc.enabled())
 
 
 # --- Forza images -------------------------------------------------------------------
@@ -199,6 +200,7 @@ class ForzaUI:
             if not path.is_file():
                 self._logo_cache = False
             else:
+                z = None
                 try:
                     z = zipfile.ZipFile(path, "r")
                     names = {info.filename.replace("\\", "/").lower(): info for info in z.infolist()}
@@ -208,27 +210,41 @@ class ForzaUI:
                         if isinstance(raw, dict):
                             dlc_keys = {str(k).lower(): str(v) for k, v in raw.items() if k and v}
                     self._logo_cache = (z, names, dlc_keys)
-                except (OSError, ValueError, zipfile.BadZipFile):
+                except (OSError, ValueError, zipfile.BadZipFile, zlib.error):
+                    if z is not None:
+                        z.close()
                     self._logo_cache = False
         return self._logo_cache or None
 
+    @staticmethod
+    def _read_cached_member(z: zipfile.ZipFile, info: zipfile.ZipInfo) -> tuple[int, int, bytearray] | None:
+        try:
+            return read_xds_rgba(z.read(info))
+        except (KeyError, OSError, ValueError, zipfile.BadZipFile, zlib.error):
+            return None
+
     def _read_cached_logo(self, make: str, key: str) -> tuple[int, int, bytearray] | None:
+        from dsfforza.build import fm4_dlc
+
         cache = self._open_logo_cache()
         if cache is None:
             return None
         z, names, dlc_keys = cache
-        for folder in LOGO_FOLDERS:
-            info = names.get(f"ui4/logos/{folder.lower()}/l_man_{key.lower()}_logo.xds")
-            if info is not None:
-                return read_xds_rgba(z.read(info))
+        key_low = key.lower()
+        for tier in ("fh1", "fm4"):
+            for folder in LOGO_FOLDERS:
+                info = names.get(f"{tier}/ui4/logos/{folder.lower()}/l_man_{key_low}_logo.xds")
+                if info is not None and (found := self._read_cached_member(z, info)) is not None:
+                    return found
+        if not fm4_dlc.enabled():
+            return None
         icon = dlc_keys.get(make.lower())
-        keys = [key] + ([icon] if icon and icon.lower() != key.lower() else [])
+        keys = [key_low] + ([icon.lower()] if icon and icon.lower() != key_low else [])
         for k in keys:
             for folder in LOGO_FOLDERS:
-                tail = f"ui4/logos/{folder.lower()}/l_man_{k.lower()}_logo.xds"
-                info = names.get(f"dlc/{tail}") or names.get(tail)
-                if info is not None:
-                    return read_xds_rgba(z.read(info))
+                info = names.get(f"dlc/ui4/logos/{folder.lower()}/l_man_{k}_logo.xds")
+                if info is not None and (found := self._read_cached_member(z, info)) is not None:
+                    return found
         return None
 
     def logo(self, make: str):
@@ -252,13 +268,19 @@ class ForzaUI:
         return self._read_cached_logo(make, key)
 
     def close(self) -> None:
-        if self.image is not None:
-            self.image.close()
-        if self.fallback is not None:
-            self.fallback[0].close()
-        if self._logo_cache:
-            self._logo_cache[0].close()
-            self._logo_cache = None
+        image, self.image = self.image, None
+        fallback, self.fallback = self.fallback, None
+        logo_cache, self._logo_cache = self._logo_cache, None
+        try:
+            if image is not None:
+                image.close()
+        finally:
+            try:
+                if fallback is not None:
+                    fallback[0].close()
+            finally:
+                if logo_cache:
+                    logo_cache[0].close()
 
 
 def forza_car_image(ui: ForzaUI, car_id: int) -> Image | None:

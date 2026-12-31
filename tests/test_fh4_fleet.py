@@ -268,7 +268,7 @@ class FleetTests(unittest.TestCase):
         base = self.root / "base-595"
         (base / "packages").mkdir(parents=True)
         for media, make, model, year in (
-            ("FIA_595_68", "ABARTH", "595 ESSEESSE", 1968),
+            ("FIA_595_68", "ABARTH", "595 ESSEESSE", None),  # null year in car.json must not clobber manifest year
             ("KEEP_Car_99", "ABARTH", "595 ESSEESSE", 1969),
         ):
             with zipfile.ZipFile(base / "packages" / f"forza.fh1.{media}.dsfcar", "w") as zf:
@@ -294,6 +294,19 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(
             [(r["game"], r["media"]) for r in manifest["cars"]],
             [("FH1", "KEEP_Car_99"), ("FH4", "FIA_595SS_68")],
+        )
+
+        # Missing names.year on an FH4 addition package must not crash stage().
+        data, car_sp, imgs = dsfcar.read(pkg)
+        data["names"].pop("year", None)
+        no_year_pkg = self.root / "no-year" / pkg.name
+        dsfcar.write(no_year_pkg, data, car_sp, imgs)
+        staged_no_year = self.root / "staged-no-year"
+        fh4.stage(base, [no_year_pkg], staged_no_year)
+        manifest_ny = json.loads((staged_no_year / "dngvehicles.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            [(r["game"], r["media"]) for r in manifest_ny["cars"]],
+            [("FH1", "FIA_595_68"), ("FH1", "KEEP_Car_99"), ("FH4", "FIA_595SS_68")],
         )
 
     def test_worker_reuses_vanilla_across_lint_failure(self):

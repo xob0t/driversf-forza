@@ -311,7 +311,7 @@ def _disc_emblem(iso: Path, archive: str, member: str) -> bytes:
         return ui.read(names[member.lower()])
 
 
-def _collect_disc_logos(iso: Path, archive: str, logos: dict[str, bytes]) -> None:
+def _collect_disc_logos(iso: Path, archive: str, prefix: str, logos: dict[str, bytes]) -> None:
     from dsfforza.formats.forzazip import ForzaZip
     from dsfforza.formats.xiso import XIso
 
@@ -321,8 +321,9 @@ def _collect_disc_logos(iso: Path, archive: str, logos: dict[str, bytes]) -> Non
             if not _is_xbox_logo(entry.filename):
                 continue
             low = entry.filename.replace("\\", "/").lower()
-            if low not in logos:
-                logos[low] = ui.read(entry)
+            key = f"{prefix}/{low}"
+            if key not in logos:
+                logos[key] = ui.read(entry)
 
 
 def _write_xbox_logos_zip(target: Path, logos: dict[str, bytes], dlc_keys: dict[str, str]) -> None:
@@ -345,19 +346,19 @@ def _prepare_logos(isos: list[Path], log, *, force: bool) -> dict[str, Path]:
 
     target = xbox_logos_cache_path()
     discs = forza_roster.game_discs(isos)
-    packs = fm4_dlc.packages(REPO / "assets")
-    has_sources = any(discs.get(game) for game, _ in XBOX_LOGO_SOURCES) or bool(packs)
-    if has_sources and (force or not target.is_file()):
+    has_discs = any(discs.get(game) for game, _ in XBOX_LOGO_SOURCES)
+    if has_discs and (force or not target.is_file()):
         logos: dict[str, bytes] = {}
         for game, archive in XBOX_LOGO_SOURCES:
             iso = discs.get(game)
             if not iso:
                 continue
             try:
-                _collect_disc_logos(iso, archive, logos)
+                _collect_disc_logos(iso, archive, game.lower(), logos)
             except (KeyError, OSError, ValueError):
                 log(f"warning: missing {game} logo archive {archive} on {iso.name}")
         dlc_keys: dict[str, str] = {}
+        packs = fm4_dlc.packages(REPO / "assets")
         if packs:
             pack_ui = fm4_dlc.PackUI.cached(packs)
             dlc_keys = dict(pack_ui.keys)
@@ -365,14 +366,12 @@ def _prepare_logos(isos: list[Path], log, *, force: bool) -> dict[str, Path]:
                 if not _is_xbox_logo(name):
                     continue
                 low = name.replace("\\", "/").lower()
-                # Keep DLC pack logos separate when a disc already defines the same filename
-                # (e.g. FH1 Austin vs FM4 DLC Austin-Healey both use L_MAN_AUS_Logo.xds).
-                dest = f"dlc/{low}" if low in logos else low
+                dest = f"dlc/{low}"
                 if dest not in logos:
                     data = pack_ui.read(name)
                     if data is not None:
                         logos[dest] = data
-        if logos or dlc_keys:
+        if logos:
             _write_xbox_logos_zip(target, logos, dlc_keys)
             log(f"wrote {target} ({len(logos)} logos, {len(dlc_keys)} DLC keys)")
     return {"xbox logos": target} if target.is_file() else {}
