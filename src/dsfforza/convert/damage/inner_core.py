@@ -89,8 +89,6 @@ EXHAUST_PAD = 0.030  # clearance around exhaust pipes / locators
 TYRE_CLAMP_PAD = 0.015  # wheel-cylinder radial & axial inflation for f in [0, 1] clamp
 ARCH_RADIAL_CLEARANCE = 0.045  # nominal wheel-well arch clearance over tyre radius
 ARCH_RADIAL_MIN = exposed.BUMPER_CLEARANCE  # 0.020 m minimum arch clearance over tyre
-ARCH_INBOARD_FRONT_MAX = 0.110  # max front inboard steering/suspension wall recess
-ARCH_INBOARD_REAR_MAX = 0.060  # max rear inboard suspension wall recess
 FENDER_WRAP_AREA_MIN = 0.005  # 50 cm^2 minimum fore/aft fender wrap area (rejects open-wheel brackets)
 TRUNK_HORIZONTAL_DZ_MIN = 0.25  # minimum horizontal trunk cover depth (rejects vertical tailgates)
 VALID_MASKS = frozenset({2, 4, 8, 16})
@@ -1861,12 +1859,8 @@ def build_core_envelope(dmg, *, with_vista: bool, base: CoreBaseEnvelope | None 
 
 
 def _wheel_inboard_x(w: WheelCyl) -> float:
-    ax = abs(w.hx)
-    clearance = max(0.0, ax - w.half_width)
-    inset = (
-        min(ARCH_INBOARD_FRONT_MAX, 0.35 * clearance) if w.is_front else min(ARCH_INBOARD_REAR_MAX, 0.25 * clearance)
-    )
-    return max(0.05, clearance - inset)
+    """Inboard wheel-house wall `|x|` placed `MARGIN_SIDE` inside the tyre cylinder's inner face."""
+    return max(0.0, abs(w.hx) - w.half_width - MARGIN_SIDE)
 
 
 def _wheel_arch_radius(w: WheelCyl, y_crown: float) -> float:
@@ -1927,12 +1921,12 @@ def _row_x_bounds(
         enc, y_crown = env.enclosed[wi]
         r_excl = _wheel_arch_radius(w, y_crown) if enc else (w.radius + TYRE_CLAMP_PAD + 0.02)
         if abs(z - w.hz) <= r_excl + 0.02:
-            lim = _wheel_inboard_x(w) if enc else max(0.05, abs(w.hx) - w.half_width - TYRE_CLAMP_PAD - 0.01)
+            lim = _wheel_inboard_x(w) if enc else max(0.0, abs(w.hx) - w.half_width - TYRE_CLAMP_PAD)
             if w.hx >= 0.0:
                 xp = min(xp, lim)
             else:
                 xn = min(xn, lim)
-    return max(0.04, xn), max(0.04, xp)
+    return max(0.0, xn), max(0.0, xp)
 
 
 def _front_column_params(env: CoreEnvelope) -> tuple[float, float, float]:
@@ -1942,13 +1936,13 @@ def _front_column_params(env: CoreEnvelope) -> tuple[float, float, float]:
     enc_front = [w for wi, w in enumerate(env.wheels) if w.is_front and env.enclosed[wi][0]]
     if enc_front:
         # Physical front wheel-well inboard wall directly defines the lateral bay-well boundary.
-        x_well = max(0.04, min(_wheel_inboard_x(w) for w in enc_front))
+        x_well = min(_wheel_inboard_x(w) for w in enc_front)
     else:
         front_ws = [w for w in env.wheels if w.is_front]
         if front_ws:
-            x_well = max(0.04, min(abs(w.hx) - w.half_width - TYRE_CLAMP_PAD for w in front_ws))
+            x_well = max(0.0, min(abs(w.hx) - w.half_width - TYRE_CLAMP_PAD for w in front_ws))
         else:
-            x_well = max(0.04, 0.5 * float(env.box.size[0]) - MARGIN_SIDE)
+            x_well = max(0.0, 0.5 * float(env.box.size[0]) - MARGIN_SIDE)
     return z_back, z_front_max, x_well
 
 
@@ -4142,13 +4136,13 @@ def _plane_cross_seg(tri: np.ndarray, d_vals: np.ndarray) -> tuple[np.ndarray, n
     return pts[0], pts[1]
 
 
-def _tri_tri_pierce_mid(
+def _tri_tri_pierce_seg(
     tri_c: np.ndarray,
     tri_o: np.ndarray,
     n_c: np.ndarray,
     n_o: np.ndarray,
-) -> np.ndarray | None:
-    """Return 3D midpoint of `tri_c ∩ tri_o` iff `tri_c` pierces `tri_o` onto its `+n_o` side."""
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return 3D endpoints `(s0, s1)` of `tri_c ∩ tri_o` iff `tri_c` pierces `tri_o` onto its `+n_o` side."""
     dc = (tri_c - tri_o[0]) @ n_o
     if float(dc.max()) <= 1e-4 or float(dc.min()) >= -1e-4:
         return None
@@ -4170,10 +4164,14 @@ def _tri_tri_pierce_mid(
     lo, hi = max(c_lo, o_lo), min(c_hi, o_hi)
     if hi < lo - 1e-7 * math.sqrt(l2):
         return None
-    t_mid = 0.5 * (lo + hi)
     denom = tb - ta
-    alpha = _clamp((t_mid - ta) / denom, 0.0, 1.0) if abs(denom) > 1e-18 else 0.5
-    return seg_c[0] + alpha * (seg_c[1] - seg_c[0])
+    if abs(denom) <= 1e-18:
+        p_mid = 0.5 * (seg_c[0] + seg_c[1])
+        return p_mid, p_mid
+    a0 = _clamp((lo - ta) / denom, 0.0, 1.0)
+    a1 = _clamp((hi - ta) / denom, 0.0, 1.0)
+    span = seg_c[1] - seg_c[0]
+    return seg_c[0] + a0 * span, seg_c[0] + a1 * span
 
 
 def _ray_unoccluded_points(
@@ -4252,26 +4250,48 @@ def _ray_unoccluded_points(
     return unocc
 
 
-def _max_xz_overlap_protrusion(
+def _xz_positive_penetration_probes(
     tc: np.ndarray,
     to: np.ndarray,
     nc: np.ndarray,
     no: np.ndarray,
-) -> tuple[float, tuple[float, float, float]] | None:
-    """Return `(max_dy, (x, y_c + 2e-4, z))` over convex `proj_xz(tc) ∩ proj_xz(to)` or None."""
+) -> list[tuple[float, float, float]]:
+    """Clip `proj_xz(tc) ∩ proj_xz(to)` to the exact positive-penetration sub-polygon `P_+ = {y_c - y_o >= -1e-4}`
+    and return multi-point overhead probes across all vertices, edge midpoints, centroid, and half-centroid
+    interior points of `P_+`."""
     poly = _clip_poly_2d_xz(tc, to)
     if len(poly) < 3:
-        return None
+        return []
     vc0, vo0 = tc[0], to[0]
-    best_dy = -math.inf
-    best_pt: tuple[float, float, float] | None = None
-    for vx, vz in poly:
-        yc = _plane_y_at_xz(vc0, nc, vx, vz)
-        dy = yc - _plane_y_at_xz(vo0, no, vx, vz)
-        if dy > best_dy:
-            best_dy = dy
-            best_pt = (vx, yc + 2e-4, vz)
-    return (best_dy, best_pt) if best_pt is not None else None
+    tol = -1e-4
+    dys = [_plane_y_at_xz(vc0, nc, vx, vz) - _plane_y_at_xz(vo0, no, vx, vz) for vx, vz in poly]
+    if max(dys) < tol:
+        return []
+    # Exact affine half-plane clip of convex `poly` to `P_+ = {dy >= tol}`.
+    pos_poly: list[tuple[float, float]] = []
+    px, pz = poly[-1]
+    pd = dys[-1]
+    for (cx, cz), cd in zip(poly, dys, strict=True):
+        if (cd >= tol) != (pd >= tol):
+            denom = pd - cd
+            t = (pd - tol) / denom if abs(denom) > 1e-18 else 0.0
+            pos_poly.append((px + t * (cx - px), pz + t * (cz - pz)))
+        if cd >= tol:
+            pos_poly.append((cx, cz))
+        px, pz, pd = cx, cz, cd
+    m = len(pos_poly)
+    if m == 0:
+        return []
+    cx_m = sum(p[0] for p in pos_poly) / m
+    cz_m = sum(p[1] for p in pos_poly) / m
+    pts_2d: list[tuple[float, float]] = [(cx_m, cz_m)]
+    for i in range(m):
+        ax, az = pos_poly[i]
+        bx, bz = pos_poly[(i + 1) % m]
+        pts_2d.append((ax, az))
+        pts_2d.append((0.5 * (ax + bx), 0.5 * (az + bz)))
+        pts_2d.append((0.5 * (ax + cx_m), 0.5 * (az + cz_m)))
+    return [(vx, _plane_y_at_xz(vc0, nc, vx, vz) + 2e-4, vz) for vx, vz in pts_2d]
 
 
 def _drop_exact_overhead_penetrations(
@@ -4283,7 +4303,7 @@ def _drop_exact_overhead_penetrations(
     ok_o: np.ndarray,
     bvh_occ=None,
 ) -> None:
-    """Drop any upward-facing core triangle whose continuous `(x, z)` interior protrudes above an exterior roof/hood triangle."""
+    """Drop any upward-facing core triangle whose positive-penetration overlap `P_+` over an exterior roof/hood triangle is unoccluded."""
     c_idx = [i for i, keep in enumerate(alive) if keep]
     if not c_idx:
         return
@@ -4333,10 +4353,11 @@ def _drop_exact_overhead_penetrations(
     for ci_l, oi in zip(pair_c.tolist(), pair_o.tolist(), strict=True):
         if not ext_flag[oi]:
             continue
-        res = _max_xz_overlap_protrusion(c_sub[ci_l], up_occ[oi], cn_sub[ci_l], up_nrm[oi])
-        if res is not None and res[0] >= -1e-4:
-            probe_owners.append(c_idx[int(up_c[ci_l])])
-            probe_pts.append(res[1])
+        pts = _xz_positive_penetration_probes(c_sub[ci_l], up_occ[oi], cn_sub[ci_l], up_nrm[oi])
+        if pts:
+            owner = c_idx[int(up_c[ci_l])]
+            probe_owners.extend([owner] * len(pts))
+            probe_pts.extend(pts)
     if not probe_pts:
         return
     pts_arr = np.asarray(probe_pts, dtype=np.float64)
@@ -4411,8 +4432,8 @@ def _drop_exact_3d_piercings(
             oi = int(po[k])
             nc = c_nrm[ci_l]
             no = on_sub[oi]
-            s_mid = _tri_tri_pierce_mid(c_tris[ci_l], o_sub[oi], nc, no)
-            if s_mid is None:
+            seg = _tri_tri_pierce_seg(c_tris[ci_l], o_sub[oi], nc, no)
+            if seg is None:
                 continue
             owner = c_idx[ci_l]
             arch = is_arch is not None and is_arch[surv_orig[owner]]
@@ -4420,9 +4441,14 @@ def _drop_exact_3d_piercings(
             test_dir = no if float(np.dot(nc, no)) > 0.05 else nc
             if arch and abs(float(test_dir[0])) >= 0.15:
                 continue
-            probe_owners.append(owner)
-            probe_pts.append(s_mid + 1e-3 * no)
-            probe_dirs.append(test_dir)
+            s0, s1 = seg
+            diff = s1 - s0
+            off = 1e-3 * no
+            ts = (0.05, 0.25, 0.50, 0.75, 0.95) if float(np.dot(diff, diff)) > 1e-10 else (0.5,)
+            for t_s in ts:
+                probe_owners.append(owner)
+                probe_pts.append(s0 + t_s * diff + off)
+                probe_dirs.append(test_dir)
     if not probe_pts:
         return
     unocc = _ray_unoccluded_points(

@@ -1330,6 +1330,36 @@ class TestInnerCore(unittest.TestCase):
         )
         self.assertEqual(alive_py, [False, True])
 
+        # Partially occluded penetration blind-spot regression: place an upward-facing 5 x 5 mm
+        # micro-occluder centered at (0.36, 0.018, 0.44) directly over the max-penetration vertex
+        # while the surrounding positive-penetration region P_+ stays exposed. BOTH native and
+        # pure-Python paths MUST still reject penetrating tri 0 while keeping safe recessed tri 1.
+        h = 0.0025
+        y_cap = 0.018
+        micro_cap = np.array(
+            [
+                [(dx - h, y_cap, dz - h), (dx - h, y_cap, dz + h), (dx + h, y_cap, dz + h)],
+                [(dx - h, y_cap, dz - h), (dx + h, y_cap, dz + h), (dx + h, y_cap, dz - h)],
+            ],
+            dtype=np.float64,
+        )
+        occ_partial = np.concatenate((occ_tris, micro_cap), axis=0)
+        bvh_p = _accel.body_sky_bvh_create(occ_partial[:, [0, 2, 1]])
+        try:
+            alive_p_nat = [True, True]
+            inner_core._drop_post_clamp_leaks(
+                p0_q, [(0, 1, 2), (3, 4, 5)], [0, 1], alive_p_nat, [False, False], occ_partial, bvh_occ=bvh_p
+            )
+            self.assertEqual(alive_p_nat, [False, True])
+        finally:
+            if bvh_p is not None:
+                bvh_p.close()
+        alive_p_py = [True, True]
+        inner_core._drop_post_clamp_leaks(
+            p0_q, [(0, 1, 2), (3, 4, 5)], [0, 1], alive_p_py, [False, False], occ_partial, bvh_occ=None
+        )
+        self.assertEqual(alive_p_py, [False, True])
+
 
 if __name__ == "__main__":
     unittest.main()
