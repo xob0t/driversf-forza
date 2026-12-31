@@ -2271,3 +2271,118 @@ All 7 mechanical `UV0` rectangles used by `src/dsfforza/convert/damage/inner_cor
     **`14 / 14`** benchmark cars and **`0`** cargo-bed cells on
     `FOR_SVTRaptor_12`.
 - **10 paired BEFORE (`81e21c64`) vs AFTER builds (`7` FH4 incl. `HEN_Velociraptor6x6_18`, `2` Xbox `--host-free`, `1` Xbox `--legacy-host`):** All `20 / 20` packages pass `dsfcar.validate == []` and `upvh` lint (`0` problems), with `10 / 10` byte-identical `kind=1` DriverEye entries (`k1_eq=True`), `0` added `mask=1` shadow triangles, and `0` real-game (`D3DCULL_CW`) front/rear intact leaks on `FER_F12_13`, `for_gt_05`, `ACU_RSXTypeS_02`, `FOR_SVTRaptor_12`, `ARI_Atom_13` (`0 px` at `480 px/m` overhead and `400 px/m` `2°` front on `m4` and `m8`), `ACU_NSX_97`, and `ALF_8C_08` rear (`render_compare diff`: `ACU_NSX_97` `added side day 26%; trims side day 20%; trims front3q day 2%`, `ALF_8C_08 (leg)` `added side day 23%; trims side day 12%; added rear3q day 4%`, `ALF_8C_08 (hf)` `added side day 47%; trims side day 38%` plus `0 px` front-facing rear).
+
+## Front engine-bay crush routing/clamping and detachable panel back-face linings
+
+**Confirmed-static** across `7` paired FH4 `--host-free` builds, `2` paired
+Xbox `--host-free` builds (`fh1/AUD_R8GT_11`, `fm4/ALF_BreraTi_09`), and a
+`60`-car FH4 build + crush + timing survey on `ocean` (baseline `25df22a2`).
+
+### 1. Front driving `engine*` routing (`damage/host.py`) and Forzavista front-bay `s12` clamping (`damage/inner_core.py`, `damage/geometry.py`)
+
+- **Driving `engine*` sections (`host.section_rule`):** Routed to
+  `("majority", (37, 38))` so front-half driving engine blocks bind to
+  `FRONT_STRUCTURE` (`role 37`, fallback `38` if absent) and crush on frontal
+  impact while mid/rear-engine sections stay on chassis (`role 38`).
+- **Forzavista front-bay `s12` clamping (`inner_core.clamp_forzavista_crush`):**
+  See [front bay crush routing and SLOD chrome](fh4-forzavista.md) for the
+  `role 37`/`38` Z-centroid split and pure-metal SLOD chrome routing. Right
+  after `vista.install(...)` in `DamagePlan.full_lod` (`mask == 4`) and
+  `DamagePlan.exterior` (`mask == 2`), `clamp_forzavista_crush` clamps every
+  newly installed `role 37` Forzavista submodel (tracked by monotonic `s.uid`,
+  never `len()` slice or `id()`, so removing `self.coarse` never skips or
+  aliases newly allocated submodels) against the cached `CoreEnvelope` /
+  `_dense_crushed_shells` / `_crushed_shell_grids` bounds (`yc1_full`,
+  `zf1_eff`, `x_side`, two-stage coarse-20 -> exact-200 fraction dense
+  containment with linear `0 -> MARGIN_CRUSH` margin ramp) and inflated front
+  wheel cylinders (`mesh_fields._clamp_to_wheel_cylinders`), leaving intact
+  `p0` byte-identical and recomputing `s5` damage normal deltas via
+  `_write_normal_deltas`.
+- **Front tyre clearance:** `0.0 mm` newly entered front wheel-cylinder
+  penetration at `f = 1` across all `7 / 7` paired FH4 cars (`AUD_S1_15`,
+  `FER_355Berlinetta_94`, `FER_F12_13`, `for_gt_05`, `ACU_RSXTypeS_02`,
+  `FOR_14_FiestaGRC_17`, `FOR_SVTRaptor_12`).
+
+### 2. Single-sided detachable body-panel back-face linings (`damage/panel_backing.py`, `damage/geometry.py`)
+
+Vanilla DSF (`dngvehicles.sp` hosts `266`, `227`, `189`, `139`, `251`, `150`)
+explicitly authors inward-facing `GLOBAL_Chassis_Simple` (`TRIM`, stride 28,
+`sky = 0.09`, verified `B == 0` dark mechanical `UV0` on `00122b73d1fa1227`)
+linings on detachable exterior panels (`roles {4, 5, 31..36, 54, 55}`). Forza
+body skins are frequently single-sided under `D3DCULL_CW`, making detached or
+lifted panels transparent when viewed from behind.
+
+- **Scope & hook points (`geometry.py`):** `append_panel_backfaces` runs right
+  before `DamagePlan._merge(...)` in `full_lod` (`mask in {4, 8, 16}`) and
+  `exterior` (`mask == 2`), never touching `kind = 1` DriverEye or `mask = 1`
+  shadow entries.
+- **Eligible panels & materials:** Restricted strictly to
+  `BACKING_ROLES = frozenset({4, 5, 31, 32, 33, 34, 35, 36, 54, 55})` and
+  opaque (`flag == 5`) structural body/trim materials (`PAINT`/`PAINT_LOD1`,
+  `TRIM`/`TRIM_LOD1`, per-car `chassis`/`gloss_*`), strictly excluding glass,
+  lamps/emissive (`s9[2] > 0`), badges/decals/liveries, reflectors, mirrors,
+  plates, wheels, chrome trim strips, `fh4_backing`, `vista`, and `inner_core`
+  from emitting (while keeping `vista` liners and `fh4_backing` in each
+  panel's opposing-triangle pool so already-lined hoods/trunks emit `0`
+  redundant back-faces).
+- **Exact geometric unbacked detection (`_find_unbacked_mask`):** Vectorized
+  `0.05 m` (`_GRID_CELL > sqrt(0.035^2 + 0.035^2) = 0.0495 m`) 3×3×3 spatial
+  hash with exact per-cell normal AABB pruning skips any source triangle `T`
+  that already has an opposing triangle `U` on the same panel with
+  `dot(n_T, n_U) < -0.5`, depth along `-n_T` in `[-5 mm, +35 mm]`, and lateral
+  distance `<= 35 mm`.
+- **Lockstep reversed-winding encoding (`_emit_backing_chunks`):** Reverses
+  winding to `(i0, i2, i1)` with vertex normals `-normalize(cross(v1 - v0, v2 - v0))`
+  so back-faces are 100% hardware back-face culled (`D3DCULL_CW`) from the
+  front side (zero z-fighting), copies exact `(p0, s9, s12)` from outer
+  vertices onto `TRIM` / `TRIM_LOD1` (stride 28, `sky = 0.09`, `UV_SUBFRAME`
+  centre), recomputes `s5` damage normal deltas via `_write_normal_deltas`,
+  chunks at `<= 65,535` vertices per submodel, and appends to `panel_subs[pair]`
+  so both detachable per-panel MODL parts and merged `part 0` include the
+  lining.
+
+### Paired verification (`7` FH4 + `2` Xbox `--host-free` builds, baseline `25df22a2`)
+
+All `18 / 18` packages pass `dsfcar.validate == []`, keep `kind = 1` DriverEye
+byte-identical, and add `0` `mask = 1` shadow triangles. On Xbox,
+`render_compare diff` reports **`2 changed (0 drawn differently, 2 alike),
+0 unchanged`**. Detached-panel same-frame single-sided backside coverage
+(`mask 4`, excluding `GLASS`):
+
+| Car | `dMDXN` `k0` / `k2` (B) | Back-face cov (`m4`, BEF -> AFT) | Emitted `m4` / `m2` tris |
+| --- | ---: | --- | ---: |
+| `AUD_S1_15` (FH4) | `+176,128` / `+694,272` | `37.0% -> 96.2%` (doors `0.1% -> 99.2%`) | `1,519` / `24,031` |
+| `FER_355Berlinetta_94` (FH4) | `+200,704` / `+589,824` | `66.2% -> 99.5%` (doors `8.5% -> 98.5%`) | `2,450` / `22,992` |
+| `FER_F12_13` (FH4) | `+206,848` / `+946,176` | `47.9% -> 99.2%` (doors `0.1% -> 99.8%`) | `1,824` / `34,138` |
+| `for_gt_05` (FH4) | `+311,296` / `+833,536` | `54.7% -> 98.8%` (doors `0.1% -> 99.9%`) | `2,872` / `31,149` |
+| `ACU_RSXTypeS_02` (FH4) | `+333,824` / `+909,312` | `32.7% -> 99.2%` (doors `0.0% -> 100.0%`) | `2,143` / `30,128` |
+| `FOR_14_FiestaGRC_17` (FH4) | `+251,904` / `+780,288` | `50.0% -> 99.3%` (doors `0.4% -> 100.0%`) | `2,096` / `27,158` |
+| `FOR_SVTRaptor_12` (FH4) | `+292,864` / `+1,081,344` | `36.0% -> 99.4%` (rear doors `0.0% -> 100.0%`) | `2,246` / `33,712` |
+| `fh1/AUD_R8GT_11` (Xbox) | `+86,016` / `+112,640` | `86.0% -> 99.7%` (doors `53.3% -> 98.8%`) | — |
+| `fm4/ALF_BreraTi_09` (Xbox) | `+102,400` / `+147,456` | `82.5% -> 100.0%` (wings `0.1% -> 100.0%`) | — |
+
+### 60-car FH4 build, crush, tyre clearance, and timing survey (`ocean`, `16` workers, `118.7 s`)
+
+Built `60` diverse stock `--host-free` FH4 player cars (the `7` named targets
+plus `53` evenly spaced across the 759-car roster) end to end:
+
+- **Validation & lint:** `60 / 60` OK (`0` errors, `upvh lint: ok`).
+- **Front Forzavista `f = 1` nose protrusion:** drops from **`41 / 60`** cars
+  rigid (`p0`, median `47.4 mm`, max `517.8 mm`) to **`0 / 60`** cars past the
+  actual crushed outer nose (`med = 0.0 mm`, `max = 0.0 mm`; on
+  `POR_34_718RSKWP_58`, whose painted nose sits on `role 37` at `1.677 m`, the
+  clamped Forzavista bay ends `21–41 mm` behind it at `1.656 / 1.636 m`).
+  `46 / 60` cars clamp front Forzavista vertices (`m4` median `7,394`, max
+  `28,922`).
+- **Front tyre cylinder clearance at `f = 1`:** **`0 / 46`** Forzavista-clamped
+  cars newly enter any front wheel cylinder (`0.0 mm` max; intact suspension
+  parts already inside wheel cylinders at `p0`, e.g. `PAG_ZondaCinque_09`,
+  stay untouched with `0.0 mm` new penetration).
+- **Panel backing (`m4`):** `60 / 60` cars emit back-faces (`m4` median
+  `1,880` tris, max `3,239` tris).
+- **Wall-clock timing (`ocean`, 16 workers):** `clamp_forzavista_crush`
+  (`m4 + m2`, including the cached cold `CoreEnvelope` + `_dense_crushed_shells`
+  build reused by `append_inner_core`) median `1,925.3 ms/car`
+  (`p90 = 5,339.3 ms`, `max = 8,201.7 ms`); `append_panel_backfaces`
+  (`m4 + m8 + m16 + m2` combined) median `1,082.6 ms/car` (`p90 = 1,474.6 ms`,
+  `max = 3,194.6 ms`).

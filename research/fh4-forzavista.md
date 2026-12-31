@@ -1809,3 +1809,95 @@ across all 18 packages):
 | `GMC_Vandura_83` (control) | 0 | 0 | — | 100% byte-identical (0 flat photo tris) |
 | `TAL_SunbeamLotus_79` (control) | 0 | 0 | — | 100% byte-identical (0 flat photo tris) |
 | `BUI_GSX_70` (control) | 0 | 0 | — | 100% byte-identical (0 flat photo tris) |
+
+## Front bay crush routing, outer-shell clamping, and pure-metal SLOD chrome (confirmed static)
+
+### 1. Front-half bay & mount routing to `role 37` (`FRONT_STRUCTURE`) and `s12` clamping
+
+`fh4_forzavista.replacement()` previously bound all bay/mount assemblies
+(`engine`, `enginebay`, `trunkbay`, `hoodmount`, `trunkmount`) to
+`damage.chassis` (`role 38`), which `Driver.exe` leaves uncrushed (`f = 0`)
+on front impact. On front-engine cars and mid-engine cars with a front trunk
+bay (`for_gt_05`, `FER_355Berlinetta_94`), rigid `role 38` bays projected past
+the crushed front bumper/bonnet at `f = 1` (e.g. `AUD_S1_15` `+156.5 mm` nose /
+`+597.5 mm` hood, `FER_F12_13` `+255.6 mm` nose / `+572.1 mm` hood,
+`ACU_RSXTypeS_02` `+101.8 mm` nose / `+414.5 mm` hood, `FOR_14_FiestaGRC_17`
+`+106.4 mm` nose / `+616.3 mm` hood, `FOR_SVTRaptor_12` `+23.9 mm` nose /
+`+775.6 mm` hood).
+
+- **Role routing (`fh4_forzavista._bay_owner_pair`):** For each assembly in
+  `("engine", "enginebay", "trunkbay", "hoodmount", "trunkmount")`, compute the
+  placed DSF Z centroid (`+Z` forward) against `damage.forza_box.centre[2]`.
+  Front-half assemblies (`z_cent > mid_z`) bind to `damage._first((37,))` when
+  the host has a `role 37` part (falling back to `damage.chassis` only if
+  absent); rear-half bays stay on `role 38` (`damage.chassis`). On front-engine
+  cars (`AUD_S1_15`, `FER_F12_13`, `ACU_RSXTypeS_02`, `FOR_14_FiestaGRC_17`,
+  `FOR_SVTRaptor_12`), `engine`/`enginebay`/`hoodmount` route to `role 37` and
+  `trunkbay` stays on `role 38`; on mid-engine cars (`FER_355Berlinetta_94`,
+  `for_gt_05`), front `trunkbay` routes to `role 37` and rear
+  `engine`/`enginebay` stay on `role 38`.
+- **Outer-shell & wheel-cylinder `s12` clamping (`damage/inner_core.clamp_forzavista_crush`):**
+  Invoked from `DamagePlan.full_lod` (`mask == 4`) and `DamagePlan.exterior`
+  (`mask == 2`) right after `vista.install(...)` on every newly installed
+  `role 37` Forzavista submodel (tracked by submodel object identity so
+  removing `self.coarse` never skips newly appended bay submodels). Reuses
+  the cached `CoreEnvelope`, `_dense_crushed_shells`, `_crushed_shell_grids`,
+  and `mesh_fields._clamp_to_wheel_cylinders` with zero duplicate envelope
+  work. Retracts only `s12` (`p1`) inside the crushed outer shell (`yc1_full`,
+  `zf1_eff`, `x_side`, plus 200-fraction dense containment with a linear margin
+  ramp `0 -> MARGIN_CRUSH` to prevent `1/f` blowup near intact outer skins) and
+  inflated front wheel cylinders, leaving intact `p0` 100% byte-identical and
+  recomputing `s5` damage normal deltas via `_write_normal_deltas`.
+
+### 2. Pure-metal high-reflectance SLOD draws routed to DSF Chrome
+
+On `AUD_S1_15`, bare aluminium SLOD draws — `enginebay_a__slod`
+`aluminum_alpha_26` (`int_ch2_simplenormalao_glossvar`,
+`D = (0.0048, 0.0048, 0.0048)`, `F0 = (0.9132, 0.9215, 0.9245)`) and
+`engine_a` `aluminum_clearCoat_rough_002_03` (`int_clc_metalch2normalch1mask`,
+`D = (0, 0, 0)`, `F0 = (0.9132, 0.9215, 0.9245)`) — baked via
+`D * (1 - F0) + F0` into chalk-white `(245, 246, 246)` cells on the flat
+unreflective Forzavista diffuse palette.
+
+**759-car SLOD `diffuse` vs `F0` audit (all 759 stock FH4 player scenes,
+`26,824` fixed SLOD draws, 0 errors):**
+
+| Population | Draws | Observed `diffuse` / `F0` distribution |
+| --- | ---: | --- |
+| Diffuse-bearing shaders (`int_ch2_*`, `int_simplediffuse`, `ch2diff*`) | 16,812 | Dielectrics (`max(D) > 0.02`): `4,599 / 4,721` (`97.4%`) have `F0 <= 0.05`; **0 draws** in the gap `F0 in [0.075, 0.175]` |
+| Low-diffuse conductors on diffuse-bearing shaders | 3,036 | `3,020 / 3,036` (`99.5%`) sit at Forza's exact `0.0048` black diffuse floor (`max(D) <= 0.02`) with metallic `F0` |
+| Pure metal shaders (`ext_simplemetal`, `m_ch1/2normglossalphaemissive`, `int_m_*`) | 4,064 | Zero diffuse term (`D = 0`), metallic `F0` |
+| Clear-coat metal shaders (`int_clc_metalch2normalch1mask`, `clc_metalch2normalch1mask`) | 395 | Zero diffuse term (`D = 0`), metallic `F0` |
+| Physical achromatic bare conductors (`max(D) <= 0.02`, `min(F0) >= 0.50`, `(max(F0) - min(F0)) / max(F0) <= 0.10`) | **3,391** (**557 cars**) | `1,771 / 1,771` (`100%`) at `min(F0) >= 0.65` are neutral aluminium/steel/chrome; tinted conductors (`brass_satin_29` `(0.625, 0.425, 0.21)`, copper, gold, tarnished titanium `(0.503, 0.427, 0.342)`) stay on the coloured palette |
+
+- **Rule (`fh4_forzavista.is_pure_metal_chrome`, `Replacement.install`):**
+  Non-primary-paint SLOD draws on decoded constant-input shaders with
+  `max(D) <= 0.02`, `min(F0) >= 0.50`, and relative chroma spread
+  `(max(F0) - min(F0)) / max(F0) <= 0.10` set `Draw.chrome = True` and split out
+  in `Replacement.install()` onto `GLOBAL_LOD_Chrome` (`CHROME`, stride 32,
+  `kind 0`) and `GLOBAL_Chassis_Chrome` (`CHROME_LOD1`, stride 32, `kind 2`)
+  with `CHROME_UV`, preserving `s9`/`s12` damage and `clamp_forzavista_crush`.
+- **Verification on `AUD_S1_15`:** `5` pure-metal SLOD draws (`1,941`
+  triangles: `engine 1,175`, `enginebay 732`, `trunkbay 34`) move from the flat
+  diffuse palette to `CHROME` / `CHROME_LOD1`; bright chalk-white fixed draws
+  (`min(rgb) >= 240`) drop to **`0`**.
+
+### Paired verification (7 host-free FH4 builds, baseline `25df22a2`)
+
+All `14 / 14` packages pass `dsfcar.validate == []`, keep `kind=1` DriverEye
+100% byte-identical, and add `0` `mask=1` shadow triangles. Across 5 intact
+exterior views (`front3q`, `rear3q`, `side`, `front`, `rear`, `640x360` day,
+`1,152,000` px/car) on both `k0m4` and `k2m2`, only `0.000%–0.032%` of pixels
+differ (`>20` RGB), exclusively where previously chalk-white bay metal turned
+dark metallic chrome through grilles or previously see-through single-sided
+bumper/arch undersides gained dark `TRIM` backing:
+
+| Car | Front bay `role 37` assemblies | Chrome tris added (`k0`/`k2`) | `f=1` nose protrusion (BEF -> AFT) | Clamped `m4` verts |
+| --- | --- | ---: | --- | ---: |
+| `AUD_S1_15` | `engine`, `enginebay` (`trunkbay` -> `38`) | `+1,941` | `156.5 -> 0.0 mm` (hood `597.5 -> 0.0 mm`) | `10,937 / 36,962` |
+| `FER_355Berlinetta_94` | `trunkbay` (`enginebay` -> `38`) | `+0` | `0.5 -> 0.0 mm` (hood `191.8 -> 0.0 mm`) | `66 / 66` |
+| `FER_F12_13` | `engine`, `enginebay` (`trunkbay` -> `38`) | `+4,332` | `255.6 -> 0.0 mm` | `6,995 / 29,360` |
+| `for_gt_05` | `trunkbay` | `+11` | `0.0 -> 0.0 mm` (hood `160.2 -> 0.0 mm`) | `663 / 3,489` |
+| `ACU_RSXTypeS_02` | `engine` (`trunkbay` -> `38`) | `+12,989` | `101.8 -> 0.0 mm` | `27,988 / 48,266` |
+| `FOR_14_FiestaGRC_17` | `engine`, `enginebay` (`trunkbay` -> `38`) | `+4,180` | `106.4 -> 0.0 mm` | `5,744 / 57,506` |
+| `FOR_SVTRaptor_12` | `engine`, `enginebay` | `+8,329` | `23.9 -> 0.0 mm` | `9,319 / 44,530` |

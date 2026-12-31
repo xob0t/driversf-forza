@@ -335,11 +335,16 @@ class _GeometryMixin:
                 bumper = fh4_backing.bumper_panel(self.panels, role)
                 if bumper in out and not self._bodyless_child(bumper):
                     owners[bumper] = role
+            backing_uids: set[bytes] = set()
             for pair, sub in fh4_backing.draw(
                 backing, lod, sections, assign, builder, self.place, kwargs["textures"], owners
             ):
                 self._finish(builder, [sub], pair, f, record_box=False)
                 out[pair].append(sub)
+                backing_uids.add(sub.uid)
+            self._last_fh4_backing_uids = frozenset(backing_uids)
+        else:
+            self._last_fh4_backing_uids = frozenset()
         self.report["seam_positions"] = len(self._seam_written)
         return out
 
@@ -571,22 +576,82 @@ class _GeometryMixin:
             exterior=exterior,
         )
 
+    def clamp_forzavista_crush(
+        self,
+        builder,
+        added_subs: list[tuple[tuple[int, int], object]],
+        *,
+        mask: int,
+        exterior: bool = False,
+    ) -> None:
+        """Clamp `role 37` Forzavista bay submodels' `s12` inside the crushed outer shell."""
+        from dsfforza.convert.damage import inner_core
+
+        inner_core.clamp_forzavista_crush(self, builder, added_subs, mask=mask, exterior=exterior)
+
+    def append_panel_backfaces(
+        self,
+        builder,
+        panel_subs: dict[tuple, list],
+        *,
+        mask: int,
+        exterior: bool = False,
+        textures=None,
+        exclude_sub_uids: frozenset[bytes] | set[bytes] = frozenset(),
+    ) -> None:
+        """Append inward-facing `GLOBAL_Chassis_Simple` back-faces for unbacked detachable panels."""
+        from dsfforza.convert.damage import panel_backing
+
+        panel_backing.append_panel_backfaces(
+            self,
+            builder,
+            panel_subs,
+            mask=mask,
+            exterior=exterior,
+            textures=textures,
+            exclude_sub_uids=exclude_sub_uids,
+        )
+
     def full_lod(self, builder, part_lods: dict, mask: int, lod: int, **kwargs) -> None:
         """Full entry, one detail mask: per-panel MODL parts plus the merged part 0."""
         hf_plates = kwargs.pop("host_free_plates", None)
         if kwargs.get("lamps") is not None:
             self._lamps = kwargs["lamps"]
         vista = kwargs.pop("vista", None)
+        textures = kwargs.get("textures")
         panel_subs = self._geometry(
             builder, self.car.body, lod, self.full_field, record_box=True, vista=vista, **kwargs
         )
+        exclude_back_uids: set[bytes] = set(getattr(self, "_last_fh4_backing_uids", ()))
         if hf_plates:
+            before_plate_uids = {s.uid for subs in panel_subs.values() for s in subs}
             self.append_host_free_plates(builder, panel_subs, hf_plates, lod, exterior=False)
+            exclude_back_uids.update(
+                s.uid for subs in panel_subs.values() for s in subs if s.uid not in before_plate_uids
+            )
         if vista:
+            before_vista_uids = {s.uid for subs in panel_subs.values() for s in subs}
             vista.install(self, builder, panel_subs, kwargs["textures"])
+            vista_added = [(p, s) for p, subs in panel_subs.items() for s in subs if s.uid not in before_vista_uids]
+            exclude_back_uids.update(s.uid for _, s in vista_added)
+            clamp_fv = getattr(self, "clamp_forzavista_crush", None)
+            if vista_added and callable(clamp_fv):
+                clamp_fv(builder, vista_added, mask=mask, exterior=False)
         append_ic = getattr(self, "append_inner_core", None)
         if callable(append_ic):
+            before_ic_uids = {s.uid for subs in panel_subs.values() for s in subs}
             append_ic(builder, panel_subs, mask=mask, lod=lod, vista=vista, exterior=False)
+            exclude_back_uids.update(s.uid for subs in panel_subs.values() for s in subs if s.uid not in before_ic_uids)
+        append_pb = getattr(self, "append_panel_backfaces", None)
+        if callable(append_pb):
+            append_pb(
+                builder,
+                panel_subs,
+                mask=mask,
+                exterior=False,
+                textures=textures,
+                exclude_sub_uids=exclude_back_uids,
+            )
         for pair, subs in panel_subs.items():
             part = self.panels[pair].part if pair in self.panels else None
             if part is not None and part != 0:
@@ -602,16 +667,40 @@ class _GeometryMixin:
         from dsfforza.convert.forza2dsf.materials import EXTERIOR_MASK
 
         hf_plates = kwargs.pop("host_free_plates", None)
+        textures = kwargs.get("textures")
         panel_subs = self._geometry(
             builder, self.car.body if sections is None else sections, lod, self.ext_field, vista=vista, **kwargs
         )
+        exclude_back_uids: set[bytes] = set(getattr(self, "_last_fh4_backing_uids", ()))
         if hf_plates:
+            before_plate_uids = {s.uid for subs in panel_subs.values() for s in subs}
             self.append_host_free_plates(builder, panel_subs, hf_plates, lod, exterior=True)
+            exclude_back_uids.update(
+                s.uid for subs in panel_subs.values() for s in subs if s.uid not in before_plate_uids
+            )
         if vista:
+            before_vista_uids = {s.uid for subs in panel_subs.values() for s in subs}
             vista.install(self, builder, panel_subs, kwargs["textures"])
+            vista_added = [(p, s) for p, subs in panel_subs.items() for s in subs if s.uid not in before_vista_uids]
+            exclude_back_uids.update(s.uid for _, s in vista_added)
+            clamp_fv = getattr(self, "clamp_forzavista_crush", None)
+            if vista_added and callable(clamp_fv):
+                clamp_fv(builder, vista_added, mask=EXTERIOR_MASK, exterior=True)
         append_ic = getattr(self, "append_inner_core", None)
         if callable(append_ic):
+            before_ic_uids = {s.uid for subs in panel_subs.values() for s in subs}
             append_ic(builder, panel_subs, mask=EXTERIOR_MASK, lod=lod, vista=vista, exterior=True)
+            exclude_back_uids.update(s.uid for subs in panel_subs.values() for s in subs if s.uid not in before_ic_uids)
+        append_pb = getattr(self, "append_panel_backfaces", None)
+        if callable(append_pb):
+            append_pb(
+                builder,
+                panel_subs,
+                mask=EXTERIOR_MASK,
+                exterior=True,
+                textures=textures,
+                exclude_sub_uids=exclude_back_uids,
+            )
         sources = [] if builder.dial_trace else None
         merged = self._merge(builder, panel_subs, sources=sources)
         drop = {id(s) for subs in panel_subs.values() for s in subs}

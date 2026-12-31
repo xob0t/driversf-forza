@@ -4899,3 +4899,369 @@ def append_inner_core(
     if isinstance(rep, dict):
         rep.setdefault("inner_core", {})[str(mask)] = counts
     return counts
+
+
+def _vista_shell_bounds_1(
+    dmg,
+    damage_field,
+    env: CoreEnvelope,
+    shell_1: CrushedShellGrids,
+) -> tuple[Grid2D, Grid2D, Grid2D, float | None]:
+    """Cached uneroded `(y_ceil_1, z_front_1, z_front_0, global_front_z1)` for Forzavista clamping."""
+    is_hf = isinstance(getattr(dmg, "_host_free_mesh", False), bool) and dmg._host_free_mesh
+    field_key = 0 if is_hf else id(damage_field)
+    cache = getattr(env, "_vista_bounds_cache", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        with contextlib.suppress(AttributeError):
+            env._vista_bounds_cache = cache
+    hit = cache.get(field_key)
+    if hit is not None:
+        return hit
+
+    pts0, _, d_pts, _, _, _, _ = _get_crushed_samples_and_disps(dmg, damage_field, env)
+    (ox, nx), (oy, ny), (oz, nz) = _make_grid_bounds(env.box)
+    pts1 = pts0 + d_pts if len(pts0) else pts0
+    yc1_raw = _rasterize_max(pts1, 0, 2, 1, ox, nx, oz, nz).data
+    yc1_full = Grid2D(ox, oz, GRID_CELL, nx, nz, _fill_vacated_arr(env.y_ceil_raw.data, yc1_raw))
+
+    f0_mask = (pts0[:, 2] > env.mid_z) if len(pts0) else np.zeros(0, dtype=bool)
+    f1_mask = (pts1[:, 2] > env.mid_z) if len(pts1) else np.zeros(0, dtype=bool)
+    zmax0 = _rasterize_max(pts0[f0_mask], 0, 1, 2, ox, nx, oy, ny).data if f0_mask.any() else np.full((nx, ny), -np.inf)
+    zmax1 = _rasterize_max(pts1[f1_mask], 0, 1, 2, ox, nx, oy, ny).data if f1_mask.any() else np.full((nx, ny), -np.inf)
+    zmax1_filled = _fill_vacated_arr(zmax0, zmax1)
+    zf0_eff = Grid2D(ox, oy, GRID_CELL, nx, ny, _tighter_upper(env.z_front_inner.data, zmax0))
+    zf1_eff = Grid2D(ox, oy, GRID_CELL, nx, ny, _tighter_upper(shell_1.z_front_inner.data, zmax1_filled))
+    global_z1 = float(pts1[f1_mask, 2].max()) if f1_mask.any() else None
+
+    out = (yc1_full, zf1_eff, zf0_eff, global_z1)
+    cache[field_key] = out
+    return out
+
+
+def _clamp_vista_points_to_shell1(
+    p0: np.ndarray,
+    p1: np.ndarray,
+    env: CoreEnvelope,
+    shell_1: CrushedShellGrids,
+    yc1_full: Grid2D,
+    zf1_eff: Grid2D,
+    global_z1: float | None,
+    bounded_p: np.ndarray,
+    bounded_n: np.ndarray,
+) -> np.ndarray:
+    """Retract Forzavista `p1` inside the `f = 1` crushed outer shell without modifying `p0`."""
+    out = p1.copy()
+    y_floor_min = _car_floor_lo(env)
+    z_fw = np.minimum(p0[:, 2], env.z_front_firewall)
+    for _ in range(2):
+        zf = zf1_eff.sample_arr(out[:, 0], out[:, 1])
+        ok_zf = np.isfinite(zf)
+        if ok_zf.any():
+            lim_z = zf[ok_zf] - MARGIN_CRUSH
+            out[ok_zf, 2] = np.minimum(out[ok_zf, 2], lim_z)
+        if global_z1 is not None:
+            no_zf = ~ok_zf
+            if no_zf.any():
+                out[no_zf, 2] = np.minimum(out[no_zf, 2], global_z1 - MARGIN_CRUSH)
+        z_floor = np.where(ok_zf, np.minimum(z_fw, zf - MARGIN_CRUSH), z_fw)
+        out[:, 2] = np.maximum(out[:, 2], z_floor)
+
+        xp = shell_1.x_side_pos.sample_arr(out[:, 1], out[:, 2])
+        ok_xp = bounded_p & np.isfinite(xp) & (out[:, 0] > 0.0)
+        if ok_xp.any():
+            out[ok_xp, 0] = np.minimum(out[ok_xp, 0], np.maximum(0.0, xp[ok_xp] - MARGIN_CRUSH))
+
+        xn = shell_1.x_side_neg.sample_arr(out[:, 1], out[:, 2])
+        ok_xn = bounded_n & np.isfinite(xn) & (out[:, 0] < 0.0)
+        if ok_xn.any():
+            out[ok_xn, 0] = np.maximum(out[ok_xn, 0], np.minimum(0.0, xn[ok_xn] + MARGIN_CRUSH))
+
+        yc = yc1_full.sample_arr(out[:, 0], out[:, 2])
+        ok_yc = np.isfinite(yc)
+        if ok_yc.any():
+            out[ok_yc, 1] = np.minimum(out[ok_yc, 1], np.maximum(y_floor_min, yc[ok_yc] - MARGIN_CRUSH))
+    return out
+
+
+def _tighten_vista_subset(
+    dense: _DenseCrushedGrids,
+    p0: np.ndarray,
+    cur: np.ndarray,
+    bounded_p: np.ndarray,
+    bounded_n: np.ndarray,
+    ex_y: np.ndarray,
+    ex_z: np.ndarray,
+    ex_xp: np.ndarray,
+    ex_xn: np.ndarray,
+    y_floor_min: float,
+    step: int,
+    iters: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Run dense bracket tightening on `(p0, cur)` at stride `step` over positive fractions;
+    returns `(updated_cur, near_mask)` where `near_mask` marks vertices within `0.04 m` of any
+    bound (for 200-fraction refinement)."""
+    f_lo = _DENSE_EVAL_LO[1::step]
+    f_hi = _DENSE_EVAL_HI[1::step]
+    f_col = _DENSE_EVAL_POS_FRACS[::step, None]
+    om_col = 1.0 - f_col
+    near = np.zeros(len(p0), dtype=bool)
+    for _ in range(iters):
+        pf = om_col[:, :, None] * p0[None, :, :] + f_col[:, :, None] * cur[None, :, :]
+        px, py, pz = pf[:, :, 0], pf[:, :, 1], pf[:, :, 2]
+        changed = False
+
+        yc = _sample_dense_bracket(dense.y_ceil, dense.ox, dense.nx, dense.oz, dense.nz, f_lo, f_hi, px, pz, upper=True)
+        lim_y = yc - f_col * MARGIN_CRUSH + om_col * ex_y
+        if step > 1:
+            near |= (np.isfinite(yc) & (py > lim_y - 0.04)).any(axis=0)
+        bad_y = np.isfinite(yc) & (py > lim_y)
+        if bad_y.any():
+            req_y = np.where(bad_y, p0[None, :, 1] + (lim_y - p0[None, :, 1]) / f_col, np.inf).min(axis=0)
+            upd = np.isfinite(req_y)
+            cur[upd, 1] = np.minimum(cur[upd, 1], np.maximum(y_floor_min, req_y[upd]))
+            changed = True
+
+        zf = _sample_dense_bracket(
+            dense.z_front_inner, dense.ox, dense.nx, dense.oy, dense.ny, f_lo, f_hi, px, py, upper=True
+        )
+        lim_z = zf - f_col * MARGIN_CRUSH + om_col * ex_z
+        if step > 1:
+            near |= (np.isfinite(zf) & (pz > lim_z - 0.04)).any(axis=0)
+        bad_z = np.isfinite(zf) & (pz > lim_z)
+        if bad_z.any():
+            req_z = np.where(bad_z, p0[None, :, 2] + (lim_z - p0[None, :, 2]) / f_col, np.inf).min(axis=0)
+            upd = np.isfinite(req_z)
+            cur[upd, 2] = np.minimum(cur[upd, 2], req_z[upd])
+            changed = True
+
+        xp = _sample_dense_bracket(
+            dense.x_side_pos, dense.oy, dense.ny, dense.oz, dense.nz, f_lo, f_hi, py, pz, upper=True
+        )
+        lim_xp = xp - f_col * MARGIN_CRUSH + om_col * ex_xp
+        if step > 1:
+            near |= (bounded_p[None, :] & np.isfinite(xp) & (px > lim_xp - 0.04)).any(axis=0)
+        bad_xp = bounded_p[None, :] & np.isfinite(xp) & (px > lim_xp)
+        if bad_xp.any():
+            req_xp = np.where(bad_xp, p0[None, :, 0] + (lim_xp - p0[None, :, 0]) / f_col, np.inf).min(axis=0)
+            upd = np.isfinite(req_xp)
+            cur[upd, 0] = np.minimum(cur[upd, 0], np.maximum(0.0, req_xp[upd]))
+            changed = True
+
+        xn = _sample_dense_bracket(
+            dense.x_side_neg, dense.oy, dense.ny, dense.oz, dense.nz, f_lo, f_hi, py, pz, upper=False
+        )
+        lim_xn = xn + f_col * MARGIN_CRUSH - om_col * ex_xn
+        if step > 1:
+            near |= (bounded_n[None, :] & np.isfinite(xn) & (px < lim_xn + 0.04)).any(axis=0)
+        bad_xn = bounded_n[None, :] & np.isfinite(xn) & (px < lim_xn)
+        if bad_xn.any():
+            req_xn = np.where(bad_xn, p0[None, :, 0] + (lim_xn - p0[None, :, 0]) / f_col, -np.inf).max(axis=0)
+            upd = np.isfinite(req_xn)
+            cur[upd, 0] = np.maximum(cur[upd, 0], np.minimum(0.0, req_xn[upd]))
+            changed = True
+
+        if not changed:
+            break
+    return cur, near
+
+
+def _tighten_vista_p1_dense(
+    env: CoreEnvelope,
+    dense: _DenseCrushedGrids,
+    zf0_eff: Grid2D,
+    p0: np.ndarray,
+    p1: np.ndarray,
+    bounded_p: np.ndarray,
+    bounded_n: np.ndarray,
+) -> np.ndarray:
+    """Tighten `p1` across all 200 positive fractions `0.005..1.000` with a linear margin ramp
+    from `0` at `f = 0` to `MARGIN_CRUSH` at `f = 1` so intact `p0` near outer panels never
+    causes `1/f` blowup while maintaining continuous `f in [0, 1]` containment."""
+    y_floor_min = _car_floor_lo(env)
+
+    yc0 = env.y_ceil_raw.sample_arr(p0[:, 0], p0[:, 2])
+    ex_y = np.where(np.isfinite(yc0), np.maximum(0.0, p0[:, 1] - yc0), 0.0)[None, :]
+    zf0 = zf0_eff.sample_arr(p0[:, 0], p0[:, 1])
+    ex_z = np.where(np.isfinite(zf0), np.maximum(0.0, p0[:, 2] - zf0), 0.0)[None, :]
+    xp0 = env.x_side_pos.sample_arr(p0[:, 1], p0[:, 2])
+    ex_xp = np.where(bounded_p & np.isfinite(xp0), np.maximum(0.0, p0[:, 0] - xp0), 0.0)[None, :]
+    xn0 = env.x_side_neg.sample_arr(p0[:, 1], p0[:, 2])
+    ex_xn = np.where(bounded_n & np.isfinite(xn0), np.maximum(0.0, xn0 - p0[:, 0]), 0.0)[None, :]
+
+    cur = p1.copy()
+    # Stage 1: coarse 20-fraction sweep (step 10) flags vertices within 40 mm of any bound.
+    cur, near = _tighten_vista_subset(
+        dense, p0, cur, bounded_p, bounded_n, ex_y, ex_z, ex_xp, ex_xn, y_floor_min, step=10, iters=1
+    )
+    cand = np.flatnonzero(near | (np.abs(cur - p0).max(axis=1) > 0.15))
+    if len(cand):
+        # Stage 2: exact 200-fraction refinement only on boundary-near / high-travel vertices.
+        sub_cur, _ = _tighten_vista_subset(
+            dense,
+            p0[cand],
+            cur[cand].copy(),
+            bounded_p[cand],
+            bounded_n[cand],
+            ex_y[:, cand],
+            ex_z[:, cand],
+            ex_xp[:, cand],
+            ex_xn[:, cand],
+            y_floor_min,
+            step=1,
+            iters=2,
+        )
+        cur[cand] = sub_cur
+    return cur
+
+
+def _retract_vista_out_of_wheels(
+    p0: np.ndarray,
+    p1: np.ndarray,
+    roles: np.ndarray,
+    env: CoreEnvelope,
+    shell_1: CrushedShellGrids,
+    yc1_full: Grid2D,
+    zf1_eff: Grid2D,
+    global_z1: float | None,
+    bounded_p: np.ndarray,
+    bounded_n: np.ndarray,
+    inflated_cyls: list[tuple[float, float, float, float, float]],
+) -> np.ndarray:
+    """Enforce wheel-cylinder clearance without re-exposing vertices past `shell_1`."""
+    if not inflated_cyls:
+        return p1
+    clamped = mesh_fields._clamp_to_wheel_cylinders(p0, p1, roles, inflated_cyls)
+    # If wheel clamping stopped a vertex forward/above shell_1, tuck its p1 inboard of the
+    # wheel cylinder and re-apply shell_1 + wheel clamp so both constraints hold simultaneously.
+    zf = zf1_eff.sample_arr(clamped[:, 0], clamped[:, 1])
+    yc = yc1_full.sample_arr(clamped[:, 0], clamped[:, 2])
+    still_out = (np.isfinite(zf) & (clamped[:, 2] > zf - MARGIN_CRUSH + 1e-3)) | (
+        np.isfinite(yc) & (clamped[:, 1] > yc - MARGIN_CRUSH + 1e-3)
+    )
+    if not still_out.any():
+        return clamped
+    tucked = p1.copy()
+    for hx, hy, hz, rad, hw in inflated_cyls:
+        in_x = np.abs(tucked[:, 0] - hx) < hw
+        in_r = (tucked[:, 1] - hy) ** 2 + (tucked[:, 2] - hz) ** 2 < rad * rad
+        hit = still_out & in_x & in_r
+        if hit.any():
+            sx = 1.0 if hx >= 0.0 else -1.0
+            tucked[hit, 0] = sx * max(0.0, abs(hx) - hw - 0.002)
+    tucked = _clamp_vista_points_to_shell1(p0, tucked, env, shell_1, yc1_full, zf1_eff, global_z1, bounded_p, bounded_n)
+    out = clamped.copy()
+    out[still_out] = mesh_fields._clamp_to_wheel_cylinders(
+        p0[still_out], tucked[still_out], roles[still_out], inflated_cyls
+    )
+    return out
+
+
+def clamp_forzavista_crush(
+    dmg,
+    builder,
+    added_subs: list[tuple[tuple[int, int], object]],
+    *,
+    mask: int,
+    exterior: bool = False,
+) -> dict[str, int]:
+    """Clamp `role 37` Forzavista bay submodels' `s12` inside the crushed outer shell and
+    inflated wheel cylinders across `f in [0, 1]`, leaving intact `p0` byte-identical and
+    recomputing `s5` damage normal deltas via `_write_normal_deltas`.
+
+    Reuses the cached `CoreBaseEnvelope` / `CoreEnvelope` and crushed outer-shell grids from
+    `inner_core` with zero duplicate envelope construction. Safely returns `{}` for mock or
+    partial `DamagePlan` objects.
+    """
+    if mask not in (2, 4) or not added_subs:
+        return {}
+    panels = getattr(dmg, "panels", None)
+    buffers = getattr(builder, "buffers", None)
+    indices_all = getattr(builder, "indices", None)
+    if not isinstance(panels, dict) or not isinstance(buffers, dict) or indices_all is None:
+        return {}
+
+    front_subs = [
+        (pair, sub)
+        for pair, sub in added_subs
+        if pair in panels
+        and getattr(panels[pair], "role", None) == 37
+        and getattr(sub, "stride", None) in LAYOUT
+        and getattr(sub, "stride", None) in buffers
+        and getattr(sub, "index_count", 0) >= 3
+    ]
+    if not front_subs:
+        return {}
+
+    env = _get_env(dmg, with_vista=True)
+    if env is None:
+        return {}
+
+    is_hf = isinstance(getattr(dmg, "_host_free_mesh", False), bool) and dmg._host_free_mesh
+    damage_field = getattr(dmg, "ext_field" if exterior else "full_field", None)
+    if not is_hf and (damage_field is None or not hasattr(damage_field, "by_pair") or not hasattr(damage_field, "box")):
+        return {}
+
+    dense = _dense_crushed_shells(dmg, damage_field, env)
+    shell_1 = _crushed_shell_grids(dmg, damage_field, env, 1.0)
+    yc1_full, zf1_eff, zf0_eff, global_z1 = _vista_shell_bounds_1(dmg, damage_field, env, shell_1)
+    inflated_cyls = [(w.hx, w.hy, w.hz, w.radius + TYRE_CLAMP_PAD, w.half_width + TYRE_CLAMP_PAD) for w in env.wheels]
+
+    verts_total = 0
+    verts_clamped = 0
+    subs_clamped = 0
+    for _, sub in front_subs:
+        stride = sub.stride
+        buf = buffers[stride]
+        _, o5, o12 = LAYOUT[stride]
+        idx = indices_all[sub.first_index : sub.first_index + sub.index_count]
+        if not idx:
+            continue
+        v_arr = np.unique(np.asarray(idx, dtype=np.int64) + sub.base_vertex)
+        if not len(v_arr):
+            continue
+        n_buf_v = len(buf) // stride
+        raw_p0 = np.ndarray((n_buf_v, 3), dtype="<i2", buffer=buf, offset=0, strides=(stride, 2))[v_arr]
+        p0 = raw_p0.astype(np.float64) / POSITION_UNITS
+        p1_view = np.ndarray((n_buf_v, 3), dtype="<f2", buffer=buf, offset=o12, strides=(stride, 2))
+        p1_orig_f16 = p1_view[v_arr].copy()
+        p1 = p1_orig_f16.astype(np.float64)
+
+        bounded_p, bounded_n = _side_bounded_masks(env, p0)
+        roles = np.full(len(p0), 37, dtype=np.int32)
+        p1_clamped = _clamp_vista_points_to_shell1(
+            p0, p1, env, shell_1, yc1_full, zf1_eff, global_z1, bounded_p, bounded_n
+        )
+        p1_clamped = _tighten_vista_p1_dense(env, dense, zf0_eff, p0, p1_clamped, bounded_p, bounded_n)
+        p1_clamped = _retract_vista_out_of_wheels(
+            p0, p1_clamped, roles, env, shell_1, yc1_full, zf1_eff, global_z1, bounded_p, bounded_n, inflated_cyls
+        )
+        p1_new_f16 = p1_clamped.astype("<f2")
+        changed_v = int(np.any(p1_new_f16 != p1_orig_f16, axis=1).sum())
+        verts_total += len(v_arr)
+        if changed_v == 0:
+            continue
+        p1_view[v_arr] = p1_new_f16
+        del p1_view
+        _write_normal_deltas(
+            buf,
+            stride,
+            o5,
+            sub.base_vertex,
+            idx,
+            v_arr.tolist(),
+            p0,
+            p1_new_f16.astype(np.float64),
+        )
+        verts_clamped += changed_v
+        subs_clamped += 1
+
+    counts = {
+        "subs": subs_clamped,
+        "verts_total": verts_total,
+        "verts_clamped": verts_clamped,
+    }
+    rep = getattr(dmg, "report", None)
+    if isinstance(rep, dict):
+        rep.setdefault("forzavista_crush_clamp", {})[str(mask)] = counts
+    return counts
