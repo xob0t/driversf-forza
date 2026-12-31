@@ -522,6 +522,293 @@ class TestInnerCore(unittest.TestCase):
             blue_max = int(arr[y0:y1, x0:x1, 2].max())
             self.assertEqual(blue_max, 0, f"UV rect {name} has non-zero blue paint mask (max B={blue_max})")
 
+    def test_front_struct_fh4_feeds_y_floor_not_has_bay(self) -> None:
+        # Hollow upper hood skin (no bottom in body under hood) + flat front_struct_fh4 underbody tray
+        secs = [
+            _box_section("body", (-0.90, 0.12, -2.10), (0.90, 0.90, 0.70), subdiv=6),
+            _box_section("hooda", (-0.75, 0.84, 0.70), (0.75, 0.88, 2.05), subdiv=6),
+            _box_section("front_struct_fh4", (-0.60, 0.10, 0.72), (0.60, 0.12, 1.95), subdiv=4),
+            _box_section("bumperFa", (-0.90, 0.12, 1.95), (0.90, 0.65, 2.15), subdiv=4),
+            _box_section("interior", (-0.65, 0.25, -0.80), (0.65, 1.10, 0.55), material="interior", subdiv=2),
+        ]
+        roles = {"body": 38, "hooda": 4, "front_struct_fh4": 37, "bumperFa": 35, "interior": 38}
+        dmg = _make_synthetic_plan(secs, roles, wheels=_standard_wheel_boxes(), engine="mid")
+        env = inner_core.build_core_envelope(dmg, with_vista=True)
+        self.assertIsNotNone(env)
+        assert env is not None
+        # front_struct_fh4 must NOT mark has_bay
+        self.assertFalse(bool(env.has_bay.data.any()))
+        # y_floor under the hood must reflect the low front_struct_fh4 tray (~0.10), NOT hooda (~0.84)
+        yf = env.y_floor.get(0.0, 1.35)
+        self.assertTrue(math.isfinite(yf))
+        self.assertLess(yf, 0.20)
+        # Front deck must emit a full closed tub across the hood cavity
+        sample = inner_core._sample_front_deck(env, 0.0, 1.35, 0.45)
+        self.assertIsNotNone(sample)
+        assert sample is not None
+        self.assertFalse(sample[3])
+        self.assertGreater(sample[2], sample[0] + 0.10)
+        front_mesh = inner_core._build_front_core(env, fine=True)
+        self.assertGreater(len(front_mesh.tris), 40)
+
+    def test_single_sided_filter_preserves_backface_culled_walls(self) -> None:
+        # Roof canopy + front/rear walls, open on +X (like a wheel opening).
+        occ_parts = []
+        for lo, hi in (
+            ((-1.0, 0.98, -1.0), (1.0, 1.02, 1.0)),
+            ((-1.0, 0.10, 0.95), (1.0, 0.98, 1.02)),
+            ((-1.0, 0.10, -1.02), (1.0, 0.98, -0.95)),
+        ):
+            sec = _box_section("occ", lo, hi, subdiv=4)
+            sub = sec.subsections[0]
+            raw = carbin.pool_arrays(sec.vertices_for(sub))[0]
+            dsf = np.column_stack((-raw[:, 0], raw[:, 1], -raw[:, 2]))
+            occ_parts.append(dsf[sub.tri_array()])
+        occ_tris = np.concatenate(occ_parts, axis=0)
+
+        mesh = inner_core._MeshAccum()
+        # Wall facing -X (its back face points toward the open +X side, so D3DCULL_CW back-face
+        # culling hides it from +X, while -X is closed by the opposite wall if added — add a -X wall!)
+        occ_neg_x = _box_section("occ_nx", (-1.02, 0.10, -1.0), (-0.95, 0.98, 1.0), subdiv=4)
+        sub_nx = occ_neg_x.subsections[0]
+        raw_nx = carbin.pool_arrays(occ_neg_x.vertices_for(sub_nx))[0]
+        dsf_nx = np.column_stack((-raw_nx[:, 0], raw_nx[:, 1], -raw_nx[:, 2]))
+        occ_tris = np.concatenate((occ_tris, dsf_nx[sub_nx.tri_array()]), axis=0)
+
+        # Facing -X (front face occluded by -X wall; back face exposed to open +X -> MUST survive!)
+        mesh.add_quad(
+            ((0.3, 0.4, -0.2), (0.3, 0.8, -0.2), (0.3, 0.8, 0.2), (0.3, 0.4, 0.2)),
+            inner_core.UV_TUB,
+            inner_core.SKY_TUB,
+            (-1.0, 0.0, 0.0),
+            is_arch=False,
+        )
+        # Facing +X (front face directly visible through open +X -> MUST be culled!)
+        mesh.add_quad(
+            ((0.3, 0.4, -0.2), (0.3, 0.4, 0.2), (0.3, 0.8, 0.2), (0.3, 0.8, -0.2)),
+            inner_core.UV_TUB,
+            inner_core.SKY_TUB,
+            (1.0, 0.0, 0.0),
+            is_arch=False,
+        )
+        filtered = inner_core._filter_visible_tris(mesh, occ_tris)
+        self.assertEqual(len(filtered.tris), 2)
+        self.assertTrue(all(n[0] < -0.9 for n in filtered.nrm))
+
+    def test_clean_quantized_tris_drops_degenerate_and_fixes_f1_flip(self) -> None:
+        p0 = np.array(
+            [
+                # Tri 0: valid at p0, flips at p1 (vert 2 crosses edge 0-1) -> fixable by pulling p1
+                [0.0, 0.0, 0.0],
+                [0.2, 0.0, 0.0],
+                [0.1, 0.0, 0.2],
+                # Tri 1: degenerate quantized p0_q (all 3 quantize to same point) -> dropped
+                [0.5, 0.5, 0.5],
+                [0.5001, 0.5, 0.5],
+                [0.5, 0.5, 0.5001],
+                # Tri 2: inverted winding relative to n0 at p0_q -> dropped
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.2],
+                [1.2, 0.0, 0.0],
+                # Tri 3: flips at p1 and check_verts_fn rejects pull -> dropped
+                [2.0, 0.0, 0.0],
+                [2.2, 0.0, 0.0],
+                [2.1, 0.0, 0.2],
+            ],
+            dtype=np.float64,
+        )
+        p1 = p0.copy()
+        p1[2, 2] = -0.2  # flips tri 0 across edge 0-1
+        p1[11, 2] = -0.2  # flips tri 3 across edge 9-10
+        n0 = np.tile(np.array([0.0, -1.0, 0.0]), (12, 1))
+        valid_v = np.ones(12, dtype=bool)
+        tris = [(0, 1, 2), (3, 4, 5), (6, 7, 8), (9, 10, 11)]
+
+        def check_fn(v_idx: np.ndarray, _cand_q: np.ndarray) -> np.ndarray:
+            return v_idx < 9  # allow pull on tri 0, reject pull on tri 3
+
+        p1_clean, kept = inner_core._clean_quantized_tris(p0, p1, n0, valid_v, tris, check_verts_fn=check_fn)
+        self.assertEqual(kept, [(0, 1, 2)])
+        p0_q = np.clip(np.rint(p0 * POSITION_UNITS), -32768.0, 32767.0).astype(np.float64) / POSITION_UNITS
+        p1_q = p1_clean.astype("<f2").astype(np.float64)
+        cr0 = np.cross(p0_q[1] - p0_q[0], p0_q[2] - p0_q[0])
+        cr1 = np.cross(p1_q[1] - p1_q[0], p1_q[2] - p1_q[0])
+        self.assertGreater(float(np.dot(cr0, n0[0])), 0.0)
+        self.assertGreater(float(np.dot(cr1, cr0)), 0.0)
+
+    def test_fh4_legacy_host_4wheel_and_6wheel_scene_extraction_never_uses_donor_upvh(self) -> None:
+        from dsfforza.convert.forza2dsf.car import CarDims
+
+        # Build a synthetic FH4 6-wheeler (middle_axle present) with bogus donor UPVH bytes
+        dims_6x6 = CarDims(
+            wheelbase=4.20,
+            mid_z=0.0,
+            track_outer=2.04,
+            radius=0.47,
+            tyre_width=0.35,
+            source="test",
+            ride_height=0.63,
+            rear_track_outer=2.04,
+            tyre_centre=(0.0, 0.0, 0.0),
+            middle_axle=(2.04, 1.00),
+            anchor_front_width=0.315,
+            anchor_rear_width=0.315,
+        )
+        scene_6x6 = SimpleNamespace(dims=dims_6x6, tyres=None, rear_wheel=None)
+        car_6x6 = SimpleNamespace(name="SYN_6x6_18", wheel=[], scene=scene_6x6, folder=None)
+        dmg_6x6 = SimpleNamespace(
+            car=car_6x6,
+            place=Placement(dy=0.50, dz=0.10),
+            _hf_panel_boxes={},
+            upvh=b"invalid-donor-should-never-be-read",
+        )
+        wheels = inner_core.extract_wheels(dmg_6x6)
+        self.assertEqual(len(wheels), 6)
+        zs = sorted({round(w.hz, 3) for w in wheels})
+        self.assertEqual(zs, [-2.0, -0.9, 2.2])
+        self.assertEqual(sum(1 for w in wheels if w.is_front), 2)
+        self.assertEqual(sum(1 for w in wheels if not w.is_front), 4)
+
+        # FH4 scene without dims/spindles/db must return () rather than donor UPVH
+        scene_empty = SimpleNamespace(tyres=None, rear_wheel=None)
+        car_empty = SimpleNamespace(name="__NO_SUCH_FH4_CAR__", wheel=[], scene=scene_empty, folder=None)
+        dmg_empty = SimpleNamespace(
+            car=car_empty,
+            place=Placement(dy=0.0, dz=0.0),
+            _hf_panel_boxes={},
+            upvh=b"x" * 256,
+        )
+        self.assertEqual(inner_core.extract_wheels(dmg_empty), ())
+
+    def test_shared_base_envelope_and_mesh_cache_reuse(self) -> None:
+        secs, roles = _closed_sedan_sections()
+        v12_sec = _box_section("v12", (-0.30, 0.42, 0.95), (0.30, 0.80, 1.85), subdiv=3)
+        sub = v12_sec.subsections[0]
+        raw_p = carbin.pool_arrays(v12_sec.vertices_for(sub))[0]
+        fv_draw = SimpleNamespace(assembly="engine", positions=raw_p, indices=sub.tri_array().ravel())
+        dmg = _make_synthetic_plan(secs, roles, wheels=_standard_wheel_boxes(), forzavista=[fv_draw])
+
+        b = Builder(b"\x01\x02\x03\x09")
+        c4 = inner_core.append_inner_core(dmg, b, {}, mask=4, lod=1, vista=object(), exterior=False)
+        c8 = inner_core.append_inner_core(dmg, b, {}, mask=8, lod=2, vista=None, exterior=False)
+        c16 = inner_core.append_inner_core(dmg, b, {}, mask=16, lod=3, vista=None, exterior=False)
+        c2 = inner_core.append_inner_core(dmg, b, {}, mask=2, lod=1, vista=object(), exterior=True)
+
+        # Shared CoreBaseEnvelope and crushed_cache across vista=True and vista=False
+        self.assertIsNotNone(dmg._inner_core_base_env)
+        self.assertIs(dmg._inner_core_env_cache[True].crushed_cache, dmg._inner_core_env_cache[False].crushed_cache)
+        # mask=2 reuses mask=4's exact filtered & clamped count; mask=16 reuses mask=8's
+        self.assertEqual(c2["total_tris"], c4["total_tris"])
+        self.assertEqual(c16["total_tris"], c8["total_tris"])
+        # Only f=1.0 rasterizes outer shell; intermediate fracs are interpolated
+        self.assertIn((0, 1.0), dmg._inner_core_base_env.crushed_cache)
+        self.assertIn((0, 0.5), dmg._inner_core_base_env.crushed_cache)
+
+    def test_zero_v12_occlusion_full_height_radiator_and_dark_arch_wall(self) -> None:
+        secs, roles = _closed_sedan_sections()
+        v12_sec = _box_section("v12", (-0.30, 0.45, 1.00), (0.30, 0.84, 1.75), subdiv=3)
+        sub = v12_sec.subsections[0]
+        raw_p = carbin.pool_arrays(v12_sec.vertices_for(sub))[0]
+        fv_draw = SimpleNamespace(assembly="engine", positions=raw_p, indices=sub.tri_array().ravel())
+        dmg = _make_synthetic_plan(secs, roles, wheels=_standard_wheel_boxes(), forzavista=[fv_draw])
+
+        env = inner_core.build_core_envelope(dmg, with_vista=True)
+        self.assertIsNotNone(env)
+        assert env is not None
+        front = inner_core._build_front_core(env, fine=True)
+        pos = np.asarray(front.pos, dtype=np.float64)
+        tris = np.asarray(front.tris, dtype=np.int64)
+        nrm = np.asarray(front.nrm, dtype=np.float64)
+        # Every upward-facing (+Y) front deck triangle overlapping the V12 footprint must sit
+        # strictly below y_v12_min - MARGIN_BAY_FLOOR (0.45 - 0.015 = 0.435 m) -> 0% V12 occlusion.
+        for a, b, c in tris.tolist():
+            if nrm[a, 1] <= 0.5:
+                continue
+            pts_t = pos[[a, b, c]]
+            if (
+                pts_t[:, 0].max() > -0.30
+                and pts_t[:, 0].min() < 0.30
+                and pts_t[:, 2].max() > 1.00
+                and pts_t[:, 2].min() < 1.75
+            ):
+                self.assertLessEqual(float(pts_t[:, 1].max()), 0.45 - inner_core.MARGIN_BAY_FLOOR + 1e-4)
+
+        # Full-height front radiator wall (+Z) reaches near y_top (well above the 30% recessed floor)
+        rad_ys = [pos[v, 1] for a, b, c in tris.tolist() if nrm[a, 2] > 0.8 and pos[a, 2] > 1.80 for v in (a, b, c)]
+        self.assertTrue(rad_ys)
+        self.assertGreater(max(rad_ys), 0.75)
+
+        # Dark inboard wheel-well arch wall uses UV_SUBFRAME + SKY_ARCH_LINER (0.18)
+        ww = inner_core._build_wheel_well(env, 0, fine=True)
+        u0, u1, v0, v1 = inner_core.UV_SUBFRAME
+        wall_verts = [i for i, n in enumerate(ww.nrm) if abs(n[0]) > 0.9]
+        self.assertTrue(wall_verts)
+        for i in wall_verts:
+            u, v = ww.uv0[i]
+            self.assertTrue(u0 <= u <= u1 and v0 <= v <= v1)
+            self.assertAlmostEqual(ww.sky[i], inner_core.SKY_ARCH_LINER)
+
+    def test_lateral_x_side_crush_clamping_and_validation(self) -> None:
+        secs, roles = _closed_sedan_sections()
+        dmg = _make_synthetic_plan(secs, roles, wheels=_standard_wheel_boxes())
+        env = inner_core.build_core_envelope(dmg, with_vista=False)
+        self.assertIsNotNone(env)
+        assert env is not None
+        # Vertices between firewall (0.65) and front wheel (1.01), just inside +/-0.95 outer walls,
+        # with synthetic p1 pushed outward past +/-0.95 to +/-0.99.
+        p0 = np.array([[0.85, 0.50, 0.85], [-0.85, 0.50, 0.85]], dtype=np.float64)
+        p1 = np.array([[0.99, 0.50, 0.85], [-0.99, 0.50, 0.85]], dtype=np.float64)
+        roles_v = np.array([37, 37], dtype=np.int32)
+        p0_s, p1_c, valid = inner_core._tighten_and_validate_fracs(dmg, None, env, p0, p1, roles_v, [], is_front=True)
+        self.assertTrue(bool(valid.all()))
+        # Clamped strictly inside crushed x_side_pos/neg across f in {0.25, 0.5, 0.75, 1.0}
+        sh1 = inner_core._crushed_shell_grids(dmg, None, env, 1.0)
+        xp1 = sh1.x_side_pos.get(float(p1_c[0, 1]), float(p1_c[0, 2]))
+        xn1 = sh1.x_side_neg.get(float(p1_c[1, 1]), float(p1_c[1, 2]))
+        self.assertLessEqual(float(p1_c[0, 0]), xp1 - inner_core.MARGIN_CRUSH + 1e-4)
+        self.assertGreaterEqual(float(p1_c[1, 0]), xn1 + inner_core.MARGIN_CRUSH - 1e-4)
+        self.assertLessEqual(float(p0_s[0, 0]), 0.85 + 1e-6)
+        # Unclamped lateral poke-through is rejected by _validate_quantized_verts
+        bp, bn = inner_core._side_bounded_masks(env, p0)
+        v_bad = inner_core._validate_quantized_verts(env, [(1.0, sh1)], p0, p1, bp, bn, [], 0.40, is_front=True)
+        self.assertFalse(bool(v_bad.any()))
+
+    def test_translucent_lamp_glass_excluded_from_occluders_and_underbody_coupled(self) -> None:
+        # Translucent lamp lenses/covers classify as (TEXTURED, LIGHTS) but must NOT act as opaque occluders.
+        for mat in (
+            "detail_glass_clear",
+            "detail_glass_red",
+            "detail_glass_fh4",
+            "lights_gls_hidhead",
+            "lights_gls_tail_light",
+        ):
+            self.assertFalse(inner_core._is_occluder_mat(mat), f"{mat} should not occlude intact visibility rays")
+        for mat in ("carpaint", "black", "grille1", "interior"):
+            self.assertTrue(inner_core._is_occluder_mat(mat), f"{mat} should occlude intact visibility rays")
+
+        # When a cell's +Y deck quad is visible from outside (culled), its coupled -Y underbody quad is dropped too.
+        occ = _box_section("occ", (-1.0, 0.0, -1.0), (1.0, 0.05, 1.0), subdiv=2)
+        sub = occ.subsections[0]
+        raw = carbin.pool_arrays(occ.vertices_for(sub))[0]
+        occ_tris = np.column_stack((-raw[:, 0], raw[:, 1], -raw[:, 2]))[sub.tri_array()]
+        mesh = inner_core._MeshAccum()
+        d_tris = mesh.add_quad(
+            ((-0.2, 0.5, -0.2), (0.2, 0.5, -0.2), (0.2, 0.5, 0.2), (-0.2, 0.5, 0.2)),
+            inner_core.UV_TUB,
+            inner_core.SKY_TUB,
+            (0.0, 1.0, 0.0),
+        )
+        u_tris = mesh.add_quad(
+            ((-0.2, 0.2, -0.2), (-0.2, 0.2, 0.2), (0.2, 0.2, 0.2), (0.2, 0.2, -0.2)),
+            inner_core.UV_SUBFRAME,
+            inner_core.SKY_UNDERBODY,
+            (0.0, -1.0, 0.0),
+        )
+        for ui in u_tris:
+            mesh.underbody_of[ui] = d_tris
+        filtered = inner_core._filter_visible_tris(mesh, occ_tris)
+        self.assertEqual(len(filtered.tris), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

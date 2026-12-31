@@ -21,12 +21,15 @@ from __future__ import annotations
 
 import contextlib
 import math
+import os
 import struct
 from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 
+from dsfforza import REPO
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.damage import exposed, mesh_fields
 from dsfforza.convert.damage.assign_map import _AssignMap
@@ -156,12 +159,65 @@ class CrushedShellGrids:
 
 
 @dataclass
+class CoreBaseEnvelope:
+    """Vista-independent conformal outer-shell, wheel-enclosure, and cabin bulkhead data.
+
+    Built once per car and shared across `with_vista=True` (`mask in {2, 4}`) and
+    `with_vista=False` (`mask in {8, 16}`), along with the crushed shell caches.
+    """
+
+    box: Box
+    mid_z: float
+    min_outer_y: float
+    engine: str | None
+    wheels: tuple[WheelCyl, ...]
+    enclosed: dict[int, tuple[bool, float]]
+    ox: float
+    nx: int
+    oz: float
+    nz: int
+    y_ceil: Grid2D
+    y_ceil_raw: Grid2D
+    y_floor: Grid2D
+    y_canopy: Grid2D
+    z_front_inner: Grid2D
+    z_rear_inner: Grid2D
+    x_side_pos: Grid2D
+    x_side_neg: Grid2D
+    interior_front_z: float
+    z_front_firewall: float
+    seat_rear_z: float
+    z_rear_bulkhead: float
+    bumper_r_hi_y: float | None
+    exhaust_boxes: tuple[Box, ...]
+    occ_tris: np.ndarray
+    outer_tris: np.ndarray
+    outer_pairs: list[tuple[int, int]]
+    outer_roles: np.ndarray
+    lamp_front_tris: np.ndarray
+    lamp_front_pairs: list[tuple[int, int]]
+    lamp_front_roles: np.ndarray
+    lamp_rear_tris: np.ndarray
+    lamp_rear_pairs: list[tuple[int, int]]
+    lamp_rear_roles: np.ndarray
+    z_nose_cut: float
+    z_tail_cut: float
+    base_bay_tris: np.ndarray
+    trunk_opaque_tris: np.ndarray
+    glass_pts: np.ndarray
+    crushed_cache: dict[tuple[int, float], CrushedShellGrids] = field(default_factory=dict)
+    crushed_disp_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = field(default_factory=dict)
+    crush_ez_samples: tuple[np.ndarray, np.ndarray, np.ndarray, list[tuple[int, int]]] | None = None
+
+
+@dataclass
 class CoreEnvelope:
     """Conformal outer-shell, exclusion, wheel-enclosure, and cabin bulkhead envelope."""
 
     with_vista: bool
     box: Box
     mid_z: float
+    min_outer_y: float
     engine: str | None
     wheels: tuple[WheelCyl, ...]
     enclosed: dict[int, tuple[bool, float]]  # wheel index -> (is_enclosed, y_crown)
@@ -202,6 +258,7 @@ class CoreEnvelope:
     z_tail_cut: float
     crushed_cache: dict[tuple[int, float], CrushedShellGrids] = field(default_factory=dict)
     crushed_disp_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = field(default_factory=dict)
+    crush_ez_samples: tuple[np.ndarray, np.ndarray, np.ndarray, list[tuple[int, int]]] | None = None
 
 
 class _MeshAccum:
@@ -214,6 +271,9 @@ class _MeshAccum:
         self.sky: list[float] = []
         self.tris: list[tuple[int, int, int]] = []
         self.is_arch: list[bool] = []
+        self.is_outward_wall: list[bool] = []
+        self.fallback_of: dict[int, int] = {}
+        self.underbody_of: dict[int, tuple[int, ...]] = {}
 
     def add_vert(
         self,
@@ -237,7 +297,8 @@ class _MeshAccum:
         target_nrm: tuple[float, float, float],
         *,
         is_arch: bool = False,
-    ) -> None:
+        is_outward_wall: bool = False,
+    ) -> int | None:
         p0, p1, p2 = self.pos[i0], self.pos[i1], self.pos[i2]
         e1x, e1y, e1z = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
         e2x, e2y, e2z = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
@@ -246,11 +307,14 @@ class _MeshAccum:
         cz = e1x * e2y - e1y * e2x
         area2 = cx * cx + cy * cy + cz * cz
         if area2 <= 1e-12:
-            return
+            return None
         if cx * target_nrm[0] + cy * target_nrm[1] + cz * target_nrm[2] < 0.0:
             i1, i2 = i2, i1
+        ti = len(self.tris)
         self.tris.append((i0, i1, i2))
         self.is_arch.append(is_arch)
+        self.is_outward_wall.append(is_outward_wall)
+        return ti
 
     def add_quad(
         self,
@@ -265,8 +329,9 @@ class _MeshAccum:
         target_nrm: tuple[float, float, float],
         *,
         is_arch: bool = False,
+        is_outward_wall: bool = False,
         uv_coords: tuple[tuple[float, float], ...] | None = None,
-    ) -> None:
+    ) -> tuple[int, ...]:
         """Append a quad (p00, p10, p11, p01) with explicit verified UV0 rect & outward winding."""
         p00, p10, p11, p01 = pts
         e1x, e1y, e1z = p11[0] - p00[0], p11[1] - p00[1], p11[2] - p00[2]
@@ -276,7 +341,7 @@ class _MeshAccum:
         nz = e1x * e2y - e1y * e2x
         nl = math.sqrt(nx * nx + ny * ny + nz * nz)
         if nl <= 1e-9:
-            return
+            return ()
         if nx * target_nrm[0] + ny * target_nrm[1] + nz * target_nrm[2] < 0.0:
             nx, ny, nz = -nx, -ny, -nz
         unit_n = (nx / nl, ny / nl, nz / nl)
@@ -289,19 +354,26 @@ class _MeshAccum:
         v10 = self.add_vert(p10, unit_n, uvs[1], sky)
         v11 = self.add_vert(p11, unit_n, uvs[2], sky)
         v01 = self.add_vert(p01, unit_n, uvs[3], sky)
-        self.add_tri(v00, v10, v11, unit_n, is_arch=is_arch)
-        self.add_tri(v00, v11, v01, unit_n, is_arch=is_arch)
+        t0 = self.add_tri(v00, v10, v11, unit_n, is_arch=is_arch, is_outward_wall=is_outward_wall)
+        t1 = self.add_tri(v00, v11, v01, unit_n, is_arch=is_arch, is_outward_wall=is_outward_wall)
+        return tuple(t for t in (t0, t1) if t is not None)
 
     def extend(self, other: _MeshAccum) -> None:
         if not other.tris:
             return
         off = len(self.pos)
+        tri_off = len(self.tris)
         self.pos.extend(other.pos)
         self.nrm.extend(other.nrm)
         self.uv0.extend(other.uv0)
         self.sky.extend(other.sky)
         self.tris.extend((a + off, b + off, c + off) for a, b, c in other.tris)
         self.is_arch.extend(other.is_arch)
+        self.is_outward_wall.extend(other.is_outward_wall)
+        for fi, pi in other.fallback_of.items():
+            self.fallback_of[fi + tri_off] = pi + tri_off
+        for ui, parents in other.underbody_of.items():
+            self.underbody_of[ui + tri_off] = tuple(p + tri_off for p in parents)
 
 
 def _inset_rect(rect: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
@@ -425,13 +497,231 @@ def _extract_wheels_upvh(dmg) -> list[WheelCyl]:
     return out
 
 
+_FH4_DB_CACHE: dict[tuple[str, str], tuple | None] = {}
+
+
+def _fh4_host_hub_y(dmg) -> float | None:
+    """Read only the donor host's scalar reference `hub_y` used by `conversion.py` for `place.dy`."""
+    raw = getattr(dmg, "upvh", None)
+    if not isinstance(raw, (bytes, bytearray, memoryview)) or len(raw) < upvh_mod.HEADER_SIZE:
+        return None
+    try:
+        h = upvh_mod.parse(bytes(raw))
+    except ValueError:
+        return None
+    hubs = h.vec4s("wheels")
+    if not hubs:
+        return None
+    return float(sum(w[1] for w in hubs) / len(hubs))
+
+
+def _fh4_axle_tyres(car) -> tuple[float, float, float, float]:
+    """Return `(f_rad, f_wid, r_rad, r_wid)` in metres for an FH4 `ForzaCar`."""
+    scene = getattr(car, "scene", None)
+    scene_tyres = getattr(scene, "tyres", None)
+    f_rad, f_wid = 0.34, 0.24
+    if getattr(car, "wheel", None):
+        with contextlib.suppress(ValueError, IndexError, TypeError, AttributeError):
+            from dsfforza.convert.forza2dsf.car import tyre_size
+
+            f_rad, f_wid = tyre_size(car.wheel)
+    r_rad, r_wid = f_rad, f_wid
+    rear_wheel = getattr(scene, "rear_wheel", None)
+    if rear_wheel:
+        with contextlib.suppress(ValueError, IndexError, TypeError, AttributeError):
+            from dsfforza.convert.forza2dsf.car import tyre_size
+
+            r_rad, r_wid = tyre_size(rear_wheel)
+    if isinstance(scene_tyres, dict):
+        if "front" in scene_tyres:
+            diam_f, wid_f = scene_tyres["front"]
+            f_rad, f_wid = float(diam_f) * 0.5, float(wid_f)
+        if "rear" in scene_tyres:
+            diam_r, wid_r = scene_tyres["rear"]
+            r_rad, r_wid = float(diam_r) * 0.5, float(wid_r)
+    return float(f_rad), float(f_wid), float(r_rad), float(r_wid)
+
+
+def _wheels_from_dims(
+    dims,
+    place,
+    f_rad: float,
+    f_wid: float,
+    r_rad: float,
+    r_wid: float,
+    *,
+    hub_y_override: float | None = None,
+) -> list[WheelCyl]:
+    """Build 4-wheel or 6-wheel (`middle_axle`) `WheelCyl`s from `CarDims` + `Placement`."""
+    axle_mid = float(place.dz) - float(dims.mid_z)
+    fz = axle_mid + float(dims.wheelbase) * 0.5
+    rz = axle_mid - float(dims.wheelbase) * 0.5
+    fy = float(hub_y_override) if hub_y_override is not None else (float(place.dy) - float(dims.ride_height) + f_rad)
+    ry = fy + r_rad - f_rad
+    f_anchor = getattr(dims, "anchor_front_width", None) or f_wid
+    r_anchor = getattr(dims, "anchor_rear_width", None) or r_wid
+    f_ht = max(0.0, (float(dims.track_outer) - float(f_anchor)) * 0.5)
+    r_outer = getattr(dims, "rear_track_outer", None) or dims.track_outer
+    r_ht = max(0.0, (float(r_outer) - float(r_anchor)) * 0.5)
+    out: list[WheelCyl] = []
+    if f_ht > 1e-4:
+        out.append(WheelCyl(27, +f_ht, fy, fz, f_rad, f_wid * 0.5, True))
+        out.append(WheelCyl(28, -f_ht, fy, fz, f_rad, f_wid * 0.5, True))
+    else:
+        out.append(WheelCyl(27, 0.0, fy, fz, f_rad, f_wid * 0.5, True))
+    if r_ht > 1e-4:
+        out.append(WheelCyl(29, +r_ht, ry, rz, r_rad, r_wid * 0.5, False))
+        out.append(WheelCyl(30, -r_ht, ry, rz, r_rad, r_wid * 0.5, False))
+    else:
+        out.append(WheelCyl(29, 0.0, ry, rz, r_rad, r_wid * 0.5, False))
+    middle = getattr(dims, "middle_axle", None)
+    if middle is not None:
+        m_outer, m_model_z = middle
+        m_ht = max(0.0, (float(m_outer) - float(r_anchor)) * 0.5)
+        mz = float(place.dz) - float(m_model_z)
+        if m_ht > 1e-4:
+            out.append(WheelCyl(29, +m_ht, ry, mz, r_rad, r_wid * 0.5, False))
+            out.append(WheelCyl(30, -m_ht, ry, mz, r_rad, r_wid * 0.5, False))
+        else:
+            out.append(WheelCyl(29, 0.0, ry, mz, r_rad, r_wid * 0.5, False))
+    return out
+
+
+def _fh4_db_candidates(dmg, car) -> list[Path]:
+    cands: list[Path] = []
+    for g in getattr(getattr(dmg, "opts", None), "gamedbs", ()) or ():
+        if g:
+            cands.append(Path(g))
+    env_db = os.environ.get("DSFF_FH4_DB")
+    if env_db:
+        cands.append(Path(env_db))
+    folder = getattr(car, "folder", None)
+    if folder is not None:
+        cands.append(Path(folder).parent / "fh4_gamedb.slt")
+    cands.append(REPO / "out" / "db" / "fh4_gamedb.slt")
+    seen: set[str] = set()
+    out: list[Path] = []
+    for p in cands:
+        key = str(p)
+        if key not in seen and p.is_file():
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def _fh4_db_layout(dmg, car):
+    """Query cached FH4 stock `AxleLayout` + `(front_tyre, rear_tyre)` by `car.name`, or None."""
+    media = getattr(car, "name", None)
+    if not isinstance(media, str) or not media:
+        return None
+    from dsfforza.formats import fh4_db
+
+    for path in _fh4_db_candidates(dmg, car):
+        key = (str(path.resolve()), media.lower())
+        if key in _FH4_DB_CACHE:
+            hit = _FH4_DB_CACHE[key]
+            if hit is not None:
+                return hit
+            continue
+        try:
+            with fh4_db.connect(path) as con:
+                row = con.execute("SELECT * FROM Data_Car WHERE MediaName=? COLLATE NOCASE", (media,)).fetchone()
+                if row is None:
+                    _FH4_DB_CACHE[key] = None
+                    continue
+                _, front_t, rear_t, _ = fh4_db.dimensions(con, row)
+                layout = fh4_db.axle_layout(con, int(row["Id"]))
+                hit = (layout, front_t, rear_t)
+                _FH4_DB_CACHE[key] = hit
+                return hit
+        except (ValueError, OSError, KeyError, TypeError):
+            _FH4_DB_CACHE[key] = None
+    return None
+
+
+def _extract_wheels_fh4_scene(dmg) -> list[WheelCyl]:
+    """Derive exact 4-wheel or 6-wheel cylinders for FH4 `--legacy-host` without donor UPVH hubs."""
+    car = getattr(dmg, "car", None)
+    place = getattr(dmg, "place", None)
+    scene = getattr(car, "scene", None) if car is not None else None
+    if car is None or place is None or scene is None:
+        return []
+    f_rad, f_wid, r_rad, r_wid = _fh4_axle_tyres(car)
+    dims = getattr(scene, "dims", None) or getattr(dmg, "dims", None)
+    if dims is not None:
+        return _wheels_from_dims(dims, place, f_rad, f_wid, r_rad, r_wid)
+
+    spindles = getattr(scene, "spindles", None)
+    if isinstance(spindles, dict) and spindles:
+        role_map = {
+            "spindleLF": (27, True),
+            "spindleRF": (28, True),
+            "spindleLR": (29, False),
+            "spindleRR": (30, False),
+            "spindleLM": (29, False),
+            "spindleRM": (30, False),
+        }
+        out: list[WheelCyl] = []
+        dy, dz = float(place.dy), float(place.dz)
+        for name, (role, is_front) in role_map.items():
+            pt = spindles.get(name)
+            if pt is None:
+                continue
+            rad, wid = (f_rad, f_wid) if is_front else (r_rad, r_wid)
+            out.append(WheelCyl(role, -float(pt[0]), float(pt[1]) + dy, -float(pt[2]) + dz, rad, wid * 0.5, is_front))
+        if out:
+            return out
+
+    db_hit = _fh4_db_layout(dmg, car)
+    if db_hit is None:
+        return []
+    layout, front_t, rear_t = db_hit
+    if layout is None:
+        return []
+    from dsfforza.convert.fh4.wheels import _nominal_tyre, _pitch_point, _rake_pose
+
+    w_f, r_f = _nominal_tyre(front_t)
+    w_r, r_r = _nominal_tyre(rear_t)
+    wheelbase = float(layout.wheelbase)
+    middle_z = layout.middle_z
+    rake = _rake_pose(layout, r_f, r_r)
+    ride_height = None
+    if rake is not None:
+        y_pivot, _, theta, wheelbase = rake
+        y_hub_f = y_pivot + 0.5 * (r_f - r_r)
+        ride_height = f_rad - y_hub_f
+        if middle_z is not None and abs(theta) > 1e-6:
+            y_m = layout.mid_y + r_r - layout.rear_ride_height
+            _, _, middle_z = _pitch_point((0.0, y_m, middle_z), y_pivot, layout.mid_z, math.cos(theta), math.sin(theta))
+    hub_y_override = None if ride_height is not None else _fh4_host_hub_y(dmg)
+    middle = (float(layout.rear_outer), float(middle_z)) if middle_z is not None else None
+    synth_dims = type(
+        "_FH4Dims",
+        (),
+        {
+            "wheelbase": wheelbase,
+            "mid_z": float(layout.mid_z),
+            "track_outer": float(layout.front_outer),
+            "rear_track_outer": float(layout.rear_outer),
+            "ride_height": float(ride_height) if ride_height is not None else 0.0,
+            "middle_axle": middle,
+            "anchor_front_width": w_f,
+            "anchor_rear_width": w_r,
+        },
+    )()
+    return _wheels_from_dims(synth_dims, place, f_rad, f_wid, r_rad, r_wid, hub_y_override=hub_y_override)
+
+
 def extract_wheels(dmg) -> tuple[WheelCyl, ...]:
     """Extract wheel cylinders in DSF space for both `--host-free` and `--legacy-host`."""
     wheels = _extract_wheels_host_free(dmg)
     if not wheels:
-        wheels = _extract_wheels_car_dims(dmg)
-    if not wheels:
-        wheels = _extract_wheels_upvh(dmg)
+        if getattr(getattr(dmg, "car", None), "scene", None) is not None:
+            wheels = _extract_wheels_fh4_scene(dmg)
+        else:
+            wheels = _extract_wheels_car_dims(dmg)
+            if not wheels:
+                wheels = _extract_wheels_upvh(dmg)
     return tuple(wheels)
 
 
@@ -450,25 +740,25 @@ def _make_grid_bounds(box: Box) -> tuple[tuple[float, int], tuple[float, int], t
 
 
 def _rasterize_max(pts: np.ndarray, a0: int, a1: int, val_ax: int, o0: float, n0: int, o1: float, n1: int) -> Grid2D:
-    grid = np.full((n0, n1), -np.inf, dtype=np.float64)
+    grid = np.full(n0 * n1, -np.inf, dtype=np.float64)
     if len(pts):
         i0 = np.floor((pts[:, a0] - o0) / GRID_CELL).astype(np.int64)
         i1 = np.floor((pts[:, a1] - o1) / GRID_CELL).astype(np.int64)
         ok = (i0 >= 0) & (i0 < n0) & (i1 >= 0) & (i1 < n1)
         if ok.any():
-            np.maximum.at(grid, (i0[ok], i1[ok]), pts[ok, val_ax])
-    return Grid2D(o0, o1, GRID_CELL, n0, n1, grid)
+            np.maximum.at(grid, i0[ok] * n1 + i1[ok], pts[ok, val_ax])
+    return Grid2D(o0, o1, GRID_CELL, n0, n1, grid.reshape(n0, n1))
 
 
 def _rasterize_min(pts: np.ndarray, a0: int, a1: int, val_ax: int, o0: float, n0: int, o1: float, n1: int) -> Grid2D:
-    grid = np.full((n0, n1), np.inf, dtype=np.float64)
+    grid = np.full(n0 * n1, np.inf, dtype=np.float64)
     if len(pts):
         i0 = np.floor((pts[:, a0] - o0) / GRID_CELL).astype(np.int64)
         i1 = np.floor((pts[:, a1] - o1) / GRID_CELL).astype(np.int64)
         ok = (i0 >= 0) & (i0 < n0) & (i1 >= 0) & (i1 < n1)
         if ok.any():
-            np.minimum.at(grid, (i0[ok], i1[ok]), pts[ok, val_ax])
-    return Grid2D(o0, o1, GRID_CELL, n0, n1, grid)
+            np.minimum.at(grid, i0[ok] * n1 + i1[ok], pts[ok, val_ax])
+    return Grid2D(o0, o1, GRID_CELL, n0, n1, grid.reshape(n0, n1))
 
 
 def _erode_ceil(grid: Grid2D) -> Grid2D:
@@ -500,11 +790,43 @@ def _close_seam_1cell(grid: Grid2D) -> Grid2D:
     return Grid2D(grid.o0, grid.o1, grid.cell, grid.n0, grid.n1, src)
 
 
-def _fast_sample_tris(tris: np.ndarray, step: float, nrms: np.ndarray | None = None):
-    """Fast vectorized triangle point sampling: corners + centroid for small tris (`<= 2*step`),
-    exact `exposed._samples_of` only for larger tris (`> 2*step`)."""
+def _sample_tri_tier(tris: np.ndarray, tier: int, step: float) -> tuple[np.ndarray, int | np.ndarray]:
+    """Return `(pts, count_per_tri)` for one size tier of `_fast_sample_tris`."""
+    if tier == 1:
+        return tris.mean(axis=1), 1
+    if tier == 4:
+        cent = tris.mean(axis=1, keepdims=True)
+        return np.concatenate((tris, cent), axis=1).reshape(-1, 3), 4
+    if tier == 7:
+        m01 = 0.5 * (tris[:, 0:1] + tris[:, 1:2])
+        m12 = 0.5 * (tris[:, 1:2] + tris[:, 2:3])
+        m20 = 0.5 * (tris[:, 2:3] + tris[:, 0:1])
+        cent = tris.mean(axis=1, keepdims=True)
+        return np.concatenate((tris, m01, m12, m20, cent), axis=1).reshape(-1, 3), 7
+    return exposed._samples_of(tris, step)
+
+
+def _fast_sample_tris(
+    tris: np.ndarray,
+    step: float,
+    nrms: np.ndarray | None = None,
+    *,
+    return_tidx: bool = False,
+):
+    """Fast vectorized 4-tier triangle point sampling for 0.05 m grid rasterization.
+
+    For dense meshes (`>= 4,000` tris):
+    - `longest <= step`: 1 centroid
+    - `step < longest <= 2*step`: 3 corners + centroid (4 pts)
+    - `2*step < longest <= 3*step`: 3 corners + 3 edge midpoints + centroid (7 pts)
+    - `longest > 3*step`: exact `exposed._samples_of`
+    Sparse meshes always emit corners + centroid for small tris.
+    """
     if not len(tris):
         empty = np.empty((0, 3), dtype=np.float64)
+        e_idx = np.empty(0, dtype=np.int64)
+        if return_tidx:
+            return (empty, empty, e_idx) if nrms is not None else (empty, e_idx)
         return (empty, empty) if nrms is not None else empty
     e01 = tris[:, 1] - tris[:, 0]
     e12 = tris[:, 2] - tris[:, 1]
@@ -513,26 +835,31 @@ def _fast_sample_tris(tris: np.ndarray, step: float, nrms: np.ndarray | None = N
         np.maximum((e01 * e01).sum(axis=1), (e12 * e12).sum(axis=1)),
         (e20 * e20).sum(axis=1),
     )
-    big_m = longest2 > (step * 2.0) ** 2
+    huge_m = longest2 > (step * 3.0) ** 2
+    large_m = (~huge_m) & (longest2 > (step * 2.0) ** 2)
+    tiny_m = (longest2 <= step * step) if len(tris) >= 4000 else np.zeros(len(tris), dtype=bool)
+    med_m = (~huge_m) & (~large_m) & (~tiny_m)
     pts_parts: list[np.ndarray] = []
     nrm_parts: list[np.ndarray] = []
-    if (~big_m).any():
-        small = tris[~big_m]
-        cent = small.mean(axis=1, keepdims=True)
-        pts_parts.append(np.concatenate((small, cent), axis=1).reshape(-1, 3))
+    idx_parts: list[np.ndarray] = []
+    for mask, tier in ((tiny_m, 1), (med_m, 4), (large_m, 7), (huge_m, 0)):
+        if not mask.any():
+            continue
+        ti = np.flatnonzero(mask)
+        b_pts, b_cnt = _sample_tri_tier(tris[ti], tier, step)
+        if not len(b_pts):
+            continue
+        pts_parts.append(b_pts)
         if nrms is not None:
-            nrm_parts.append(np.repeat(nrms[~big_m], 4, axis=0))
-    if big_m.any():
-        b_pts, b_cnt = exposed._samples_of(tris[big_m], step)
-        if len(b_pts):
-            pts_parts.append(b_pts)
-            if nrms is not None:
-                nrm_parts.append(np.repeat(nrms[big_m], b_cnt, axis=0))
+            nrm_parts.append(nrms[ti] if tier == 1 else np.repeat(nrms[ti], b_cnt, axis=0))
+        if return_tidx:
+            idx_parts.append(ti if tier == 1 else np.repeat(ti, b_cnt))
     pts = pts_parts[0] if len(pts_parts) == 1 else np.concatenate(pts_parts, axis=0)
+    tidx = (idx_parts[0] if len(idx_parts) == 1 else np.concatenate(idx_parts, axis=0)) if return_tidx else None
     if nrms is None:
-        return pts
+        return (pts, tidx) if return_tidx else pts
     pnrm = nrm_parts[0] if len(nrm_parts) == 1 else np.concatenate(nrm_parts, axis=0)
-    return pts, pnrm
+    return (pts, pnrm, tidx) if return_tidx else (pts, pnrm)
 
 
 def _sample_tris_with_normals(tris: np.ndarray, nrms: np.ndarray, step: float) -> tuple[np.ndarray, np.ndarray]:
@@ -557,22 +884,40 @@ def _is_occluder_mat(material: str) -> bool:
     src = fm.technique_source(material).lower()
     if low in fm.ALPHA_TESTED or src in fm.ALPHA_TESTED:
         return False
+    # Translucent lamp lenses/covers (`detail_glass_*`, `lights_gls_*`) classify as
+    # `(TEXTURED, LIGHTS)` rather than `GLASS`, but render see-through in DSF and Forza.
+    if low.startswith(("detail_glass", "lights_gls")) or src.startswith(("detail_glass", "lights_gls")):
+        return False
     return "black_glass" not in low
 
 
-def _sub_pair_list(assign, sid: int, n_t: int, default_pair: tuple[int, int]) -> list[tuple[int, int]]:
+def _sub_roles_and_pairs(
+    assign,
+    sid: int,
+    n_t: int,
+    default_pair: tuple[int, int],
+    role_of: dict[tuple[int, int], int],
+    *,
+    need_pairs: bool,
+) -> tuple[np.ndarray, list[tuple[int, int]]]:
     if isinstance(assign, _AssignMap):
         ks_map = assign.sub_pairs_ks(sid, n_t)
         if len(ks_map) == 1:
             only_pair, only_ks = next(iter(ks_map.items()))
             if len(only_ks) == n_t:
-                return [only_pair] * n_t
-        out = [default_pair] * n_t
+                roles = np.full(n_t, role_of.get(only_pair, 38), dtype=np.int32)
+                return roles, ([only_pair] * n_t if need_pairs else [])
+        roles = np.full(n_t, role_of.get(default_pair, 38), dtype=np.int32)
+        pairs = [default_pair] * n_t if need_pairs else []
         for pr, ks in ks_map.items():
-            for k in ks.tolist():
-                out[k] = pr
-        return out
-    return [assign.get((sid, k), default_pair) for k in range(n_t)]
+            roles[ks] = role_of.get(pr, 38)
+            if need_pairs:
+                for k in ks.tolist():
+                    pairs[k] = pr
+        return roles, pairs
+    pairs_all = [assign.get((sid, k), default_pair) for k in range(n_t)]
+    roles = np.fromiter((role_of.get(pr, 38) for pr in pairs_all), dtype=np.int32, count=n_t)
+    return roles, (pairs_all if need_pairs else [])
 
 
 @dataclass
@@ -580,6 +925,7 @@ class _PartitionedBody:
     outer_tris: list[np.ndarray] = field(default_factory=list)
     outer_pairs: list[tuple[int, int]] = field(default_factory=list)
     outer_roles: list[np.ndarray] = field(default_factory=list)
+    front_struct_tris: list[np.ndarray] = field(default_factory=list)
     lamp_front_tris: list[np.ndarray] = field(default_factory=list)
     lamp_front_pairs: list[tuple[int, int]] = field(default_factory=list)
     lamp_front_roles: list[np.ndarray] = field(default_factory=list)
@@ -604,11 +950,12 @@ def _pad_box(pts: np.ndarray, pad: float) -> Box:
     return Box((float(lo[0]), float(lo[1]), float(lo[2])), (float(hi[0]), float(hi[1]), float(hi[2])))
 
 
-def _collect_forzavista_bay(dmg, dy: float, dz: float, parts: _PartitionedBody) -> None:
+def _collect_forzavista_bay_tris(dmg, dy: float, dz: float) -> list[np.ndarray]:
     scene = getattr(dmg.car, "scene", None)
     items = getattr(scene, "forzavista", None) if scene is not None else None
     if not items:
-        return
+        return []
+    out: list[np.ndarray] = []
     for item in items:
         asm = getattr(item, "assembly", None)
         pos = getattr(item, "positions", None)
@@ -623,7 +970,8 @@ def _collect_forzavista_bay(dmg, dy: float, dz: float, parts: _PartitionedBody) 
         dsf[:, 0] = -p_arr[:, 0]
         dsf[:, 1] = p_arr[:, 1] + dy
         dsf[:, 2] = -p_arr[:, 2] + dz
-        parts.bay_tris.append(dsf[idx_arr])
+        out.append(dsf[idx_arr])
+    return out
 
 
 def _collect_exhaust_locators(dmg, dy: float, dz: float, parts: _PartitionedBody) -> None:
@@ -653,19 +1001,22 @@ def _partition_lamps(
 ) -> bool:
     if sname.startswith(("headlight", "frontlight")) or gname.startswith(("glasslhl", "glassrhl")):
         parts.lamp_front_tris.append(tris)
-        parts.lamp_front_pairs.extend(pairs)
+        if pairs:
+            parts.lamp_front_pairs.extend(pairs)
         parts.lamp_front_roles.append(roles)
         return True
     if sname.startswith("taillight") or gname.startswith(("glassltl", "glassrtl")):
         parts.lamp_rear_tris.append(tris)
-        parts.lamp_rear_pairs.extend(pairs)
+        if pairs:
+            parts.lamp_rear_pairs.extend(pairs)
         parts.lamp_rear_roles.append(roles)
         return True
     m_lf = (roles == 50) | (roles == 51)
     if m_lf.any():
         lf_i = np.flatnonzero(m_lf)
         parts.lamp_front_tris.append(tris[lf_i])
-        parts.lamp_front_pairs.extend(pairs[i] for i in lf_i.tolist())
+        if pairs:
+            parts.lamp_front_pairs.extend(pairs[i] for i in lf_i.tolist())
         parts.lamp_front_roles.append(roles[lf_i])
     return False
 
@@ -696,10 +1047,23 @@ def _partition_non_outer(
     if sname.startswith("exhaust") or bool(((roles == 15) | (roles == 136)).all()):
         parts.exhaust_boxes.append(_pad_box(tris.reshape(-1, 3), EXHAUST_PAD))
         return True
-    if sname.startswith("engine") or sname == "front_struct_fh4":
+    if sname == "front_struct_fh4":
+        # Flat FH4 underbody trays / stationary arch tubs contribute to y_floor,
+        # never to has_bay (3D engine / Forzavista bay carving).
+        parts.front_struct_tris.append(tris)
+        return True
+    if sname.startswith("engine"):
         parts.bay_tris.append(tris)
         return True
     return sname.startswith("mirror") or bool(((roles == 40) | (roles == 41)).all())
+
+
+def _skip_occ_section(sname: str) -> bool:
+    return sname == "steering_wheel" or sname.startswith(("mirror", "exhaust"))
+
+
+def _use_lod2_occ_section(sname: str) -> bool:
+    return sname in ("interior", "cagerace") or sname.startswith(("seat", "headlight", "frontlight", "taillight"))
 
 
 def _partition_sub(
@@ -710,11 +1074,18 @@ def _partition_sub(
     pairs: list[tuple[int, int]],
     roles: np.ndarray,
     parts: _PartitionedBody,
+    *,
+    add_occ: bool = True,
 ) -> None:
     mat_role = fm.classify(material)[0]
     if mat_role == fm.SKIP:
         return
-    if _is_occluder_mat(material):
+    if (
+        add_occ
+        and not _skip_occ_section(sname)
+        and not gname.startswith(("glass", "window"))
+        and _is_occluder_mat(material)
+    ):
         parts.occ_tris.append(tris)
     if _partition_lamps(sname, gname, tris, pairs, roles, parts):
         return
@@ -725,12 +1096,14 @@ def _partition_sub(
         return
     if m_outer.all():
         parts.outer_tris.append(tris)
-        parts.outer_pairs.extend(pairs)
+        if pairs:
+            parts.outer_pairs.extend(pairs)
         parts.outer_roles.append(roles)
     else:
         oi = np.flatnonzero(m_outer)
         parts.outer_tris.append(tris[oi])
-        parts.outer_pairs.extend(pairs[i] for i in oi.tolist())
+        if pairs:
+            parts.outer_pairs.extend(pairs[i] for i in oi.tolist())
         parts.outer_roles.append(roles[oi])
     m_trunk = roles == 5
     if m_trunk.any():
@@ -740,45 +1113,65 @@ def _partition_sub(
         parts.bumper_r_pts.append(tris[m_br].reshape(-1, 3))
 
 
-def _partition_body(dmg, finest: int, assign, *, with_vista: bool) -> _PartitionedBody:
+def _placed_pool(sec, sub, dy: float, dz: float, pool_cache: dict[int, np.ndarray]) -> np.ndarray:
+    pool = sec.vertices_for(sub)
+    pid = id(pool)
+    placed = pool_cache.get(pid)
+    if placed is None:
+        raw_p = carbin.pool_arrays(pool)[0]
+        placed = np.empty_like(raw_p, dtype=np.float64)
+        placed[:, 0] = -raw_p[:, 0]
+        placed[:, 1] = raw_p[:, 1] + dy
+        placed[:, 2] = -raw_p[:, 2] + dz
+        pool_cache[pid] = placed
+    return placed
+
+
+def _partition_body(dmg, finest: int, assign) -> _PartitionedBody:
     parts = _PartitionedBody()
     dy, dz = float(dmg.place.dy), float(dmg.place.dz)
     panels = dmg.panels
     chassis = getattr(dmg, "chassis", (0, 0))
+    need_pairs = not getattr(dmg, "_host_free_mesh", False)
     role_of = {pr: p.role for pr, p in panels.items()}
     pool_cache: dict[int, np.ndarray] = {}
     for sec in dmg.car.body:
         sname = sec.name.lower()
         gname = fm.glass_name(sec.name)
+        has_lod2_occ = (
+            finest == 1
+            and _use_lod2_occ_section(sname)
+            and any(sub.lod == 2 and len(sub.tri_array()) > 0 for sub in sec.subsections)
+        )
         for sub in sec.subsections:
+            if sub.lod == 2 and has_lod2_occ:
+                if _is_occluder_mat(sub.material):
+                    t_arr = sub.tri_array()
+                    if len(t_arr):
+                        tris = _placed_pool(sec, sub, dy, dz, pool_cache)[t_arr]
+                        _, ok = _tri_normals(tris)
+                        if ok.any():
+                            parts.occ_tris.append(tris if ok.all() else tris[ok])
+                continue
             if sub.lod != finest:
                 continue
             t_arr = sub.tri_array()
             if not len(t_arr):
                 continue
-            pool = sec.vertices_for(sub)
-            pid = id(pool)
-            placed = pool_cache.get(pid)
-            if placed is None:
-                raw_p = carbin.pool_arrays(pool)[0]
-                placed = np.empty_like(raw_p, dtype=np.float64)
-                placed[:, 0] = -raw_p[:, 0]
-                placed[:, 1] = raw_p[:, 1] + dy
-                placed[:, 2] = -raw_p[:, 2] + dz
-                pool_cache[pid] = placed
-            tris = placed[t_arr]
+            tris = _placed_pool(sec, sub, dy, dz, pool_cache)[t_arr]
             _, ok = _tri_normals(tris)
             if not ok.any():
                 continue
-            pairs_all = _sub_pair_list(assign, id(sub), len(t_arr), chassis)
+            roles, pairs_all = _sub_roles_and_pairs(
+                assign, id(sub), len(t_arr), chassis, role_of, need_pairs=need_pairs
+            )
             if not ok.all():
                 keep = np.flatnonzero(ok)
                 tris = tris[keep]
-                pairs_all = [pairs_all[i] for i in keep.tolist()]
-            roles = np.fromiter((role_of.get(pr, 38) for pr in pairs_all), dtype=np.int32, count=len(pairs_all))
-            _partition_sub(sname, gname, sub.material, tris, pairs_all, roles, parts)
-    if with_vista:
-        _collect_forzavista_bay(dmg, dy, dz, parts)
+                roles = roles[keep]
+                if pairs_all:
+                    pairs_all = [pairs_all[i] for i in keep.tolist()]
+            _partition_sub(sname, gname, sub.material, tris, pairs_all, roles, parts, add_occ=not has_lod2_occ)
     _collect_exhaust_locators(dmg, dy, dz, parts)
     return parts
 
@@ -828,6 +1221,43 @@ def _compute_cabin_bulkheads(
     return interior_front_z, z_front_firewall, seat_rear_z, z_rear_bulkhead
 
 
+def _build_floor_grid(
+    o_pts: np.ndarray,
+    o_pnrm: np.ndarray,
+    front_struct_tris: np.ndarray | None,
+    y_ceil_raw: Grid2D,
+    hub_y: float,
+    ox: float,
+    nx: int,
+    oz: float,
+    nz: int,
+) -> tuple[Grid2D, float]:
+    """Rasterize `y_floor` from `outer_tris U front_struct_fh4` restricted to lower/underbody samples."""
+    if front_struct_tris is not None and len(front_struct_tris):
+        fs_nrm, _ = _tri_normals(front_struct_tris)
+        fs_pts, fs_pnrm = _sample_tris_with_normals(front_struct_tris, fs_nrm, GRID_CELL * 0.75)
+        fl_pts = np.concatenate((o_pts, fs_pts), axis=0) if len(o_pts) else fs_pts
+        fl_pnrm = np.concatenate((o_pnrm, fs_pnrm), axis=0) if len(o_pnrm) else fs_pnrm
+    else:
+        fl_pts, fl_pnrm = o_pts, o_pnrm
+    if not len(fl_pts):
+        empty = Grid2D(ox, oz, GRID_CELL, nx, nz, np.full((nx, nz), np.inf, dtype=np.float64))
+        return empty, math.nan
+    min_y = float(fl_pts[:, 1].min())
+    yc_at = y_ceil_raw.sample_arr(fl_pts[:, 0], fl_pts[:, 2])
+    has_yc = np.isfinite(yc_at)
+    # Exclude upper hood/deck skins (and their undersides within 5 cm of y_ceil) so hollow
+    # frunks/bays fall back cleanly to the underbody floor rather than colliding with y_ceil.
+    below_ceil = has_yc & (fl_pts[:, 1] < yc_at - 0.15)
+    low_under = (
+        (fl_pts[:, 1] < hub_y + 0.15)
+        & ((~has_yc) | (fl_pts[:, 1] < yc_at - 0.05))
+        & ((fl_pnrm[:, 1] < -0.15) | (fl_pts[:, 1] < hub_y))
+    )
+    m_floor = below_ceil | low_under
+    return _rasterize_min(fl_pts[m_floor], 0, 2, 1, ox, nx, oz, nz), min_y
+
+
 def _build_shell_grids(
     outer_tris: np.ndarray,
     lamp_front_tris: np.ndarray,
@@ -835,20 +1265,33 @@ def _build_shell_grids(
     box: Box,
     z_nose_cut: float,
     z_tail_cut: float,
-) -> tuple[Grid2D, Grid2D, Grid2D, Grid2D, Grid2D, Grid2D, np.ndarray, np.ndarray]:
+    *,
+    front_struct_tris: np.ndarray | None = None,
+    hub_y: float = 0.34,
+    compute_floor: bool = True,
+    return_tidx: bool = False,
+):
     """Rasterize the 3 orthogonal 0.05 m grids from `outer_tris` and lamp buckets."""
     (ox, nx), (oy, ny), (oz, nz) = _make_grid_bounds(box)
     o_nrm, _ = _tri_normals(outer_tris)
-    o_pts, o_pnrm = _sample_tris_with_normals(outer_tris, o_nrm, GRID_CELL * 0.5)
+    sample_step = GRID_CELL
+    if return_tidx:
+        o_pts, o_pnrm, o_tidx = _fast_sample_tris(outer_tris, sample_step, o_nrm, return_tidx=True)
+    else:
+        o_pts, o_pnrm = _sample_tris_with_normals(outer_tris, o_nrm, sample_step)
+        o_tidx = None
 
     y_ceil_raw = _rasterize_max(o_pts, 0, 2, 1, ox, nx, oz, nz)
-    y_floor = _rasterize_min(o_pts, 0, 2, 1, ox, nx, oz, nz)
+    if compute_floor:
+        y_floor, _ = _build_floor_grid(o_pts, o_pnrm, front_struct_tris, y_ceil_raw, hub_y, ox, nx, oz, nz)
+    else:
+        y_floor = Grid2D(ox, oz, GRID_CELL, nx, nz, np.full((nx, nz), np.inf, dtype=np.float64))
 
     # Front nose inner Z (outward-facing n_z > 0.25 ahead of wheel arch, clamped behind front lamps).
     m_zf = (o_pts[:, 2] >= z_nose_cut) & (o_pnrm[:, 2] > 0.25) if len(o_pts) else np.zeros(0, dtype=bool)
     z_front_inner = _rasterize_min(o_pts[m_zf], 0, 1, 2, ox, nx, oy, ny)
     if len(lamp_front_tris):
-        lf_pts = _fast_sample_tris(lamp_front_tris, GRID_CELL * 0.5)
+        lf_pts = _fast_sample_tris(lamp_front_tris, sample_step)
         lf_grid = _rasterize_min(lf_pts, 0, 1, 2, ox, nx, oy, ny)
         lf_ok = np.isfinite(lf_grid.data)
         z_front_inner.data[lf_ok] = np.minimum(z_front_inner.data[lf_ok], lf_grid.data[lf_ok] - MARGIN_LAMP)
@@ -857,7 +1300,7 @@ def _build_shell_grids(
     m_zr = (o_pts[:, 2] <= z_tail_cut) & (o_pnrm[:, 2] < -0.25) if len(o_pts) else np.zeros(0, dtype=bool)
     z_rear_inner = _rasterize_max(o_pts[m_zr], 0, 1, 2, ox, nx, oy, ny)
     if len(lamp_rear_tris):
-        lr_pts = _fast_sample_tris(lamp_rear_tris, GRID_CELL * 0.5)
+        lr_pts = _fast_sample_tris(lamp_rear_tris, sample_step)
         lr_grid = _rasterize_max(lr_pts, 0, 1, 2, ox, nx, oy, ny)
         lr_ok = np.isfinite(lr_grid.data)
         z_rear_inner.data[lr_ok] = np.maximum(z_rear_inner.data[lr_ok], lr_grid.data[lr_ok] + MARGIN_LAMP)
@@ -867,6 +1310,8 @@ def _build_shell_grids(
     m_xn = (o_pts[:, 0] < 0.0) & (o_pnrm[:, 0] < -0.25) if len(o_pts) else np.zeros(0, dtype=bool)
     x_side_pos = _rasterize_max(o_pts[m_xp], 1, 2, 0, oy, ny, oz, nz)
     x_side_neg = _rasterize_min(o_pts[m_xn], 1, 2, 0, oy, ny, oz, nz)
+    if return_tidx:
+        return y_ceil_raw, y_floor, z_front_inner, z_rear_inner, x_side_pos, x_side_neg, o_pts, o_pnrm, o_tidx, o_nrm
     return y_ceil_raw, y_floor, z_front_inner, z_rear_inner, x_side_pos, x_side_neg, o_pts, o_pnrm
 
 
@@ -915,6 +1360,8 @@ def is_wheel_enclosed(
     *,
     outer_tris: np.ndarray | None = None,
     outer_tri_nrms: np.ndarray | None = None,
+    outer_cent: np.ndarray | None = None,
+    outer_areas: np.ndarray | None = None,
 ) -> tuple[bool, float]:
     """5-condition physical invariant deciding whether a wheel sits inside an enclosed fender arch.
 
@@ -976,7 +1423,7 @@ def is_wheel_enclosed(
     if n_fore < 10 or n_aft < 10:
         return False, y_crown
     if outer_tris is not None and outer_tri_nrms is not None and len(outer_tris):
-        cent = outer_tris.mean(axis=1)
+        cent = outer_cent if outer_cent is not None else outer_tris.mean(axis=1)
         t_side = (
             (sx * cent[:, 0] >= ax - 0.5 * hw)
             & (cent[:, 1] >= hy + 0.1 * r)
@@ -987,9 +1434,14 @@ def is_wheel_enclosed(
             return False, y_crown
         t_idx = np.flatnonzero(t_side)
         tz = cent[t_idx, 2]
-        areas = 0.5 * np.linalg.norm(
-            np.cross(outer_tris[t_idx, 1] - outer_tris[t_idx, 0], outer_tris[t_idx, 2] - outer_tris[t_idx, 0]),
-            axis=1,
+        areas = (
+            outer_areas[t_idx]
+            if outer_areas is not None
+            else 0.5
+            * np.linalg.norm(
+                np.cross(outer_tris[t_idx, 1] - outer_tris[t_idx, 0], outer_tris[t_idx, 2] - outer_tris[t_idx, 0]),
+                axis=1,
+            )
         )
         area_fore = float(areas[(tz >= hz + 1.05 * r) & (tz <= hz + 2.5 * r)].sum())
         area_aft = float(areas[(tz <= hz - 1.05 * r) & (tz >= hz - 2.5 * r)].sum())
@@ -998,8 +1450,79 @@ def is_wheel_enclosed(
     return True, y_crown
 
 
-def build_core_envelope(dmg, *, with_vista: bool) -> CoreEnvelope | None:
-    """Build (or return None for mock/empty plans) the conformal `CoreEnvelope` for `dmg`."""
+def _dedup_end_zone_crush_samples(
+    o_pts: np.ndarray,
+    o_pnrm: np.ndarray,
+    o_tidx: np.ndarray,
+    outer_roles: np.ndarray,
+    outer_pairs: list[tuple[int, int]],
+    z_front_firewall: float,
+    z_rear_bulkhead: float,
+    wheels: tuple[WheelCyl, ...],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[tuple[int, int]]]:
+    """Deduplicate end-zone outer-shell sample points into `GRID_CELL` (5 cm) x panel x normal-octant voxels.
+
+    Preserves every panel's 3D outer envelope at grid-cell precision (`0.05 m`) while
+    reducing 150k-300k redundant surface samples to ~8k-14k unique crush evaluation points.
+    """
+    if not len(o_pts):
+        return o_pts, o_pnrm, np.empty(0, dtype=np.int32), []
+    front_z_cut = min((z_front_firewall, *(w.hz - w.radius - 0.15 for w in wheels if w.is_front))) - 0.50
+    rear_z_cut = max((z_rear_bulkhead, *(w.hz + w.radius + 0.15 for w in wheels if not w.is_front))) + 0.50
+    if front_z_cut > rear_z_cut:
+        ez_m = (o_pts[:, 2] >= front_z_cut) | (o_pts[:, 2] <= rear_z_cut)
+        pts = o_pts[ez_m]
+        nrms = o_pnrm[ez_m]
+        tidx = o_tidx[ez_m]
+    else:
+        pts, nrms, tidx = o_pts, o_pnrm, o_tidx
+    if not len(pts):
+        return pts, nrms, np.empty(0, dtype=np.int32), []
+    roles = outer_roles[tidx]
+    if outer_pairs:
+        p_arr = np.asarray(outer_pairs, dtype=np.int64)
+        panel_key = ((p_arr[tidx, 0] & 0xF) << 4) | (p_arr[tidx, 1] & 0xF)
+    else:
+        panel_key = roles.astype(np.int64) & 0xFF
+    vox = GRID_CELL
+    ix = np.floor((pts[:, 0] + 16.0) / vox).astype(np.int64)
+    iy = np.floor((pts[:, 1] + 16.0) / vox).astype(np.int64)
+    iz = np.floor((pts[:, 2] + 16.0) / vox).astype(np.int64)
+    nflag = (
+        (nrms[:, 0] > 0.25).astype(np.int64)
+        | ((nrms[:, 0] < -0.25).astype(np.int64) << 1)
+        | ((nrms[:, 2] > 0.25).astype(np.int64) << 2)
+        | ((nrms[:, 2] < -0.25).astype(np.int64) << 3)
+    )
+    key = (((((ix << 12) | (iy & 0xFFF)) << 12) | (iz & 0xFFF)) << 12) | (panel_key << 4) | nflag
+    _, first_i = np.unique(key, return_index=True)
+    pairs_out = [outer_pairs[int(tidx[i])] for i in first_i.tolist()] if outer_pairs else []
+    return pts[first_i], nrms[first_i], roles[first_i], pairs_out
+
+
+def _resolve_env_assign(dmg, body) -> tuple[int, _AssignMap | dict] | None:
+    """Resolve `(finest, assign)` for `build_base_envelope`, or None if unavailable."""
+    pos_lods = [
+        sub.lod
+        for s in body
+        for sub in (getattr(s, "subsections", None) or ())
+        if isinstance(getattr(sub, "lod", None), int) and sub.lod > 0
+    ]
+    if not pos_lods:
+        return None
+    finest = min(pos_lods)
+    assign_map = getattr(dmg, "_assign", None)
+    assign_fn = getattr(dmg, "assignment", None)
+    assign = assign_map.get((id(body), finest)) if isinstance(assign_map, dict) else None
+    if assign is None and callable(assign_fn):
+        assign = assign_fn(body, finest)
+    if not isinstance(assign, (_AssignMap, dict)):
+        return None
+    return finest, assign
+
+
+def build_base_envelope(dmg) -> CoreBaseEnvelope | None:
+    """Build the vista-independent `CoreBaseEnvelope` once per car (or return None for mock plans)."""
     car = getattr(dmg, "car", None)
     body = getattr(car, "body", None)
     place = getattr(dmg, "place", None)
@@ -1018,37 +1541,26 @@ def build_core_envelope(dmg, *, with_vista: bool) -> CoreEnvelope | None:
         return None
     if min(box.size) < 0.05 or max(box.size) < 0.5:
         return None
-    pos_lods = [
-        sub.lod
-        for s in body
-        for sub in (getattr(s, "subsections", None) or ())
-        if isinstance(getattr(sub, "lod", None), int) and sub.lod > 0
-    ]
-    if not pos_lods:
+    resolved = _resolve_env_assign(dmg, body)
+    if resolved is None:
         return None
-    finest = min(pos_lods)
-    assign_map = getattr(dmg, "_assign", None)
-    assign = assign_map.get((id(body), finest)) if isinstance(assign_map, dict) else None
-    if assign is None:
-        assign_fn = getattr(dmg, "assignment", None)
-        assign = assign_fn(body, finest) if callable(assign_fn) else None
-    if not isinstance(assign, (_AssignMap, dict)):
-        return None
+    finest, assign = resolved
 
     wheels = extract_wheels(dmg)
     front_w = [w for w in wheels if w.is_front]
     rear_w = [w for w in wheels if not w.is_front]
     if front_w and rear_w:
-        mid_z = 0.5 * (float(np.mean([w.hz for w in front_w])) + float(np.mean([w.hz for w in rear_w])))
+        mid_z = 0.5 * (max(w.hz for w in front_w) + min(w.hz for w in rear_w))
     else:
         hf_mid = getattr(dmg, "_hf_mid_z", None)
         mid_z = float(hf_mid) if _is_finite_num(hf_mid) else float(box.centre[2])
 
-    parts = _partition_body(dmg, finest, assign, with_vista=with_vista)
+    parts = _partition_body(dmg, finest, assign)
     outer_tris = _concat_tris(parts.outer_tris)
     if not len(outer_tris):
         return None
     outer_roles = np.concatenate(parts.outer_roles) if parts.outer_roles else np.empty(0, dtype=np.int32)
+    front_struct_tris = _concat_tris(parts.front_struct_tris)
     lamp_front_tris = _concat_tris(parts.lamp_front_tris)
     lamp_front_roles = np.concatenate(parts.lamp_front_roles) if parts.lamp_front_roles else np.empty(0, dtype=np.int32)
     lamp_rear_tris = _concat_tris(parts.lamp_rear_tris)
@@ -1069,49 +1581,82 @@ def build_core_envelope(dmg, *, with_vista: bool) -> CoreEnvelope | None:
         else min(z_rear_bulkhead - 0.15, 0.5 * (mid_z + float(box.lo[2])))
     )
 
-    y_ceil_raw, y_floor, z_front_inner, z_rear_inner, x_side_pos, x_side_neg, o_pts, o_pnrm = _build_shell_grids(
-        outer_tris, lamp_front_tris, lamp_rear_tris, box, z_nose_cut, z_tail_cut
+    hub_y = float(np.mean([w.hy for w in wheels])) if wheels else float(box.lo[1]) + 0.30
+    (
+        y_ceil_raw,
+        y_floor,
+        z_front_inner,
+        z_rear_inner,
+        x_side_pos,
+        x_side_neg,
+        o_pts,
+        o_pnrm,
+        o_tidx,
+        outer_tri_nrms,
+    ) = _build_shell_grids(
+        outer_tris,
+        lamp_front_tris,
+        lamp_rear_tris,
+        box,
+        z_nose_cut,
+        z_tail_cut,
+        front_struct_tris=front_struct_tris,
+        hub_y=hub_y,
+        return_tidx=True,
     )
     y_ceil = _erode_ceil(y_ceil_raw)
+    min_outer_y = float(o_pts[:, 1].min()) if len(o_pts) else float(box.lo[1])
+    if len(front_struct_tris):
+        min_outer_y = min(min_outer_y, float(front_struct_tris[:, :, 1].min()))
 
     (ox, nx), _, (oz, nz) = _make_grid_bounds(box)
     glass_tris = _concat_tris(parts.glass_tris)
-    glass_pts = _fast_sample_tris(glass_tris, GRID_CELL * 0.5) if len(glass_tris) else np.empty((0, 3))
-    canopy_pts = np.concatenate((o_pts, glass_pts), axis=0) if len(glass_pts) else o_pts
-    y_canopy = _close_seam_1cell(_rasterize_max(canopy_pts, 0, 2, 1, ox, nx, oz, nz))
+    glass_pts = _fast_sample_tris(glass_tris, GRID_CELL) if len(glass_tris) else np.empty((0, 3))
+    if len(glass_pts):
+        y_glass = _rasterize_max(glass_pts, 0, 2, 1, ox, nx, oz, nz)
+        y_canopy_raw = Grid2D(ox, oz, GRID_CELL, nx, nz, np.maximum(y_ceil_raw.data, y_glass.data))
+    else:
+        y_canopy_raw = y_ceil_raw
+    y_canopy = _close_seam_1cell(y_canopy_raw)
 
-    bay_tris = _concat_tris(parts.bay_tris)
-    bay_pts = _fast_sample_tris(bay_tris, GRID_CELL * 0.5) if len(bay_tris) else np.empty((0, 3))
-    y_bay_min = _rasterize_min(bay_pts, 0, 2, 1, ox, nx, oz, nz)
-    has_bay = Grid2D(ox, oz, GRID_CELL, nx, nz, np.isfinite(y_bay_min.data))
-
-    trunk_tris = _concat_tris(parts.trunk_opaque_tris)
-    has_trunk_cover, trunk_y_ceil = _build_trunk_cover_grids(trunk_tris, glass_pts, has_bay, ox, nx, oz, nz)
-
-    outer_tri_nrms, _ = _tri_normals(outer_tris)
+    outer_cent = outer_tris.mean(axis=1)
+    outer_areas = 0.5 * np.linalg.norm(
+        np.cross(outer_tris[:, 1] - outer_tris[:, 0], outer_tris[:, 2] - outer_tris[:, 0]), axis=1
+    )
     enclosed = {
         wi: is_wheel_enclosed(
-            w, o_pts, o_pnrm, y_canopy, interior_front_z, outer_tris=outer_tris, outer_tri_nrms=outer_tri_nrms
+            w,
+            o_pts,
+            o_pnrm,
+            y_canopy,
+            interior_front_z,
+            outer_tris=outer_tris,
+            outer_tri_nrms=outer_tri_nrms,
+            outer_cent=outer_cent,
+            outer_areas=outer_areas,
         )
         for wi, w in enumerate(wheels)
     }
     bumper_r_hi_y = float(np.concatenate(parts.bumper_r_pts, axis=0)[:, 1].max()) if parts.bumper_r_pts else None
+    crush_ez = _dedup_end_zone_crush_samples(
+        o_pts, o_pnrm, o_tidx, outer_roles, parts.outer_pairs, z_front_firewall, z_rear_bulkhead, wheels
+    )
 
-    return CoreEnvelope(
-        with_vista=with_vista,
+    return CoreBaseEnvelope(
         box=box,
         mid_z=mid_z,
+        min_outer_y=min_outer_y,
         engine=getattr(dmg, "engine", None),
         wheels=wheels,
         enclosed=enclosed,
+        ox=ox,
+        nx=nx,
+        oz=oz,
+        nz=nz,
         y_ceil=y_ceil,
         y_ceil_raw=y_ceil_raw,
         y_floor=y_floor,
         y_canopy=y_canopy,
-        y_bay_min=y_bay_min,
-        has_bay=has_bay,
-        has_trunk_cover=has_trunk_cover,
-        trunk_y_ceil=trunk_y_ceil,
         z_front_inner=z_front_inner,
         z_rear_inner=z_rear_inner,
         x_side_pos=x_side_pos,
@@ -1134,6 +1679,81 @@ def build_core_envelope(dmg, *, with_vista: bool) -> CoreEnvelope | None:
         lamp_rear_roles=lamp_rear_roles,
         z_nose_cut=z_nose_cut,
         z_tail_cut=z_tail_cut,
+        base_bay_tris=_concat_tris(parts.bay_tris),
+        trunk_opaque_tris=_concat_tris(parts.trunk_opaque_tris),
+        glass_pts=glass_pts,
+        crush_ez_samples=crush_ez,
+    )
+
+
+def _get_base_envelope(dmg) -> CoreBaseEnvelope | None:
+    sentinel = object()
+    cached = getattr(dmg, "_inner_core_base_env", sentinel)
+    if cached is not sentinel and cached is not None:
+        return cached
+    base = build_base_envelope(dmg)
+    with contextlib.suppress(AttributeError):
+        dmg._inner_core_base_env = base
+    return base
+
+
+def build_core_envelope(dmg, *, with_vista: bool, base: CoreBaseEnvelope | None = None) -> CoreEnvelope | None:
+    """Build (or return None for mock/empty plans) the conformal `CoreEnvelope` for `dmg`."""
+    if base is None:
+        base = _get_base_envelope(dmg)
+    if base is None:
+        return None
+    bay_chunks = [base.base_bay_tris] if len(base.base_bay_tris) else []
+    if with_vista:
+        bay_chunks.extend(_collect_forzavista_bay_tris(dmg, float(dmg.place.dy), float(dmg.place.dz)))
+    bay_tris = _concat_tris(bay_chunks)
+    bay_pts = _fast_sample_tris(bay_tris, GRID_CELL) if len(bay_tris) else np.empty((0, 3))
+    y_bay_min = _rasterize_min(bay_pts, 0, 2, 1, base.ox, base.nx, base.oz, base.nz)
+    has_bay = Grid2D(base.ox, base.oz, GRID_CELL, base.nx, base.nz, np.isfinite(y_bay_min.data))
+    has_trunk_cover, trunk_y_ceil = _build_trunk_cover_grids(
+        base.trunk_opaque_tris, base.glass_pts, has_bay, base.ox, base.nx, base.oz, base.nz
+    )
+    return CoreEnvelope(
+        with_vista=with_vista,
+        box=base.box,
+        mid_z=base.mid_z,
+        min_outer_y=base.min_outer_y,
+        engine=base.engine,
+        wheels=base.wheels,
+        enclosed=base.enclosed,
+        y_ceil=base.y_ceil,
+        y_ceil_raw=base.y_ceil_raw,
+        y_floor=base.y_floor,
+        y_canopy=base.y_canopy,
+        y_bay_min=y_bay_min,
+        has_bay=has_bay,
+        has_trunk_cover=has_trunk_cover,
+        trunk_y_ceil=trunk_y_ceil,
+        z_front_inner=base.z_front_inner,
+        z_rear_inner=base.z_rear_inner,
+        x_side_pos=base.x_side_pos,
+        x_side_neg=base.x_side_neg,
+        interior_front_z=base.interior_front_z,
+        z_front_firewall=base.z_front_firewall,
+        seat_rear_z=base.seat_rear_z,
+        z_rear_bulkhead=base.z_rear_bulkhead,
+        bumper_r_hi_y=base.bumper_r_hi_y,
+        exhaust_boxes=base.exhaust_boxes,
+        occ_tris=base.occ_tris,
+        outer_tris=base.outer_tris,
+        outer_pairs=base.outer_pairs,
+        outer_roles=base.outer_roles,
+        lamp_front_tris=base.lamp_front_tris,
+        lamp_front_pairs=base.lamp_front_pairs,
+        lamp_front_roles=base.lamp_front_roles,
+        lamp_rear_tris=base.lamp_rear_tris,
+        lamp_rear_pairs=base.lamp_rear_pairs,
+        lamp_rear_roles=base.lamp_rear_roles,
+        z_nose_cut=base.z_nose_cut,
+        z_tail_cut=base.z_tail_cut,
+        crushed_cache=base.crushed_cache,
+        crushed_disp_cache=base.crushed_disp_cache,
+        crush_ez_samples=base.crush_ez_samples,
     )
 
 
@@ -1228,6 +1848,30 @@ def _front_column_params(env: CoreEnvelope) -> tuple[float, float, float]:
     return z_back, z_front_max, x_well
 
 
+def _car_floor_lo(env: CoreEnvelope) -> float:
+    return max(float(env.box.lo[1]), env.min_outer_y) + MARGIN_BOT
+
+
+def _bay_min_in_rect(env: CoreEnvelope, x_lo: float, x_hi: float, z_lo: float, z_hi: float) -> float | None:
+    """Return minimum `y_bay_min` across all `has_bay` cells overlapping `[x_lo, x_hi] x [z_lo, z_hi]`."""
+    hb = env.has_bay
+    if not bool(hb.data.any()):
+        return None
+    pad = 0.02
+    ix0 = max(0, int(math.floor((x_lo - pad - hb.o0) / hb.cell)))
+    ix1 = min(hb.n0 - 1, int(math.floor((x_hi + pad - hb.o0) / hb.cell)))
+    iz0 = max(0, int(math.floor((z_lo - pad - hb.o1) / hb.cell)))
+    iz1 = min(hb.n1 - 1, int(math.floor((z_hi + pad - hb.o1) / hb.cell)))
+    if ix0 > ix1 or iz0 > iz1:
+        return None
+    mask = hb.data[ix0 : ix1 + 1, iz0 : iz1 + 1]
+    if not bool(mask.any()):
+        return None
+    vals = env.y_bay_min.data[ix0 : ix1 + 1, iz0 : iz1 + 1][mask]
+    fin = np.isfinite(vals)
+    return float(vals[fin].min()) if fin.any() else None
+
+
 def _sample_front_deck(
     env: CoreEnvelope,
     x: float,
@@ -1240,7 +1884,7 @@ def _sample_front_deck(
         return None
     y_top = yc - MARGIN_TOP
     yf = env.y_floor.get(x, z)
-    car_lo = float(env.box.lo[1]) + MARGIN_BOT
+    car_lo = _car_floor_lo(env)
     y_bot = max(car_lo, yf + MARGIN_BOT) if math.isfinite(yf) else car_lo
     if y_top <= y_bot + 0.02:
         return None
@@ -1262,14 +1906,12 @@ def _sample_front_deck(
     return y_bot, y_top, y_deck, False
 
 
-def _front_x_knots(xn: float, xp: float, x_well: float, *, fine: bool) -> list[float]:
+def _front_x_knots(xn: float, xp: float, x_well: float, *, fine: bool) -> list[float]:  # noqa: ARG001
     apron_l = min(xp, x_well + 0.08)
     apron_r = min(xn, x_well + 0.08)
     wl = min(xp * 0.9, x_well)
     wr = min(xn * 0.9, x_well)
-    if fine:
-        return [-xn, -apron_r, -wr, -0.5 * wr, 0.0, 0.5 * wl, wl, apron_l, xp]
-    return [-xn, -apron_r, -wr, 0.0, wl, apron_l, xp]
+    return [-xn, -apron_r, -wr, -0.5 * wr, 0.0, 0.5 * wl, wl, apron_l, xp]
 
 
 def _sample_front_grid_rows(
@@ -1310,7 +1952,70 @@ def _sample_front_grid_rows(
     return grid_rows
 
 
+def _emit_underbody_quad(
+    mesh: _MeshAccum,
+    c00: tuple,
+    c10: tuple,
+    c11: tuple,
+    c01: tuple,
+    deck_tris: tuple[int, ...],
+) -> None:
+    if not deck_tris:
+        return
+    u_tris = mesh.add_quad(
+        (
+            (c00[0], c00[1], c00[4]),
+            (c01[0], c01[1], c01[4]),
+            (c11[0], c11[1], c11[4]),
+            (c10[0], c10[1], c10[4]),
+        ),
+        UV_SUBFRAME,
+        SKY_UNDERBODY,
+        (0.0, -1.0, 0.0),
+    )
+    for ui in u_tris:
+        mesh.underbody_of[ui] = deck_tris
+
+
+def _emit_shallow_fallback(
+    mesh: _MeshAccum,
+    c00: tuple,
+    c10: tuple,
+    c11: tuple,
+    c01: tuple,
+    p_tris: tuple[int, ...],
+) -> tuple[int, ...]:
+    """Emit shallow upper-tray fallback (8 cm below hood skin) for recessed non-bay cells."""
+    if not p_tris:
+        return ()
+    ys00 = min(c00[2] - 0.005, max(c00[1] + 0.02, c00[2] - 0.08))
+    ys10 = min(c10[2] - 0.005, max(c10[1] + 0.02, c10[2] - 0.08))
+    ys11 = min(c11[2] - 0.005, max(c11[1] + 0.02, c11[2] - 0.08))
+    ys01 = min(c01[2] - 0.005, max(c01[1] + 0.02, c01[2] - 0.08))
+    if max(ys00 - c00[3], ys10 - c10[3], ys11 - c11[3], ys01 - c01[3]) <= 0.03:
+        return ()
+    f_tris = mesh.add_quad(
+        (
+            (c00[0], max(c00[3], ys00), c00[4]),
+            (c10[0], max(c10[3], ys10), c10[4]),
+            (c11[0], max(c11[3], ys11), c11[4]),
+            (c01[0], max(c01[3], ys01), c01[4]),
+        ),
+        UV_TUB,
+        SKY_TUB,
+        (0.0, 1.0, 0.0),
+    )
+    if len(f_tris) == len(p_tris):
+        for fi, pi in zip(f_tris, p_tris, strict=True):
+            mesh.fallback_of[fi] = pi
+    else:
+        for fi in f_tris:
+            mesh.fallback_of[fi] = p_tris[0]
+    return f_tris
+
+
 def _emit_front_deck_and_underbody(
+    env: CoreEnvelope,
     mesh: _MeshAccum,
     grid_rows: list,
     x_well: float,
@@ -1326,36 +2031,88 @@ def _emit_front_deck_and_underbody(
             c00, c10, c11, c01 = r0[ix], r0[ix + 1], r1[ix + 1], r1[ix]
             if c00 is None or c10 is None or c11 is None or c01 is None:
                 continue
-            any_bay = c00[5] or c10[5] or c11[5] or c01[5]
-            x_mid = 0.25 * (c00[0] + c10[0] + c11[0] + c01[0])
+            xs = (c00[0], c10[0], c11[0], c01[0])
+            zs = (c00[4], c10[4], c11[4], c01[4])
+            bay_y = _bay_min_in_rect(env, min(xs), max(xs), min(zs), max(zs))
+            any_bay = c00[5] or c10[5] or c11[5] or c01[5] or (bay_y is not None)
+            x_mid = 0.25 * sum(xs)
             if any_bay:
                 rect, sky = UV_TUB, SKY_TUB
             elif abs(x_mid) <= x_well + 0.01:
                 rect, sky = floor_uv, floor_sky
             else:
                 rect, sky = UV_INNER_WING, SKY_INNER_WING
-            mesh.add_quad(
-                (
-                    (c00[0], c00[3], c00[4]),
-                    (c10[0], c10[3], c10[4]),
-                    (c11[0], c11[3], c11[4]),
-                    (c01[0], c01[3], c01[4]),
-                ),
-                rect,
-                sky,
-                (0.0, 1.0, 0.0),
-            )
-            mesh.add_quad(
-                (
-                    (c00[0], c00[1], c00[4]),
-                    (c01[0], c01[1], c01[4]),
-                    (c11[0], c11[1], c11[4]),
-                    (c10[0], c10[1], c10[4]),
-                ),
-                UV_SUBFRAME,
-                SKY_UNDERBODY,
-                (0.0, -1.0, 0.0),
-            )
+            deck_tris: tuple[int, ...] = ()
+            if bay_y is not None:
+                # Keep all 4 corners strictly below the lowest Forzavista/engine triangle in this
+                # quad's footprint so no sloped transition quad ever occludes the engine from +Y.
+                cap_y = bay_y - MARGIN_BAY_FLOOR
+                if max(c00[1], c10[1], c11[1], c01[1]) <= cap_y + 1e-4:
+                    y00 = max(c00[1], min(c00[3], cap_y))
+                    y10 = max(c10[1], min(c10[3], cap_y))
+                    y11 = max(c11[1], min(c11[3], cap_y))
+                    y01 = max(c01[1], min(c01[3], cap_y))
+                    deck_tris = mesh.add_quad(
+                        ((c00[0], y00, c00[4]), (c10[0], y10, c10[4]), (c11[0], y11, c11[4]), (c01[0], y01, c01[4])),
+                        rect,
+                        sky,
+                        (0.0, 1.0, 0.0),
+                    )
+            else:
+                p_tris = mesh.add_quad(
+                    (
+                        (c00[0], c00[3], c00[4]),
+                        (c10[0], c10[3], c10[4]),
+                        (c11[0], c11[3], c11[4]),
+                        (c01[0], c01[3], c01[4]),
+                    ),
+                    rect,
+                    sky,
+                    (0.0, 1.0, 0.0),
+                )
+                deck_tris = p_tris + _emit_shallow_fallback(mesh, c00, c10, c11, c01, p_tris)
+            _emit_underbody_quad(mesh, c00, c10, c11, c01, deck_tris)
+
+
+def _emit_front_radiator_col(
+    env: CoreEnvelope,
+    mesh: _MeshAccum,
+    ca: tuple,
+    cb: tuple,
+    z_back: float,
+    n_v: int,
+) -> None:
+    """Emit full-height (`y_bot..y_top`) forward (+Z) and inward bay (-Z) radiator bulkhead strips."""
+    ya_hi, yb_hi = ca[2], cb[2]
+    za_hi = _front_z_limit(env, ca[0], ya_hi, ca[4])
+    zb_hi = _front_z_limit(env, cb[0], yb_hi, cb[4])
+    yca_hi = env.y_ceil.get(ca[0], za_hi)
+    ycb_hi = env.y_ceil.get(cb[0], zb_hi)
+    if math.isfinite(yca_hi):
+        ya_hi = min(ya_hi, yca_hi - MARGIN_TOP)
+    if math.isfinite(ycb_hi):
+        yb_hi = min(yb_hi, ycb_hi - MARGIN_TOP)
+    bay_y = _bay_min_in_rect(env, min(ca[0], cb[0]), max(ca[0], cb[0]), min(za_hi, zb_hi), max(ca[4], cb[4]))
+    if bay_y is not None:
+        cap = bay_y - MARGIN_BAY_FLOOR
+        ya_hi = min(ya_hi, cap)
+        yb_hi = min(yb_hi, cap)
+    if ya_hi <= ca[1] + 0.02 or yb_hi <= cb[1] + 0.02:
+        return
+    for iv in range(n_v):
+        t0, t1 = iv / n_v, (iv + 1) / n_v
+        ya0, ya1 = ca[1] + t0 * (ya_hi - ca[1]), ca[1] + t1 * (ya_hi - ca[1])
+        yb0, yb1 = cb[1] + t0 * (yb_hi - cb[1]), cb[1] + t1 * (yb_hi - cb[1])
+        za0, za1 = _front_z_limit(env, ca[0], ya0, ca[4]), _front_z_limit(env, ca[0], ya1, ca[4])
+        zb0, zb1 = _front_z_limit(env, cb[0], yb0, cb[4]), _front_z_limit(env, cb[0], yb1, cb[4])
+        if min(za0, za1, zb0, zb1) < z_back:
+            continue
+        pts_fwd = ((ca[0], ya0, za0), (cb[0], yb0, zb0), (cb[0], yb1, zb1), (ca[0], ya1, za1))
+        mesh.add_quad(pts_fwd, UV_RADIATOR, SKY_RADIATOR, (0.0, 0.0, 1.0), is_outward_wall=True)
+        # Explicit inward-facing (-Z) rear face of the radiator bulkhead for open-bonnet views
+        # (GLOBAL_Chassis_Simple is D3DCULL_CW single-sided).
+        pts_in = ((ca[0], ya0, za0), (ca[0], ya1, za1), (cb[0], yb1, zb1), (cb[0], yb0, zb0))
+        mesh.add_quad(pts_in, UV_RADIATOR, SKY_RADIATOR, (0.0, 0.0, -1.0))
 
 
 def _emit_front_walls(
@@ -1368,7 +2125,7 @@ def _emit_front_walls(
     *,
     fine: bool,
 ) -> None:
-    n_v = 2 if fine else 1
+    n_v = 3 if fine else 2
     for ix in range(n_cols - 1):
         front_iz = next(
             (
@@ -1379,20 +2136,7 @@ def _emit_front_walls(
             None,
         )
         if front_iz is not None:
-            ca, cb = grid_rows[front_iz][ix], grid_rows[front_iz][ix + 1]
-            for iv in range(n_v):
-                t0, t1 = iv / n_v, (iv + 1) / n_v
-                ya0, ya1 = ca[1] + t0 * (ca[3] - ca[1]), ca[1] + t1 * (ca[3] - ca[1])
-                yb0, yb1 = cb[1] + t0 * (cb[3] - cb[1]), cb[1] + t1 * (cb[3] - cb[1])
-                za0, za1 = _front_z_limit(env, ca[0], ya0, ca[4]), _front_z_limit(env, ca[0], ya1, ca[4])
-                zb0, zb1 = _front_z_limit(env, cb[0], yb0, cb[4]), _front_z_limit(env, cb[0], yb1, cb[4])
-                if min(za0, za1, zb0, zb1) >= z_back:
-                    mesh.add_quad(
-                        ((ca[0], ya0, za0), (cb[0], yb0, zb0), (cb[0], yb1, zb1), (ca[0], ya1, za1)),
-                        UV_RADIATOR,
-                        SKY_RADIATOR,
-                        (0.0, 0.0, 1.0),
-                    )
+            _emit_front_radiator_col(env, mesh, grid_rows[front_iz][ix], grid_rows[front_iz][ix + 1], z_back, n_v)
         fa, fb = grid_rows[0][ix], grid_rows[0][ix + 1]
         if fa is not None and fb is not None:
             mesh.add_quad(
@@ -1408,12 +2152,19 @@ def _emit_front_walls(
             continue
         for side_sx, col in ((-1.0, valid_cols[0]), (+1.0, valid_cols[-1])):
             ca, cb = r0[col], r1[col]
-            mesh.add_quad(
-                ((ca[0], ca[1], ca[4]), (cb[0], cb[1], cb[4]), (cb[0], cb[3], cb[4]), (ca[0], ca[3], ca[4])),
-                UV_INNER_WING,
-                SKY_INNER_WING,
-                (side_sx, 0.0, 0.0),
-            )
+            ya_hi, yb_hi = ca[2], cb[2]
+            bay_y = _bay_min_in_rect(env, min(ca[0], cb[0]), max(ca[0], cb[0]), min(ca[4], cb[4]), max(ca[4], cb[4]))
+            if bay_y is not None:
+                cap = bay_y - MARGIN_BAY_FLOOR
+                ya_hi = min(ya_hi, cap)
+                yb_hi = min(yb_hi, cap)
+            if ya_hi <= ca[1] + 0.02 or yb_hi <= cb[1] + 0.02:
+                continue
+            pts_out = ((ca[0], ca[1], ca[4]), (cb[0], cb[1], cb[4]), (cb[0], yb_hi, cb[4]), (ca[0], ya_hi, ca[4]))
+            mesh.add_quad(pts_out, UV_INNER_WING, SKY_INNER_WING, (side_sx, 0.0, 0.0), is_outward_wall=True)
+            # Explicit inward-facing bay apron wall for open-bonnet views (D3DCULL_CW single-sided).
+            pts_in = ((ca[0], ca[1], ca[4]), (ca[0], ya_hi, ca[4]), (cb[0], yb_hi, cb[4]), (cb[0], cb[1], cb[4]))
+            mesh.add_quad(pts_in, UV_INNER_WING, SKY_INNER_WING, (-side_sx, 0.0, 0.0))
 
 
 def _build_front_core(env: CoreEnvelope, *, fine: bool) -> _MeshAccum:
@@ -1421,10 +2172,10 @@ def _build_front_core(env: CoreEnvelope, *, fine: bool) -> _MeshAccum:
     z_back, z_front_max, x_well = _front_column_params(env)
     if z_front_max - z_back < 0.12:
         return mesh
-    nz_segs = 6 if fine else 4
-    n_cols = 9 if fine else 7
+    nz_segs = 10 if fine else 8
+    n_cols = 9
     grid_rows = _sample_front_grid_rows(env, z_back, z_front_max, x_well, nz_segs, fine=fine)
-    _emit_front_deck_and_underbody(mesh, grid_rows, x_well, env.engine, nz_segs, n_cols)
+    _emit_front_deck_and_underbody(env, mesh, grid_rows, x_well, env.engine, nz_segs, n_cols)
     _emit_front_walls(env, mesh, grid_rows, z_back, nz_segs, n_cols, fine=fine)
     return mesh
 
@@ -1459,7 +2210,7 @@ def _sample_wheel_arc(
     # Upper arch dome [0, 180 deg] above axle centerline so drums never hang below
     # tapered lower bumper/sill corners (e.g. ALF_8C_08, FOR_SVTRaptor_12).
     th_lo, th_hi = 0.0, math.pi
-    y_floor_min = float(env.box.lo[1]) + MARGIN_BOT
+    y_floor_min = _car_floor_lo(env)
     z_min_lim = float(env.box.lo[2]) + MARGIN_NOSE
     z_max_lim = float(env.box.hi[2]) - MARGIN_NOSE
     side_grid = env.x_side_pos if sx > 0.0 else env.x_side_neg
@@ -1553,12 +2304,13 @@ def _build_wheel_well(env: CoreEnvelope, wi: int, *, fine: bool) -> _MeshAccum:
                     is_arch=False,
                     uv_coords=((u0, 0.0), (u1, 0.0), (u1, 1.0), (u0, 1.0)),
                 )
-    hub_y_c = max(float(env.box.lo[1]) + MARGIN_BOT, w.hy)
+    hub_y_c = max(_car_floor_lo(env), w.hy)
     hub_z_c = _clamp(w.hz, float(env.box.lo[2]) + MARGIN_NOSE, float(env.box.hi[2]) - MARGIN_NOSE)
     wall_nrm = (sx, 0.0, 0.0)
-    u0, u1, v0, v1 = _inset_rect(UV_INNER_WING)
+    # Dark wheel-house UV_SUBFRAME + SKY_ARCH_LINER (0.18) matching Forza's dark wheel well.
+    u0, u1, v0, v1 = _inset_rect(UV_SUBFRAME)
     c_idx = mesh.add_vert(
-        (sx * x_in_abs, hub_y_c, hub_z_c), wall_nrm, (0.5 * (u0 + u1), 0.5 * (v0 + v1)), SKY_ARCH_WALL
+        (sx * x_in_abs, hub_y_c, hub_z_c), wall_nrm, (0.5 * (u0 + u1), 0.5 * (v0 + v1)), SKY_ARCH_LINER
     )
     ring_idx = [
         mesh.add_vert(
@@ -1568,12 +2320,44 @@ def _build_wheel_well(env: CoreEnvelope, wi: int, *, fine: bool) -> _MeshAccum:
                 u0 + _clamp(0.5 + 0.5 * math.cos(th), 0.0, 1.0) * (u1 - u0),
                 v0 + _clamp(0.5 + 0.5 * math.sin(th), 0.0, 1.0) * (v1 - v0),
             ),
-            SKY_ARCH_WALL,
+            SKY_ARCH_LINER,
         )
         for th, z, y, xin, _ in arc
     ]
     for k in range(n_seg):
-        mesh.add_tri(c_idx, ring_idx[k], ring_idx[k + 1], wall_nrm, is_arch=True)
+        mesh.add_tri(c_idx, ring_idx[k], ring_idx[k + 1], wall_nrm, is_arch=True, is_outward_wall=True)
+    # Extend the flat inboard wheel-house backing wall down to y_floor + MARGIN_BOT so the lower
+    # wheel opening below hub height is closed from the side without peeking below the sill.
+    car_lo = _car_floor_lo(env)
+    xin = sx * x_in_abs
+    z_f, y_f = arc[0][1], arc[0][2]
+    z_r, y_r = arc[-1][1], arc[-1][2]
+    yf_f = env.y_floor.get(xin, z_f)
+    yf_m = env.y_floor.get(xin, hub_z_c)
+    yf_r = env.y_floor.get(xin, z_r)
+    y_lo_f = min(y_f, max(car_lo, yf_f + MARGIN_BOT) if math.isfinite(yf_f) else car_lo)
+    y_lo_m = min(hub_y_c, max(car_lo, yf_m + MARGIN_BOT) if math.isfinite(yf_m) else car_lo)
+    y_lo_r = min(y_r, max(car_lo, yf_r + MARGIN_BOT) if math.isfinite(yf_r) else car_lo)
+    z_f_lo = min(z_f, _front_z_limit(env, xin, y_lo_f, z_f)) if w.is_front else z_f
+    z_r_lo = max(z_r, _rear_z_limit(env, xin, y_lo_r, z_r)) if not w.is_front else z_r
+    if max(hub_y_c - y_lo_m, y_f - y_lo_f) > 0.015 and z_f_lo > hub_z_c + 0.02:
+        mesh.add_quad(
+            ((xin, y_lo_m, hub_z_c), (xin, y_lo_f, z_f_lo), (xin, y_f, z_f), (xin, hub_y_c, hub_z_c)),
+            UV_SUBFRAME,
+            SKY_ARCH_LINER,
+            wall_nrm,
+            is_arch=True,
+            is_outward_wall=True,
+        )
+    if max(hub_y_c - y_lo_m, y_r - y_lo_r) > 0.015 and z_r_lo < hub_z_c - 0.02:
+        mesh.add_quad(
+            ((xin, y_lo_r, z_r_lo), (xin, y_lo_m, hub_z_c), (xin, hub_y_c, hub_z_c), (xin, y_r, z_r)),
+            UV_SUBFRAME,
+            SKY_ARCH_LINER,
+            wall_nrm,
+            is_arch=True,
+            is_outward_wall=True,
+        )
     return mesh
 
 
@@ -1617,7 +2401,16 @@ def _emit_rear_crash_wall(
             UV_BEAM,
             SKY_BEAM,
             (0.0, 0.0, -1.0),
+            is_outward_wall=True,
         )
+        if has_tc:
+            # Explicit inward (+Z) rear wall inside an enclosed trunk cavity (D3DCULL_CW).
+            mesh.add_quad(
+                ((xa, y_bot, z_a), (xb, y_bot, z_b), (xb, y_cap, z_b_top), (xa, y_cap, z_a_top)),
+                UV_TUB,
+                SKY_REAR_WALL,
+                (0.0, 0.0, 1.0),
+            )
 
 
 def _emit_rear_quarter_walls(
@@ -1636,7 +2429,7 @@ def _emit_rear_quarter_walls(
     if zs_w[-1] <= zs_w[0] + 0.08:
         return
     for side_sx in (-1.0, +1.0):
-        pts_w: list[tuple[float, float, float, float] | None] = []
+        pts_w: list[tuple[float, float, float, float, bool] | None] = []
         for zk in zs_w:
             xn_k, xp_k = _row_x_bounds(env, zk, y_mid_ref, front=False, half_w=half_w)
             xk = side_sx * (xp_k if side_sx > 0.0 else xn_k)
@@ -1647,11 +2440,12 @@ def _emit_rear_quarter_walls(
                 continue
             y_cap = yc - MARGIN_TOP
             tc_v = env.has_trunk_cover.get(xk, z_use)
-            if not (math.isfinite(tc_v) and tc_v > 0.5) and env.bumper_r_hi_y is not None:
+            has_tc = math.isfinite(tc_v) and tc_v > 0.5
+            if not has_tc and env.bumper_r_hi_y is not None:
                 y_cap = min(y_cap, env.bumper_r_hi_y - MARGIN_TOP)
             yf = env.y_floor.get(xk, z_use)
             yb = _exhaust_y_clearance(env, xk, z_use, max(y_lo_car, yf + MARGIN_BOT) if math.isfinite(yf) else y_lo_car)
-            pts_w.append((xk, yb, y_cap, z_use) if y_cap > yb + 0.03 else None)
+            pts_w.append((xk, yb, y_cap, z_use, has_tc) if y_cap > yb + 0.03 else None)
         for k in range(nz_w):
             ca, cb = pts_w[k], pts_w[k + 1]
             if ca is not None and cb is not None:
@@ -1660,7 +2454,15 @@ def _emit_rear_quarter_walls(
                     UV_INNER_WING,
                     SKY_REAR_WALL,
                     (side_sx, 0.0, 0.0),
+                    is_outward_wall=True,
                 )
+                if ca[4] or cb[4]:
+                    mesh.add_quad(
+                        ((ca[0], ca[1], ca[3]), (ca[0], ca[2], ca[3]), (cb[0], cb[2], cb[3]), (cb[0], cb[1], cb[3])),
+                        UV_TUB,
+                        SKY_REAR_WALL,
+                        (-side_sx, 0.0, 0.0),
+                    )
 
 
 def _build_rear_core(env: CoreEnvelope, *, fine: bool) -> _MeshAccum:
@@ -1670,7 +2472,7 @@ def _build_rear_core(env: CoreEnvelope, *, fine: bool) -> _MeshAccum:
     if z_front - z_rear_min < 0.12:
         return mesh
     half_w = 0.5 * float(env.box.size[0])
-    y_lo_car = float(env.box.lo[1]) + MARGIN_BOT
+    y_lo_car = _car_floor_lo(env)
     y_mid_ref = y_lo_car + 0.30 * float(env.box.size[1])
     _emit_rear_crash_wall(env, mesh, z_rear_min, z_front, y_lo_car, y_mid_ref, half_w, fine=fine)
     _emit_rear_quarter_walls(env, mesh, z_rear_min, z_front, y_lo_car, y_mid_ref, half_w, fine=fine)
@@ -1732,7 +2534,7 @@ def _add_boot_tub(
             c00, c10, c11, c01 = r0[ix], r0[ix + 1], r1[ix + 1], r1[ix]
             if c00 is None or c10 is None or c11 is None or c01 is None:
                 continue
-            mesh.add_quad(
+            b_deck = mesh.add_quad(
                 (
                     (c00[0], c00[3], c00[4]),
                     (c10[0], c10[3], c10[4]),
@@ -1743,17 +2545,7 @@ def _add_boot_tub(
                 SKY_TUB,
                 (0.0, 1.0, 0.0),
             )
-            mesh.add_quad(
-                (
-                    (c00[0], c00[1], c00[4]),
-                    (c01[0], c01[1], c01[4]),
-                    (c11[0], c11[1], c11[4]),
-                    (c10[0], c10[1], c10[4]),
-                ),
-                UV_SUBFRAME,
-                SKY_UNDERBODY,
-                (0.0, -1.0, 0.0),
-            )
+            _emit_underbody_quad(mesh, c00, c10, c11, c01, b_deck)
     # Forward boot bulkhead (-Z facing rearward into boot)
     top_row = rows[-1]
     for ix in range(nx_b):
@@ -1772,21 +2564,25 @@ def _add_boot_tub(
 
 
 def _intact_ray_directions() -> np.ndarray:
-    """Upper-hemisphere + low-elevation horizon camera rays (`el = 2, 8 deg` + exposed 33 rays).
+    """31-direction upper-hemisphere + dual low-elevation horizon camera dome.
 
-    Includes near-horizon elevations (`2 deg`, `8 deg`, matching DSF's chase camera and
-    `render_compare`'s `side`/`front`/`rear` views) so triangles peeking through spoiler
-    gaps, grilles, wiper cowls, or open tubular frames are culled cleanly.
+    Covers every intact viewing elevation (`render_compare` + DSF chase/overhead cameras):
+    - `el = 2 deg` x 8 azimuths (0, 45, ..., 315 deg — lower grilles, diffusers, splitters)
+    - `el = 8 deg` x 8 azimuths (0, 45, ..., 315 deg — front/rear/side/3q cameras)
+    - `el = 20 deg` x 6 azimuths (interleaved 30 deg offset)
+    - `el = 45 deg` x 4 azimuths (0, 90, 180, 270 deg)
+    - `el = 70 deg` x 4 azimuths (0, 90, 180, 270 deg — steep top-down / open-cockpit views)
+    - `el = 90 deg` x 1 (zenith)
     """
-    base = exposed._ray_directions()
-    extra = []
-    for el_deg in (2.0, 8.0):
+    dirs: list[tuple[float, float, float]] = []
+    for el_deg, count, phase_deg in ((2.0, 8, 0.0), (8.0, 8, 0.0), (20.0, 6, 30.0), (45.0, 4, 0.0), (70.0, 4, 0.0)):
         el = math.radians(el_deg)
         ce, se = math.cos(el), math.sin(el)
-        for k in range(16):
-            az = 2.0 * math.pi * k / 16.0
-            extra.append((ce * math.cos(az), se, ce * math.sin(az)))
-    return np.concatenate((base, np.asarray(extra, dtype=np.float64)), axis=0)
+        for k in range(count):
+            az = math.radians(phase_deg) + 2.0 * math.pi * k / count
+            dirs.append((ce * math.cos(az), se, ce * math.sin(az)))
+    dirs.append((0.0, 1.0, 0.0))
+    return np.asarray(dirs, dtype=np.float64)
 
 
 def _ray_visibility_hits(
@@ -1799,24 +2595,35 @@ def _ray_visibility_hits(
 ) -> np.ndarray:
     """Return per-triangle `best_miss` (> 0 iff any ray in `directions` sees the triangle unoccluded).
 
-    When `double_sided=True`, tests both front and back faces because `GLOBAL_Chassis_Simple`
-    (`TRIM`) renders double-sided (`CULLMODE=NONE`) in DSF. When `check_corners=True`, adds
-    compact corner micro-triangles (within 5% of each vertex) alongside the full triangle so
-    long edges whose corners poke through concave fenders or spoiler gaps are caught cleanly
-    even though `exposed._ray_probes` insets vertices by 25%.
+    `GLOBAL_Chassis_Simple` (`TRIM` / `TRIM_LOD1`) uses `D3DCULL_CW` single-sided culling, so
+    callers pass `double_sided=False` to test only the rendered front face. When `check_corners=True`,
+    adds compact corner micro-triangles (within 8% of each vertex) for long triangles (`longest
+    edge > 0.15 m`) whose corners could poke past concave fenders or spoiler gaps even though
+    `exposed._ray_probes` insets vertices by 25%.
     """
     n_orig = len(cand_tris)
     if not n_orig:
         return np.zeros(0, dtype=np.float64)
-    groups = [cand_tris]
+    chunks = [cand_tris]
+    owner = [np.arange(n_orig, dtype=np.int64)]
     if check_corners:
-        v0, v1, v2 = cand_tris[:, 0], cand_tris[:, 1], cand_tris[:, 2]
-        groups.append(np.stack((v0, 0.92 * v0 + 0.08 * v1, 0.92 * v0 + 0.08 * v2), axis=1))
-        groups.append(np.stack((v1, 0.92 * v1 + 0.08 * v2, 0.92 * v1 + 0.08 * v0), axis=1))
-        groups.append(np.stack((v2, 0.92 * v2 + 0.08 * v0, 0.92 * v2 + 0.08 * v1), axis=1))
+        e01 = cand_tris[:, 1] - cand_tris[:, 0]
+        e12 = cand_tris[:, 2] - cand_tris[:, 1]
+        e20 = cand_tris[:, 0] - cand_tris[:, 2]
+        l2 = np.maximum(np.maximum((e01 * e01).sum(axis=1), (e12 * e12).sum(axis=1)), (e20 * e20).sum(axis=1))
+        long_idx = np.flatnonzero(l2 > 0.14 * 0.14)
+        if len(long_idx):
+            lt = cand_tris[long_idx]
+            v0, v1, v2 = lt[:, 0], lt[:, 1], lt[:, 2]
+            chunks.append(np.stack((v0, 0.92 * v0 + 0.08 * v1, 0.92 * v0 + 0.08 * v2), axis=1))
+            chunks.append(np.stack((v1, 0.92 * v1 + 0.08 * v2, 0.92 * v1 + 0.08 * v0), axis=1))
+            chunks.append(np.stack((v2, 0.92 * v2 + 0.08 * v0, 0.92 * v2 + 0.08 * v1), axis=1))
+            owner.extend((long_idx, long_idx, long_idx))
     if double_sided:
-        groups = groups + [g[:, [0, 2, 1]] for g in groups]
-    packed = groups[0] if len(groups) == 1 else np.concatenate(groups, axis=0)
+        chunks = chunks + [c[:, [0, 2, 1]] for c in chunks]
+        owner = owner + list(owner)
+    packed = chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
+    owner_idx = owner[0] if len(owner) == 1 else np.concatenate(owner, axis=0)
     occ_zid = np.zeros(len(occ_tris), dtype=np.int8)
     from dsfforza import _accel
 
@@ -1841,52 +2648,17 @@ def _ray_visibility_hits(
         tri_idx = np.repeat(np.arange(n_c, dtype=np.int64), 7)
         for d in directions:
             exposed._ray_view_step(origins, tri_idx, nrms, d, occ_verts, occ_zid, raw_miss, best_panel)
-    return raw_miss.reshape(len(groups), n_orig).max(axis=0)
+    out = np.zeros(n_orig, dtype=np.float64)
+    np.maximum.at(out, owner_idx, raw_miss)
+    return out
 
 
-def _filter_visible_tris(mesh: _MeshAccum, occ_tris: np.ndarray) -> _MeshAccum:
-    """Drop tub triangles visible from outside the intact car (front or back face, including
-    near-vertex corners), and arch triangles visible from steep top-down or straight front/rear
-    angles, ensuring 0 unintended intact exterior leaks."""
-    if not mesh.tris or not len(occ_tris):
-        return mesh
-    pos_arr = np.asarray(mesh.pos, dtype=np.float64)
-    tris_all = np.asarray(mesh.tris, dtype=np.int64)
-    all_dirs = _intact_ray_directions()
-    dropped: set[int] = set()
-
-    tub_indices = [ti for ti, arch in enumerate(mesh.is_arch) if not arch]
-    if tub_indices:
-        best_miss = _ray_visibility_hits(
-            pos_arr[tris_all[tub_indices]],
-            occ_tris,
-            all_dirs,
-            double_sided=True,
-            check_corners=True,
-        )
-        dropped.update(tub_indices[i] for i in np.flatnonzero(best_miss > 0.0).tolist())
-
-    # Wheel-well arch liners are meant to be seen sideways through the wheel opening around
-    # the tyre; any arch face visible from steep top-down (el >= 50 deg, d_y > 0.75) or
-    # straight front/rear (|d_x| < 0.35) is poking outside a sculpted fender/bumper.
-    arch_indices = [ti for ti, arch in enumerate(mesh.is_arch) if arch]
-    if arch_indices:
-        non_side = all_dirs[(np.abs(all_dirs[:, 0]) < 0.35) | (all_dirs[:, 1] > 0.75)]
-        if len(non_side):
-            arch_miss = _ray_visibility_hits(
-                pos_arr[tris_all[arch_indices]],
-                occ_tris,
-                non_side,
-                double_sided=True,
-                check_corners=True,
-            )
-            dropped.update(arch_indices[i] for i in np.flatnonzero(arch_miss > 0.0).tolist())
-
+def _compact_mesh(mesh: _MeshAccum, dropped: set[int]) -> _MeshAccum:
     if not dropped:
         return mesh
     out = _MeshAccum()
     remap: dict[int, int] = {}
-    for ti, (tri, arch) in enumerate(zip(mesh.tris, mesh.is_arch, strict=True)):
+    for ti, (tri, arch, ow) in enumerate(zip(mesh.tris, mesh.is_arch, mesh.is_outward_wall, strict=True)):
         if ti in dropped:
             continue
         new_t = []
@@ -1898,7 +2670,97 @@ def _filter_visible_tris(mesh: _MeshAccum, occ_tris: np.ndarray) -> _MeshAccum:
             new_t.append(nv)
         out.tris.append((new_t[0], new_t[1], new_t[2]))
         out.is_arch.append(arch)
+        out.is_outward_wall.append(ow)
     return out
+
+
+def _mesh_tri_groups(meshes: list[_MeshAccum]):
+    """Split each mesh's tris into Step-1 `is_arch` faces and Step-2 non-arch faces."""
+    arch_chunks, arch_own = [], []
+    nonarch_chunks, nonarch_own = [], []
+    pos_cache: list[np.ndarray | None] = []
+    tri_cache: list[np.ndarray | None] = []
+    for mi, m in enumerate(meshes):
+        if not m.tris:
+            pos_cache.append(None)
+            tri_cache.append(None)
+            continue
+        pos_arr = np.asarray(m.pos, dtype=np.float64)
+        tris_arr = np.asarray(m.tris, dtype=np.int64)
+        pos_cache.append(pos_arr)
+        tri_cache.append(tris_arr)
+        a_i = [ti for ti, arch in enumerate(m.is_arch) if arch]
+        na_i = [ti for ti, arch in enumerate(m.is_arch) if not arch]
+        if a_i:
+            arch_chunks.append(pos_arr[tris_arr[a_i]])
+            arch_own.extend((mi, ti) for ti in a_i)
+        if na_i:
+            nonarch_chunks.append(pos_arr[tris_arr[na_i]])
+            nonarch_own.extend((mi, ti) for ti in na_i)
+    return arch_chunks, arch_own, nonarch_chunks, nonarch_own, pos_cache, tri_cache
+
+
+def _batch_filter_meshes(meshes: list[_MeshAccum], occ_tris: np.ndarray) -> list[_MeshAccum]:
+    """Filter multiple `_MeshAccum`s in two single-sided (`D3DCULL_CW`) ray passes.
+
+    Step 1 filters wheel-well arch liners & inboard wheel-house walls (`is_arch`) against
+    `occ_tris` on straight front/rear & steep overhead rays (`|d_x| < 0.15 | d_y > 0.75`).
+    Step 2 filters all remaining non-arch walls, firewall, deep deck, and shallow fallback
+    deck triangles against `occ_tris U keep_arch` across all 31 intact directions, then keeps
+    each shallow fallback triangle only if its primary deep triangle was culled.
+    """
+    if not len(occ_tris) or not any(m.tris for m in meshes):
+        return meshes
+    all_dirs = _intact_ray_directions()
+    # Strict straight-front / straight-rear / zenith rays (|d_x| < 0.15) so wheel-well arches
+    # peeking out the nose/tail/top are culled without side-angled rays deleting the vertical
+    # inboard wheel-house backing wall inside an enclosed wheel arch.
+    non_side_m = np.abs(all_dirs[:, 0]) < 0.15
+    non_side_dirs = all_dirs[non_side_m]
+
+    arch_chunks, arch_own, na_chunks, na_own, pos_c, tri_c = _mesh_tri_groups(meshes)
+    dropped_by_mesh: list[set[int]] = [set() for _ in meshes]
+    if arch_chunks and len(non_side_dirs):
+        packed_a = arch_chunks[0] if len(arch_chunks) == 1 else np.concatenate(arch_chunks, axis=0)
+        hits_a = _ray_visibility_hits(packed_a, occ_tris, non_side_dirs, double_sided=False, check_corners=True)
+        for idx in np.flatnonzero(hits_a > 0.0).tolist():
+            mi, ti = arch_own[idx]
+            dropped_by_mesh[mi].add(ti)
+
+    if na_chunks:
+        # When batching [fine_f, fine_r, coarse_f, coarse_r], use the coarse arch (indices 2, 3)
+        # as the conservative self-occluder so anything occluded by it is occluded in both LODs.
+        arch_src = range(2, len(meshes)) if len(meshes) == 4 else range(len(meshes))
+        self_occ: list[np.ndarray] = [occ_tris]
+        for mi in arch_src:
+            if pos_c[mi] is None or tri_c[mi] is None:
+                continue
+            drop_m = dropped_by_mesh[mi]
+            keep_a = [ti for ti, arch in enumerate(meshes[mi].is_arch) if arch and ti not in drop_m]
+            if keep_a:
+                self_occ.append(pos_c[mi][tri_c[mi][keep_a]])
+        occ_step2 = self_occ[0] if len(self_occ) == 1 else np.concatenate(self_occ, axis=0)
+        packed_na = na_chunks[0] if len(na_chunks) == 1 else np.concatenate(na_chunks, axis=0)
+        hits_na = _ray_visibility_hits(packed_na, occ_step2, all_dirs, double_sided=False, check_corners=True)
+        for idx in np.flatnonzero(hits_na > 0.0).tolist():
+            mi, ti = na_own[idx]
+            dropped_by_mesh[mi].add(ti)
+
+    for m, drop_m in zip(meshes, dropped_by_mesh, strict=True):
+        for fi, pi in m.fallback_of.items():
+            if pi not in drop_m:
+                drop_m.add(fi)
+        for ui, parents in m.underbody_of.items():
+            if all(pi in drop_m for pi in parents):
+                drop_m.add(ui)
+    return [_compact_mesh(m, d) for m, d in zip(meshes, dropped_by_mesh, strict=True)]
+
+
+def _filter_visible_tris(mesh: _MeshAccum, occ_tris: np.ndarray) -> _MeshAccum:
+    """Drop single-sided (`D3DCULL_CW`) tub triangles visible from outside the intact car
+    (including near-vertex corners), and arch triangles visible from steep top-down or
+    straight front/rear angles, ensuring 0 unintended intact exterior leaks."""
+    return _batch_filter_meshes([mesh], occ_tris)[0]
 
 
 # --- 6. Exact simultaneous f = 0 and f = 1 crush & wheel-cylinder clamping ------
@@ -1935,30 +2797,158 @@ def _tris_disp_full(
         pts_p = tris[t_arr].reshape(-1, 3)
         raw_v = np.clip(np.rint(pts_p * POSITION_UNITS), -32768.0, 32767.0).astype(np.int16)
         rc = _pack_raw_codes(raw_v)
-        d_p = dmg._disp_array(damage_field, pr, pts_p, rc)
-        disp.reshape(n_t, 3, 3)[t_arr] = d_p.reshape(len(t_arr), 3, 3)
+        _, first_i, inv = np.unique(rc, return_index=True, return_inverse=True)
+        d_u = dmg._disp_array(damage_field, pr, pts_p[first_i], rc[first_i])
+        disp.reshape(n_t, 3, 3)[t_arr] = d_u[inv].reshape(len(t_arr), 3, 3)
     return disp.reshape(n_t, 3, 3)
 
 
+def _interp_grid(g0: Grid2D, g1: Grid2D, frac: float) -> Grid2D:
+    """Linearly interpolate finite cells between `f=0` and `f=1` grids (crush is linear in `f`)."""
+    fin0 = np.isfinite(g0.data)
+    fin1 = np.isfinite(g1.data)
+    data = np.where(fin0 & fin1, (1.0 - frac) * g0.data + frac * g1.data, np.where(fin1, g1.data, g0.data))
+    return Grid2D(g0.o0, g0.o1, g0.cell, g0.n0, g0.n1, data)
+
+
+def _end_zone_outer_slice(env: CoreEnvelope):
+    """Return `(outer_tris, outer_pairs, outer_roles)` restricted to front/rear crush end zones."""
+    o_tris = env.outer_tris
+    if not len(o_tris):
+        return o_tris, env.outer_pairs, env.outer_roles
+    front_z_cut = min((env.z_front_firewall, *(w.hz - w.radius - 0.15 for w in env.wheels if w.is_front))) - 0.50
+    rear_z_cut = max((env.z_rear_bulkhead, *(w.hz + w.radius + 0.15 for w in env.wheels if not w.is_front))) + 0.50
+    if front_z_cut <= rear_z_cut:
+        return o_tris, env.outer_pairs, env.outer_roles
+    m_end = (o_tris[:, :, 2].max(axis=1) >= front_z_cut) | (o_tris[:, :, 2].min(axis=1) <= rear_z_cut)
+    if m_end.all():
+        return o_tris, env.outer_pairs, env.outer_roles
+    idx = np.flatnonzero(m_end)
+    pairs = [env.outer_pairs[i] for i in idx.tolist()] if env.outer_pairs else []
+    return o_tris[idx], pairs, env.outer_roles[idx]
+
+
+def _pts_disp_full(
+    dmg,
+    damage_field,
+    pts: np.ndarray,
+    pairs: list[tuple[int, int]],
+    roles: np.ndarray,
+) -> np.ndarray:
+    """Return full (`f = 1`) crush displacements `(N, 3)` for deduplicated sample points."""
+    if not len(pts):
+        return np.empty((0, 3), dtype=np.float64)
+    if getattr(dmg, "_host_free_mesh", False):
+        s12, _ = mesh_fields.synthesize_crush(
+            pts,
+            None,
+            roles,
+            dmg.forza_box,
+            panel_boxes=getattr(dmg, "_hf_panel_boxes", None),
+        )
+        return s12 - pts
+    disp = np.zeros_like(pts)
+    by_pair: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for pi, pr in enumerate(pairs):
+        by_pair[pr].append(pi)
+    for pr, pidxs in by_pair.items():
+        p_arr = np.asarray(pidxs, dtype=np.int64)
+        pts_p = pts[p_arr]
+        raw_v = np.clip(np.rint(pts_p * POSITION_UNITS), -32768.0, 32767.0).astype(np.int16)
+        rc = _pack_raw_codes(raw_v)
+        disp[p_arr] = dmg._disp_array(damage_field, pr, pts_p, rc)
+    return disp
+
+
+def _rasterize_crushed_samples(
+    c_pts: np.ndarray,
+    pnrm: np.ndarray,
+    c_lf: np.ndarray,
+    c_lr: np.ndarray,
+    env: CoreEnvelope,
+) -> CrushedShellGrids:
+    """Rasterize pre-sampled crushed end-zone points + crushed lamps into `CrushedShellGrids`."""
+    (ox, nx), (oy, ny), (oz, nz) = _make_grid_bounds(env.box)
+    y_ceil_raw = _rasterize_max(c_pts, 0, 2, 1, ox, nx, oz, nz)
+    m_zf = (c_pts[:, 2] >= env.z_nose_cut) & (pnrm[:, 2] > 0.25) if len(c_pts) else np.zeros(0, dtype=bool)
+    z_front_inner = _rasterize_min(c_pts[m_zf], 0, 1, 2, ox, nx, oy, ny)
+    if len(c_lf):
+        lf_pts = _fast_sample_tris(c_lf, GRID_CELL)
+        lf_grid = _rasterize_min(lf_pts, 0, 1, 2, ox, nx, oy, ny)
+        lf_ok = np.isfinite(lf_grid.data)
+        z_front_inner.data[lf_ok] = np.minimum(z_front_inner.data[lf_ok], lf_grid.data[lf_ok] - MARGIN_LAMP)
+    m_zr = (c_pts[:, 2] <= env.z_tail_cut) & (pnrm[:, 2] < -0.25) if len(c_pts) else np.zeros(0, dtype=bool)
+    z_rear_inner = _rasterize_max(c_pts[m_zr], 0, 1, 2, ox, nx, oy, ny)
+    if len(c_lr):
+        lr_pts = _fast_sample_tris(c_lr, GRID_CELL)
+        lr_grid = _rasterize_max(lr_pts, 0, 1, 2, ox, nx, oy, ny)
+        lr_ok = np.isfinite(lr_grid.data)
+        z_rear_inner.data[lr_ok] = np.maximum(z_rear_inner.data[lr_ok], lr_grid.data[lr_ok] + MARGIN_LAMP)
+    m_xp = (c_pts[:, 0] > 0.0) & (pnrm[:, 0] > 0.25) if len(c_pts) else np.zeros(0, dtype=bool)
+    m_xn = (c_pts[:, 0] < 0.0) & (pnrm[:, 0] < -0.25) if len(c_pts) else np.zeros(0, dtype=bool)
+    x_side_pos = _rasterize_max(c_pts[m_xp], 1, 2, 0, oy, ny, oz, nz)
+    x_side_neg = _rasterize_min(c_pts[m_xn], 1, 2, 0, oy, ny, oz, nz)
+    return CrushedShellGrids(_erode_ceil(y_ceil_raw), z_front_inner, z_rear_inner, x_side_pos, x_side_neg)
+
+
 def _crushed_shell_grids(dmg, damage_field, env: CoreEnvelope, frac: float) -> CrushedShellGrids:
+    """Return crushed outer-shell grids at `frac`.
+
+    Rasterizes the `f = 1.0` crushed end-zone outer shell once per car (using `GRID_CELL`
+    voxel-deduplicated end-zone samples cached on `CoreBaseEnvelope`), and derives intermediate
+    `0 < frac < 1` grids by linearly interpolating `f = 0` and `f = 1` bounds since DSF crush
+    displacement is linear in `f`.
+    """
     field_key = 0 if getattr(dmg, "_host_free_mesh", False) else id(damage_field)
     key = (field_key, frac)
     hit = env.crushed_cache.get(key)
     if hit is not None:
         return hit
+    if 0.0 < frac < 1.0:
+        sh1 = _crushed_shell_grids(dmg, damage_field, env, 1.0)
+        grids = CrushedShellGrids(
+            _interp_grid(env.y_ceil, sh1.y_ceil, frac),
+            _interp_grid(env.z_front_inner, sh1.z_front_inner, frac),
+            _interp_grid(env.z_rear_inner, sh1.z_rear_inner, frac),
+            _interp_grid(env.x_side_pos, sh1.x_side_pos, frac),
+            _interp_grid(env.x_side_neg, sh1.x_side_neg, frac),
+        )
+        env.crushed_cache[key] = grids
+        return grids
+    ez = env.crush_ez_samples
+    if ez is not None:
+        ez_pts, ez_nrm, ez_roles, ez_pairs = ez
+        disps = env.crushed_disp_cache.get(field_key)
+        if disps is None:
+            disps = (
+                _pts_disp_full(dmg, damage_field, ez_pts, ez_pairs, ez_roles),
+                _tris_disp_full(dmg, damage_field, env.lamp_front_tris, env.lamp_front_pairs, env.lamp_front_roles),
+                _tris_disp_full(dmg, damage_field, env.lamp_rear_tris, env.lamp_rear_pairs, env.lamp_rear_roles),
+            )
+            env.crushed_disp_cache[field_key] = disps
+        grids = _rasterize_crushed_samples(
+            ez_pts + frac * disps[0],
+            ez_nrm,
+            env.lamp_front_tris + frac * disps[1],
+            env.lamp_rear_tris + frac * disps[2],
+            env,
+        )
+        env.crushed_cache[key] = grids
+        return grids
+    end_tris, end_pairs, end_roles = _end_zone_outer_slice(env)
     disps = env.crushed_disp_cache.get(field_key)
     if disps is None:
         disps = (
-            _tris_disp_full(dmg, damage_field, env.outer_tris, env.outer_pairs, env.outer_roles),
+            _tris_disp_full(dmg, damage_field, end_tris, end_pairs, end_roles),
             _tris_disp_full(dmg, damage_field, env.lamp_front_tris, env.lamp_front_pairs, env.lamp_front_roles),
             _tris_disp_full(dmg, damage_field, env.lamp_rear_tris, env.lamp_rear_pairs, env.lamp_rear_roles),
         )
         env.crushed_disp_cache[field_key] = disps
-    c_outer = env.outer_tris + frac * disps[0]
+    c_outer = end_tris + frac * disps[0]
     c_lf = env.lamp_front_tris + frac * disps[1]
     c_lr = env.lamp_rear_tris + frac * disps[2]
     y_ceil_raw, _, z_f, z_r, x_p, x_n, _, _ = _build_shell_grids(
-        c_outer, c_lf, c_lr, env.box, env.z_nose_cut, env.z_tail_cut
+        c_outer, c_lf, c_lr, env.box, env.z_nose_cut, env.z_tail_cut, compute_floor=False
     )
     grids = CrushedShellGrids(_erode_ceil(y_ceil_raw), z_f, z_r, x_p, x_n)
     env.crushed_cache[key] = grids
@@ -1996,7 +2986,7 @@ def _clamp_points_to_shell(
     (never inside open wheel-arch cutouts where `x_side` hits an inboard frame rail).
     """
     out = pts.copy()
-    y_floor_min = float(env.box.lo[1]) + MARGIN_BOT
+    y_floor_min = _car_floor_lo(env)
     z_fw = np.minimum(p0_ref[:, 2], env.z_front_firewall) if p0_ref is not None else env.z_front_firewall
     z_rb = np.maximum(p0_ref[:, 2], env.z_rear_bulkhead) if p0_ref is not None else env.z_rear_bulkhead
     # Determine which vertices actually had an outer side skin outside them at f = 0.
@@ -2043,6 +3033,52 @@ def _clamp_points_to_shell(
     return out
 
 
+def _side_bounded_masks(env: CoreEnvelope, p0_safe: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    xp0 = env.x_side_pos.sample_arr(p0_safe[:, 1], p0_safe[:, 2])
+    xn0 = env.x_side_neg.sample_arr(p0_safe[:, 1], p0_safe[:, 2])
+    bounded_p = np.isfinite(xp0) & (p0_safe[:, 0] > 0.0) & (xp0 >= p0_safe[:, 0])
+    bounded_n = np.isfinite(xn0) & (p0_safe[:, 0] < 0.0) & (xn0 <= p0_safe[:, 0])
+    return bounded_p, bounded_n
+
+
+def _validate_quantized_verts(
+    env: CoreEnvelope,
+    shells: list[tuple[float, CrushedShellGrids]],
+    p0_q: np.ndarray,
+    p1_q: np.ndarray,
+    bounded_p: np.ndarray,
+    bounded_n: np.ndarray,
+    real_cyls: list[tuple[float, float, float, float, float]],
+    tub_x_lim: float,
+    *,
+    is_front: bool,
+) -> np.ndarray:
+    """Validate quantized `(p0_q, p1_q)` against ceiling, front/rear Z, lateral X, bulkheads, and tyres."""
+    valid = np.ones(len(p0_q), dtype=bool)
+    for frac, sh in ((0.0, env), *shells):
+        pf = (1.0 - frac) * p0_q + frac * p1_q
+        yc = sh.y_ceil.sample_arr(pf[:, 0], pf[:, 2])
+        valid &= ~(np.isfinite(yc) & (pf[:, 1] > yc - 0.001))
+        xp = sh.x_side_pos.sample_arr(pf[:, 1], pf[:, 2])
+        valid &= ~(bounded_p & np.isfinite(xp) & (pf[:, 0] > xp - 0.001))
+        xn = sh.x_side_neg.sample_arr(pf[:, 1], pf[:, 2])
+        valid &= ~(bounded_n & np.isfinite(xn) & (pf[:, 0] < xn + 0.001))
+        inb = np.abs(pf[:, 0]) < tub_x_lim
+        if is_front:
+            zf = sh.z_front_inner.sample_arr(pf[:, 0], pf[:, 1])
+            valid &= ~(np.isfinite(zf) & (pf[:, 2] > zf - 0.001))
+            valid &= ~(inb & (pf[:, 2] < env.z_front_firewall - 0.002))
+        else:
+            zr = sh.z_rear_inner.sample_arr(pf[:, 0], pf[:, 1])
+            valid &= ~(np.isfinite(zr) & (pf[:, 2] < zr + 0.001))
+            valid &= ~(inb & (pf[:, 2] > env.z_rear_bulkhead + 0.002))
+        for hx, hy, hz, rad, hw in real_cyls:
+            in_x = np.abs(pf[:, 0] - hx) < hw
+            in_r = np.hypot(pf[:, 1] - hy, pf[:, 2] - hz) < rad
+            valid &= ~(in_x & in_r)
+    return valid
+
+
 def _tighten_and_validate_fracs(
     dmg,
     damage_field,
@@ -2056,12 +3092,17 @@ def _tighten_and_validate_fracs(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Tighten `p1` across `f in {0.25, 0.5, 0.75, 1.0}` and return `(p0_safe, p1, valid_mask)`.
 
-    Any vertex that still conflicts between a crushed outer shell and a rigid tyre cylinder
-    after clamping is marked False in `valid_mask` so its triangle is omitted, guaranteeing
-    0.0 mm poke-through and 0.0 mm tyre penetration across all `f in [0, 1]`.
+    Checks ceiling `y_ceil`, front/rear Z, lateral `x_side_pos/neg`, cabin bulkheads, and rigid
+    tyre cylinders across `f in {0.0, 0.25, 0.5, 0.75, 1.0}`, guaranteeing 0.0 mm poke-through
+    and 0.0 mm tyre penetration.
     """
     real_cyls = [(w.hx, w.hy, w.hz, w.radius + 0.002, w.half_width + 0.002) for w in env.wheels]
-    y_floor_min = float(env.box.lo[1]) + MARGIN_BOT
+    y_floor_min = _car_floor_lo(env)
+    p0_q = np.clip(np.rint(p0_safe * POSITION_UNITS), -32768.0, 32767.0).astype(np.float64) / POSITION_UNITS
+    bp_s, bn_s = _side_bounded_masks(env, p0_safe)
+    bp_q, bn_q = _side_bounded_masks(env, p0_q)
+    bounded_p = bp_s | bp_q
+    bounded_n = bn_s | bn_q
     shells = [
         (0.25, _crushed_shell_grids(dmg, damage_field, env, 0.25)),
         (0.5, _crushed_shell_grids(dmg, damage_field, env, 0.5)),
@@ -2078,6 +3119,20 @@ def _tighten_and_validate_fracs(
             bi = np.flatnonzero(bad_y)
             req_y = p0_safe[bi, 1] + ((yc[bi] - MARGIN_CRUSH) - p0_safe[bi, 1]) / frac
             cand[bi, 1] = np.minimum(cand[bi, 1], np.maximum(y_floor_min, req_y))
+            changed = True
+        xp = sh.x_side_pos.sample_arr(pf[:, 1], pf[:, 2])
+        bad_xp = bounded_p & np.isfinite(xp) & (pf[:, 0] > xp - MARGIN_CRUSH)
+        if bad_xp.any():
+            bi = np.flatnonzero(bad_xp)
+            req_x = p0_safe[bi, 0] + ((xp[bi] - MARGIN_CRUSH) - p0_safe[bi, 0]) / frac
+            cand[bi, 0] = np.minimum(cand[bi, 0], np.maximum(0.0, req_x))
+            changed = True
+        xn = sh.x_side_neg.sample_arr(pf[:, 1], pf[:, 2])
+        bad_xn = bounded_n & np.isfinite(xn) & (pf[:, 0] < xn + MARGIN_CRUSH)
+        if bad_xn.any():
+            bi = np.flatnonzero(bad_xn)
+            req_x = p0_safe[bi, 0] + ((xn[bi] + MARGIN_CRUSH) - p0_safe[bi, 0]) / frac
+            cand[bi, 0] = np.maximum(cand[bi, 0], np.minimum(0.0, req_x))
             changed = True
         if is_front:
             zf = sh.z_front_inner.sample_arr(pf[:, 0], pf[:, 1])
@@ -2100,28 +3155,12 @@ def _tighten_and_validate_fracs(
                 cand = mesh_fields._clamp_to_wheel_cylinders(p0_safe, cand, roles, inflated_cyls)
             p1 = cand
 
-    valid = np.ones(len(p0_safe), dtype=bool)
     enc_in_x = [_wheel_inboard_x(w) for wi, w in enumerate(env.wheels) if env.enclosed[wi][0]]
     tub_x_lim = (min(enc_in_x) - 0.02) if enc_in_x else 0.40
-    p0_q = np.clip(np.rint(p0_safe * POSITION_UNITS), -32768.0, 32767.0).astype(np.float64) / POSITION_UNITS
     p1_q = p1.astype("<f2").astype(np.float64)
-    for frac, sh in ((0.0, env), *shells):
-        pf = (1.0 - frac) * p0_q + frac * p1_q
-        yc = sh.y_ceil.sample_arr(pf[:, 0], pf[:, 2])
-        valid &= ~(np.isfinite(yc) & (pf[:, 1] > yc - 0.001))
-        inb = np.abs(pf[:, 0]) < tub_x_lim
-        if is_front:
-            zf = sh.z_front_inner.sample_arr(pf[:, 0], pf[:, 1])
-            valid &= ~(np.isfinite(zf) & (pf[:, 2] > zf - 0.001))
-            valid &= ~(inb & (pf[:, 2] < env.z_front_firewall - 0.002))
-        else:
-            zr = sh.z_rear_inner.sample_arr(pf[:, 0], pf[:, 1])
-            valid &= ~(np.isfinite(zr) & (pf[:, 2] < zr + 0.001))
-            valid &= ~(inb & (pf[:, 2] > env.z_rear_bulkhead + 0.002))
-        for hx, hy, hz, rad, hw in real_cyls:
-            in_x = np.abs(pf[:, 0] - hx) < hw
-            in_r = np.hypot(pf[:, 1] - hy, pf[:, 2] - hz) < rad
-            valid &= ~(in_x & in_r)
+    valid = _validate_quantized_verts(
+        env, shells, p0_q, p1_q, bounded_p, bounded_n, real_cyls, tub_x_lim, is_front=is_front
+    )
     return p0_safe, p1, valid
 
 
@@ -2137,11 +3176,21 @@ def compute_clamped_crush(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute `(p0_safe, p1_clamped, valid_mask)` guaranteeing 0.0 mm poke-through & tyre penetration for `f in [0, 1]`."""
     inflated_cyls = [(w.hx, w.hy, w.hz, w.radius + TYRE_CLAMP_PAD, w.half_width + TYRE_CLAMP_PAD) for w in env.wheels]
+    y_floor_min = _car_floor_lo(env)
     p0_safe = _push_p0_out_of_wheels(p0, inflated_cyls)
+    bounded_p, bounded_n = _side_bounded_masks(env, p0_safe)
     yc0 = env.y_ceil.sample_arr(p0_safe[:, 0], p0_safe[:, 2])
     ok_yc0 = np.isfinite(yc0) & (p0_safe[:, 1] > yc0 - MARGIN_TOP)
     if ok_yc0.any():
-        p0_safe[ok_yc0, 1] = np.maximum(float(env.box.lo[1]) + MARGIN_BOT, yc0[ok_yc0] - MARGIN_TOP)
+        p0_safe[ok_yc0, 1] = np.maximum(y_floor_min, yc0[ok_yc0] - MARGIN_TOP)
+    xp0 = env.x_side_pos.sample_arr(p0_safe[:, 1], p0_safe[:, 2])
+    ok_xp0 = bounded_p & np.isfinite(xp0) & (p0_safe[:, 0] > xp0 - MARGIN_SIDE)
+    if ok_xp0.any():
+        p0_safe[ok_xp0, 0] = np.maximum(0.0, xp0[ok_xp0] - MARGIN_SIDE)
+    xn0 = env.x_side_neg.sample_arr(p0_safe[:, 1], p0_safe[:, 2])
+    ok_xn0 = bounded_n & np.isfinite(xn0) & (p0_safe[:, 0] < xn0 + MARGIN_SIDE)
+    if ok_xn0.any():
+        p0_safe[ok_xn0, 0] = np.minimum(0.0, xn0[ok_xn0] + MARGIN_SIDE)
     if is_front:
         zf0 = env.z_front_inner.sample_arr(p0_safe[:, 0], p0_safe[:, 1])
         ok_zf0 = np.isfinite(zf0) & (p0_safe[:, 2] > zf0 - MARGIN_NOSE)
@@ -2180,29 +3229,162 @@ def compute_clamped_crush(
     return _tighten_and_validate_fracs(dmg, damage_field, env, p0_safe, p1, roles, inflated_cyls, is_front=is_front)
 
 
-# --- 7. Public entry point hooked from DamagePlan.full_lod & exterior -----------
+# --- 7. Post-quantization winding/degenerate cleanup & public entry point -------
 
 
-def _emit_core_sub(
+def _tri_cross(pts: np.ndarray, a: int, b: int, c: int) -> np.ndarray:
+    return np.cross(pts[b] - pts[a], pts[c] - pts[a])
+
+
+def _try_pull_flipping_tri(
+    vs: tuple[int, int, int],
+    inc: set[int],
+    surv: list[tuple[int, int, int]],
+    cr0_list: list[np.ndarray],
+    p0_safe: np.ndarray,
+    p1_out: np.ndarray,
+    p1_q: np.ndarray,
+    check_verts_fn,
+) -> bool:
+    """Try pulling `p1` toward `p0_safe` on `vs` so every incident tri stays unflipped and valid."""
+    v_list = list(vs)
+    v_arr = np.asarray(vs, dtype=np.int64)
+    for alpha in (0.5, 0.25, 0.0):
+        cand_raw = p0_safe[v_arr] + alpha * (p1_out[v_arr] - p0_safe[v_arr])
+        cand_q = cand_raw.astype("<f2").astype(np.float64)
+        if check_verts_fn is not None and not bool(check_verts_fn(v_arr, cand_q).all()):
+            continue
+        saved_q = p1_q[v_list].copy()
+        p1_q[v_list] = cand_q
+        ok_inc = all(
+            0.5 * float(np.linalg.norm(ncr1)) > 1e-10 and float(np.dot(ncr1, cr0_list[nti])) > 0.0
+            for nti in inc
+            for ncr1 in (_tri_cross(p1_q, *surv[nti]),)
+        )
+        if ok_inc:
+            p1_out[v_list] = cand_raw
+            return True
+        p1_q[v_list] = saved_q
+    return False
+
+
+def _clean_quantized_tris(
+    p0_safe: np.ndarray,
+    p1: np.ndarray,
+    n0: np.ndarray,
+    valid_v: np.ndarray,
+    tris: list[tuple[int, int, int]],
+    check_verts_fn=None,
+) -> tuple[np.ndarray, list[tuple[int, int, int]]]:
+    """Eliminate degenerate or inverted triangles at quantized `(p0_q, p1_q)` precision.
+
+    1. Drops any triangle with an invalid vertex, quantized `p0_q` area `<= 1e-10`, or flipped
+       winding relative to `n0` (`dot(unit_cr0, n0) <= 0.05` so 8-bit normal encoding never flips).
+    2. For any triangle that flips or collapses between `p0_q` and `p1_q`, pulls `p1` toward
+       `p0_safe` on its vertices (`alpha in {0.5, 0.25, 0.0}`) if all incident triangles stay
+       unflipped and `check_verts_fn` remains valid; otherwise drops the flipping triangle.
+    """
+    p1_out = p1.copy()
+    if not tris:
+        return p1_out, []
+    p0_q = np.clip(np.rint(p0_safe * POSITION_UNITS), -32768.0, 32767.0).astype(np.float64) / POSITION_UNITS
+    p1_q = p1_out.astype("<f2").astype(np.float64)
+
+    t_arr = np.asarray(tris, dtype=np.int64)
+    v_ok = valid_v[t_arr[:, 0]] & valid_v[t_arr[:, 1]] & valid_v[t_arr[:, 2]]
+    cr0_all = np.cross(p0_q[t_arr[:, 1]] - p0_q[t_arr[:, 0]], p0_q[t_arr[:, 2]] - p0_q[t_arr[:, 0]])
+    ln0_all = np.sqrt((cr0_all * cr0_all).sum(axis=1))
+    safe_ln0 = np.where(ln0_all > 1e-12, ln0_all, 1.0)
+    dot0_all = ((cr0_all / safe_ln0[:, None]) * n0[t_arr[:, 0]]).sum(axis=1)
+    keep0 = np.flatnonzero(v_ok & (0.5 * ln0_all > 1e-10) & (dot0_all > 0.05))
+    if not len(keep0):
+        return p1_out, []
+
+    surv = [tris[i] for i in keep0.tolist()]
+    cr0_arr = cr0_all[keep0]
+    t_surv = t_arr[keep0]
+    cr1_arr = np.cross(p1_q[t_surv[:, 1]] - p1_q[t_surv[:, 0]], p1_q[t_surv[:, 2]] - p1_q[t_surv[:, 0]])
+    ln1_arr = np.sqrt((cr1_arr * cr1_arr).sum(axis=1))
+    bad1 = np.flatnonzero((0.5 * ln1_arr <= 1e-10) | ((cr1_arr * cr0_arr).sum(axis=1) <= 0.0))
+    if not len(bad1):
+        return p1_out, surv
+
+    vert_tris: dict[int, list[int]] = defaultdict(list)
+    for ti, (a, b, c) in enumerate(surv):
+        vert_tris[a].append(ti)
+        vert_tris[b].append(ti)
+        vert_tris[c].append(ti)
+    cr0_list = [cr0_arr[i] for i in range(len(surv))]
+    alive = [True] * len(surv)
+    for ti in bad1.tolist():
+        if not alive[ti]:
+            continue
+        vs = surv[ti]
+        cr1 = _tri_cross(p1_q, *vs)
+        if 0.5 * float(np.linalg.norm(cr1)) > 1e-10 and float(np.dot(cr1, cr0_list[ti])) > 0.0:
+            continue
+        inc = {nti for v in vs for nti in vert_tris[v] if alive[nti]}
+        if not _try_pull_flipping_tri(vs, inc, surv, cr0_list, p0_safe, p1_out, p1_q, check_verts_fn):
+            alive[ti] = False
+    return p1_out, [t for t, keep in zip(surv, alive, strict=True) if keep]
+
+
+@dataclass(frozen=True)
+class _PreparedCoreData:
+    p0_safe: np.ndarray
+    p1: np.ndarray
+    n0: np.ndarray
+    uv0: list[tuple[float, float]]
+    sky: list[float]
+    tris: list[tuple[int, int, int]]
+
+
+def _prepare_core_data(
     dmg,
-    builder,
-    panel_subs: dict[tuple, list],
     damage_field,
     env: CoreEnvelope,
     mesh: _MeshAccum,
     pair: tuple[int, int],
-    material: bytes,
     *,
     is_front: bool,
-) -> int:
-    if not mesh.tris or material not in builder.layout:
-        return 0
+) -> _PreparedCoreData | None:
+    if not mesh.tris:
+        return None
     p0 = np.asarray(mesh.pos, dtype=np.float64)
     n0 = np.asarray(mesh.nrm, dtype=np.float64)
     p0_safe, p1, valid_v = compute_clamped_crush(dmg, damage_field, env, p0, n0, pair, is_front=is_front)
-    kept_tris = [t for t in mesh.tris if valid_v[t[0]] and valid_v[t[1]] and valid_v[t[2]]]
+
+    real_cyls = [(w.hx, w.hy, w.hz, w.radius + 0.002, w.half_width + 0.002) for w in env.wheels]
+    enc_in_x = [_wheel_inboard_x(w) for wi, w in enumerate(env.wheels) if env.enclosed[wi][0]]
+    tub_x_lim = (min(enc_in_x) - 0.02) if enc_in_x else 0.40
+    p0_q_all = np.clip(np.rint(p0_safe * POSITION_UNITS), -32768.0, 32767.0).astype(np.float64) / POSITION_UNITS
+    bp_s, bn_s = _side_bounded_masks(env, p0_safe)
+    bp_q, bn_q = _side_bounded_masks(env, p0_q_all)
+    bounded_p = bp_s | bp_q
+    bounded_n = bn_s | bn_q
+    shells = [
+        (0.25, _crushed_shell_grids(dmg, damage_field, env, 0.25)),
+        (0.5, _crushed_shell_grids(dmg, damage_field, env, 0.5)),
+        (0.75, _crushed_shell_grids(dmg, damage_field, env, 0.75)),
+        (1.0, _crushed_shell_grids(dmg, damage_field, env, 1.0)),
+    ]
+
+    def _check_sub(v_idx: np.ndarray, p1_q_sub: np.ndarray) -> np.ndarray:
+        return _validate_quantized_verts(
+            env,
+            shells,
+            p0_q_all[v_idx],
+            p1_q_sub,
+            bounded_p[v_idx],
+            bounded_n[v_idx],
+            real_cyls,
+            tub_x_lim,
+            is_front=is_front,
+        )
+
+    p1, kept_tris = _clean_quantized_tris(p0_safe, p1, n0, valid_v, mesh.tris, check_verts_fn=_check_sub)
     if not kept_tris:
-        return 0
+        return None
     if len(kept_tris) < len(mesh.tris):
         remap: dict[int, int] = {}
         keep_ids: list[int] = []
@@ -2218,44 +3400,106 @@ def _emit_core_sub(
                 tri_r.append(nv)
             new_tris.append((tri_r[0], tri_r[1], tri_r[2]))
         idx_arr = np.asarray(keep_ids, dtype=np.int64)
-        p0_safe = p0_safe[idx_arr]
-        p1 = p1[idx_arr]
-        n0 = n0[idx_arr]
-        uv0_use = [mesh.uv0[i] for i in keep_ids]
-        sky_use = [mesh.sky[i] for i in keep_ids]
-        kept_tris = new_tris
-    else:
-        uv0_use = mesh.uv0
-        sky_use = mesh.sky
+        return _PreparedCoreData(
+            p0_safe[idx_arr],
+            p1[idx_arr],
+            n0[idx_arr],
+            [mesh.uv0[i] for i in keep_ids],
+            [mesh.sky[i] for i in keep_ids],
+            new_tris,
+        )
+    return _PreparedCoreData(p0_safe, p1, n0, list(mesh.uv0), list(mesh.sky), kept_tris)
+
+
+def _encode_prepared_sub(
+    dmg,
+    builder,
+    panel_subs: dict[tuple, list],
+    prepared: _PreparedCoreData | None,
+    pair: tuple[int, int],
+    material: bytes,
+) -> int:
+    if prepared is None or not prepared.tris or material not in builder.layout:
+        return 0
     b0, b1 = dmg.bound(pair)
     s9 = bytes((b0, b1, 0, 1))
-    n_verts = len(p0_safe)
+    n_verts = len(prepared.p0_safe)
     raw = bytearray(
         vtx_mod.encode_vertices_batch(
             28,
-            p0_safe,
-            uv0_use,
-            uv0_use,
-            n0,
+            prepared.p0_safe,
+            prepared.uv0,
+            prepared.uv0,
+            prepared.n0,
             [s9] * n_verts,
-            sky_use,
+            prepared.sky,
         )
     )
     o12 = LAYOUT[28][2]
-    p1_f16 = p1.astype("<f2")
+    p1_f16 = prepared.p1.astype("<f2")
     np.ndarray((n_verts, 3), dtype="<f2", buffer=raw, offset=o12, strides=(28, 2))[:] = p1_f16
-    flat_idx = [vi for tri in kept_tris for vi in tri]
+    flat_idx = [vi for tri in prepared.tris for vi in tri]
     sub = builder.add_flat(material, bytes(raw), flat_idx)
 
     # Write s5 normal deltas from quantized buffer positions AFTER clamping p1.
     buf = builder.buffers[28]
     verts = list(range(sub.base_vertex, sub.base_vertex + n_verts))
-    p0_q = np.clip(np.rint(p0_safe * POSITION_UNITS), -32768.0, 32767.0).astype(np.float64) / POSITION_UNITS
+    p0_q = np.clip(np.rint(prepared.p0_safe * POSITION_UNITS), -32768.0, 32767.0).astype(np.float64) / POSITION_UNITS
     p1_q = p1_f16.astype(np.float64)
     _write_normal_deltas(buf, 28, LAYOUT[28][1], sub.base_vertex, flat_idx, verts, p0_q, p1_q)
     panel_subs.setdefault(pair, []).append(sub)
     dmg.drawn.add(pair)
-    return len(kept_tris)
+    return len(prepared.tris)
+
+
+def _get_env(dmg, *, with_vista: bool) -> CoreEnvelope | None:
+    cache = getattr(dmg, "_inner_core_env_cache", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        with contextlib.suppress(AttributeError):
+            dmg._inner_core_env_cache = cache
+    if with_vista not in cache:
+        cache[with_vista] = build_core_envelope(dmg, with_vista=with_vista)
+    return cache[with_vista]
+
+
+def _build_unfiltered_pair(env: CoreEnvelope, *, fine: bool) -> tuple[_MeshAccum, _MeshAccum]:
+    front_mesh = _build_front_core(env, fine=fine)
+    rear_mesh = _build_rear_core(env, fine=fine)
+    for wi, w in enumerate(env.wheels):
+        ww = _build_wheel_well(env, wi, fine=fine)
+        if w.is_front:
+            front_mesh.extend(ww)
+        else:
+            rear_mesh.extend(ww)
+    return front_mesh, rear_mesh
+
+
+def _get_filtered_meshes(dmg, env: CoreEnvelope, *, with_vista: bool, fine: bool) -> tuple[_MeshAccum, _MeshAccum]:
+    mesh_cache = getattr(dmg, "_inner_core_mesh_cache", None)
+    if not isinstance(mesh_cache, dict):
+        mesh_cache = {}
+        with contextlib.suppress(AttributeError):
+            dmg._inner_core_mesh_cache = mesh_cache
+    mkey = (with_vista, fine)
+    hit = mesh_cache.get(mkey)
+    if hit is not None:
+        return hit
+    # On the first fine pass (mask=4), pre-batch the coarse vista-free pair (mask=8/16) in
+    # the exact same single 31-direction ray pass so occ_tris is projected once per car.
+    if fine and (False, False) not in mesh_cache:
+        f_fine, r_fine = _build_unfiltered_pair(env, fine=True)
+        env_coarse = env if not with_vista else _get_env(dmg, with_vista=False)
+        if env_coarse is not None:
+            f_coarse, r_coarse = _build_unfiltered_pair(env_coarse, fine=False)
+            ff, rf, fc, rc = _batch_filter_meshes([f_fine, r_fine, f_coarse, r_coarse], env.occ_tris)
+            mesh_cache[mkey] = (ff, rf)
+            mesh_cache[(False, False)] = (fc, rc)
+            return ff, rf
+    f_m, r_m = _build_unfiltered_pair(env, fine=fine)
+    ff, rf = _batch_filter_meshes([f_m, r_m], env.occ_tris)
+    mesh_cache[mkey] = (ff, rf)
+    return ff, rf
 
 
 def append_inner_core(
@@ -2278,14 +3522,7 @@ def append_inner_core(
     if material not in getattr(builder, "layout", {}):
         return {}
     with_vista = vista is not None
-    cache = getattr(dmg, "_inner_core_env_cache", None)
-    if not isinstance(cache, dict):
-        cache = {}
-        with contextlib.suppress(AttributeError):
-            dmg._inner_core_env_cache = cache
-    if with_vista not in cache:
-        cache[with_vista] = build_core_envelope(dmg, with_vista=with_vista)
-    env: CoreEnvelope | None = cache[with_vista]
+    env = _get_env(dmg, with_vista=with_vista)
     if env is None:
         return {}
 
@@ -2298,23 +3535,24 @@ def append_inner_core(
 
     front_pair = (dmg._first((37,)) if callable(getattr(dmg, "_first", None)) else None) or dmg.chassis
     rear_pair = dmg.chassis
+    field_key = 0 if getattr(dmg, "_host_free_mesh", False) else id(damage_field)
+    emit_cache = getattr(dmg, "_inner_core_emit_cache", None)
+    if not isinstance(emit_cache, dict):
+        emit_cache = {}
+        with contextlib.suppress(AttributeError):
+            dmg._inner_core_emit_cache = emit_cache
 
-    front_mesh = _build_front_core(env, fine=fine)
-    rear_mesh = _build_rear_core(env, fine=fine)
-    for wi, w in enumerate(env.wheels):
-        ww = _build_wheel_well(env, wi, fine=fine)
-        if w.is_front:
-            front_mesh.extend(ww)
-        else:
-            rear_mesh.extend(ww)
+    ekey = (with_vista, fine, field_key, front_pair, rear_pair)
+    prepared_pair = emit_cache.get(ekey)
+    if prepared_pair is None:
+        front_mesh, rear_mesh = _get_filtered_meshes(dmg, env, with_vista=with_vista, fine=fine)
+        prep_f = _prepare_core_data(dmg, damage_field, env, front_mesh, front_pair, is_front=True)
+        prep_r = _prepare_core_data(dmg, damage_field, env, rear_mesh, rear_pair, is_front=False)
+        prepared_pair = (prep_f, prep_r)
+        emit_cache[ekey] = prepared_pair
 
-    front_mesh = _filter_visible_tris(front_mesh, env.occ_tris)
-    rear_mesh = _filter_visible_tris(rear_mesh, env.occ_tris)
-
-    n_front = _emit_core_sub(
-        dmg, builder, panel_subs, damage_field, env, front_mesh, front_pair, material, is_front=True
-    )
-    n_rear = _emit_core_sub(dmg, builder, panel_subs, damage_field, env, rear_mesh, rear_pair, material, is_front=False)
+    n_front = _encode_prepared_sub(dmg, builder, panel_subs, prepared_pair[0], front_pair, material)
+    n_rear = _encode_prepared_sub(dmg, builder, panel_subs, prepared_pair[1], rear_pair, material)
     counts = {"front_tris": n_front, "rear_tris": n_rear, "total_tris": n_front + n_rear}
     rep = getattr(dmg, "report", None)
     if isinstance(rep, dict):
