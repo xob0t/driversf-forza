@@ -183,6 +183,10 @@ class DamagePlan(
         self.swinging: set = set()  # doors/wings that are Forza parts (assignment): own transform slot
         self.report: dict = {"panels": {}}
         self._mirror_plan_report: dict = {}
+        self._inner_core_base_env: object | None = None
+        self._inner_core_env_cache: dict[bool, object] = {}
+        self._inner_core_mesh_cache: dict[tuple[bool, bool, int], object] = {}
+        self._inner_core_emit_cache: dict[tuple, object] = {}
 
     def _host_free_layout_with_front_struct(self, layout):
         """Restore `Fenders` `front_struct_fh4` triangles into `panel_tris[38]` for

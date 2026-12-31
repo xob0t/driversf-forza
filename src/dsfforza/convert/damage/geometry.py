@@ -548,6 +548,29 @@ class _GeometryMixin:
             panel_subs.setdefault(pair, []).append(sub)
             self.drawn.add(pair)
 
+    def append_inner_core(
+        self,
+        builder,
+        panel_subs: dict[tuple, list],
+        *,
+        mask: int,
+        lod: int,
+        vista=None,
+        exterior: bool = False,
+    ) -> None:
+        """Append procedural recessed `GLOBAL_Chassis_Simple` inner core + wheel-well housings."""
+        from dsfforza.convert.damage import inner_core
+
+        inner_core.append_inner_core(
+            self,
+            builder,
+            panel_subs,
+            mask=mask,
+            lod=lod,
+            vista=vista,
+            exterior=exterior,
+        )
+
     def full_lod(self, builder, part_lods: dict, mask: int, lod: int, **kwargs) -> None:
         """Full entry, one detail mask: per-panel MODL parts plus the merged part 0."""
         hf_plates = kwargs.pop("host_free_plates", None)
@@ -561,6 +584,9 @@ class _GeometryMixin:
             self.append_host_free_plates(builder, panel_subs, hf_plates, lod, exterior=False)
         if vista:
             vista.install(self, builder, panel_subs, kwargs["textures"])
+        append_ic = getattr(self, "append_inner_core", None)
+        if callable(append_ic):
+            append_ic(builder, panel_subs, mask=mask, lod=lod, vista=vista, exterior=False)
         for pair, subs in panel_subs.items():
             part = self.panels[pair].part if pair in self.panels else None
             if part is not None and part != 0:
@@ -573,6 +599,8 @@ class _GeometryMixin:
     def exterior(self, builder, lod: int, sections=None, *, vista=None, **kwargs) -> list:
         """Exterior entry: the merged body only (vanilla exteriors have no panel parts).
         sections: the body's sections to draw (default all; cockpit.chase leaves out the LOD-1 cabin)."""
+        from dsfforza.convert.forza2dsf.materials import EXTERIOR_MASK
+
         hf_plates = kwargs.pop("host_free_plates", None)
         panel_subs = self._geometry(
             builder, self.car.body if sections is None else sections, lod, self.ext_field, vista=vista, **kwargs
@@ -581,6 +609,9 @@ class _GeometryMixin:
             self.append_host_free_plates(builder, panel_subs, hf_plates, lod, exterior=True)
         if vista:
             vista.install(self, builder, panel_subs, kwargs["textures"])
+        append_ic = getattr(self, "append_inner_core", None)
+        if callable(append_ic):
+            append_ic(builder, panel_subs, mask=EXTERIOR_MASK, lod=lod, vista=vista, exterior=True)
         sources = [] if builder.dial_trace else None
         merged = self._merge(builder, panel_subs, sources=sources)
         drop = {id(s) for subs in panel_subs.values() for s in subs}
