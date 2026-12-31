@@ -910,6 +910,20 @@ def window_role(kind, shader, part):
 CHECK_LENS = object()
 
 
+def _art_slot_role(name, mat, sheets):
+    if name in ART and name != "gayge_001" and ART[name][0] in mat.params.parameters:
+        if ART[name][0] != OPACITY:
+            return "cockpit_badge"
+        state = art_opacity_state(mat, sheets)
+        if state == "cutout":
+            return "cockpit_badge"
+        if state == "transparent":
+            return None
+    if symbol_art(mat, sheets):
+        return "cockpit_badge"
+    return CHECK_LENS
+
+
 def _pre_lens_role(kind, part, name, mat, sheets=None):
     if kind == "TireCompound":
         return "tire"
@@ -930,8 +944,8 @@ def _pre_lens_role(kind, part, name, mat, sheets=None):
         return "drlbrakered"
     if gauge_art(mat, sheets):
         return "gauge_emissive"
-    if (name in ART and name != "gayge_001" and ART[name][0] in mat.params.parameters) or symbol_art(mat, sheets):
-        return "cockpit_badge"
+    if (art_role := _art_slot_role(name, mat, sheets)) is not CHECK_LENS:
+        return art_role
     if name == "backfacinggeo":
         return None
     if _has_cover_tint(mat) and (function := fh4_lamps.cover_function(kind, part, mat.params, name)):
@@ -2253,8 +2267,153 @@ def _valid_srgb_swatch(colour) -> tuple[int, int, int] | None:
     return None
 
 
+# int_ch1_normdiffuseopacity / w_int_ch1_normdiffuseopacity CarLightScenario.pc.pso
+# (CBMP @0x74c / @0x77c, TXMP @0x898 / @0x8f4, PS L110-127, L170-178; research/fh4-paint.md):
+# - [7].x (94634471): True -> T6[17] (3165326196) RGBA at UV0*[4].xy;
+#   False -> D = [0] (4111874494), opacity = T5[16].r (1770825295) at UV0*[4].zw (1334899531).
+# - [7].y (2560295535 IS_METAL): True -> D = 0, F0 = [1]*[2] (2395847380 or 2475239088 * 1559741323);
+#   False -> F0 = [3] (707099360).
+# - [8].y / [8].z (2797540840 USE_OPACITY): False forces opacity = 1.0.
+NDOP_SHADERS = frozenset({"int_ch1_normdiffuseopacity", "w_int_ch1_normdiffuseopacity"})
+NDOP_METAL_BASE = 2395847380
+NDOP_METAL_MULT = 1559741323
+NDOP_OPACITY_TILING = 1334899531
+_OPACITY_SWITCHES = (fh4_emblems.USE_OPACITY, 3417561480)
+
+# lod1interiorCarLightScenario.pc.pso (CBMP @0x5fc, TXMP @0x614, PS L104-108; research/fh4-paint.md):
+# T5[16] (2165207588 DIFFUSE): D = 0.6 * t16.rgb * (1 - t16.a),
+# F0 = clamp(t16.a, 0.005, (0.549585, 0.556114, 0.554256)), R = D * (1 - F0) + F0.
+LOD1_INTERIOR_SHADER = "lod1interior"
+_LOD1_INTERIOR_F0_MIN = 0.005
+_LOD1_INTERIOR_F0_MAX = (0.549585, 0.556114, 0.554256)
+
+
+def _opacity_texel00(ns, path: str) -> int | None:
+    """Cached red byte at texel (0, 0) for zero-tiled ART[OPACITY] masks."""
+    if not isinstance(ns, dict) or "Texture" not in ns or not isinstance(path, str) or not path:
+        return None
+    cache = ns.setdefault("opacity_t00", {})
+    key = path.replace("\\", "/").casefold()
+    if key not in cache:
+        data = fh4_calipers._load_dds_bytes(ns, path, {})
+        decoded = fh4_calipers._decode_dds_rgba(data) if data is not None else None
+        cache[key] = int(decoded[0][0, 0, 0]) if decoded is not None and decoded[0].size else None
+    return cache[key]
+
+
+def art_opacity_state(mat, sheets=None) -> str:
+    """Classify an ART[OPACITY] material as 'cutout', 'opaque', or 'transparent'.
+
+    Honors USE_OPACITY=False (PS forces opacity=1.0 -> 'opaque') and, when
+    USE_DIFFUSE_NORM (94634471) is not True (PS L112-118 skips T5[16] when True),
+    OPACITY_TILING=(0, 0) (all UVs sample texel (0, 0): >=128 -> 'opaque',
+    <128 -> 'transparent').
+    """
+    params = getattr(getattr(mat, "params", None), "parameters", None)
+    if not isinstance(params, dict):
+        return "cutout"
+    if any(getattr(params.get(sw), "value", None) is False for sw in _OPACITY_SWITCHES):
+        return "opaque"
+    if getattr(params.get(RAD_DIFFNORM_USE_MAP), "value", None) is not True and valid_tiling_vec(
+        params, NDOP_OPACITY_TILING
+    ) == (0.0, 0.0):
+        path = getattr(params.get(OPACITY), "path", None)
+        ns = getattr(sheets, "ns", None) if sheets is not None else None
+        t00 = _opacity_texel00(ns, path) if isinstance(path, str) and path else None
+        if t00 is None:
+            return "opaque"
+        return "opaque" if t00 >= 128 else "transparent"
+    return "cutout"
+
+
+def _ndop_swatch(ns, shader, params):
+    """Exact CarLightScenario reflectance for (w_)int_ch1_normdiffuseopacity."""
+    if not isinstance(params, dict):
+        return None
+    is_metal = getattr(params.get(LIGHTING_IS_METAL), "value", None)
+    if not isinstance(is_metal, bool):
+        return None
+    if is_metal:
+        base_key = LIGHTING_METAL_F0 if shader == "w_int_ch1_normdiffuseopacity" else NDOP_METAL_BASE
+        base = _rad_rgb(params, base_key)
+        mult = _rad_rgb(params, NDOP_METAL_MULT)
+        if base is None or mult is None:
+            return None
+        return fh4_forzavista.reflectance((0.0, 0.0, 0.0), tuple(a * b for a, b in zip(base, mult, strict=True)))
+    use_diff = getattr(params.get(RAD_DIFFNORM_USE_MAP), "value", None)
+    diel_f0 = _rad_rgb(params, RAD_DIFFNORM_DIELECTRIC_F0)
+    if not isinstance(use_diff, bool) or diel_f0 is None or any(c > 1.0 for c in diel_f0):
+        return None
+    diff = _metal_map_mean(ns, params.get(CARPAINT_DIFFUSE_TEX)) if use_diff else _rad_rgb(params, RAD_DIFFNORM_DIFFUSE)
+    if diff is None:
+        return None
+    return fh4_forzavista.reflectance(diff, diel_f0)
+
+
+def _decode_unorm_rgba_bytes(data: bytes | None) -> tuple[np.ndarray, np.ndarray] | None:
+    """Decode an UNORM/SRGB DX10 DDS to hardware-linear (rgb_f64, alpha_f64)."""
+    if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) < 148:
+        return None
+    if bytes(data[:4]) != b"DDS " or bytes(data[84:88]) != b"DX10":
+        return None
+    fmt = struct.unpack_from("<I", data, 128)[0]
+    if fmt not in UNORM_MASK_FORMATS:
+        return None
+    h, w = struct.unpack_from("<II", data, 12)
+    if w <= 0 or h <= 0:
+        return None
+    if fmt in (28, 29):
+        if len(data) < 148 + w * h * 4:
+            return None
+        rgba_u8 = np.frombuffer(data, np.uint8, w * h * 4, 148).reshape(h, w, 4)
+    else:
+        block_bytes = 8 if fmt in (71, 72, 80) else 16
+        if len(data) < 148 + ((w + 3) // 4) * ((h + 3) // 4) * block_bytes:
+            return None
+        decoded = fh4_calipers._decode_dds_rgba(bytes(data))
+        if decoded is None or decoded[0].shape[:2] != (h, w):
+            return None
+        rgba_u8 = decoded[0]
+    if fmt == 80:
+        rgb_lin = np.zeros((h, w, 3), dtype=np.float64)
+        rgb_lin[:, :, 0] = rgba_u8[:, :, 0].astype(np.float64) / 255.0
+        return rgb_lin, np.ones((h, w), dtype=np.float64)
+    alpha_lin = rgba_u8[:, :, 3].astype(np.float64) / 255.0
+    if fmt in SRGB_MASK_FORMATS:
+        return fh4_emblems._SRGB_TO_LINEAR[rgba_u8[:, :, :3]], alpha_lin
+    return rgba_u8[:, :, :3].astype(np.float64) / 255.0, alpha_lin
+
+
+def _lod1_interior_swatch(ns, params):
+    """Exact CarLightScenario reflectance for lod1interior from T5[16] (PS L104-108)."""
+    if not isinstance(ns, dict) or "Texture" not in ns or not isinstance(params, dict):
+        return None
+    path = getattr(params.get(DIFFUSE), "path", None)
+    if not isinstance(path, str) or not path:
+        return None
+    averages = ns.setdefault("lod1_interior_averages", {})
+    key = path.replace("\\", "/").casefold()
+    if key not in averages:
+        data = fh4_calipers._load_dds_bytes(ns, path, {})
+        decoded = _decode_unorm_rgba_bytes(data)
+        if decoded is None or not decoded[0].size:
+            averages[key] = None
+        else:
+            rgb_lin, alpha_lin = decoded
+            a = alpha_lin[:, :, None]
+            d = 0.6 * rgb_lin * (1.0 - a)
+            f0 = np.clip(a, _LOD1_INTERIOR_F0_MIN, _LOD1_INTERIOR_F0_MAX)
+            mean = (d * (1.0 - f0) + f0).mean(axis=(0, 1))
+            averages[key] = srgb_tint_rgb((float(mean[0]), float(mean[1]), float(mean[2])))
+    return averages[key]
+
+
 def _derived_swatch(ns, mat, shader, params):
     """Confirmed-static per-shader reflectance decoders; returns (handled, rgb)."""
+    if shader in NDOP_SHADERS:
+        return True, _ndop_swatch(ns, shader, params)
+    if shader == LOD1_INTERIOR_SHADER:
+        return True, _lod1_interior_swatch(ns, params)
     if shader in SPARE_TIRE_SHADERS:
         return True, _spare_tire_swatch(shader, params)
     if shader in RAD_DIFFNORM_TINTS:

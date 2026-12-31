@@ -1711,3 +1711,98 @@ Paired `--host-free` builds on `ocean` (`81e21c64` vs after) passed
   hood/side stripes), `HON_CivicGRC_H4_16` (clean alpha-weighted cutout rally
   decals), plus unchanged controls `POR_914_70` and `HON_CivicTypeR_18`
   (`changed_kinds=[]`).
+
+## Cabin white-material fixes: `int_ch1_normdiffuseopacity` / `ART[OPACITY]` and `lod1interior` (Part of #1240, confirmed-static)
+
+Disassembled `int_ch1_normdiffuseopacityCarLightScenario.pc.pso`,
+`w_int_ch1_normdiffuseopacityCarLightScenario.pc.pso`, and
+`lod1interiorCarLightScenario.pc.pso` from Steam `media/_library/Shaders.zip`
+(`tools/re/gpch.py`, `d3dcompiler_47`) and matched their `CBMP`/`TXMP` tables
+across all 759 stock FH4 player scenes.
+
+### 1. `int_ch1_normdiffuseopacity` & `ART[OPACITY]` cutouts (`materials.py`, `sheets.py`)
+
+`int_ch1_normdiffuseopacity` (`CBMP @0x74c`, 15 entries; `TXMP @0x898`, 3 entries)
+and `w_int_ch1_normdiffuseopacity` (`CBMP @0x77c`, `TXMP @0x8f4`, PS L110–127,
+L170–178):
+
+| Register / Slot | Hash (dec) | Type | Role in `CarLightScenario.pc.pso` |
+| --- | ---: | ---: | --- |
+| `CB0[0][0].xyz` | `4111874494` | 1 (Color) | `DIFFUSE_COLOR` (used when `[7].x` is `False` and `[7].y` is `False`) |
+| `CB0[0][1].xyz` | `2395847380` (`2475239088` on `w_`) | 1 (Color) | Metallic base factor when `[7].y` (`IS_METAL`) is `True` |
+| `CB0[0][2].xyz` | `1559741323` | 0 (Vector) | Metallic F0 multiplier (`F0 = [1] * [2]`, `D = 0` when `IS_METAL` is `True`) |
+| `CB0[0][3].xyz` | `707099360` | 1 (Color) | Dielectric F0 when `IS_METAL` is `False` |
+| `CB0[0][4].zw` | `1334899531` | 0 (Vector) | `OPACITY_TILING` (`UV0 * [4].zw` for `T5[16]`) |
+| `CB0[0][7].x` | `94634471` | 3 (Bool) | `USE_DIFFUSE_NORM`: `True` selects `T6[17]` (`3165326196`) RGBA and skips `T5[16]` |
+| `CB0[0][7].y` | `2560295535` | 3 (Bool) | `IS_METAL`: `True` sets `D = 0, F0 = [1] * [2]`; `False` uses dielectric `D` + `[3]` |
+| `CB0[0][8].y` (`[8].z` on `w_`) | `2797540840` | 3 (Bool) | `USE_OPACITY`: `False` forces opacity `= 1.0` |
+| `T5[16].r` | `1770825295` | 6 (Texture) | `OPACITY_MAP` sampled at `UV0 * [4].zw` when `[7].x` is `False` |
+
+* **`_ndop_swatch`**: When `[7].x` (`USE_DIFFUSE_NORM`) is `False`, evaluates
+  exact normal-incidence `reflectance(D, F0)` from `[1] * [2]` with `D = 0` when
+  `IS_METAL` is `True`, or `D = [0], F0 = [3]` when `IS_METAL` is `False` (and
+  linear mean of `T6[17]` when `[7].x` is `True` and `IS_METAL` is `False`).
+* **Active cutout gating (`art_opacity_state` / `_art_slot_role`)**: Only
+  routes `ART[OPACITY]` slots to `"cockpit_badge"` when opacity is genuinely
+  active (`USE_OPACITY` / `3417561480` is not `False`, and when `[7].x` is not
+  `True` and `OPACITY_TILING == (0, 0)` samples texel `(0, 0)` of `OPACITY_MAP`:
+  opaque `>= 128` falls through to opaque `interior` / `dsf_trim_art`;
+  transparent `< 128` suppresses with `None`). Fixes `55` non-cutout draws on
+  `31` cars (including `AUD_S1_15` `dashPad_a_LODS0` and
+  `centerStackStructure_a_LODS0`, whose `OPACITY_TILING = (0, 0)` sampled solid
+  opaque texel `255` as white cutout panels).
+* **Colour tinting & key separation (`Sheets._art_uv`, `Sheets.plan`)**: Every
+  `OPACITY` slot in `_art_uv()` now tints its RGB with `swatch(self.ns, mat)`
+  (falling back to `"white"` only when `swatch` is `None`), instead of hardcoding
+  `"white"` for all non-heater slots. `Sheets.paths` and `Sheets.plan` slot
+  counting key `ART[OPACITY]` entries by `(name, path, colour)` so distinct
+  swatches sharing one opacity texture (e.g. `AUD_S1_15` `symbols_embossed`
+  `(203, 203, 203)` vs `(57, 57, 57)`) get separate atlas cells without
+  overwriting each other (`62` cars gain split colour cells; `0` overflows).
+
+### 2. `lod1interior` DXBC reflectance decode (`materials.py`)
+
+`lod1interiorCarLightScenario.pc.pso` (`CBMP @0x5fc`, 1 entry; `TXMP @0x614`, 2
+entries; PS L104–108) samples `T5[16]` (`2165207588` `DIFFUSE`) and computes:
+
+```text
+D  = 0.6 * t16.rgb * (1 - t16.a)
+F0 = clamp(t16.a, 0.005, (0.549585, 0.556114, 0.554256))
+R  = D * (1 - F0) + F0
+```
+
+`_lod1_interior_swatch` decodes `T5[16]` directly (cached per car and texture
+path; handles DXGI 99 `BC7_UNORM_SRGB`, DXGI 98 `BC7_UNORM`, DXGI 72
+`BC1_UNORM_SRGB`, DXGI 71 `BC1_UNORM`, DXGI 77 `BC3_UNORM`, DXGI 28
+`R8G8B8A8_UNORM`, failing closed on missing or unreadable textures) and computes
+the linear area mean of `R`. Resolves `6,193 / 6,197` draws (`1,258,552` tris)
+across `753 / 759` stock player cars (the remaining `4` draws / `584` tris have
+missing texture paths in their Forza archives and fail closed).
+
+### 3. 759-car audit and paired `--host-free` verification (`25df22a2` vs after)
+
+Replayed all `759` stock FH4 player scenes on `ocean` (`nice -n 19`, `0` errors,
+`0` atlas overflows):
+
+| Fix | Before (`25df22a2`) | After |
+| --- | ---: | ---: |
+| 2A `ART[OPACITY]` active cutouts tinted by `swatch()` | 0 (all hardcoded `"white"`) | 342 cars (1,262 draws, 76,442 tris); 62 cars split colour keys |
+| 2A `USE_OPACITY=False` / `OPACITY_TILING=(0,0)` non-badge | 0 | 31 cars (55 draws, 4,840 tris) |
+| 2A `int_ch1_normdiffuseopacity` exact DXBC reflectance | 0 | 753 cars |
+| 2D `lod1interior` `T5[16]` DXBC decode | 0 resolved (6,197 unresolved / 1,259,136 tris) | 753 cars (6,193 draws, 1,258,552 tris; 4 missing-path fail-closed) |
+
+Paired `--host-free` fleet builds on `ocean` (`25df22a2` vs after) for `AUD_S1_15`,
+`POR_914_70`, and unchanged negative control `LEG_F40_19` passed
+`dsfcar.validate == []` on all `6` packages:
+
+* `LEG_F40_19` (negative control): `changed_vehc=[]`, byte-identical unpacked
+  `car.sp` (`15,462,400 B`), `0` changed pixels (`max_d = 0`) across `driver_dash`
+  and `full_lod2_front3q`.
+* `AUD_S1_15`: interior `cockpit_badge` `265 -> 234` tris (`-31` tris moved off
+  cutout badge back to opaque `_Interior`). ClearDay physical renders confirm
+  `cabin_wide` `1,725` px (`max_d = 185` — white dashboard-top cutout bar gone)
+  and `full_lod2_front3q` `4,448` px (`max_d = 168` — white LOD2 interior
+  replaced with dark charcoal).
+* `POR_914_70`: `driver_dash` `7,137` px (`max_d = 165` — hardcoded white
+  seatbelts fixed to charcoal) and `full_lod2_front3q` `7,765` px
+  (`max_d = 223` — white LOD2 interior fixed to dark charcoal).

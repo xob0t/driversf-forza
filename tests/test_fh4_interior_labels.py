@@ -335,8 +335,8 @@ class ViewSeparatedRouting(unittest.TestCase):
         self.assertEqual(int(sheet[ay : ay + 4, ax : ax + sub_w, 3].max()), 0)
         self.assertEqual(int(sheet[ay : ay + ah, ax + sub_w - 4 : ax + sub_w, 3].max()), 0)
         self.assertGreater(active_im.size[0], 0)
-        # Sibling (HEATER_USE_DIFFUSE=False) keeps its legacy white t16 opacity mask.
-        self.assertEqual(sibling_im.getpixel((0, 0)), (255, 255, 255, 255))
+        # Sibling (HEATER_USE_DIFFUSE=False) tints its t16 opacity mask with swatch() ((0, 255, 0)).
+        self.assertEqual(sibling_im.getpixel((0, 0)), (0, 255, 0, 255))
         self.assertEqual(sibling_im.getpixel((sub_w - 1, 0))[3], 0)
 
     def test_symbols_embossed_fails_closed_to_t16_when_t17_missing(self):
