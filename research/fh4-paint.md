@@ -1806,3 +1806,115 @@ Paired `--host-free` fleet builds on `ocean` (`25df22a2` vs after) for `AUD_S1_1
 * `POR_914_70`: `driver_dash` `7,137` px (`max_d = 165` — hardcoded white
   seatbelts fixed to charcoal) and `full_lod2_front3q` `7,765` px
   (`max_d = 223` — white LOD2 interior fixed to dark charcoal).
+
+## Exterior neutral bare-metal conductors routed to `chrome` (`GLOBAL_LOD_Chrome`, confirmed-static)
+
+Previously, `fh4/materials.py` (`ROLES`) mapped only the exact DCC slot name
+`"chrome"` to `"chrome"`. Every other exterior neutral bare-conductor slot
+(`ID10_metal_smooth`, `ID11_chrome`, `ID07_painted_metal_RGH`,
+`ID24_blackGlass`, `aluminum_rgh`, `chrome_satin`, `screw_003`, `weldSeam`,
+etc.) fell through `fallback_role()` to `"dsf_trim_art"`, where `swatch()`
+encoded specular normal-incidence reflectance $R = F_0 \approx 0.913$ (aluminum)
+as sRGB `(245, 246, 246)` or $F_0 \approx 0.55$ (chrome) as `(196, 197, 196)`.
+Under DSF's Lambertian `Chassis` shader, high diffuse albedo blows out to flat
+glowing white (for example, `MER_XClass_18`'s entire pickup bed tonneau cover
+`ID10_metal_smooth` + `rp=0x38` ridge overlay `ID24_blackGlass`, front grille
+bars, skid plate, side running boards `ID11_chrome`, door handles, and rear
+bumper chrome).
+
+### 1. Shared physical-conductor predicate (`fh4/materials.py`, re-exported in `fh4_forzavista.py`)
+
+Moved `_pure_metal_diffuse_f0(ns, mat)` and `is_pure_metal_chrome(ns, mat)`
+from `fh4_forzavista.py` into `fh4/materials.py` (re-exporting both in
+`fh4_forzavista.py` for SLOD and test compatibility), reusing the confirmed-static
+PBR conductor criterion from `research/fh4-forzavista.md`:
+
+* **Diffuse bound**: $0 \le \max(D) \le 0.02$ (zero diffuse on pure-metal,
+  clearcoat-metal, and metallic NDOP shaders, or Forza's `0.0048` black diffuse
+  floor on `int_simplediffuse` / `int_ch2_simplenormalao_glossvar*` /
+  `ch2diffnormglossalphaemissive`).
+* **Conductor $F_0$ floor**: $\min(F_0) \ge 0.50$ (above all dielectrics
+  $F_0 \le 0.08$ and dark gunmetals, capturing Fe `0.56`, Cr `0.55`, Ti `0.54`,
+  Ni `0.66`, Al `0.91`, Ag `0.97`).
+* **Achromatic guard**: $(\max(F_0) - \min(F_0)) \le 0.10 \cdot \max(F_0)$
+  because DSF's `GLOBAL_LOD_Chrome` / `GLOBAL_Chassis_Chrome` is achromatic,
+  keeping tinted conductors (brass, copper, gold) colored on the diffuse atlas.
+* **Paint/override guard**: fails closed (`False`) whenever `mat.primary_paint`
+  or `mat.mfr_solid_override` is `True`, and on any non-finite or boolean
+  parameter value.
+* **`(w_)int_ch1_normdiffuseopacity` extension**: added `_ndop_diffuse_f0`
+  matching `int_ch1_normdiffuseopacityCarLightScenario.pc.pso` and
+  `w_int_ch1_normdiffuseopacityCarLightScenario.pc.pso` (PS L122–127 above):
+  when `IS_METAL` (`2560295535`) is `True`, $D = (0, 0, 0)$ and
+  $F_0 = [1] \times [2]$ (`2395847380` on `int_ch1_normdiffuseopacity`,
+  `2475239088` on `w_int_ch1_normdiffuseopacity`, multiplied by `1559741323`).
+
+### 2. Exterior-only promotion, DriverEye isolation, and atlas hygiene (`fh4/materials.py`, `fh4/parts.py`)
+
+* **`_mesh_role` / `exterior_pure_metal`**: runs strictly after `role(...)`,
+  `hood_gauge_cover`, `passive_lamp_lens`, `cockpit_backfacing_role`, and
+  `backing_technique(...)`, promoting only exterior (`bool(lods)`) fallback
+  `dsf_trim_art` draws matching `is_pure_metal_chrome(sheets.ns, mat)` to
+  `"chrome"`. Higher-priority roles (`body_fh4`, `window`, `black_glass`,
+  `fh4_reflector`, `detail_glass_fh4`, emitters, `interior`) and planned
+  `fh4_ext_badges` routes (`_exterior_draw` overrides `tech` with
+  `route.material`) keep precedence. Both opaque `rp=0x11` and unclaimed
+  `rp=0x38` bare-metal overlays are promoted.
+* **DriverEye isolation (`_view_roles`, `read_parts`)**: for shared draws with
+  both `lods` and `driver=True` (`5,109` draws across `701` cars, e.g. wing
+  mirrors, pillars, doorsills), exterior LODs receive `"chrome"` while
+  DriverEye keeps `drv_tech = "dsf_trim_art"` and its original diffuse swatch
+  UV0.
+* **Atlas hygiene**: exterior-only promoted draws (`drv_tech != tech and not
+  driver`) pass `chrome=True` to `mesh_data(...)`, avoiding dead solid swatch
+  allocations in `Sheets.cells` while leaving existing `ROLES["chrome"]` draws
+  and shared DriverEye draws untouched.
+
+### 3. 759-car stock audit and paired `--host-free` verification (`3fa2df0c` vs after)
+
+Replayed all `759` stock FH4 player scenes on `ocean` (`nice -n 19`, `0` errors):
+
+| Metric | Result |
+| --- | ---: |
+| Promoted player cars (`rp=0x38` cars) | **753 / 759** (`701`) |
+| Promoted draws (`rp=0x11` / unclaimed `rp=0x38`) | **29,422** (`20,833` / `8,589`) |
+| Promoted triangles (total / LOD1) | `5,428,557` / `4,685,526` |
+| Shared exterior+DriverEye draws kept intact in DriverEye | `5,109` (`0` cabin diffs across all `759` cars) |
+| Dead swatch cells saved (`Sheets.cells`) | `268` across `235` cars (`0` grew; peak `85 -> 84`) |
+| False positives (`carpaint*` / tinted metal / badge override) | `0` / `0` / `0` |
+
+Breakdown of the `29,422` promoted exterior draws by shader:
+`ext_simplemetal` (`9,859`), `m_ch1normglossalphaemissive` (`9,615`),
+`m_ch2normglossalphaemissive` (`6,841`), `int_simplediffuse` (`972`),
+`int_ch1_normdiffuseopacity` (`833`), `int_ch2_simplenormalao_glossvar` (`681`),
+`int_m_ch1normglossalphaemissive` (`342`), `int_m_ch2normglossalphaemissive`
+(`191`), `clc_ch2norm_ch1knockoutmask` (`50`), `w_int_ch1_normdiffuseopacity`
+(`22`), `int_ch2_dualmetal_rtintmap` (`12`), `int_clc_metalch2normalch1mask`
+(`4`).
+
+Paired `--host-free` builds on `ocean` (`3fa2df0c` vs after):
+
+* **Xbox control (`ACU_IntegraR_01@fm4`)**: 100% byte-identical
+  (`dngvehicles.sp` SHA-256 `665004990306c025a74081f89d6466053baa38f56a7e7470ade620b9ceb661db`).
+* **5 FH4 cars** (`MER_XClass_18`, `FOR_SVTRaptor_12`, `AUD_S1_15`,
+  `FER_355Berlinetta_94`, and white `carpaint_standard` trim control
+  `FOR_MustangGT500_13`): all `10` packages pass `dsfcar.validate == []`.
+  ClearDay physical renders confirm `0` changed pixels (`max_d = 0`) in
+  DriverEye (`entry="interior"`) on all `5` cars:
+  - `MER_XClass_18`: `bed_high` `20,970` px (`max_d = 252`), `rear3q`
+    `12,290` px (`max_d = 231`), `front3q` `9,374` px (`max_d = 236`), `side`
+    `8,697` px (`max_d = 231`) — tonneau cover (`ID10_metal_smooth` +
+    `ID24_blackGlass`), grille bars, front skid plate, running boards
+    (`ID11_chrome`), door handles, and rear bumper step draw as metallic chrome
+    while dark satin dielectric `ID15_metal_satin` stays unchanged;
+  - `FOR_SVTRaptor_12`: `side` `7,082` px (`max_d = 234`), `front3q` `6,633` px
+    (`max_d = 241`), `rear3q` `5,047` px (`max_d = 251`), `bed_high` `4,549` px
+    (`max_d = 246`) — skid plate and running boards draw as chrome with cutout
+    livery graphics intact;
+  - `FER_355Berlinetta_94`: `rear3q` `166` px (`max_d = 99`), `front3q` `145`
+    px (`max_d = 95`), `side` `10` px (`max_d = 95`);
+  - `AUD_S1_15`: `0` changed pixels across `front3q`, `rear3q`, `side`, and
+    `drivereye`;
+  - `FOR_MustangGT500_13` (white `carpaint_standard` trim control): `0` changed
+    pixels in `front3q`, `side`, and `drivereye` (white racing stripes intact;
+    `136` px rear bare-metal trim in `rear3q`).

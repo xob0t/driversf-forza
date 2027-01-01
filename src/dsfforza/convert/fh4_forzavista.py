@@ -36,17 +36,6 @@ BONES = {
 _LIDS = {"hoodliner": ("boneHood", "hoodmount"), "trunkliner": ("boneTrunk", "trunkmount")}
 # Rigid bay and mount assemblies whose Z centroid decides front structure (37) vs chassis (38).
 _BAY_ASSEMBLIES = frozenset({"engine", "enginebay", "trunkbay", "hoodmount", "trunkmount"})
-# Physical conductor vs dielectric bounds confirmed across all 759 FH4 player cars
-# (26,824 fixed SLOD draws; research/fh4-forzavista.md):
-# - Pure bare metals have D == 0 (metal/CLC shaders) or Forza's 0.0048 black diffuse floor
-#   (3,020 / 3,036 low-diffuse high-F0 draws on dielectric-capable shaders), <= 0.02.
-# - Physical PBR bare conductors (Fe 0.56, Cr 0.55, Ti 0.54, Ni 0.66, Al 0.91, Ag 0.97)
-#   satisfy min(F0) >= 0.50 (above all dielectrics F0 <= 0.08 and dark gunmetals).
-# - DSF GLOBAL_LOD_Chrome / GLOBAL_Chassis_Chrome is achromatic (SSIC grey ramp), so
-#   restrict to neutral conductors ((max - min) / max <= 0.10) to keep brass/copper/gold colored.
-_PURE_METAL_DIFFUSE_MAX = 0.02
-_PURE_METAL_F0_MIN = 0.50
-_PURE_METAL_CHROMA_MAX = 0.10
 
 
 @dataclass
@@ -153,7 +142,7 @@ def _map_average(ns, field, *, mask=False):
     # Repeated LODs and multiple assemblies share these source textures.
     # reader() creates a new namespace per car. Retain only the linear mean.
     path = getattr(field, "path", None)
-    if not path:
+    if not path or not isinstance(ns, dict):
         return None
     averages = ns.setdefault("surface_averages", {})
     key = path.casefold(), mask
@@ -232,111 +221,18 @@ def swatch(ns, mat):
     return fh4.swatch(ns, mat) or (255, 255, 255)
 
 
-def _vec3_value(fields: dict, key: int) -> tuple[float, float, float] | None:
-    val = getattr(fields.get(key), "value", None)
-    if not val or len(val) < 3:
-        return None
-    return float(val[0]), float(val[1]), float(val[2])
-
-
-def _vec3_product(fields: dict, a: int, b: int) -> tuple[float, float, float] | None:
-    va, vb = _vec3_value(fields, a), _vec3_value(fields, b)
-    return (va[0] * vb[0], va[1] * vb[1], va[2] * vb[2]) if va and vb else None
-
-
-def _metal_prog_f0(ns, shader: str, fields: dict) -> tuple[float, float, float] | None:
-    ch1 = shader in ("int_m_ch1normglossalphaemissive", "m_ch1normglossalphaemissive")
-    colour = _vec3_value(fields, em.COLOUR)
-    multiplier = _vec3_value(fields, em.MULTIPLIER)
-    if getattr(fields.get(em.DIFFUSE_MAP if ch1 else em.CH2_DIFFUSE), "value", None) is True:
-        avg = _map_average(ns, fields.get(1284940182))
-        colour = (float(avg[0]), float(avg[1]), float(avg[2])) if avg is not None and len(avg) >= 3 else None
-    if colour is None or multiplier is None:
-        return None
-    f0_arr = np.multiply(colour, multiplier)
-    if getattr(fields.get(em.LERP if ch1 else em.CH2_LERP), "value", None) is True:
-        low = _vec3_value(fields, em.FIRST)
-        if low is None:
-            return None
-        if not np.array_equal(low, f0_arr):
-            weight = _map_average(ns, fields.get(em.GLOSS), mask=True)
-            if weight is None:
-                return None
-            f0_arr = np.asarray(low) + weight * (f0_arr - np.asarray(low))
-    return float(f0_arr[0]), float(f0_arr[1]), float(f0_arr[2])
-
-
-def _clc_metal_diffuse_f0(
-    ns, shader: str, fields: dict
-) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
-    # Clean clearcoat-metal branches (fh4/materials.py CLC_METAL_SHADERS and
-    # fh4_calipers.py clc_metalch2normalch1mask PS 148-211, 800-829, 1847-1858).
-    if shader == "clc_metalch2normalch1mask":
-        dv = _vec3_value(fields, 1940513503)
-        spec = _vec3_product(fields, 2475239088, 2221386404)
-        w = getattr(fields.get(2263846833), "value", None)
-        if dv is None or spec is None or not isinstance(w, (int, float)) or isinstance(w, bool):
-            return None
-        wf = float(w)
-        if not (0.0 <= wf <= 1.0):
-            return None
-        om = 1.0 - wf
-        return (om * dv[0], om * dv[1], om * dv[2]), (wf * spec[0], wf * spec[1], wf * spec[2])
-    if shader == "int_clc_metalch2normalch1mask" and getattr(fields.get(em.EMISSION), "value", None) is not False:
-        return None
-    if getattr(fields.get(1812199748), "value", None) is not False:
-        return None
-    c0 = _vec3_value(fields, 2475239088)
-    if shader == "int_clc_metalch2normalch1mask" and getattr(fields.get(1312426078), "value", None) is True:
-        avg = _map_average(ns, fields.get(3878017450))
-        tint = (float(avg[0]), float(avg[1]), float(avg[2])) if avg is not None and len(avg) >= 3 else None
-    else:
-        tint = _vec3_value(fields, 1472405926)
-    return ((0.0, 0.0, 0.0), (c0[0] * tint[0], c0[1] * tint[1], c0[2] * tint[2])) if c0 and tint else None
-
-
 def _pure_metal_diffuse_f0(ns, mat) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
-    """Decode linear `(diffuse, F0)` for SLOD shaders with statically verified PBR inputs."""
-    params = getattr(mat, "params", None)
-    shader = getattr(params, "shader_name", None)
-    fields = getattr(params, "parameters", None)
-    if not shader or not isinstance(fields, dict):
-        return None
-    if shader in _INTERIOR:
-        d_key, f_key, scale = _INTERIOR[shader]
-        dv = _vec3_value(fields, d_key)
-        f0 = _vec3_product(fields, f_key, scale) if scale else _vec3_value(fields, f_key)
-        return (dv, f0) if dv and f0 else None
-    if shader == "ch2diffnormglossalphaemissive":
-        dv, f0 = _vec3_value(fields, 4015836681), _vec3_product(fields, em.COLOUR, em.MULTIPLIER)
-        return (dv, f0) if dv and f0 else None
-    if shader == "ext_simplemetal":
-        f0 = _vec3_product(fields, em.COLOUR, 2475239088)
-        return ((0.0, 0.0, 0.0), f0) if f0 else None
-    if shader in _METALS or shader == "m_ch1normglossalphaemissive":
-        f0 = _metal_prog_f0(ns, shader, fields)
-        return ((0.0, 0.0, 0.0), f0) if f0 else None
-    if shader in ("clc_ch2norm_ch1knockoutmask", "int_clc_metalch2normalch1mask", "clc_metalch2normalch1mask"):
-        return _clc_metal_diffuse_f0(ns, shader, fields)
-    return None
+    """Shared pure-metal `(diffuse, F0)` decoder (lives in `fh4/materials.py`)."""
+    from dsfforza.convert.fh4.materials import _pure_metal_diffuse_f0 as _impl
+
+    return _impl(ns, mat)
 
 
 def is_pure_metal_chrome(ns, mat) -> bool:
-    """True when `mat` is a neutral high-reflectance bare conductor that should draw on
-    DSF's shared chrome (`GLOBAL_LOD_Chrome` / `GLOBAL_Chassis_Chrome`) instead of baking
-    its specular `F0` as bright chalk-white on the flat diffuse palette."""
-    res = _pure_metal_diffuse_f0(ns, mat)
-    if res is None:
-        return False
-    diffuse, f0 = res
-    if not all(math.isfinite(x) for x in (*diffuse, *f0)):
-        return False
-    if max(diffuse) > _PURE_METAL_DIFFUSE_MAX:
-        return False
-    lo_f0, hi_f0 = min(f0), max(f0)
-    if lo_f0 < _PURE_METAL_F0_MIN or hi_f0 <= 0.0:
-        return False
-    return (hi_f0 - lo_f0) <= _PURE_METAL_CHROMA_MAX * hi_f0
+    """Shared neutral bare-conductor predicate (lives in `fh4/materials.py`)."""
+    from dsfforza.convert.fh4.materials import is_pure_metal_chrome as _impl
+
+    return _impl(ns, mat)
 
 
 # CarLightScenario PS inputs, indexed by CBMP/TXMP hash. The artwork

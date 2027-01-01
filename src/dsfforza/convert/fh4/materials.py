@@ -1035,7 +1035,7 @@ def hood_gauge_cover(kind, part, mat, render_pass):
     return kind == "Hood" and not part.startswith("damage") and clear_simple_gauge_glass(mat, render_pass)
 
 
-def _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets, *, model=None):
+def _mesh_role_base(kind, part, mesh, mat, lods, driver, inserts, sheets, *, model=None):
     source = (model, mesh) if model is not None else None
     insert = lods and kind == "Windows" and part in inserts and mat.params.shader_name == "int_simpleglass"
     tech = "window" if insert else role(kind, part, mat, sheets=sheets, source=source)
@@ -1061,6 +1061,21 @@ def _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets, *, model=No
         if tech:
             return tech, [], True
     return backing_technique(tech, mat.params), lods, False
+
+
+def exterior_pure_metal(tech: str | None, lods, mat, sheets) -> bool:
+    """True when an exterior fallback `dsf_trim_art` draw is a neutral bare conductor."""
+    if not lods or tech != "dsf_trim_art":
+        return False
+    ns = getattr(sheets, "ns", None) if sheets is not None else None
+    return is_pure_metal_chrome(ns, mat)
+
+
+def _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets, *, model=None):
+    tech, exterior, deferred = _mesh_role_base(kind, part, mesh, mat, lods, driver, inserts, sheets, model=model)
+    if not deferred and exterior_pure_metal(tech, exterior, mat, sheets):
+        return "chrome", exterior, False
+    return tech, exterior, deferred
 
 
 def backing_technique(tech, params):
@@ -2324,6 +2339,146 @@ def art_opacity_state(mat, sheets=None) -> str:
             return "opaque"
         return "opaque" if t00 >= 128 else "transparent"
     return "cutout"
+
+
+# Physical conductor vs dielectric bounds confirmed across all 759 FH4 player cars
+# (research/fh4-forzavista.md, research/fh4-paint.md):
+# - Pure bare metals have D == 0 (metal/CLC/NDOP shaders) or Forza's 0.0048 black
+#   diffuse floor (<= 0.02) on dielectric-capable shaders.
+# - Physical PBR bare conductors (Fe 0.56, Cr 0.55, Ti 0.54, Ni 0.66, Al 0.91, Ag 0.97)
+#   satisfy min(F0) >= 0.50 (above all dielectrics F0 <= 0.08 and dark gunmetals).
+# - DSF GLOBAL_LOD_Chrome / GLOBAL_Chassis_Chrome is achromatic (SSIC grey ramp), so
+#   restrict to neutral conductors ((max - min) / max <= 0.10) to keep brass/copper/gold colored.
+_PURE_METAL_DIFFUSE_MAX = 0.02
+_PURE_METAL_F0_MIN = 0.50
+_PURE_METAL_CHROMA_MAX = 0.10
+
+
+def _vec3_value(fields: dict, key: int) -> tuple[float, float, float] | None:
+    val = getattr(fields.get(key), "value", None)
+    if val is None or isinstance(val, (str, bytes)) or len(val) < 3:
+        return None
+    nums = [_finite_nonbool(val[i]) for i in range(3)]
+    if any(n is None for n in nums):
+        return None
+    return nums[0], nums[1], nums[2]
+
+
+def _vec3_product(fields: dict, a: int, b: int) -> tuple[float, float, float] | None:
+    va, vb = _vec3_value(fields, a), _vec3_value(fields, b)
+    return (va[0] * vb[0], va[1] * vb[1], va[2] * vb[2]) if va and vb else None
+
+
+def _metal_prog_f0(ns, shader: str, fields: dict) -> tuple[float, float, float] | None:
+    ch1 = shader in ("int_m_ch1normglossalphaemissive", "m_ch1normglossalphaemissive")
+    colour = _vec3_value(fields, fh4_emblems.COLOUR)
+    multiplier = _vec3_value(fields, fh4_emblems.MULTIPLIER)
+    if getattr(fields.get(fh4_emblems.DIFFUSE_MAP if ch1 else fh4_emblems.CH2_DIFFUSE), "value", None) is True:
+        avg = fh4_forzavista._map_average(ns, fields.get(METAL_TINT_MAP))
+        colour = (float(avg[0]), float(avg[1]), float(avg[2])) if avg is not None and len(avg) >= 3 else None
+    if colour is None or multiplier is None:
+        return None
+    f0_arr = np.multiply(colour, multiplier)
+    if getattr(fields.get(fh4_emblems.LERP if ch1 else fh4_emblems.CH2_LERP), "value", None) is True:
+        low = _vec3_value(fields, fh4_emblems.FIRST)
+        if low is None:
+            return None
+        if not np.array_equal(low, f0_arr):
+            weight = fh4_forzavista._map_average(ns, fields.get(fh4_emblems.GLOSS), mask=True)
+            if weight is None:
+                return None
+            f0_arr = np.asarray(low) + weight * (f0_arr - np.asarray(low))
+    return float(f0_arr[0]), float(f0_arr[1]), float(f0_arr[2])
+
+
+def _clc_metal_diffuse_f0(
+    ns, shader: str, fields: dict
+) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
+    # Clean clearcoat-metal branches (CLC_METAL_SHADERS and
+    # fh4_calipers.py clc_metalch2normalch1mask PS 148-211, 800-829, 1847-1858).
+    if shader == "clc_metalch2normalch1mask":
+        dv = _vec3_value(fields, 1940513503)
+        spec = _vec3_product(fields, LIGHTING_METAL_F0, 2221386404)
+        wf = _finite_nonbool(getattr(fields.get(2263846833), "value", None))
+        if dv is None or spec is None or wf is None or not (0.0 <= wf <= 1.0):
+            return None
+        om = 1.0 - wf
+        return (om * dv[0], om * dv[1], om * dv[2]), (wf * spec[0], wf * spec[1], wf * spec[2])
+    if (
+        shader == "int_clc_metalch2normalch1mask"
+        and getattr(fields.get(fh4_emblems.EMISSION), "value", None) is not False
+    ):
+        return None
+    if getattr(fields.get(CLC_NORMAL_ALPHA_F0), "value", None) is not False:
+        return None
+    c0 = _vec3_value(fields, LIGHTING_METAL_F0)
+    if (
+        shader == "int_clc_metalch2normalch1mask"
+        and getattr(fields.get(INT_CLC_TINT_MAP_SWITCH), "value", None) is True
+    ):
+        avg = fh4_forzavista._map_average(ns, fields.get(INT_CLC_TINT_MAP))
+        tint = (float(avg[0]), float(avg[1]), float(avg[2])) if avg is not None and len(avg) >= 3 else None
+    else:
+        tint = _vec3_value(fields, CLC_SPECULAR_TINT)
+    return ((0.0, 0.0, 0.0), (c0[0] * tint[0], c0[1] * tint[1], c0[2] * tint[2])) if c0 and tint else None
+
+
+def _ndop_diffuse_f0(shader: str, fields: dict) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
+    # (w_)int_ch1_normdiffuseopacity CarLightScenario.pc.pso PS L122-127
+    # (research/fh4-paint.md): IS_METAL=True sets D=0 and F0=[1]*[2].
+    if getattr(fields.get(LIGHTING_IS_METAL), "value", None) is not True:
+        return None
+    base_key = LIGHTING_METAL_F0 if shader == "w_int_ch1_normdiffuseopacity" else NDOP_METAL_BASE
+    f0 = _vec3_product(fields, base_key, NDOP_METAL_MULT)
+    return ((0.0, 0.0, 0.0), f0) if f0 else None
+
+
+def _pure_metal_diffuse_f0(ns, mat) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
+    """Decode linear `(diffuse, F0)` for FH4 shaders with statically verified PBR inputs."""
+    params = getattr(mat, "params", None)
+    shader = getattr(params, "shader_name", None)
+    fields = getattr(params, "parameters", None)
+    if not shader or not isinstance(fields, dict):
+        return None
+    if shader in fh4_forzavista._INTERIOR:
+        d_key, f_key, scale = fh4_forzavista._INTERIOR[shader]
+        dv = _vec3_value(fields, d_key)
+        f0 = _vec3_product(fields, f_key, scale) if scale else _vec3_value(fields, f_key)
+        return (dv, f0) if dv and f0 else None
+    if shader == "ch2diffnormglossalphaemissive":
+        dv, f0 = _vec3_value(fields, 4015836681), _vec3_product(fields, fh4_emblems.COLOUR, fh4_emblems.MULTIPLIER)
+        return (dv, f0) if dv and f0 else None
+    if shader == "ext_simplemetal":
+        f0 = _vec3_product(fields, fh4_emblems.COLOUR, LIGHTING_METAL_F0)
+        return ((0.0, 0.0, 0.0), f0) if f0 else None
+    if shader in fh4_forzavista._METALS or shader == "m_ch1normglossalphaemissive":
+        f0 = _metal_prog_f0(ns, shader, fields)
+        return ((0.0, 0.0, 0.0), f0) if f0 else None
+    if shader in ("clc_ch2norm_ch1knockoutmask", "int_clc_metalch2normalch1mask", "clc_metalch2normalch1mask"):
+        return _clc_metal_diffuse_f0(ns, shader, fields)
+    if shader in NDOP_SHADERS:
+        return _ndop_diffuse_f0(shader, fields)
+    return None
+
+
+def is_pure_metal_chrome(ns, mat) -> bool:
+    """True when `mat` is a neutral high-reflectance bare conductor that should draw on
+    DSF's shared chrome (`GLOBAL_LOD_Chrome` / `GLOBAL_Chassis_Chrome`) instead of baking
+    its specular `F0` as bright chalk-white on the flat diffuse palette."""
+    if getattr(mat, "primary_paint", False) or getattr(mat, "mfr_solid_override", False):
+        return False
+    res = _pure_metal_diffuse_f0(ns, mat)
+    if res is None:
+        return False
+    diffuse, f0 = res
+    if not all(math.isfinite(x) for x in (*diffuse, *f0)):
+        return False
+    if min(diffuse) < 0.0 or max(diffuse) > _PURE_METAL_DIFFUSE_MAX:
+        return False
+    lo_f0, hi_f0 = min(f0), max(f0)
+    if lo_f0 < _PURE_METAL_F0_MIN or hi_f0 <= 0.0:
+        return False
+    return (hi_f0 - lo_f0) <= _PURE_METAL_CHROMA_MAX * hi_f0
 
 
 def _ndop_swatch(ns, shader, params):
