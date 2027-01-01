@@ -42,7 +42,8 @@ from .materials import (
     PANELS,
     SIZE,
     WINDSCREEN_LIVERY,
-    _mesh_role,
+    _mesh_role_base,
+    exterior_pure_metal,
     inner_panes,
     pane_position,
     part_type,
@@ -694,25 +695,31 @@ def _exterior_draw(tech, vertices, route):
 
 def _view_roles(kind, part, mesh, mat, lods, driver, inserts, sheets, routes, *, model=None):
     if defroster_overlay(kind, part, mesh, mat):
-        return None, [], False, None, None
-    tech, exterior, deferred = _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets, model=model)
+        return None, [], False, None, None, None
+    base_tech, exterior, deferred = _mesh_role_base(kind, part, mesh, mat, lods, driver, inserts, sheets, model=model)
+    promoted = not deferred and exterior_pure_metal(base_tech, exterior, mat, sheets)
+    tech = "chrome" if promoted else base_tech
     # Badge routes override DCC names independently in each view.
     route = routes.get(id(mesh))
     cockpit = tech if deferred else None
     if not tech and driver and id(mesh) in sheets.cabin_routes:
         # A badge may have an otherwise suppressed slot (gls_clear).
-        return fm.CABIN_BADGES, [], True, None, None
+        return fm.CABIN_BADGES, [], True, None, None, fm.CABIN_BADGES
     if (
         not tech
         and driver
         and isinstance(sheets.cabin_emboss, fh4_emboss.CabinEmbossPlan)
         and (emb := sheets.cabin_emboss.routes.get(id(mesh)))
     ):
-        return (fh4_emboss.EMBOSS_CUTOUT if emb.is_cutout else fh4_emboss.EMBOSS_OPAQUE), [], True, None, None
+        emb_tech = fh4_emboss.EMBOSS_CUTOUT if emb.is_cutout else fh4_emboss.EMBOSS_OPAQUE
+        return emb_tech, [], True, None, None, emb_tech
     if deferred or not tech:
         tech = route.material if route is not None else None
-        exterior, driver = lods, False
-    return tech, exterior, driver, cockpit, route
+        exterior, driver, promoted = lods, False, False
+    # Shared exterior/DriverEye meshes render chrome outside while keeping the
+    # pre-promotion technique and diffuse swatch in the DriverEye cockpit.
+    drv_tech = base_tech if promoted else tech
+    return tech, exterior, driver, cockpit, route, drv_tech
 
 
 def _emit_lod_with_inner_backing(
@@ -1644,7 +1651,7 @@ def read_parts(
         _fork_rear_wheel(sections, shared=shared, kind=kind)
         for mesh, part, mat, lods, driver in selected_meshes(kind, model, mask, panes):
             name = "rear_wheel" if rear else section_for_mesh(kind, part, model, mesh, pivots, articulated=has_clips)
-            tech, lods, driver, deferred, route = _view_roles(
+            tech, lods, driver, deferred, route, drv_tech = _view_roles(
                 kind, part, mesh, mat, lods, driver, inserts, sheets, routes, model=model
             )
             name = _window_section_name(kind, part, mat, name, tech, panels)
@@ -1671,7 +1678,7 @@ def read_parts(
                 and mesh is face.mesh
                 and driver
                 and kind == "Gauges"
-                and tech == "interior"
+                and drv_tech == "interior"
                 and lods == [1]
             )
             alpha_cells, alpha_sheets = _dial_alpha_maps(sheets)
@@ -1682,8 +1689,9 @@ def read_parts(
                 or (driver and ((id(model), id(mesh)) in alpha_cells or (id(model), id(mesh)) in alpha_sheets))
             )
             decoded = decode(model, mesh, shift) if need_decode else None
-            # Exterior decals read UV1. Reuse chrome's unused UV0 placeholder
-            # unless this draw also needs a real swatch in the driver view.
+            # Exterior decals and promoted bare-metal chrome draws read UV1 or
+            # CHROME_UV. Reuse chrome's unused UV0 placeholder unless this draw
+            # also needs a real swatch in the driver view.
             xyz, vertices, indices, badge = mesh_data(
                 model,
                 mesh,
@@ -1693,7 +1701,8 @@ def read_parts(
                 sheets,
                 lamp_lens=tech == "detail_glass_fh4",
                 lamp=fm.classify(tech) == (fm.TEXTURED, fm.LIGHTS),
-                chrome=(route is not None and not driver)
+                chrome=(drv_tech != tech and not driver)
+                or (route is not None and not driver)
                 or (not lods and driver and id(mesh) in sheets.cabin_routes)
                 or tech == fm.CABIN_BADGES
                 or tech in fh4_emboss.EMBOSS_MATERIALS
@@ -1703,7 +1712,7 @@ def read_parts(
             if not len(indices) or (kind == "Dash" and detached_dash(xyz, indices, hubs)):
                 continue
             if badge:
-                tech = "cockpit_badge"
+                tech = drv_tech = "cockpit_badge"
             dial = (
                 face.vertex_uv(mesh, model.uvs[0][decoded[2] : decoded[2] + len(xyz)], indices)
                 if private and indices is decoded[3] and len(xyz) == len(decoded[0])
@@ -1755,7 +1764,7 @@ def read_parts(
                 inner_backing=inner_backing,
             )
             if driver and kind == "Dash" and part in inputs and part in pivots:
-                _add_mesh(cabin, part + "_min", 0, tech, vertices, indices)
+                _add_mesh(cabin, part + "_min", 0, drv_tech, vertices, indices)
                 continue
             if driver:
                 _emit_driver_mesh(
@@ -1766,7 +1775,7 @@ def read_parts(
                     part=part,
                     mat=mat,
                     name=name,
-                    tech=tech,
+                    tech=drv_tech,
                     model=model,
                     mesh=mesh,
                     xyz=xyz,
