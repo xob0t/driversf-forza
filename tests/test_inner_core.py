@@ -1360,6 +1360,116 @@ class TestInnerCore(unittest.TestCase):
         )
         self.assertEqual(alive_p_py, [False, True])
 
+    def test_inboard_wheelwell_rails_excluded_from_x_side_only_for_enclosed_wheels(self) -> None:
+        # Enclosed sedan with an inboard role-37 frame rail inside the front wheel-arch cavity
+        # (x = 0.50 < |hx| - hw = 0.64, z in [1.10, 1.60], y in [0.15, 0.65]).
+        secs, roles = _closed_sedan_sections()
+        secs.append(_box_section("inboard_rail", (0.42, 0.18, 1.12), (0.52, 0.62, 1.58), subdiv=3))
+        roles["inboard_rail"] = 37
+        dmg = _make_synthetic_plan(secs, roles, wheels=_standard_wheel_boxes())
+        env = inner_core.build_core_envelope(dmg, with_vista=False)
+        self.assertIsNotNone(env)
+        assert env is not None
+        self.assertTrue(env.enclosed[0][0])
+        # Direct mask check: sample inside wheel arch cavity inboard of tyre inner face (0.64) is masked,
+        # while exterior fender skin at x = 0.95 is NOT masked.
+        pts = np.array([[0.52, 0.34, 1.35], [0.95, 0.34, 1.35], [0.52, 0.34, 2.15]], dtype=np.float64)
+        masked = inner_core._inboard_wheelwell_side_mask(pts, env.wheels, env.enclosed, +1.0)
+        self.assertEqual(masked.tolist(), [True, False, False])
+        # x_side_pos at the wheel center stays on the exterior body skin (~0.95), never snapping to 0.52.
+        xp = env.x_side_pos.get(0.34, 1.35)
+        self.assertTrue(math.isfinite(xp))
+        self.assertGreater(xp, 0.90)
+        # Open-wheel car (enclosed == False): inboard fuselage is NEVER excluded!
+        enc_open = {wi: (False, yc) for wi, (_, yc) in env.enclosed.items()}
+        masked_open = inner_core._inboard_wheelwell_side_mask(pts, env.wheels, enc_open, +1.0)
+        self.assertEqual(masked_open.tolist(), [False, False, False])
+
+    def test_height_split_front_firewall_and_rear_arch_crush_bound(self) -> None:
+        # Windscreen sits at y in [0.78, 1.35], z in [0.25, 0.95] (ws_hi_z = 0.95),
+        # while cabin interior ends at z = 0.55 -> z_front_firewall = 0.57 < z_front_firewall_cowl = 0.95.
+        secs, roles = _closed_sedan_sections()
+        secs = [s for s in secs if s.name != "glassF"] + [
+            _box_section("glassF", (-0.75, 0.78, 0.25), (0.75, 1.35, 0.95), material="window", subdiv=2)
+        ]
+        dmg = _make_synthetic_plan(secs, roles, wheels=_standard_wheel_boxes())
+        env = inner_core.build_core_envelope(dmg, with_vista=False)
+        self.assertIsNotNone(env)
+        assert env is not None
+        self.assertIsNotNone(env.ws_lo_y)
+        assert env.ws_lo_y is not None
+        self.assertAlmostEqual(env.ws_lo_y, 0.78, places=3)
+        self.assertAlmostEqual(env.z_front_firewall_cowl, 0.95, places=3)
+        self.assertLess(env.z_front_firewall, env.z_front_firewall_cowl - 0.30)
+
+        # Front core extends rearward to z_front_firewall (~0.57) below windscreen bottom,
+        # while every vertex with z < z_front_firewall_cowl stays strictly <= ws_lo_y - MARGIN_TOP.
+        front = inner_core._build_front_core(env, fine=True)
+        pos = np.asarray(front.pos, dtype=np.float64)
+        behind_cowl = pos[:, 2] < env.z_front_firewall_cowl - 1e-4
+        self.assertTrue(bool(behind_cowl.any()))
+        self.assertLessEqual(float(pos[behind_cowl, 1].max()), env.ws_lo_y - inner_core.MARGIN_TOP + 1e-6)
+
+        # Dense validator allows a rear wheel-arch vertex below windscreen at z = 0.85 (< z_cowl = 0.95,
+        # > z_low = 0.57) crushing to z = 0.70, and also enforces min(p0.z, z_fw_eff) so a vertex
+        # at y = 0.82 (>= ws_lo_y - MARGIN_TOP, < y_ceil) that starts at z = 0.85 and stays there survives.
+        dense = inner_core._dense_crushed_shells(dmg, None, env)
+        p0_test = np.array([[0.20, 0.40, 0.85], [0.20, 0.82, 0.85]], dtype=np.float64)
+        p1_test = np.array([[0.20, 0.40, 0.70], [0.20, 0.82, 0.85]], dtype=np.float64)
+        bp = np.zeros(2, dtype=bool)
+        bn = np.zeros(2, dtype=bool)
+        ok = inner_core._validate_quantized_verts_dense(env, dense, p0_test, p1_test, bp, bn, [], 0.40, is_front=True)
+        self.assertEqual(ok.tolist(), [True, True])
+        # Vertex above windscreen starting ahead of z_cowl (z=1.00) crushing behind z_cowl (z=0.80) is rejected!
+        p0_hi = np.array([[0.20, 0.82, 1.00]], dtype=np.float64)
+        p1_hi = np.array([[0.20, 0.82, 0.80]], dtype=np.float64)
+        ok_hi = inner_core._validate_quantized_verts_dense(
+            env, dense, p0_hi, p1_hi, np.zeros(1, dtype=bool), np.zeros(1, dtype=bool), [], 0.40, is_front=True
+        )
+        self.assertEqual(ok_hi.tolist(), [False])
+
+    def test_side_aprons_not_capped_at_bay_y_and_floor_spike_fallback(self) -> None:
+        # Place a low Forzavista engine block (y in [0.30, 0.70]) inside a tall bay (y_ceil = 0.92).
+        secs, roles = _closed_sedan_sections()
+        v12_sec = _box_section("v12", (-0.55, 0.30, 1.00), (0.55, 0.70, 1.90), subdiv=3)
+        sub = v12_sec.subsections[0]
+        raw_p = carbin.pool_arrays(v12_sec.vertices_for(sub))[0]
+        fv_draw = SimpleNamespace(assembly="engine", positions=raw_p, indices=sub.tri_array().ravel())
+        dmg = _make_synthetic_plan(secs, roles, wheels=_standard_wheel_boxes(), forzavista=[fv_draw])
+        env = inner_core.build_core_envelope(dmg, with_vista=True)
+        self.assertIsNotNone(env)
+        assert env is not None
+
+        front = inner_core._build_front_core(env, fine=True)
+        pos = np.asarray(front.pos, dtype=np.float64)
+        nrm = np.asarray(front.nrm, dtype=np.float64)
+        tris = np.asarray(front.tris, dtype=np.int64)
+        # Vertical ±X side aprons reach well above bay_y - MARGIN_BAY_FLOOR (0.285 m) up toward y_top (~0.89).
+        apron_ys = [pos[v, 1] for a, b, c in tris.tolist() if abs(nrm[a, 0]) > 0.9 for v in (a, b, c)]
+        self.assertTrue(apron_ys)
+        self.assertGreater(max(apron_ys), 0.75)
+        # Horizontal +Y deck overlapping the engine still stays strictly below bay_y - MARGIN_BAY_FLOOR (0.285 m).
+        for a, b, c in tris.tolist():
+            if nrm[a, 1] <= 0.5:
+                continue
+            pts_t = pos[[a, b, c]]
+            if (
+                pts_t[:, 0].max() > -0.50
+                and pts_t[:, 0].min() < 0.50
+                and pts_t[:, 2].max() > 1.05
+                and pts_t[:, 2].min() < 1.85
+            ):
+                self.assertLessEqual(float(pts_t[:, 1].max()), 0.30 - inner_core.MARGIN_BAY_FLOOR + 1e-4)
+
+        # Tall-truck y_floor spike above hub_y at x_well falls back cleanly to inboard floor pan via _floor_y_at_well.
+        car_lo = inner_core._car_floor_lo(env)
+        hub_y = env.wheels[0].hy
+        ix_w, iz_w = env.y_floor.idx(0.61, 1.35)
+        env.y_floor.data[ix_w, iz_w] = hub_y + 0.45  # artificial fender-underside spike
+        y_res = inner_core._floor_y_at_well(env, 0.61, 1.35, hub_y, car_lo)
+        self.assertLessEqual(y_res, hub_y + 1e-6)
+        self.assertGreaterEqual(y_res, car_lo - 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()
