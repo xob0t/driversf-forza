@@ -2412,50 +2412,72 @@ independent geometric/naming defects that erased front wheel-well backing and
 left a `252–339 mm` see-through void behind detached `fenderL` and below the
 engine bay:
 
-1. **Inboard wheel-well cavity exclusion from `x_side_*`
+1. **Circular inboard wheel-well cavity exclusion from `x_side_*`
    (`inner_core.py:_inboard_wheelwell_side_mask`):** When outer panels
    (`fenderL`/`bumperF`) crush rearward or upward inside an enclosed front
-   wheel-arch cutout, vacated `(y, z)` cells expose inboard frame rails
-   (`role 37`/`38`) and inboard fender return flanges (`role 33`) sitting
-   inboard of the tyre inner face (`sx * x < |w.hx| - w.half_width`), snapping
-   `dense.x_side_pos` inward (e.g. `0.930 -> 0.523` on `MER_XClass_18`) and
-   dropping up to `100%` of `arch_inboard_wall` (`32 -> 0`) and `41%` of
-   `arch_drum`. Both `build_base_envelope` and `_dense_crushed_shells` now
-   exclude outward-facing samples strictly inboard of an enclosed wheel's tyre
-   inner face (`sx * x < |w.hx| - w.half_width`) within that wheel's arch
-   cavity (`y <= y_crown`, `|z - w.hz| <= _wheel_arch_radius(w, y_crown) + GRID_CELL`).
-   Exterior skin on `role 37`/`38` outside wheel-arch cavities and on
-   open-wheelers (`enclosed == False`, e.g. `ARI_Atom_13`, `343_Warthog_15`)
-   remains untouched.
-2. **Height-split front firewall + `min(p0.z, ...)` crush bound
-   (`inner_core.py:_compute_cabin_bulkheads`, `_front_firewall_z_arr`):**
+   wheel-arch cutout, vacated `(y, z)` cells expose inboard chassis/frame rails
+   (`role in {37, 38}`) sitting inboard of the tyre inner face
+   (`sx * x < |w.hx| - w.half_width`), snapping `dense.x_side_pos` inward
+   (e.g. `0.930 -> 0.523` on `MER_XClass_18`) and dropping up to `100%` of
+   `arch_inboard_wall` (`32 -> 0`) and `41%` of `arch_drum`. Both
+   `build_base_envelope` and `_dense_crushed_shells` now exclude only
+   `role in {37, 38}` outward-facing samples strictly inboard of an enclosed
+   wheel's tyre inner face (`sx * x < |w.hx| - w.half_width`) inside that
+   wheel's circular arch opening
+   (`(y - w.hy)^2 + (z - w.hz)^2 <= (_wheel_arch_radius(w, y_crown) + GRID_CELL)^2`
+   and `y <= y_crown`). Exterior body/fender/hood/trunk/bumper panels
+   (`role not in {37, 38}`) and open-wheelers (`enclosed == False`, e.g.
+   `ARI_Atom_13`, `343_Warthog_15`) are never masked.
+2. **Height-split front firewall grounded in the real footwell + `min(p0.z, ...)`
+   crush bound (`inner_core.py:_compute_cabin_bulkheads`, `_front_firewall_z_arr`):**
    Pinning `z_front_firewall = max(ws_bound, interior_front_z + MARGIN_FIREWALL)`
-   at all heights left a `252–339 mm` gap behind detached `fenderL` below the
-   windscreen bottom (`ws_lo_y`) and falsely dropped rear wheel-arch vertices
-   (`fw = 18` on `MER_XClass_18`, `fw = 22` on `RAM_PowerWagon_17`).
-   `_compute_cabin_bulkheads` now splits:
-   - `z_front_firewall = interior_front_z + MARGIN_FIREWALL` for
-     `y < ws_lo_y - MARGIN_TOP` (strictly below the windscreen bottom, derived
-     from `glassF` `parts.windscreen_pts` or `hf_boxes[8]`), and
+   at all heights left a gap behind detached `fenderL` below the windscreen
+   bottom (`ws_lo_y`) and falsely dropped rear wheel-arch vertices (`fw = 18`
+   on `MER_XClass_18`, `fw = 22` on `RAM_PowerWagon_17`). Using global cabin
+   `p98` alone for the lower firewall would cut through the frontmost 2% of
+   interior vertices (the footwell/pedal box on `MER_XClass_18` and `AUD_S1_15`).
+   `_compute_cabin_bulkheads` therefore computes `footwell_front_z` as the true
+   maximum `z` of all lower interior points (`y < ws_lo_y - MARGIN_TOP`), and
+   splits:
+   - `z_front_firewall = max(interior_front_z, footwell_front_z) + MARGIN_FIREWALL`
+     for `y < ws_lo_y - MARGIN_TOP` (strictly ahead of the actual footwell and
+     pedals, derived from `parts.interior_pts` and `glassF` `parts.windscreen_pts`
+     / `hf_boxes[8]`), and
    - `z_front_firewall_cowl = max(ws_bound, z_front_firewall)` at and above
      `ws_lo_y - MARGIN_TOP` (preserving windscreen sightlines).
-   `_build_front_core` adds an explicit knot at `z_cowl`, caps deck/apron
-   heights behind `z_cowl` at `ws_lo_y - MARGIN_TOP`, and emits the upper cowl
-   step wall at `z_cowl` while the lower firewall seals the cavity rearward to
-   `z_front_firewall`. Every front-bay crush clamp and validator
-   (`_clamp_points_to_shell`, `compute_clamped_crush`, `_tighten_p1_once_dense`,
-   `_validate_quantized_verts`, `_validate_quantized_verts_dense`, and the
-   Forzavista clamp helpers) uses `min(p0.z, _front_firewall_z_arr(env, py))`.
-3. **Full-height vertical `±X` side aprons & wheel-well floor anchoring
-   (`inner_core.py:_emit_front_side_apron_col`, `_floor_y_at_well`):**
-   Removed the horizontal `bay_y - MARGIN_BAY_FLOOR` cap from vertical `±X`
-   side aprons (keeping it strictly on the horizontal `+Y` deck), anchored
-   apron and wheel-well bottoms via `_floor_y_at_well` when `y_floor` at
-   `(±x_well, z)` is missing or spikes above `hub_y`, conformed each vertical
-   strip (`n_v = 3` fine / `2` coarse) to `_side_x_limit`, and coupled
-   outboard inward apron twins (`min(|xa|, |xb|) > x_well + 0.01`) to their
-   outward twin via `underbody_of` so curved rocker sills never leak a
-   single-sided inward twin.
+   `_build_front_core` adds an explicit knot at `z_cowl`, caps deck, apron,
+   and front wheel-well/outer-cap heights behind `z_cowl` at
+   `ws_lo_y - MARGIN_TOP`, and emits the upper cowl step wall at the sampled
+   `(z_ca, z_cb)` capped to `y_ceil_raw - MARGIN_TOP`. Every front-bay crush
+   clamp helper (`_clamp_points_to_shell`, `_tighten_p1_once_dense`,
+   `_clamp_vista_points_to_shell1`, `_tighten_vista_p1_dense`,
+   `_retract_vista_out_of_wheels`) evaluates `_front_firewall_z_arr` at
+   `np.maximum(p0[:, 1], crushed[:, 1])` so upward-buckling vertices never
+   cross behind `z_front_firewall_cowl` at windscreen height, and every
+   validator uses `min(p0.z, _front_firewall_z_arr(env, py))`.
+3. **Full-height vertical `±X` side aprons anchored at `±x_well` & wheel-well
+   floor/visibility rules (`inner_core.py:_emit_front_side_apron_col`,
+   `_floor_y_at_well`, `_batch_filter_meshes`):**
+   - Removed the horizontal `bay_y - MARGIN_BAY_FLOOR` cap from vertical `±X`
+     side aprons (keeping it strictly on the horizontal `+Y` deck), anchored
+     vertical side aprons on the continuous longitudinal wheel-well/bay wall
+     (`col 2` / `col 6`, `±x_well`) instead of flaring outboard into fragile
+     tapered/lifted bumper corners, conformed each vertical strip (`n_v = 3`
+     fine / `2` coarse) to `_side_x_limit`, and coupled `in_tris` to `out_tris`
+     via `underbody_of` unconditionally so no inward apron face floats after
+     its outward twin is culled by intact visibility.
+   - Restricted `_floor_y_at_well` in `_emit_front_side_apron_col` strictly to
+     `z` slices within the front wheel-arch span (`|z - w.hz| <= r_well + GRID_CELL`),
+     and made `_floor_y_at_well` always trust a finite local `y_floor(xin, z)`
+     (never scanning across to low center axles/differentials/skidplates on
+     high-clearance vehicles like `343_Warthog_15`, `FOR_SVTRaptor_12`, and
+     `JEE_Wrangler_12`), scanning `[0..xin]` only when `y_floor(xin, z)` is
+     missing (`inf`) and falling back to `max(car_lo, hub_y)` only when no
+     finite floor exists at `z`.
+   - Included steep overhead rays (`d_y > 0.85`) in `_batch_filter_meshes`'s
+     `non_side_dirs` so vertical `(±1, 0, 0)` `is_arch` wheel-house walls are
+     tested against top-down louver sightlines (eliminating `LAM_AventadorJ_12`
+     rear louver leaks).
 4. **`ID##_` material prefix normalization (`fh4_backing.py:_strip_id_prefix`):**
    Strips leading `^id\d+_` (case-insensitive) when matching `undercarriage*`,
    `frame`, `backfacinggeo`, and `RADIATOR_TOKENS` across `_mat_base`,
@@ -2471,35 +2493,46 @@ engine bay:
    correctly rejected by the disjointness invariant because it shares vertices
    with the outer fender paint skin.
 
-### Paired verification (`9` FH4 + `2` Xbox `--host-free` builds, baseline `3fa2df0c`)
+### Paired verification (`10` FH4 + `2` Xbox `--host-free` builds, baseline `e367fd6f`)
 
-- **Package validation & lint:** `18 / 18` FH4 packages `dsfcar.validate == []`;
+- **Package validation & lint:** `20 / 20` FH4 packages `dsfcar.validate == []`;
   `4 / 4` Xbox builds `upvh lint == 0 problems`.
-- **Hard geometric invariants (`11 / 11` AFTER cars, `m4`, `m8`, `m16`, `m2`):**
+- **Hard geometric invariants (`10 / 10` AFTER FH4 cars, `m4`):**
   - `201`-fraction outer-shell poke-through (`f = 0.00..1.00`): **`0.00 mm`**
-    (`max <= 1e-6`) on all `11 / 11` cars.
+    on all `10 / 10` cars.
+  - Unfiltered exterior-panel poke-through at `f = 0.5` and `f = 1.0`:
+    **`0.00 mm`** on all `10 / 10` cars.
   - `101`-fraction full-triangle tyre cylinder penetration: **`0`** triangles
-    on all `11 / 11` cars.
+    on all `10 / 10` cars.
   - Analytic continuous winding reversals over `f in [0, 1]`: **`0`** on all
-    `11 / 11` cars.
-- **Intact ClearDay exterior (`car_render` on `9` FH4 + `render_compare diff`
-  on `2` Xbox):** `0 px` intact exterior leaks across all `11` cars (Xbox
-  `render_compare diff` changes are strictly dark wheel-well backing visible
-  through wheel spokes on side views: `fh1/ALF_8C_08` `side day 19%`,
-  `fm4/FER_355Berlinetta_94` `side day 16%`, `0%` on front/rear/3q).
+    `10 / 10` cars.
+  - Footwell / pedal-box intrusion (both procedural core and
+    `clamp_forzavista_crush`): **`0`** vertices on all `10 / 10` cars.
+  - Front core / wheel-well / outer-cap vertices above `ws_lo_y - MARGIN_TOP`
+    behind `z_front_firewall_cowl`: **`0`** on all `10 / 10` cars.
+- **Locked-camera shadow-free intact ClearDay exterior (`car_render`,
+  `entry="full"`, `mask=4`, `6` views: `front`, `front3q`, `side`, `rear3q`,
+  `rear`, `top`):** `0 px` intact exterior leaks on `343_Warthog_15`
+  (`0/0/0/0/0/0`), `ARI_Atom_13` (`0/0/0/29*/0/0`, `*` = pre-existing nose core
+  leak removed in AFTER), `LAM_AventadorJ_12` (`0/0/3/0/0/0`), `MER_XClass_18`
+  (`0/3/193/11/0/0`, `top = 0 px`), `JEE_Wrangler_12` (`0/0/57/230*/218*/0`,
+  `*` = hanging rear flaps removed in AFTER), `AUD_S1_15` (`0/1/71/0/0/0`),
+  `for_gt_05` (`1*/0/68/0/0/0`), `RAM_PowerWagon_17` (`0/1/60/2/0/3*`),
+  `FER_355Berlinetta_94` (`6/6/57/0/0/0`), `FOR_SVTRaptor_12` (`front = 0 px`,
+  `rear = 0 px`).
 - **Detached-panel see-through sky pixels (`hood + fenderL + fenderR + bumperF`
-  removed, `mask 4`, `600×340` front-half side / 3/4 views):**
+  removed, `mask 4`, `600×340` front-half side / 3/4 views) & front side-apron
+  YZ area:**
 
-| Car | Inner-core tris (`m4/m8/m16/m2`) | Side sky px (BEF -> AFT) | 3/4 sky px (BEF -> AFT) |
-| --- | --- | ---: | ---: |
-| `MER_XClass_18` | `289 / 171 / 123 / 265` | `5,778 -> 4,722` (`-18.3%`) | `8,127 -> 7,218` (`-11.2%`) |
-| `FOR_SVTRaptor_12` | `227 / 125 / 74 / 139` | `4,859 -> 3,185` (`-34.5%`) | `3,295 -> 2,634` (`-20.1%`) |
-| `JEE_Wrangler_12` | `164 / 112 / 102 / 173` | `4,993 -> 4,025` (`-19.4%`) | `5,572 -> 4,784` (`-14.1%`) |
-| `RAM_PowerWagon_17` | `286 / 151 / 127 / 232` | `5,286 -> 4,443` (`-15.9%`) | `5,266 -> 4,943` (`-6.1%`) |
-| `AUD_S1_15` | `184 / 150 / 141 / 197` | `6,575 -> 6,148` (`-6.5%`) | `13,422 -> 13,182` (`-1.8%`) |
-| `FER_355Berlinetta_94` | `160 / 111 / 77 / 226` | `7,679 -> 7,852` (`+2.3%`) | `9,679 -> 9,506` (`-1.8%`) |
-| `for_gt_05` | `107 / 66 / 58 / 133` | — | — |
-| `ARI_Atom_13` | `11 / 0 / 0 / 24` | — | — |
-| `343_Warthog_15` | `137 / 53 / 104 / 138` | — | — |
-| `fm4/FER_355Berlinetta_94` | `298 / 160 / 170 / 309` | — | — |
-| `fh1/ALF_8C_08` | `190 / 113 / 139 / 194` | — | — |
+| Car | `m4` tris | Side-apron YZ (`m²`) | Side sky px (BEF -> AFT) | 3/4 sky px (BEF -> AFT) |
+| --- | ---: | ---: | ---: | ---: |
+| `MER_XClass_18` | `252` | `1.249` (BEF `0.203`) | `2,487 -> 2,264` (`-9.0%`) | `4,313 -> 4,046` (`-6.2%`) |
+| `RAM_PowerWagon_17` | `289` | `2.192` | `2,062 -> 1,891` (`-8.3%`) | `2,924 -> 2,895` (`-1.0%`) |
+| `JEE_Wrangler_12` | `145` | `0.471` | `2,097 -> 2,058` (`-1.9%`) | `3,289 -> 3,262` (`-0.8%`) |
+| `FER_355Berlinetta_94` | `332` | `1.068` (BEF `1.115`) | `2,543 -> 2,538` (`-0.2%`) | `5,651 -> 5,380` (`-4.8%`) |
+| `FOR_SVTRaptor_12` | `120` | `1.195` (BEF `0.472`) | `1,167 -> 1,169` (`+0.2%`) | `2,018 -> 2,062` (`+2.2%`) |
+| `AUD_S1_15` | `203` | `0.870` (BEF `0.535`) | `2,713 -> 2,816` (`+3.8%`) | `7,668 -> 7,566` (`-1.3%`) |
+| `for_gt_05` | `70` | `0.408` | — | — |
+| `LAM_AventadorJ_12` | `305` | `2.155` | — | — |
+| `ARI_Atom_13` | `6` | `0.000` | — | — |
+| `343_Warthog_15` | `149` | `0.090` | — | — |
