@@ -490,6 +490,129 @@ class BackingCollectAndDamageRoutingTests(unittest.TestCase):
         # Original layout dict is not mutated in place.
         self.assertEqual(len(layout.panel_tris[38]), 3)
 
+    def test_id_prefix_normalization_for_inner_backing_and_returns(self):
+        # 1. _strip_id_prefix and _mat_base strip leading ID##_ (case-insensitive) cleanly.
+        self.assertEqual(ff._strip_id_prefix("ID09_undercarriage"), "undercarriage")
+        self.assertEqual(ff._strip_id_prefix("id14_backfacingGeo"), "backfacingGeo")
+        self.assertEqual(ff._strip_id_prefix("ID13_frame"), "frame")
+        self.assertEqual(ff._strip_id_prefix("carpaint"), "carpaint")
+        self.assertEqual(ff._mat_base(_make_mat("ID09_undercarriage|fenders_a")), "undercarriage")
+
+        # 2. Fenders ID09_undercarriage tub passes when ID13_frame / ID14_backfacingGeo pierce it
+        # (both frame and backfacingGeo are excluded from the skin shell after ID##_ normalization).
+        skin_pts = np.array(
+            [
+                (-0.9, 0.0, -2.0),
+                (-0.7, 0.0, -2.0),
+                (-0.7, 0.8, -1.0),
+                (-0.9, 0.8, -1.0),
+                (0.7, 0.0, -2.0),
+                (0.9, 0.0, -2.0),
+                (0.9, 0.8, -1.0),
+                (0.7, 0.8, -1.0),
+            ],
+            dtype=float,
+        )
+        skin_idx = np.array([0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7], dtype=np.int64)
+        tub_pts, tub_idx = _quad_pts(-0.5, 0.5, 0.1, 0.6, -1.6)
+        pierce_pts = np.array([(-0.3, 0.3, -1.7), (0.3, 0.3, -1.7), (0.0, 0.3, -1.5)], dtype=float)
+        pierce_idx = np.array([0, 1, 2], dtype=np.int64)
+        specs = [
+            ("fenders_a_LODS0", "carpaint", 2, 0x11, 0, 0),
+            ("fenders_a_LODS0", "ID09_undercarriage", 2, 0x11, 0, 0),
+            ("fenders_a_LODS0", "ID13_frame", 2, 0x11, 0, 0),
+            ("fenders_a_LODS0", "ID14_backfacingGeo", 2, 0x11, 0, 0),
+        ]
+        draws = [(skin_pts, skin_idx), (tub_pts, tub_idx), (pierce_pts, pierce_idx), (pierce_pts, pierce_idx)]
+        model = _make_model(specs, attachment="Fenders/fenders_a.modelbin")
+
+        def fake_decode_f(m, mesh, _shift=0):
+            pts, idx = draws[m.meshes.index(mesh)]
+            return pts, np.tile([0.0, 0.0, -1.0], (len(pts), 1)), 0, idx
+
+        with patch.object(fh4, "decode", fake_decode_f):
+            plan_f = ff.plan_stationary_inner_backing([("Fenders", model, 2, 0, False)], set())
+        self.assertIn((id(model), id(model.meshes[1]), 1), plan_f)
+        self.assertTrue(plan_f[(id(model), id(model.meshes[1]), 1)].all())
+
+        # 3. BumperF ID##_*radiator* core passes after ID##_ normalization.
+        bf_skin_pts = np.array([(-0.85, 0.0, -2.0), (0.85, 0.0, -2.0), (0.85, 0.5, -2.0), (-0.85, 0.5, -2.0)], float)
+        bf_skin_idx = np.array([0, 1, 2, 0, 2, 3], dtype=np.int64)
+        rad_pts, rad_idx = _quad_pts(-0.4, 0.4, 0.05, 0.4, -1.85)
+        m_bf = _make_model(
+            [
+                ("bumperF_a_LODS0", "carpaint", 2, 0x11, 0, 0),
+                ("bumperF_a_LODS0", "ID12_bumperFrame_radiator", 2, 0x11, 0, 0),
+            ],
+            attachment="BumperF/bumperf_a.modelbin",
+        )
+        bf_draws = [(bf_skin_pts, bf_skin_idx), (rad_pts, rad_idx)]
+        with patch.object(
+            fh4,
+            "decode",
+            lambda m, mesh, _s=0: (
+                bf_draws[m.meshes.index(mesh)][0],
+                np.tile([0.0, 0.0, -1.0], (len(bf_draws[m.meshes.index(mesh)][0]), 1)),
+                0,
+                bf_draws[m.meshes.index(mesh)][1],
+            ),
+        ):
+            plan_bf = ff.plan_stationary_inner_backing([("BumperF", m_bf, 2, 0, False)], set())
+        self.assertIn((id(m_bf), id(m_bf.meshes[1]), 1), plan_bf)
+
+        # 4. collect() recovers ID14_backfacingGeo returns bridged to ID13_frame + ID09_undercarriage
+        # when fh4.role omits ID14_backfacingGeo (None), and skips when already emitted (non-None).
+        xyz = np.array([(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 1, 0), (1, 0, 0), (1, 1, 0), (0, 0, 1)], dtype=float)
+        normals = np.tile([0.0, 0.0, 1.0], (len(xyz), 1))
+        normals[4] = (1.0, 0.0, 0.0)
+        r_draws = [
+            [0, 1, 2, 3, 4, 5],  # ID14_backfacingGeo
+            [1, 0, 6, 0, 2, 6],  # carpaint -> body
+            [5, 4, 6],  # ID13_frame -> body
+            [3, 5, 6],  # ID09_undercarriage -> front_struct_fh4
+        ]
+        r_mats = ["ID14_backfacingGeo", "carpaint", "ID13_frame", "ID09_undercarriage"]
+        r_model = _make_model(
+            [("fenders_a_LODS0", m, 2, 0x11, 0, 0) for m in r_mats],
+            attachment="Fenders/fenders_a.modelbin",
+            backing_flags={"ID14_backfacingGeo": 0},
+        )
+        sections = {}
+        verts = [carbin.Vertex(tuple(p), (0, 0), (0, 0), (0, 0, 1)) for p in xyz]
+        fh4.add(sections, "body", 1, "body_fh4", verts, np.array(r_draws[1]))
+        fh4.add(sections, "body", 1, "dsf_trim_art", verts, np.array(r_draws[2]))
+        fh4.add(sections, ff.INNER_BACKING_SECTION, 1, "dsf_trim_art", verts, np.array(r_draws[3]))
+
+        def fake_role(_kind, _part, mat):
+            base = ff._strip_id_prefix(mat.name).casefold()
+            if base == "backfacinggeo":
+                return None
+            return "body_fh4" if base == "carpaint" else "dsf_trim_art"
+
+        with (
+            patch.object(
+                fh4, "decode", lambda m, mesh, _s=0: (xyz, normals, 0, np.array(r_draws[m.meshes.index(mesh)]))
+            ),
+            patch.object(fh4, "role", fake_role),
+        ):
+            recovered = list(
+                ff.collect("Fenders", r_model, 2, sections["body"], 0, extra=((sections[ff.INNER_BACKING_SECTION], 0),))
+            )
+        self.assertEqual(len(recovered), 2)
+        self.assertEqual(recovered[1].required_role, ff.FRONT_STRUCTURE)
+
+        # When fh4.role does NOT omit ID14_backfacingGeo (returns non-None), collect() must not double-draw.
+        with (
+            patch.object(
+                fh4, "decode", lambda m, mesh, _s=0: (xyz, normals, 0, np.array(r_draws[m.meshes.index(mesh)]))
+            ),
+            patch.object(fh4, "role", lambda _k, _p, _m: "dsf_trim_art"),
+        ):
+            skipped = list(
+                ff.collect("Fenders", r_model, 2, sections["body"], 0, extra=((sections[ff.INNER_BACKING_SECTION], 0),))
+            )
+        self.assertEqual(skipped, [])
+
 
 if __name__ == "__main__":
     unittest.main()

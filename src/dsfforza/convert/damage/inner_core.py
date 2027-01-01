@@ -207,6 +207,8 @@ class CoreBaseEnvelope:
     x_side_neg: Grid2D
     interior_front_z: float
     z_front_firewall: float
+    z_front_firewall_cowl: float
+    ws_lo_y: float | None
     seat_rear_z: float
     z_rear_bulkhead: float
     bumper_r_hi_y: float | None
@@ -262,6 +264,8 @@ class CoreEnvelope:
     # Cabin bulkheads
     interior_front_z: float
     z_front_firewall: float
+    z_front_firewall_cowl: float
+    ws_lo_y: float | None
     seat_rear_z: float
     z_rear_bulkhead: float
     # Rear bumper height bound (for pickups/bumperless tails)
@@ -1279,7 +1283,7 @@ def _compute_cabin_bulkheads(
     box: Box,
     mid_z: float,
     wheels: tuple[WheelCyl, ...],
-) -> tuple[float, float, float, float]:
+) -> tuple[float, float, float, float | None, float, float]:
     half_w = 0.5 * max(float(box.hi[0] - box.lo[0]), 0.1)
     int_pts = np.concatenate(parts.interior_pts, axis=0) if parts.interior_pts else np.empty((0, 3), dtype=np.float64)
     if len(int_pts):
@@ -1288,14 +1292,32 @@ def _compute_cabin_bulkheads(
         interior_front_z = float(np.percentile(src[:, 2], 98.0))
     else:
         interior_front_z = mid_z
-    ws_hi_z = None
+    ws_hi_z: float | None = None
+    ws_lo_y: float | None = None
     hf_boxes = getattr(dmg, "_hf_panel_boxes", None)
-    if isinstance(hf_boxes, dict) and isinstance(hf_boxes.get(8), Box):
-        ws_hi_z = float(hf_boxes[8].hi[2])
-    elif parts.windscreen_pts:
-        ws_hi_z = float(np.concatenate(parts.windscreen_pts, axis=0)[:, 2].max())
-    ws_bound = ws_hi_z if (ws_hi_z is not None and ws_hi_z > mid_z) else mid_z
-    z_front_firewall = max(ws_bound, interior_front_z + MARGIN_FIREWALL)
+    hf_ws = hf_boxes.get(8) if isinstance(hf_boxes, dict) and isinstance(hf_boxes.get(8), Box) else None
+    if parts.windscreen_pts:
+        ws_all = np.concatenate(parts.windscreen_pts, axis=0)
+        ws_hi_z = float(ws_all[:, 2].max())
+        ws_lo_y = float(ws_all[:, 1].min())
+        if hf_ws is not None:
+            ws_hi_z = max(ws_hi_z, float(hf_ws.hi[2]))
+    elif hf_ws is not None:
+        ws_hi_z = float(hf_ws.hi[2])
+        ws_lo_y = float(hf_ws.lo[1])
+    if ws_hi_z is not None and ws_hi_z > mid_z:
+        ws_bound = ws_hi_z
+    else:
+        ws_bound = mid_z
+        ws_lo_y = None
+    if len(int_pts):
+        lo_int_m = (int_pts[:, 1] < ws_lo_y - MARGIN_TOP) if ws_lo_y is not None else np.ones(len(int_pts), dtype=bool)
+        footwell_front_z = float(int_pts[lo_int_m, 2].max()) if lo_int_m.any() else interior_front_z
+    else:
+        footwell_front_z = interior_front_z
+    z_low_int = max(interior_front_z, footwell_front_z) + MARGIN_FIREWALL
+    z_firewall_cowl = max(ws_bound, z_low_int)
+    z_front_firewall = z_low_int if (ws_lo_y is not None and len(int_pts)) else z_firewall_cowl
 
     hub_y = float(np.mean([w.hy for w in wheels])) if wheels else float(box.lo[1]) + 0.30
     if parts.seat_pts:
@@ -1309,7 +1331,45 @@ def _compute_cabin_bulkheads(
     rg_lo_z = float(np.concatenate(parts.rear_glass_pts, axis=0)[:, 2].min()) if parts.rear_glass_pts else None
     rg_bound = rg_lo_z if (rg_lo_z is not None and rg_lo_z < mid_z) else mid_z
     z_rear_bulkhead = min(rg_bound, seat_rear_z - MARGIN_REAR_BULKHEAD)
-    return interior_front_z, z_front_firewall, seat_rear_z, z_rear_bulkhead
+    return interior_front_z, z_front_firewall, z_firewall_cowl, ws_lo_y, seat_rear_z, z_rear_bulkhead
+
+
+def _front_firewall_z_arr(env: CoreEnvelope, py: np.ndarray) -> np.ndarray | float:
+    """Height-split front firewall Z: `z_front_firewall_cowl` at/above windscreen bottom,
+    `z_front_firewall` (`interior_front_z + MARGIN_FIREWALL`) strictly below windscreen."""
+    if env.ws_lo_y is None or env.z_front_firewall_cowl <= env.z_front_firewall:
+        return env.z_front_firewall
+    return np.where(py >= env.ws_lo_y - MARGIN_TOP, env.z_front_firewall_cowl, env.z_front_firewall)
+
+
+def _inboard_wheelwell_side_mask(
+    pts: np.ndarray,
+    roles: np.ndarray,
+    wheels: tuple[WheelCyl, ...],
+    enclosed: dict[int, tuple[bool, float]],
+    sx: float,
+) -> np.ndarray:
+    """True for inboard chassis/frame-rail samples (`role in {37, 38}`) strictly inboard of an
+    enclosed wheel's tyre inner face inside its circular wheel-arch opening (never exterior body,
+    fender, hood, trunk, or bumper panels)."""
+    mask = np.zeros(len(pts), dtype=bool)
+    if not len(pts):
+        return mask
+    is_struct = (roles == 37) | (roles == 38)
+    if not is_struct.any():
+        return mask
+    for wi, w in enumerate(wheels):
+        enc, y_crown = enclosed.get(wi, (False, 0.0))
+        if not enc or (sx > 0.0) != (w.hx >= 0.0):
+            continue
+        r_lim = _wheel_arch_radius(w, y_crown) + GRID_CELL
+        inboard_lim = abs(w.hx) - w.half_width
+        dy = pts[:, 1] - w.hy
+        dz = pts[:, 2] - w.hz
+        mask |= (
+            is_struct & (sx * pts[:, 0] < inboard_lim) & (pts[:, 1] <= y_crown) & (dy * dy + dz * dz <= r_lim * r_lim)
+        )
+    return mask
 
 
 def _build_floor_grid(
@@ -1658,9 +1718,14 @@ def build_base_envelope(dmg) -> CoreBaseEnvelope | None:
     lamp_rear_roles = np.concatenate(parts.lamp_rear_roles) if parts.lamp_rear_roles else np.empty(0, dtype=np.int32)
     occ_tris = _concat_tris(parts.occ_tris)
 
-    interior_front_z, z_front_firewall, seat_rear_z, z_rear_bulkhead = _compute_cabin_bulkheads(
-        dmg, parts, box, mid_z, wheels
-    )
+    (
+        interior_front_z,
+        z_front_firewall,
+        z_front_firewall_cowl,
+        ws_lo_y,
+        seat_rear_z,
+        z_rear_bulkhead,
+    ) = _compute_cabin_bulkheads(dmg, parts, box, mid_z, wheels)
     z_nose_cut = (
         max(z_front_firewall + 0.15, *(w.hz + 0.65 * w.radius for w in front_w))
         if front_w
@@ -1728,6 +1793,21 @@ def build_base_envelope(dmg) -> CoreBaseEnvelope | None:
         )
         for wi, w in enumerate(wheels)
     }
+    if len(o_pts) and any(enc for enc, _ in enclosed.values()):
+        _, (oy, ny), _ = _make_grid_bounds(box)
+        o_roles_pts = outer_roles[o_tidx]
+        m_xp = (
+            (o_pts[:, 0] > 0.0)
+            & (o_pnrm[:, 0] > 0.25)
+            & ~_inboard_wheelwell_side_mask(o_pts, o_roles_pts, wheels, enclosed, +1.0)
+        )
+        m_xn = (
+            (o_pts[:, 0] < 0.0)
+            & (o_pnrm[:, 0] < -0.25)
+            & ~_inboard_wheelwell_side_mask(o_pts, o_roles_pts, wheels, enclosed, -1.0)
+        )
+        x_side_pos = _rasterize_max(o_pts[m_xp], 1, 2, 0, oy, ny, oz, nz)
+        x_side_neg = _rasterize_min(o_pts[m_xn], 1, 2, 0, oy, ny, oz, nz)
     bumper_r_hi_y = float(np.concatenate(parts.bumper_r_pts, axis=0)[:, 1].max()) if parts.bumper_r_pts else None
     crush_ez = _dedup_end_zone_crush_samples(
         o_pts, o_pnrm, o_tidx, outer_roles, parts.outer_pairs, z_front_firewall, z_rear_bulkhead, wheels
@@ -1755,6 +1835,8 @@ def build_base_envelope(dmg) -> CoreBaseEnvelope | None:
         x_side_neg=x_side_neg,
         interior_front_z=interior_front_z,
         z_front_firewall=z_front_firewall,
+        z_front_firewall_cowl=z_front_firewall_cowl,
+        ws_lo_y=ws_lo_y,
         seat_rear_z=seat_rear_z,
         z_rear_bulkhead=z_rear_bulkhead,
         bumper_r_hi_y=bumper_r_hi_y,
@@ -1830,6 +1912,8 @@ def build_core_envelope(dmg, *, with_vista: bool, base: CoreBaseEnvelope | None 
         x_side_neg=base.x_side_neg,
         interior_front_z=base.interior_front_z,
         z_front_firewall=base.z_front_firewall,
+        z_front_firewall_cowl=base.z_front_firewall_cowl,
+        ws_lo_y=base.ws_lo_y,
         seat_rear_z=base.seat_rear_z,
         z_rear_bulkhead=base.z_rear_bulkhead,
         bumper_r_hi_y=base.bumper_r_hi_y,
@@ -1988,6 +2072,8 @@ def _sample_front_deck(
     if not math.isfinite(yc):
         return None
     y_top = yc - MARGIN_TOP
+    if env.ws_lo_y is not None and z < env.z_front_firewall_cowl - 1e-6:
+        y_top = min(y_top, env.ws_lo_y - MARGIN_TOP)
     yf = env.y_floor.get(x, z)
     car_lo = _car_floor_lo(env)
     y_bot = max(car_lo, yf + MARGIN_BOT) if math.isfinite(yf) else car_lo
@@ -2022,6 +2108,21 @@ def _front_x_knots(xn: float, xp: float, x_well: float, *, fine: bool) -> list[f
     return [-xn, -mid_r, -wr, -0.5 * wr, 0.0, 0.5 * wl, wl, mid_l, xp]
 
 
+def _front_z_knots(
+    env: CoreEnvelope, z_back: float, z_front_max: float, nz_segs: int
+) -> tuple[list[float], int | None]:
+    z_cowl = env.z_front_firewall_cowl
+    if env.ws_lo_y is not None and z_back + 0.02 < z_cowl < z_front_max - 0.02:
+        frac_low = (z_cowl - z_back) / (z_front_max - z_back)
+        n_low = max(1, min(3, round(nz_segs * frac_low)))
+        n_hi = max(2, nz_segs - n_low)
+        zs = [z_back + (z_cowl - z_back) * (k / n_low) for k in range(n_low)] + [
+            z_cowl + (z_front_max - z_cowl) * (k / n_hi) for k in range(n_hi + 1)
+        ]
+        return zs, n_low
+    return [z_back + (z_front_max - z_back) * (k / nz_segs) for k in range(nz_segs + 1)], None
+
+
 def _sample_front_grid_rows(
     env: CoreEnvelope,
     z_back: float,
@@ -2030,10 +2131,10 @@ def _sample_front_grid_rows(
     nz_segs: int,
     *,
     fine: bool,
-) -> list[list[tuple[float, float, float, float, float, bool] | None]]:
+) -> tuple[list[list[tuple[float, float, float, float, float, bool] | None]], int | None]:
     half_w = 0.5 * float(env.box.size[0])
     y_mid_ref = float(env.box.lo[1]) + 0.35 * float(env.box.size[1])
-    zs = [z_back + (z_front_max - z_back) * (k / nz_segs) for k in range(nz_segs + 1)]
+    zs, iz_cowl = _front_z_knots(env, z_back, z_front_max, nz_segs)
     grid_rows: list[list[tuple[float, float, float, float, float, bool] | None]] = []
     for k, z_nom in enumerate(zs):
         xn, xp = _row_x_bounds(env, z_nom, y_mid_ref, front=True, half_w=half_w)
@@ -2060,7 +2161,7 @@ def _sample_front_grid_rows(
                     )
             row.append((x_use, sample[0], sample[1], sample[2], z_pt, sample[3]) if sample is not None else None)
         grid_rows.append(row)
-    return grid_rows
+    return grid_rows, iz_cowl
 
 
 def _emit_underbody_quad(
@@ -2144,6 +2245,11 @@ def _emit_front_deck_and_underbody(
                 continue
             xs = (c00[0], c10[0], c11[0], c01[0])
             zs = (c00[4], c10[4], c11[4], c01[4])
+            if env.ws_lo_y is not None and min(zs) < env.z_front_firewall_cowl - 1e-6:
+                y_cap_ws = env.ws_lo_y - MARGIN_TOP
+                c00, c10, c11, c01 = (
+                    (c[0], c[1], min(c[2], y_cap_ws), min(c[3], y_cap_ws), c[4], c[5]) for c in (c00, c10, c11, c01)
+                )
             bay_y = _bay_min_in_rect(env, min(xs), max(xs), min(zs), max(zs))
             any_bay = c00[5] or c10[5] or c11[5] or c01[5] or (bay_y is not None)
             x_mid = 0.25 * sum(xs)
@@ -2227,6 +2333,76 @@ def _emit_front_radiator_col(
         mesh.add_quad(pts_in, UV_RADIATOR, SKY_RADIATOR, (0.0, 0.0, -1.0))
 
 
+def _floor_y_at_well(env: CoreEnvelope, xin: float, z: float, hub_y: float, car_lo: float) -> float:
+    """Resolve wheel-well floor Y at `(xin, z)`: trust finite local `y_floor(xin, z)`;
+    only when `y_floor(xin, z)` is missing (`inf`), fall back to the real inboard floor at `z`."""
+    yf = env.y_floor.get(xin, z)
+    if math.isfinite(yf):
+        return max(car_lo, yf + MARGIN_BOT)
+    ix0, iz = env.y_floor.idx(0.0, z)
+    ix1, _ = env.y_floor.idx(xin, z)
+    lo_i, hi_i = (ix0, ix1) if ix0 <= ix1 else (ix1, ix0)
+    sl = env.y_floor.data[lo_i : hi_i + 1, iz]
+    fin = sl[np.isfinite(sl)]
+    if len(fin):
+        return max(car_lo, float(fin.min()) + MARGIN_BOT)
+    return max(car_lo, hub_y)
+
+
+def _enclosed_front_wheel_on_side(env: CoreEnvelope, side_sx: float) -> tuple[WheelCyl, float] | None:
+    for wi, w in enumerate(env.wheels):
+        enc, y_crown = env.enclosed.get(wi, (False, 0.0))
+        if w.is_front and enc and (side_sx > 0.0) == (w.hx >= 0.0):
+            return w, _wheel_arch_radius(w, y_crown)
+    return None
+
+
+def _emit_front_side_apron_col(
+    env: CoreEnvelope,
+    mesh: _MeshAccum,
+    ca: tuple,
+    cb: tuple,
+    side_sx: float,
+    n_v: int,
+    car_lo: float,
+    w_info: tuple[WheelCyl, float] | None,
+) -> None:
+    """Emit vertical `±X` side aprons in `n_v` height strips without the horizontal `bay_y` cap."""
+    ya_hi, yb_hi = ca[2], cb[2]
+    if env.ws_lo_y is not None and min(ca[4], cb[4]) < env.z_front_firewall_cowl - 1e-6:
+        y_cowl = env.ws_lo_y - MARGIN_TOP
+        ya_hi = min(ya_hi, y_cowl)
+        yb_hi = min(yb_hi, y_cowl)
+    ya_lo, yb_lo = ca[1], cb[1]
+    if w_info is not None:
+        w_side, r_well = w_info
+        z_span = r_well + GRID_CELL
+        if abs(ca[4] - w_side.hz) <= z_span:
+            ya_lo = min(ya_lo, _floor_y_at_well(env, ca[0], ca[4], w_side.hy, car_lo))
+        if abs(cb[4] - w_side.hz) <= z_span:
+            yb_lo = min(yb_lo, _floor_y_at_well(env, cb[0], cb[4], w_side.hy, car_lo))
+    if ya_hi <= ya_lo + 0.02 or yb_hi <= yb_lo + 0.02:
+        return
+    ax_a, ax_b = abs(ca[0]), abs(cb[0])
+    for iv in range(n_v):
+        t0, t1 = iv / n_v, (iv + 1) / n_v
+        ya0, ya1 = ya_lo + t0 * (ya_hi - ya_lo), ya_lo + t1 * (ya_hi - ya_lo)
+        yb0, yb1 = yb_lo + t0 * (yb_hi - yb_lo), yb_lo + t1 * (yb_hi - yb_lo)
+        xa0 = side_sx * max(0.02, min(ax_a, _side_x_limit(env, ya0, ca[4], side_sx, ax_a)))
+        xa1 = side_sx * max(0.02, min(ax_a, _side_x_limit(env, ya1, ca[4], side_sx, ax_a)))
+        xb0 = side_sx * max(0.02, min(ax_b, _side_x_limit(env, yb0, cb[4], side_sx, ax_b)))
+        xb1 = side_sx * max(0.02, min(ax_b, _side_x_limit(env, yb1, cb[4], side_sx, ax_b)))
+        pts_out = ((xa0, ya0, ca[4]), (xb0, yb0, cb[4]), (xb1, yb1, cb[4]), (xa1, ya1, ca[4]))
+        out_tris = mesh.add_quad(pts_out, UV_INNER_WING, SKY_INNER_WING, (side_sx, 0.0, 0.0), is_outward_wall=True)
+        # Explicit inward-facing bay apron wall for open-bonnet views (D3DCULL_CW single-sided),
+        # coupled to its outward twin so an inward face never floats after its outward wall is culled.
+        pts_in = ((xa0, ya0, ca[4]), (xa1, ya1, ca[4]), (xb1, yb1, cb[4]), (xb0, yb0, cb[4]))
+        in_tris = mesh.add_quad(pts_in, UV_INNER_WING, SKY_INNER_WING, (-side_sx, 0.0, 0.0))
+        if out_tris:
+            for ti in in_tris:
+                mesh.underbody_of[ti] = out_tris
+
+
 def _emit_front_walls(
     env: CoreEnvelope,
     mesh: _MeshAccum,
@@ -2236,8 +2412,13 @@ def _emit_front_walls(
     n_cols: int,
     *,
     fine: bool,
+    iz_cowl: int | None = None,
 ) -> None:
     n_v = 3 if fine else 2
+    car_lo = _car_floor_lo(env)
+    w_pos = _enclosed_front_wheel_on_side(env, +1.0)
+    w_neg = _enclosed_front_wheel_on_side(env, -1.0)
+    y_cowl_step = (env.ws_lo_y - MARGIN_TOP) if (env.ws_lo_y is not None and iz_cowl is not None) else None
     for ix in range(n_cols - 1):
         front_iz = next(
             (
@@ -2257,26 +2438,38 @@ def _emit_front_walls(
                 SKY_FIREWALL,
                 (0.0, 0.0, 1.0),
             )
+        if iz_cowl is not None and y_cowl_step is not None:
+            ca_w, cb_w = grid_rows[iz_cowl][ix], grid_rows[iz_cowl][ix + 1]
+            if ca_w is not None and cb_w is not None:
+                z_ca, z_cb = ca_w[4], cb_w[4]
+                y0_a, y0_b = max(ca_w[1], y_cowl_step), max(cb_w[1], y_cowl_step)
+                y1_a, y1_b = ca_w[2], cb_w[2]
+                yca_raw = env.y_ceil_raw.get(ca_w[0], z_ca)
+                ycb_raw = env.y_ceil_raw.get(cb_w[0], z_cb)
+                if math.isfinite(yca_raw):
+                    y1_a = min(y1_a, yca_raw - MARGIN_TOP)
+                if math.isfinite(ycb_raw):
+                    y1_b = min(y1_b, ycb_raw - MARGIN_TOP)
+                if y1_a > y0_a + 0.02 and y1_b > y0_b + 0.02:
+                    mesh.add_quad(
+                        ((ca_w[0], y0_a, z_ca), (cb_w[0], y0_b, z_cb), (cb_w[0], y1_b, z_cb), (ca_w[0], y1_a, z_ca)),
+                        UV_FIREWALL,
+                        SKY_FIREWALL,
+                        (0.0, 0.0, 1.0),
+                    )
     for iz in range(nz_segs):
         r0, r1 = grid_rows[iz], grid_rows[iz + 1]
         valid_cols = [ix for ix in range(n_cols) if r0[ix] is not None and r1[ix] is not None]
         if not valid_cols:
             continue
-        for side_sx, col in ((-1.0, valid_cols[0]), (+1.0, valid_cols[-1])):
-            ca, cb = r0[col], r1[col]
-            ya_hi, yb_hi = ca[2], cb[2]
-            bay_y = _bay_min_in_rect(env, min(ca[0], cb[0]), max(ca[0], cb[0]), min(ca[4], cb[4]), max(ca[4], cb[4]))
-            if bay_y is not None:
-                cap = bay_y - MARGIN_BAY_FLOOR
-                ya_hi = min(ya_hi, cap)
-                yb_hi = min(yb_hi, cap)
-            if ya_hi <= ca[1] + 0.02 or yb_hi <= cb[1] + 0.02:
-                continue
-            pts_out = ((ca[0], ca[1], ca[4]), (cb[0], cb[1], cb[4]), (cb[0], yb_hi, cb[4]), (ca[0], ya_hi, ca[4]))
-            mesh.add_quad(pts_out, UV_INNER_WING, SKY_INNER_WING, (side_sx, 0.0, 0.0), is_outward_wall=True)
-            # Explicit inward-facing bay apron wall for open-bonnet views (D3DCULL_CW single-sided).
-            pts_in = ((ca[0], ca[1], ca[4]), (ca[0], ya_hi, ca[4]), (cb[0], yb_hi, cb[4]), (cb[0], cb[1], cb[4]))
-            mesh.add_quad(pts_in, UV_INNER_WING, SKY_INNER_WING, (-side_sx, 0.0, 0.0))
+        valid_set = set(valid_cols)
+        # Anchor vertical side aprons on the continuous longitudinal wheel-well/bay wall
+        # (`ix = 2` at `-wr`, `ix = 6` at `+wl`) rather than flaring outboard into tapered
+        # bumper/fender corners where crush clamping or lifted bumpers expose/kill upper strips.
+        col_neg = 2 if 2 in valid_set else valid_cols[0]
+        col_pos = 6 if 6 in valid_set else valid_cols[-1]
+        for side_sx, col, w_info in ((-1.0, col_neg, w_neg), (+1.0, col_pos, w_pos)):
+            _emit_front_side_apron_col(env, mesh, r0[col], r1[col], side_sx, n_v, car_lo, w_info)
 
 
 def _build_front_core(env: CoreEnvelope, *, fine: bool) -> _MeshAccum:
@@ -2286,9 +2479,9 @@ def _build_front_core(env: CoreEnvelope, *, fine: bool) -> _MeshAccum:
         return mesh
     nz_segs = 10 if fine else 8
     n_cols = 9
-    grid_rows = _sample_front_grid_rows(env, z_back, z_front_max, x_well, nz_segs, fine=fine)
+    grid_rows, iz_cowl = _sample_front_grid_rows(env, z_back, z_front_max, x_well, nz_segs, fine=fine)
     _emit_front_deck_and_underbody(env, mesh, grid_rows, x_well, env.engine, nz_segs, n_cols)
-    _emit_front_walls(env, mesh, grid_rows, z_back, nz_segs, n_cols, fine=fine)
+    _emit_front_walls(env, mesh, grid_rows, z_back, nz_segs, n_cols, fine=fine, iz_cowl=iz_cowl)
     return mesh
 
 
@@ -2363,6 +2556,8 @@ def _sample_wheel_arc(
         cands = [v for v in (yc_in, yc_out, yc_raw) if math.isfinite(v)]
         if cands:
             y = min(y, min(cands) - MARGIN_TOP)
+        if w.is_front and env.ws_lo_y is not None and z < env.z_front_firewall_cowl - 1e-6:
+            y = min(y, env.ws_lo_y - MARGIN_TOP)
         arc.append((th, z, y, sx * x_in_abs, sx * x_out_k))
     return arc
 
@@ -2401,14 +2596,27 @@ def _build_wheel_well(env: CoreEnvelope, wi: int, *, fine: bool) -> _MeshAccum:
         )
         if w.is_front and math.radians(15.0) <= th_m <= math.radians(165.0):
             off_y, off_z = 0.004 * math.sin(th_m), 0.004 * math.cos(th_m)
+            cap_y0, cap_y1 = y0 + off_y, y1 + off_y
+            cap_z0, cap_z1 = z0 + off_z, z1 + off_z
+            if env.ws_lo_y is not None:
+                y_ws_cap = env.ws_lo_y - MARGIN_TOP
+                if cap_z0 < env.z_front_firewall_cowl - 1e-6:
+                    cap_y0 = min(cap_y0, y_ws_cap)
+                if cap_z1 < env.z_front_firewall_cowl - 1e-6:
+                    cap_y1 = min(cap_y1, y_ws_cap)
             yc_cap = env.y_ceil.get(0.5 * (xin0 + xout0), 0.5 * (z0 + z1))
-            if math.isfinite(yc_cap) and max(y0, y1) + off_y <= yc_cap - MARGIN_TOP:
+            if (
+                math.isfinite(yc_cap)
+                and max(cap_y0, cap_y1) <= yc_cap - MARGIN_TOP
+                and min(math.hypot(cap_y0 - w.hy, cap_z0 - w.hz), math.hypot(cap_y1 - w.hy, cap_z1 - w.hz))
+                >= tyre_min_r
+            ):
                 mesh.add_quad(
                     (
-                        (xin0, y0 + off_y, z0 + off_z),
-                        (xin1, y1 + off_y, z1 + off_z),
-                        (xout1, y1 + off_y, z1 + off_z),
-                        (xout0, y0 + off_y, z0 + off_z),
+                        (xin0, cap_y0, cap_z0),
+                        (xin1, cap_y1, cap_z1),
+                        (xout1, cap_y1, cap_z1),
+                        (xout0, cap_y0, cap_z0),
                     ),
                     UV_INNER_WING,
                     SKY_INNER_WING,
@@ -2444,12 +2652,9 @@ def _build_wheel_well(env: CoreEnvelope, wi: int, *, fine: bool) -> _MeshAccum:
     xin = sx * x_in_abs
     z_f, y_f = arc[0][1], arc[0][2]
     z_r, y_r = arc[-1][1], arc[-1][2]
-    yf_f = env.y_floor.get(xin, z_f)
-    yf_m = env.y_floor.get(xin, hub_z_c)
-    yf_r = env.y_floor.get(xin, z_r)
-    y_lo_f = min(y_f, max(car_lo, yf_f + MARGIN_BOT) if math.isfinite(yf_f) else car_lo)
-    y_lo_m = min(hub_y_c, max(car_lo, yf_m + MARGIN_BOT) if math.isfinite(yf_m) else car_lo)
-    y_lo_r = min(y_r, max(car_lo, yf_r + MARGIN_BOT) if math.isfinite(yf_r) else car_lo)
+    y_lo_f = min(y_f, _floor_y_at_well(env, xin, z_f, hub_y_c, car_lo))
+    y_lo_m = min(hub_y_c, _floor_y_at_well(env, xin, hub_z_c, hub_y_c, car_lo))
+    y_lo_r = min(y_r, _floor_y_at_well(env, xin, z_r, hub_y_c, car_lo))
     z_f_lo = min(z_f, _front_z_limit(env, xin, y_lo_f, z_f)) if w.is_front else z_f
     z_r_lo = max(z_r, _rear_z_limit(env, xin, y_lo_r, z_r)) if not w.is_front else z_r
     if max(hub_y_c - y_lo_m, y_f - y_lo_f) > 0.015 and z_f_lo > hub_z_c + 0.02:
@@ -3014,7 +3219,7 @@ def _batch_filter_meshes(meshes: list[_MeshAccum], occ_tris: np.ndarray, *, bvh_
     from dsfforza import _accel
 
     all_dirs = _intact_ray_directions()
-    non_side_dirs = all_dirs[np.abs(all_dirs[:, 0]) < 0.15]
+    non_side_dirs = all_dirs[(np.abs(all_dirs[:, 0]) < 0.15) | (all_dirs[:, 1] > 0.85)]
     arch_chunks, arch_own, na_chunks, na_own, pos_c, tri_c = _mesh_tri_groups(meshes)
     dropped_by_mesh: list[set[int]] = [set() for _ in meshes]
 
@@ -3247,7 +3452,7 @@ def _pts_disp_full(
 
 
 def _get_crushed_samples_and_disps(dmg, damage_field, env: CoreEnvelope):
-    """Return cached `(pts0, nrm0, d_pts, lf_pts0, d_lf, lr_pts0, d_lr)` for `damage_field`."""
+    """Return cached `(pts0, nrm0, roles0, d_pts, lf_pts0, d_lf, lr_pts0, d_lr)` for `damage_field`."""
     is_hf = isinstance(getattr(dmg, "_host_free_mesh", False), bool) and dmg._host_free_mesh
     field_key = 0 if is_hf else id(damage_field)
     hit = env.crushed_disp_cache.get(field_key)
@@ -3268,7 +3473,7 @@ def _get_crushed_samples_and_disps(dmg, damage_field, env: CoreEnvelope):
     d_lr_t = _tris_disp_full(dmg, damage_field, env.lamp_rear_tris, env.lamp_rear_pairs, env.lamp_rear_roles)
     lf_pts0, d_lf = _sample_lamp_points_and_disp(env.lamp_front_tris, d_lf_t)
     lr_pts0, d_lr = _sample_lamp_points_and_disp(env.lamp_rear_tris, d_lr_t)
-    out = (pts0, nrm0, d_pts, lf_pts0, d_lf, lr_pts0, d_lr)
+    out = (pts0, nrm0, roles0, d_pts, lf_pts0, d_lf, lr_pts0, d_lr)
     env.crushed_disp_cache[field_key] = out
     return out
 
@@ -3280,7 +3485,7 @@ def _dense_crushed_shells(dmg, damage_field, env: CoreEnvelope) -> _DenseCrushed
     hit = env.dense_crushed_cache.get(field_key)
     if hit is not None:
         return hit
-    pts0, nrm0, d_pts, lf0, d_lf, lr0, d_lr = _get_crushed_samples_and_disps(dmg, damage_field, env)
+    pts0, nrm0, roles0, d_pts, lf0, d_lf, lr0, d_lr = _get_crushed_samples_and_disps(dmg, damage_field, env)
     bounds = _make_grid_bounds(env.box)
     (ox, nx), (oy, ny), (oz, nz) = bounds
     yc_s = np.empty((_DENSE_N, nx, nz), dtype=np.float64)
@@ -3298,8 +3503,16 @@ def _dense_crushed_shells(dmg, damage_field, env: CoreEnvelope) -> _DenseCrushed
     yc_s[0], zf_s[0], zr_s[0], xp_s[0], xn_s[0] = yc0, zf0, zr0, xp0, xn0
     m_zf0 = (nrm0[:, 2] > 0.25) if len(nrm0) else np.zeros(0, dtype=bool)
     m_zr0 = (nrm0[:, 2] < -0.25) if len(nrm0) else np.zeros(0, dtype=bool)
-    m_xp0 = (nrm0[:, 0] > 0.25) if len(nrm0) else np.zeros(0, dtype=bool)
-    m_xn0 = (nrm0[:, 0] < -0.25) if len(nrm0) else np.zeros(0, dtype=bool)
+    m_xp0 = (
+        (nrm0[:, 0] > 0.25) & ~_inboard_wheelwell_side_mask(pts0, roles0, env.wheels, env.enclosed, +1.0)
+        if len(nrm0)
+        else np.zeros(0, dtype=bool)
+    )
+    m_xn0 = (
+        (nrm0[:, 0] < -0.25) & ~_inboard_wheelwell_side_mask(pts0, roles0, env.wheels, env.enclosed, -1.0)
+        if len(nrm0)
+        else np.zeros(0, dtype=bool)
+    )
 
     # First compute f = 1.0 with vacated cells carried forward from f = 0 (zero inf holes).
     r1 = _rasterize_crushed_frame(pts0 + d_pts, m_zf0, m_zr0, m_xp0, m_xn0, lf0 + d_lf, lr0 + d_lr, env, bounds)
@@ -3435,7 +3648,6 @@ def _clamp_points_to_shell(
     """
     out = pts.copy()
     y_floor_min = _car_floor_lo(env)
-    z_fw = np.minimum(p0_ref[:, 2], env.z_front_firewall) if p0_ref is not None else env.z_front_firewall
     z_rb = np.maximum(p0_ref[:, 2], env.z_rear_bulkhead) if p0_ref is not None else env.z_rear_bulkhead
     # Determine which vertices actually had an outer side skin outside them at f = 0.
     if p0_ref is not None:
@@ -3452,6 +3664,9 @@ def _clamp_points_to_shell(
             ok_zf = np.isfinite(zf)
             if ok_zf.any():
                 out[ok_zf, 2] = np.minimum(out[ok_zf, 2], zf[ok_zf] - MARGIN_CRUSH)
+            py_eff = np.maximum(p0_ref[:, 1], out[:, 1]) if p0_ref is not None else out[:, 1]
+            z_fw_ref = _front_firewall_z_arr(env, py_eff)
+            z_fw = np.minimum(p0_ref[:, 2], z_fw_ref) if p0_ref is not None else z_fw_ref
             out[:, 2] = np.maximum(out[:, 2], z_fw)
         else:
             zr = shell.z_rear_inner.sample_arr(out[:, 0], out[:, 1])
@@ -3515,7 +3730,8 @@ def _validate_quantized_verts(
         if is_front:
             zf = sh.z_front_inner.sample_arr(pf[:, 0], pf[:, 1])
             valid &= ~(np.isfinite(zf) & (pf[:, 2] > zf - 0.001))
-            valid &= ~(inb & (pf[:, 2] < env.z_front_firewall - 0.002))
+            z_fw_lim = np.minimum(p0_q[:, 2], _front_firewall_z_arr(env, pf[:, 1]))
+            valid &= ~(inb & (pf[:, 2] < z_fw_lim - 0.002))
         else:
             zr = sh.z_rear_inner.sample_arr(pf[:, 0], pf[:, 1])
             valid &= ~(np.isfinite(zr) & (pf[:, 2] < zr + 0.001))
@@ -3617,7 +3833,8 @@ def _validate_quantized_verts_dense(
             upper=True,
         )
         ok &= ~(np.isfinite(zf) & (pz > zf - 0.001))
-        ok &= ~(inb & (pz < env.z_front_firewall - 0.002))
+        z_fw_lim = np.minimum(p0_q[None, :, 2], _front_firewall_z_arr(env, py))
+        ok &= ~(inb & (pz < z_fw_lim - 0.002))
     else:
         zr = _sample_dense_bracket(
             dense.z_rear_inner,
@@ -3698,7 +3915,8 @@ def _tighten_p1_once_dense(
             req_z = np.where(bad_z, p0_safe[None, :, 2] + ((zf - MARGIN_CRUSH) - p0_safe[None, :, 2]) / f_col, np.inf)
             min_z = req_z.min(axis=0)
             upd = np.isfinite(min_z)
-            cand[upd, 2] = np.minimum(cand[upd, 2], np.maximum(env.z_front_firewall, min_z[upd]))
+            z_fw_lim = np.minimum(p0_safe[:, 2], _front_firewall_z_arr(env, np.maximum(p0_safe[:, 1], cand[:, 1])))
+            cand[upd, 2] = np.minimum(cand[upd, 2], np.maximum(z_fw_lim[upd], min_z[upd]))
             changed = True
     else:
         zr = _sample_dense_bracket(
@@ -3799,7 +4017,8 @@ def compute_clamped_crush(
         zf0 = env.z_front_inner.sample_arr(p0_safe[:, 0], p0_safe[:, 1])
         ok_zf0 = np.isfinite(zf0) & (p0_safe[:, 2] > zf0 - MARGIN_NOSE)
         if ok_zf0.any():
-            p0_safe[ok_zf0, 2] = np.maximum(env.z_front_firewall, zf0[ok_zf0] - MARGIN_NOSE)
+            z_fw_p0 = np.minimum(p0_safe[:, 2], _front_firewall_z_arr(env, p0_safe[:, 1]))
+            p0_safe[ok_zf0, 2] = np.maximum(z_fw_p0[ok_zf0], zf0[ok_zf0] - MARGIN_NOSE)
     else:
         zr0 = env.z_rear_inner.sample_arr(p0_safe[:, 0], p0_safe[:, 1])
         ok_zr0 = np.isfinite(zr0) & (p0_safe[:, 2] < zr0 + MARGIN_NOSE)
@@ -4479,7 +4698,7 @@ def _drop_post_clamp_leaks(
     if occ_tris is None or not len(occ_tris):
         return
     all_dirs = _intact_ray_directions()
-    non_side_dirs = all_dirs[np.abs(all_dirs[:, 0]) < 0.15]
+    non_side_dirs = all_dirs[(np.abs(all_dirs[:, 0]) < 0.15) | (all_dirs[:, 1] > 0.85)]
     arch_idx = [i for i, keep in enumerate(alive) if keep and is_arch is not None and is_arch[surv_orig[i]]]
     if arch_idx and len(non_side_dirs):
         a_tris = p0_q[np.asarray([surv[i] for i in arch_idx], dtype=np.int64)]
@@ -4919,7 +5138,7 @@ def _vista_shell_bounds_1(
     if hit is not None:
         return hit
 
-    pts0, _, d_pts, _, _, _, _ = _get_crushed_samples_and_disps(dmg, damage_field, env)
+    pts0, _, _, d_pts, _, _, _, _ = _get_crushed_samples_and_disps(dmg, damage_field, env)
     (ox, nx), (oy, ny), (oz, nz) = _make_grid_bounds(env.box)
     pts1 = pts0 + d_pts if len(pts0) else pts0
     yc1_raw = _rasterize_max(pts1, 0, 2, 1, ox, nx, oz, nz).data
@@ -4953,7 +5172,6 @@ def _clamp_vista_points_to_shell1(
     """Retract Forzavista `p1` inside the `f = 1` crushed outer shell without modifying `p0`."""
     out = p1.copy()
     y_floor_min = _car_floor_lo(env)
-    z_fw = np.minimum(p0[:, 2], env.z_front_firewall)
     for _ in range(2):
         zf = zf1_eff.sample_arr(out[:, 0], out[:, 1])
         ok_zf = np.isfinite(zf)
@@ -4964,6 +5182,7 @@ def _clamp_vista_points_to_shell1(
             no_zf = ~ok_zf
             if no_zf.any():
                 out[no_zf, 2] = np.minimum(out[no_zf, 2], global_z1 - MARGIN_CRUSH)
+        z_fw = np.minimum(p0[:, 2], _front_firewall_z_arr(env, np.maximum(p0[:, 1], out[:, 1])))
         out[:, 2] = np.maximum(out[:, 2], z_fw)
 
         xp = shell_1.x_side_pos.sample_arr(out[:, 1], out[:, 2])
@@ -5117,11 +5336,12 @@ def _tighten_vista_p1_dense(
     """Tighten `p1` across `f in {0.01..1.00}` with same-cell intact-excess cancellation and
     firewall Z floor (`min(p0.z, z_front_firewall)`), eliminating `1/f` cell-step blowups."""
     y_floor_min = _car_floor_lo(env)
-    z_fw = np.minimum(p0[:, 2], env.z_front_firewall)
+    z_fw = np.minimum(p0[:, 2], _front_firewall_z_arr(env, np.maximum(p0[:, 1], p1[:, 1])))
 
     cur = p1.copy()
     # Stage 1: coarse 20-fraction sweep (step 5 -> 0.05..1.00) flags vertices within 40 mm of any bound.
     cur, near = _tighten_vista_subset(dense, p0, cur, bounded_p, bounded_n, z_fw, y_floor_min, step=5, iters=1)
+    z_fw = np.minimum(p0[:, 2], _front_firewall_z_arr(env, np.maximum(p0[:, 1], cur[:, 1])))
     cand = np.flatnonzero(near | (np.abs(cur - p0).max(axis=1) > 0.15))
     if len(cand):
         # Stage 2: exact 100-slice refinement only on boundary-near / high-travel vertices.
@@ -5137,7 +5357,8 @@ def _tighten_vista_p1_dense(
             iters=2,
         )
         cur[cand] = sub_cur
-    cur[:, 2] = np.maximum(cur[:, 2], z_fw)
+    z_fw_final = np.minimum(p0[:, 2], _front_firewall_z_arr(env, np.maximum(p0[:, 1], cur[:, 1])))
+    cur[:, 2] = np.maximum(cur[:, 2], z_fw_final)
     return cur
 
 
@@ -5200,7 +5421,6 @@ def _retract_vista_out_of_wheels(
     re-exposing vertices past `shell_1` or pushing behind the firewall."""
     if not inflated_cyls:
         return p1
-    z_fw = np.minimum(p0[:, 2], env.z_front_firewall)
     clamped = mesh_fields._clamp_to_wheel_cylinders(p0, p1, roles, inflated_cyls)
     # If wheel clamping stopped a vertex forward/above shell_1, tuck its p1 inboard of the
     # wheel cylinder and re-apply shell_1 + wheel clamp so both constraints hold simultaneously.
@@ -5227,6 +5447,7 @@ def _retract_vista_out_of_wheels(
         )
     else:
         out = clamped
+    z_fw = np.minimum(p0[:, 2], _front_firewall_z_arr(env, np.maximum(p0[:, 1], out[:, 1])))
     out[:, 2] = np.maximum(out[:, 2], z_fw)
     return _enforce_f16_wheel_clearance(p0, out, inflated_cyls)
 

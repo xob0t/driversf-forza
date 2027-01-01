@@ -1,5 +1,6 @@
 """Stock FH4 exterior linings. See research/fh4-views.md."""
 
+import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from itertools import batched
@@ -17,6 +18,11 @@ CHASSIS = 38
 RETURN_MATERIALS = {"body_fh4", "dsf_trim_art"}
 INNER_BACKING_SECTION = "front_struct_fh4"
 RADIATOR_TOKENS = ("radiator", "innercooler", "intercooler")
+_ID_PREFIX_RE = re.compile(r"^id\d+_", re.IGNORECASE)
+
+
+def _strip_id_prefix(name: str) -> str:
+    return _ID_PREFIX_RE.sub("", name)
 
 
 @dataclass
@@ -335,7 +341,7 @@ def _return_source(kind, model, meshes, lod, wanted):
             continue
         # Keep the authored material as well as its packed technique.
         # Frame and undercarriage are distinct edges of a fender return.
-        name = mat.name.casefold()
+        name = _strip_id_prefix(mat.name).casefold()
         role = fh4.role(kind, part, mat)
         if part == attachment and name == "frame":
             source[edge] = ("dsf_trim_art", "frame")
@@ -503,7 +509,7 @@ def _fender_shell(model, meshes, lod):
             or mesh.render_pass != 0x11
             or not mesh.name.lower().startswith(prefix)
             or "|" in mesh.name
-            or mat.name.casefold() == "backfacinggeo"
+            or _strip_id_prefix(mat.name).casefold() == "backfacinggeo"
         ):
             continue
         xyz, _, _, indices = fh4.decode(model, mesh)
@@ -552,7 +558,7 @@ def _free_fender_screens(model, meshes, lod, xyz, pieces):
     non_backing = set()
     for edge, _, mat, _ in _source_edges(model, meshes, lod, wanted):
         counts[edge] += 1
-        if mat.name.casefold() != "backfacinggeo":
+        if _strip_id_prefix(mat.name).casefold() != "backfacinggeo":
             non_backing.add(edge)
     tri_lo, tri_hi = shell_tris.min(axis=1), shell_tris.max(axis=1)
     for group, tris in contained:
@@ -594,7 +600,7 @@ def bumper_panel(panels, role):
 
 def _mat_base(mat) -> str:
     name = getattr(mat, "name", None)
-    return name.split("|")[0].lower() if isinstance(name, str) else ""
+    return _strip_id_prefix(name.split("|")[0]).lower() if isinstance(name, str) else ""
 
 
 def _is_root_unskinned(model, mesh) -> bool:
@@ -658,7 +664,7 @@ def _collect_kind_draws(kind: str, entries, panes):
             ):
                 continue
             mname = getattr(mat, "name", None)
-            if not isinstance(mname, str) or mname.casefold() == "backfacinggeo":
+            if not isinstance(mname, str) or _strip_id_prefix(mname).casefold() == "backfacinggeo":
                 continue
             if _mat_base(mat) == "frame":
                 continue
@@ -804,15 +810,16 @@ def collect(kind, model, mask, body, first, *, extra=()):
         if lods
     ):
         return
-    for mesh, _, mat, lods, _ in meshes:
+    for mesh, part, mat, lods, _ in meshes:
         if (
             not lods
             or mesh.render_pass != 0x11
             or not mesh.name.lower().startswith(prefix)
             or "|" in mesh.name
-            or mat.name.casefold() != "backfacinggeo"
+            or _strip_id_prefix(mat.name).casefold() != "backfacinggeo"
             or model.backing_flags.get(mat.name) != 0
             or mat.params.shader_name != "simplediffuse"
+            or fh4.role(kind, part, mat) is not None
         ):
             continue
         param = mat.params.parameters.get(DIFFUSE)
